@@ -620,12 +620,12 @@ jobs:
           cache: npm
           cache-dependency-path: account-manager/package-lock.json
       - name: Install repository Rust toolchain and target
+        working-directory: account-manager
         env:
           TARGET: ${{ matrix.target }}
         run: |
           rustup toolchain install
-          toolchain=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')
-          rustup target add --toolchain "$toolchain" "$TARGET"
+          rustup target add "$TARGET"
           rustc --version --verbose
           cargo --version --verbose
       - name: Cache macOS desktop dependencies
@@ -649,7 +649,7 @@ jobs:
         # Explicit desktop enables the mars-workbench bin's required feature.
         # --bundles overrides bundle.targets; --locked is forwarded to Cargo.
         run: |
-          if env | cut -d= -f1 | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_)'; then
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_)'; then
             echo 'Unsigned preview must not receive signing or notarization variables' >&2
             exit 1
           fi
