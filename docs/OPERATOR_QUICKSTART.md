@@ -176,10 +176,11 @@ observations never execute the tools, log in, or qualify a supervised launch.
 macOS checks fixed executable entries without ambient `PATH` fallback. `git`,
 `gh` and `codex` try `/opt/homebrew/bin` and `/usr/local/bin` first (`git` and
 `gh` then fall back to `/usr/bin` and `/bin`); `sh`, `env`, `sleep` and `stat`
-try the system entries first. System entries must be root-owned. A Homebrew
-entry with an effective-user-owned path component reports `WARN`. Group- or
-world-writable components and components with any other non-root owner are
-refused. See [Check a Mac](qualification/macos.md#check-a-mac) for the full file
+try the system entries first. System entries must be root-owned, not symlinks.
+Traversed directories and target files must not be group- or world-writable.
+Every traversed component and symlink must be owned by root or, for Homebrew,
+the effective user (reported as `WARN`); Unix symlink permission bits are
+ignored. See [Check a Mac](qualification/macos.md#check-a-mac) for the full file
 policy.
 
 Doctor also reports whether `limactl`, `orb` and `ssh` exist at fixed paths;
