@@ -593,6 +593,104 @@ jobs:
           overwrite: false
           retention-days: 7
 
+  macos-dmg-preview:
+    name: macOS Workbench unsigned preview (${{ matrix.arch }})
+    needs: [desktop-lock, frontend, rust]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: account-manager/.nvmrc
+          cache: npm
+          cache-dependency-path: account-manager/package-lock.json
+      - name: Install repository Rust toolchain and target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          toolchain=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')
+          rustup target add --toolchain "$toolchain" "$TARGET"
+          rustc --version --verbose
+          cargo --version --verbose
+      - name: Cache macOS desktop dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: account-manager/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: macos-workbench-preview-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Require cache to preserve checked-out source and lockfiles
+        run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
+      - name: Install locked frontend dependencies
+        working-directory: account-manager
+        run: npm ci
+      - name: Build unsigned preview disk image
+        working-directory: account-manager
+        env:
+          TARGET: ${{ matrix.target }}
+        # Tauri CLI 2.11.4 enables tauri/custom-protocol and runs beforeBuildCommand.
+        # Explicit desktop enables the mars-workbench bin's required feature.
+        # --bundles overrides bundle.targets; --locked is forwarded to Cargo.
+        run: |
+          if env | cut -d= -f1 | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_)'; then
+            echo 'Unsigned preview must not receive signing or notarization variables' >&2
+            exit 1
+          fi
+          npx tauri build --ci --no-sign --bundles dmg --target "$TARGET" --features desktop -- --locked
+      - name: Verify and stage unsigned disk image
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          images=(account-manager/src-tauri/target/"$TARGET"/release/bundle/dmg/*.dmg)
+          if [[ ${#images[@]} -ne 1 ]]; then
+            echo "Expected exactly one disk image, found ${#images[@]}" >&2
+            exit 1
+          fi
+          hdiutil verify "${images[0]}"
+          file "${images[0]}"
+          stage="$RUNNER_TEMP/mars-workbench-macos-$ARCH"
+          mkdir -p "$stage"
+          cp "${images[0]}" "$stage/"
+          cd "$stage"
+          printf 'Source commit: %s\nTarget: %s\nStatus: unsigned preview; not notarized\n' "$GITHUB_SHA" "$TARGET" > preview.txt
+          shasum -a 256 ./*.dmg preview.txt > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+      - name: Describe preview limitations
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          printf '### macOS preview (%s)\n\nUnsigned preview; not notarized. Source commit: `%s`.\n\nThe artifact includes the disk image and verified SHA256SUMS.txt; retention is 7 days. Real-Mac installation, Keychain and authority verification remain open.\n' "$TARGET" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload unsigned macOS preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mars-workbench-macos-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/mars-workbench-macos-${{ matrix.arch }}/*.dmg
+            ${{ runner.temp }}/mars-workbench-macos-${{ matrix.arch }}/SHA256SUMS.txt
+            ${{ runner.temp }}/mars-workbench-macos-${{ matrix.arch }}/preview.txt
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+
   required-account-manager-gate:
     name: Required account manager CI gate
     runs-on: ubuntu-latest
