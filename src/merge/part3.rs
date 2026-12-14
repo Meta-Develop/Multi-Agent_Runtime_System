@@ -1394,7 +1394,8 @@ fn walk_macos_executable_path(
     use std::{os::unix::fs::MetadataExt, path::Component};
 
     let mut metadata = fs::symlink_metadata(&path)?;
-    for component in relative.components() {
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
         if !metadata.is_dir() {
             bail!("trusted executable has a non-directory ancestor");
         }
@@ -1414,6 +1415,9 @@ fn walk_macos_executable_path(
             bail!("{} has a foreign owner", path.display());
         }
         if metadata.is_symlink() {
+            if components.peek().is_some() {
+                bail!("{} is a symlink in a directory component", path.display());
+            }
             if !allow_links || *remaining_links == 0 {
                 bail!("trusted executable symlink is forbidden or exceeded the hop limit");
             }

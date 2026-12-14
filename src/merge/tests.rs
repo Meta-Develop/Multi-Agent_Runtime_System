@@ -3436,12 +3436,11 @@ fn macos_homebrew_executable_validates_direct_and_cellar_paths() {
     let root = fs::canonicalize(temp.path()).unwrap();
     let prefix = root.join("homebrew");
     let direct = prefix.join("bin/git");
-    let cellar = prefix.join("Cellar/gh/1/bin/gh");
+    let cellar = prefix.join("Cellar/gh/1.0/bin/gh");
     macos_executable_fixture(&direct);
     macos_executable_fixture(&cellar);
-    symlink("Cellar/gh/1", prefix.join("linked-keg")).unwrap();
     let link = prefix.join("bin/gh");
-    symlink("../linked-keg/bin/gh", &link).unwrap();
+    symlink("../Cellar/gh/1.0/bin/gh", &link).unwrap();
     for (entry, expected) in [(&direct, &direct), (&link, &cellar)] {
         let observed =
             validate_macos_executable(entry, &root, Some(&prefix), 501, |_, _| 501).unwrap();
@@ -3454,6 +3453,13 @@ fn macos_homebrew_executable_validates_direct_and_cellar_paths() {
         );
     }
     assert!(validate_macos_executable(&link, &root, Some(&prefix), 501, |_, _| 502).is_err());
+
+    symlink("Cellar/gh/1.0", prefix.join("linked-keg")).unwrap();
+    let via_linked_keg = prefix.join("bin/gh-via-linked-keg");
+    symlink("../linked-keg/bin/gh", &via_linked_keg).unwrap();
+    for entry in [prefix.join("linked-keg/bin/gh"), via_linked_keg] {
+        assert!(validate_macos_executable(&entry, &root, Some(&prefix), 501, |_, _| 501).is_err());
+    }
 }
 
 #[cfg(unix)]
