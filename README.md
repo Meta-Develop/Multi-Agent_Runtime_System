@@ -985,6 +985,8 @@ Native Windows and macOS builds are compile-portability targets; full native
 command runtime qualification remains unverified. On Windows, use a configured
 WSL2 Linux environment for contained execution; the native `mars scope serve`
 command can serve the local monitoring UI at `http://127.0.0.1:7878`.
+On macOS, see the [interim Linux
+route](docs/qualification/macos.md#interim-supported-route).
 
 Install `mars` once as a machine-global binary. Do not invoke it through a
 per-repository `cargo run` wrapper around a pinned checkout. See

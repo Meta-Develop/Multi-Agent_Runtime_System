@@ -15,10 +15,42 @@ const TOOLS: [&str; 7] = ["git", "gh", "sh", "env", "sleep", "stat", "codex"];
 
 type ToolObservation = Result<(String, MacOsExecutableProvenance), String>;
 
+/// Fixed-path presence of an interim-route tool. Doctor never runs or trusts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RouteTool {
+    Present(String),
+    Absent,
+    Unknown(String),
+}
+
 /// Injectable observations keep evaluation independent of the host and ambient PATH.
 struct MacOsObservations {
     arch: String,
     tools: [ToolObservation; TOOLS.len()],
+    limactl: RouteTool,
+    orb: RouteTool,
+    ssh: RouteTool,
+}
+
+/// Stats the candidates in order, following symlinks. A later executable file
+/// wins over an earlier entry that could not be classified.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn probe_route_tool(candidates: &[std::path::PathBuf]) -> RouteTool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut unknown = None;
+    for candidate in candidates {
+        let problem = match std::fs::metadata(candidate) {
+            Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 => {
+                return RouteTool::Present(candidate.display().to_string());
+            }
+            Ok(_) => "not an executable regular file".to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
+        };
+        unknown.get_or_insert_with(|| format!("{}: {problem}", candidate.display()));
+    }
+    unknown.map_or(RouteTool::Absent, RouteTool::Unknown)
 }
 
 fn bounded_one_line(value: &str) -> String {
@@ -27,6 +59,47 @@ fn bounded_one_line(value: &str) -> String {
             .chars()
             .take(MAX_OBSERVATION_CHARS)
             .collect::<String>(),
+    )
+}
+
+fn route_tool_state(tool: &RouteTool) -> String {
+    match tool {
+        RouteTool::Present(path) => format!("present at {}", bounded_one_line(path)),
+        RouteTool::Absent => "not found at fixed entries".to_owned(),
+        RouteTool::Unknown(detail) => format!("unknown ({})", bounded_one_line(detail)),
+    }
+}
+
+fn linux_vm_check(limactl: &RouteTool, orb: &RouteTool) -> Check {
+    let vm_tool_present = [limactl, orb]
+        .iter()
+        .any(|tool| matches!(tool, RouteTool::Present(_)));
+    let remedy = if vm_tool_present {
+        "follow \"Interim supported route\", Option A, in docs/qualification/macos.md: create a guest, then run mars doctor inside a delegated systemd user scope in the guest and qualify it there"
+    } else {
+        "install Lima or OrbStack yourself, or use Option B; see \"Interim supported route\" in docs/qualification/macos.md. Other VM tools are not detected"
+    };
+    check(
+        "linux_vm",
+        Status::Warn,
+        &format!(
+            "Linux VM with systemd and cgroup v2; limactl: {}; orb: {} (presence only, not executed or trust-checked; VM, guest configuration and live containment not checked or qualified)",
+            route_tool_state(limactl),
+            route_tool_state(orb),
+        ),
+        remedy,
+    )
+}
+
+fn remote_linux_check(ssh: &RouteTool) -> Check {
+    check(
+        "remote_linux_ssh_trust",
+        Status::Warn,
+        &format!(
+            "--ssh-trust requires a qualified Linux coordinator. ssh client: {} (presence only; hosts, keys and reachability not checked). The remote Linux executor is candidate-only and still needs qualification",
+            route_tool_state(ssh),
+        ),
+        "sign in to a Linux host and run the whole workflow there (Option B in docs/qualification/macos.md). Use --ssh-trust only from a qualified Linux coordinator; see docs/qualification/supervised-ssh.md",
     )
 }
 
@@ -77,24 +150,30 @@ fn evaluate(observations: &MacOsObservations) -> MacOsRoute {
             CONTAINMENT_REMEDY,
         ),
         interim_routes: vec![
-            check(
-                "linux_vm",
-                Status::Warn,
-                "Linux VM with systemd and cgroup v2; readiness and live containment not checked",
-                "run matching Linux mars doctor inside a delegated systemd user service and qualify containment in the VM",
-            ),
-            check(
-                "remote_linux_ssh_trust",
-                Status::Warn,
-                "--ssh-trust requires a qualified Linux coordinator. The remote Linux executor is a candidate route and still needs qualification",
-                "run --ssh-trust from a qualified Linux coordinator and explicitly supply operator trust. Qualify remote Linux containment using docs/qualification/supervised-ssh.md",
-            ),
+            linux_vm_check(&observations.limactl, &observations.orb),
+            remote_linux_check(&observations.ssh),
         ],
     }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn collect_native() -> MacOsRoute {
+    const LIMACTL: [&str; 2] = ["/opt/homebrew/bin/limactl", "/usr/local/bin/limactl"];
+    const ORB: [&str; 3] = [
+        "/opt/homebrew/bin/orb",
+        "/usr/local/bin/orb",
+        "/Applications/OrbStack.app/Contents/MacOS/bin/orb",
+    ];
+    const SSH: [&str; 1] = ["/usr/bin/ssh"];
+    let probe = |candidates: &[&str]| {
+        probe_route_tool(
+            &candidates
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>(),
+        )
+    };
+
     evaluate(&MacOsObservations {
         arch: std::env::consts::ARCH.to_owned(),
         tools: TOOLS.map(|name| {
@@ -102,6 +181,9 @@ pub(super) fn collect_native() -> MacOsRoute {
                 .map(|(path, provenance)| (path.to_string_lossy().into_owned(), provenance))
                 .map_err(|error| error.to_string())
         }),
+        limactl: probe(&LIMACTL),
+        orb: probe(&ORB),
+        ssh: probe(&SSH),
     })
 }
 
@@ -123,6 +205,9 @@ mod tests {
                 };
                 Ok((path, provenance))
             }),
+            limactl: RouteTool::Present("/opt/homebrew/bin/limactl".into()),
+            orb: RouteTool::Present("/usr/local/bin/orb".into()),
+            ssh: RouteTool::Present("/usr/bin/ssh".into()),
         }
     }
 
@@ -164,6 +249,14 @@ mod tests {
         assert_eq!(
             route.containment_status.reason,
             MACOS_REQUIRED_CONTAINMENT_REFUSAL,
+        );
+        assert_eq!(
+            route
+                .interim_routes
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["linux_vm", "remote_linux_ssh_trust"]
         );
     }
 
@@ -321,6 +414,120 @@ mod tests {
         assert!(report.checks[0]
             .remedy
             .contains("Qualify the Linux route separately"));
+        assert!(report.checks[0].remedy.contains("Interim supported route"));
+        for row in &route.interim_routes {
+            assert!(row.remedy.contains("docs/qualification/macos.md"));
+        }
+    }
+
+    #[test]
+    fn interim_routes_report_present_tools_as_unqualified() {
+        let report = crate::doctor::evaluate(&macos_snapshot(&healthy_observations("aarch64")));
+        let route = report.storage.observations.macos_route.as_ref().unwrap();
+        let [vm, ssh] = route.interim_routes.as_slice() else {
+            panic!("expected two interim routes");
+        };
+        assert_eq!(vm.status, Status::Warn);
+        assert_eq!(ssh.status, Status::Warn);
+        for expected in [
+            "limactl: present at /opt/homebrew/bin/limactl",
+            "orb: present at /usr/local/bin/orb",
+            "not executed",
+            "not checked or qualified",
+        ] {
+            assert!(vm.reason.contains(expected), "{}", vm.reason);
+        }
+        for expected in [
+            "ssh client: present at /usr/bin/ssh",
+            "hosts, keys and reachability not checked",
+            "still needs qualification",
+        ] {
+            assert!(ssh.reason.contains(expected), "{}", ssh.reason);
+        }
+        assert!(vm.remedy.contains("Option A"));
+        assert_eq!(route.containment_status.status, Status::Fail);
+
+        // One VM tool is enough to point at Option A.
+        let mut observations = healthy_observations("aarch64");
+        observations.limactl = RouteTool::Absent;
+        let route = evaluate(&observations);
+        assert!(route.interim_routes[0].remedy.contains("Option A"));
+    }
+
+    #[test]
+    fn interim_routes_report_absent_and_unknown_tools_distinctly() {
+        for (tool, expected) in [
+            (RouteTool::Absent, "not found at fixed entries"),
+            (
+                RouteTool::Unknown("/fixed/tool: permission denied".into()),
+                "unknown (/fixed/tool: permission denied)",
+            ),
+        ] {
+            let mut observations = healthy_observations("aarch64");
+            observations.limactl = tool.clone();
+            observations.orb = tool.clone();
+            observations.ssh = tool;
+            let route = evaluate(&observations);
+            let [vm, ssh] = route.interim_routes.as_slice() else {
+                panic!("expected two interim routes");
+            };
+            for name in ["limactl", "orb"] {
+                assert!(vm.reason.contains(&format!("{name}: {expected}")));
+            }
+            assert!(ssh.reason.contains(&format!("ssh client: {expected}")));
+            for row in [vm, ssh] {
+                assert_eq!(row.status, Status::Warn);
+                assert!(!row.reason.contains("not installed"));
+            }
+            assert!(vm.remedy.starts_with("install Lima or OrbStack yourself"));
+            assert!(vm.remedy.contains("Other VM tools are not detected"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn route_tool_probe_distinguishes_present_absent_unknown() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::path::Path;
+
+        let write = |path: &Path, mode: u32| {
+            std::fs::write(path, b"fixture").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let present = |path: &Path| RouteTool::Present(path.display().to_string());
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("executable");
+        let target = outside.path().join("target");
+        let link = temp.path().join("link");
+        let dangling = temp.path().join("dangling");
+        let plain = temp.path().join("plain");
+        write(&executable, 0o700);
+        write(&target, 0o700);
+        write(&plain, 0o600);
+        symlink(&target, &link).unwrap();
+        symlink(temp.path().join("missing"), &dangling).unwrap();
+
+        assert_eq!(
+            probe_route_tool(std::slice::from_ref(&executable)),
+            present(&executable)
+        );
+        assert_eq!(
+            probe_route_tool(std::slice::from_ref(&link)),
+            present(&link)
+        );
+        assert_eq!(
+            probe_route_tool(std::slice::from_ref(&dangling)),
+            RouteTool::Absent
+        );
+        assert!(matches!(
+            probe_route_tool(&[plain.clone(), dangling]),
+            RouteTool::Unknown(detail) if detail.starts_with(&plain.display().to_string())
+        ));
+        assert_eq!(
+            probe_route_tool(&[plain, executable.clone()]),
+            present(&executable)
+        );
     }
 
     #[test]
@@ -334,6 +541,10 @@ mod tests {
         for observation in &mut observations.tools[2..] {
             *observation = Err("\n\r\t\0\u{1b}\u{2028}\u{2029}".repeat(2048));
         }
+        let hostile = "\n\r\t\0\u{1b}\u{2028}\u{2029}".repeat(2048);
+        observations.limactl = RouteTool::Present(hostile.clone());
+        observations.orb = RouteTool::Unknown(hostile.clone());
+        observations.ssh = RouteTool::Unknown(hostile);
         let report = crate::doctor::evaluate(&macos_snapshot(&observations));
         // Checks exact keys, all 11 host IDs, WARN rows 6.., all 10 storage IDs,
         // failure aggregation, and the fixed 24-line text layout on every OS.
