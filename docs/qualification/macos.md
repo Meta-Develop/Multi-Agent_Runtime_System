@@ -12,7 +12,7 @@ yet qualified on a physical Mac.
 With the repository Rust toolchain and a Git checkout, run from the repository root.
 
 ```sh
-cargo build --locked --bin mars
+cargo build --locked --bin mars &&
 target/debug/mars doctor --repo "$PWD" --json
 ```
 
@@ -25,11 +25,14 @@ interim-route observations, and the containment result in
 `/usr/local/bin` first; `git` and `gh` then fall back to `/usr/bin` and `/bin`.
 `sh`, `env`, `sleep` and `stat` try the system entries first. System entries must
 be root-owned and must not be symlinks. Homebrew entries may also be owned by
-the effective user. No component may be group- or world-writable or have
-another owner, directory symlinks are rejected, and links must stay inside the
-Homebrew prefix. A user-owned component reports `WARN`: the account that runs
-MARS can replace that file. No `PATH` lookup is used. These checks run no tool
-and prove nothing about protocol compatibility, login or launch readiness.
+the effective user. Traversed directories and target files must not be group- or
+world-writable. Every traversed component, including each symlink, must be owned
+by root or (for Homebrew entries) the effective user; Unix symlink permission
+bits are ignored. Directory symlinks are rejected, and leaf symlinks must resolve
+inside the Homebrew prefix. A user-owned component reports `WARN`: the account
+that runs MARS can replace that file. No `PATH` lookup is used. These checks run
+no tool and prove nothing about protocol compatibility, login or launch
+readiness.
 
 State-file and machine-global claim primitives have Darwin implementations.
 Machine-global relative paths must be ASCII, and case-only aliases are treated
@@ -70,18 +73,26 @@ create.
 
 Choose exactly one provider. The two blocks are alternatives; never run both.
 Run the chosen block step by step or save it as its own script (`exit 1` closes
-an interactive shell). Record `provider`, `name`, the listed instance identity,
-and that this procedure created it; use only that record during cleanup.
+an interactive shell). The record `$HOME/<name>.vm-record` states that this
+runbook created the VM, when, with which provider, and its guest machine id and
+initial listing. Cleanup uses only that record.
 
 Lima, on the Mac:
 
 ```sh
 provider=lima
-name="mars-qual-$(date +%Y%m%d%H%M%S)"
+stamp=$(date +%Y%m%d%H%M%S) || exit 1
+name="mars-qual-$stamp"
 existing=$(limactl list -q) || exit 1
-printf '%s\n' "$existing" | grep -qx "$name" && exit 1
+printf '%s\n' "$existing" | grep -qx "$name"
+test "$?" = 1 || exit 1
 limactl start --name="$name" template://ubuntu-lts || exit 1
-printf 'provider=%s name=%s\n' "$provider" "$name" > "$HOME/$name.vm-record"
+created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
+machine_id=$(limactl shell "$name" cat /etc/machine-id) || exit 1
+test -n "$machine_id" || exit 1
+printf '%s\n' 'created_by=mars-macos-interim-qualification-runbook' \
+  "created_at=$created_at" "provider=$provider" "name=$name" \
+  "machine_id=$machine_id" > "$HOME/$name.vm-record" || exit 1
 limactl list "$name" >> "$HOME/$name.vm-record" || exit 1
 limactl shell "$name"
 ```
@@ -90,11 +101,18 @@ OrbStack, on the Mac (only if Lima was not chosen):
 
 ```sh
 provider=orbstack
-name="mars-qual-$(date +%Y%m%d%H%M%S)"
+stamp=$(date +%Y%m%d%H%M%S) || exit 1
+name="mars-qual-$stamp"
 existing=$(orb list) || exit 1
-printf '%s\n' "$existing" | grep -qw "$name" && exit 1
+printf '%s\n' "$existing" | grep -qw "$name"
+test "$?" = 1 || exit 1
 orb create ubuntu "$name" || exit 1
-printf 'provider=%s name=%s\n' "$provider" "$name" > "$HOME/$name.vm-record"
+created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
+machine_id=$(orb -m "$name" cat /etc/machine-id) || exit 1
+test -n "$machine_id" || exit 1
+printf '%s\n' 'created_by=mars-macos-interim-qualification-runbook' \
+  "created_at=$created_at" "provider=$provider" "name=$name" \
+  "machine_id=$machine_id" > "$HOME/$name.vm-record" || exit 1
 orb info "$name" >> "$HOME/$name.vm-record" || exit 1
 orb -m "$name"
 ```
@@ -118,20 +136,22 @@ work. Build MARS from a clean reviewed checkout
 set -u
 umask 077
 mars=/absolute/path/to/mars-checkout/target/release/mars
-codex_executable=$(readlink -f /usr/bin/codex)   # or the reviewed pin target
-run_id="mac-interim-$(date +%Y%m%d%H%M%S)"
+codex_executable=$(readlink -f /usr/bin/codex) || exit 1   # or the reviewed pin target
+stamp=$(date +%Y%m%d%H%M%S) || exit 1
+uid=$(id -u) || exit 1
+run_id="mac-interim-$stamp"
 base="$HOME/mars-qual/$run_id"                   # persistent evidence and state
-rt="/run/user/$(id -u)/$run_id"                  # transient runtime root
+rt="/run/user/$uid/$run_id"                      # transient runtime root
 repo="$base/repo"
 OUT="$base/evidence"
-mkdir -p "$HOME/mars-qual"
+mkdir -p "$HOME/mars-qual" || exit 1
 mkdir -m 700 "$base" "$base/state" "$OUT" "$rt" "$rt/runtime" || exit 1
 
 git init "$repo" && printf '# scratch\n' > "$repo/README.md" &&
   git -C "$repo" add README.md && git -C "$repo" commit -m fixture || exit 1
-printf '%s\n' 'Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.' > "$base/goal.md"
+printf '%s\n' 'Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.' > "$base/goal.md" || exit 1
 
-cat > "$base/machine-global.json" <<EOF
+cat > "$base/machine-global.json" <<EOF || exit 1
 {"version":1,"state_root":"$base/state","roots":[{"id":"runtime","path":"$rt/runtime","protected_paths":[],"quarantine_grace_seconds":86400}]}
 EOF
 ```
@@ -151,11 +171,12 @@ awk '/^Commands:$/ {c=1; next} c && !/^  / {c=0} c && /^  [^ ]/ {f[$1]=1}
 head_rev=$(git -C "$checkout" rev-parse HEAD) || exit 1
 grep -q "source_revision.*$head_rev" "$OUT/mars-version.txt" || exit 1
 grep -q 'source_state.*clean' "$OUT/mars-version.txt" || exit 1
-sha256sum "$mars" "$codex_executable" > "$OUT/sha256.txt"
-"$codex_executable" --version > "$OUT/codex-version.txt"
+sha256sum "$mars" "$codex_executable" > "$OUT/sha256.txt" || exit 1
+"$codex_executable" --version > "$OUT/codex-version.txt" || exit 1
 "$mars" machine-global status --config "$base/machine-global.json" --json \
   > "$OUT/machine-global-status.json" || exit 1
-test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs || exit 1
+cgroup_fs=$(stat -fc %T /sys/fs/cgroup) || exit 1
+test "$cgroup_fs" = cgroup2fs || exit 1
 systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$repo" -- \
   "$mars" doctor --repo "$repo" --json > "$OUT/doctor.json" || exit 1
 ```
@@ -173,17 +194,20 @@ Units are named `mars-process-<pid>-<seq>.service`. Before the run this list
 must be empty:
 
 ```bash
-systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain
+systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain || exit 1
 ```
 
 In a second shell of the same guest, with the same `OUT`, sample the unit names
 while the run is live (bounded to one hour):
 
 ```bash
-for i in $(seq 3600); do
+test -d "$OUT" || exit 1
+ticks=$(seq 3600) || exit 1
+for i in $ticks; do
   test -e "$OUT/run.done" && break
   systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain \
-    >> "$OUT/units-during.txt" || echo observation-failed >> "$OUT/units-during.txt"
+    >> "$OUT/units-during.txt" ||
+    echo observation-failed >> "$OUT/units-during.txt" || exit 1
   sleep 1
 done
 ```
@@ -193,17 +217,24 @@ done
 Collection runs outside the scope:
 
 ```bash
-test -z "$(git -C "$repo" status --porcelain)" || exit 1
-git -C "$repo" rev-parse HEAD > "$OUT/source-commit.txt"
+status=$(git -C "$repo" status --porcelain) || exit 1
+test -z "$status" || exit 1
+git -C "$repo" rev-parse HEAD > "$OUT/source-commit.txt" || exit 1
 timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
   "$mars" run --runtime codex --repo . --run-id "$run_id" \
     --from-goal "$base/goal.md" --only-runtime codex --runtime-bin "$codex_executable" \
     --machine-global-config "$base/machine-global.json" \
     --machine-global-runtime-root-id runtime --json > "$OUT/run.json"
-echo "$?" > "$OUT/run.exit"; touch "$OUT/run.done"
+run_rc=$?
+# No early exit here: collection must run even after a failed run.
+echo "$run_rc" > "$OUT/run.exit" || echo 'run.exit write failed' >&2
+touch "$OUT/run.done" || echo 'run.done creation failed' >&2
 "$mars" collect "$run_id" --repo "$repo" --json > "$OUT/collect.json"
-echo "$?" > "$OUT/collect.exit"
+collect_rc=$?
+echo "$collect_rc" > "$OUT/collect.exit" || exit 1
+test -e "$OUT/run.done" || exit 1
+test -s "$OUT/run.exit" || exit 1
 ```
 
 After the run, check only the exact unit names captured for this run. Keep the
@@ -212,28 +243,50 @@ does not delete them, so they are not residue. Never match `mars-process-*`
 against the filesystem.
 
 ```bash
-awk '{print $1}' "$OUT/units-during.txt" | grep -E '^mars-process-[0-9]+-[0-9]+\.service$' |
-  sort -u > "$OUT/unit-names.txt"
+uid=$(id -u) || exit 1
+listed=$(awk '{print $1}' "$OUT/units-during.txt") || exit 1
+matched=$(printf '%s\n' "$listed" | grep -E '^mars-process-[0-9]+-[0-9]+\.service$') || exit 1
+printf '%s\n' "$matched" | sort -u > "$OUT/unit-names.txt" || exit 1
 test -s "$OUT/unit-names.txt" || exit 1
-: > "$OUT/residue.txt"
+: > "$OUT/residue.txt" || exit 1
+note() { printf '%s\n' "$*" >> "$OUT/residue.txt" || exit 1; }
 while IFS= read -r u; do
   if got=$(systemctl --user list-units "$u" --all --no-legend --no-pager --plain); then
-    test -z "$got" || echo "unit $got" >> "$OUT/residue.txt"
-  else echo "observation-failed systemctl $u" >> "$OUT/residue.txt"; fi
-  d="/run/user/$(id -u)/${u%.service}"
-  test ! -e "$d" || echo "runtime $d" >> "$OUT/residue.txt"
-  if got=$(find "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service" -type d -name "$u"); then
-    test -z "$got" || echo "cgroup $got" >> "$OUT/residue.txt"
-  else echo "observation-failed cgroup $u" >> "$OUT/residue.txt"; fi
-  for c in /proc/[0-9]*/cmdline; do
-    args=$(tr '\0' ' ' 2>/dev/null < "$c") || continue   # process exited
-    case "$args" in *"$u"*) echo "process $c $u" >> "$OUT/residue.txt" ;; esac
+    test -z "$got" || note "unit $got"
+  else note "observation-failed systemctl $u"; fi
+  d="/run/user/$uid/${u%.service}"
+  test ! -e "$d" || note "runtime $d"
+  if got=$(find "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service" -type d -name "$u"); then
+    test -z "$got" || note "cgroup $got"
+  else note "observation-failed cgroup $u"; fi
+  seen_self=0
+  for p in /proc/[0-9]*; do
+    test "$p" != "/proc/$$" || seen_self=1
+    if ! owner=$(LC_ALL=C stat -c %u "$p" 2>&1); then
+      case "$owner" in
+        *'No such file or directory'*|*'No such process'*) ;;   # process exited
+        *) note "observation-failed stat $p $u" ;;
+      esac
+      continue
+    fi
+    test "$owner" = "$uid" || continue
+    if args=$(export LC_ALL=C; { tr '\0' ' ' < "$p/cmdline"; } 2>&1); then
+      case "$args" in *"$u"*) note "process $p $u" ;; esac
+    else
+      case "$args" in
+        *'No such file or directory'*|*'No such process'*) ;;   # process exited
+        *) note "observation-failed cmdline $p $u" ;;
+      esac
+    fi
   done
-done < "$OUT/unit-names.txt"
+  test "$seen_self" = 1 || note "observation-failed proc-listing $u"
+done < "$OUT/unit-names.txt" || exit 1
 ```
 
+The process check covers processes owned by the current effective user. A
+process that exits during the scan is skipped; any other read error is recorded.
 An empty `residue.txt` is a successful empty result; any `observation-failed`
-line is an observation error, not a clean result.
+line is an observation error, not a clean result, and keeps qualification open.
 
 #### Verify the candidate
 
@@ -243,15 +296,19 @@ and candidate binding from the collection output and supervisor report, find its
 worktree, and set `wt` to that exact path:
 
 ```bash
-git -C "$repo" worktree list --porcelain
+git -C "$repo" worktree list --porcelain || exit 1
 wt=/absolute/path/of/the/accepted/child/worktree
-src=$(cat "$OUT/source-commit.txt")
-test "$(git -C "$repo" rev-parse HEAD)" = "$src" || exit 1
-test -z "$(git -C "$repo" status --porcelain --untracked-files=no)" || exit 1
-test "$(git -C "$wt" diff --name-only "$src")" = README.md || exit 1
+src=$(cat "$OUT/source-commit.txt") || exit 1
+test -n "$src" || exit 1
+primary_head=$(git -C "$repo" rev-parse HEAD) || exit 1
+test "$primary_head" = "$src" || exit 1
+primary_status=$(git -C "$repo" status --porcelain --untracked-files=no) || exit 1
+test -z "$primary_status" || exit 1
+changed=$(git -C "$wt" diff --name-only "$src") || exit 1
+test "$changed" = README.md || exit 1
 git -C "$wt" status --porcelain --untracked-files=all > "$OUT/candidate-status.txt" || exit 1
 printf '# scratch\nHello from MARS\n' | cmp - "$wt/README.md" || exit 1
-git -C "$wt" diff "$src" > "$OUT/candidate.diff"
+git -C "$wt" diff "$src" > "$OUT/candidate.diff" || exit 1
 ```
 
 Inspect `candidate-status.txt`: any entry other than `README.md` (apart from
@@ -284,41 +341,113 @@ identity, remaining unknowns and the selected account identity (no secrets).
 
 #### Preserve evidence before any cleanup
 
-Retain the complete private set: every `.mars/o2/runs/<id>` (including
-cascade/follow-up runs), authenticated journals, command/result observations,
-schema bytes and digest, native usage, path claims and candidate manifest,
-budget ledger, containment and owned-process exit receipts, reservation state,
-the candidate worktree and `$OUT`. Archive the whole `$base`; check claims again
-after collection:
+Retain the complete private set on the originating guest or host: the whole
+`$base`, including every `.mars/o2/runs/<id>` (including cascade/follow-up
+runs), authenticated journals, command/result observations, schema bytes and
+digest, native usage, path claims and candidate manifest, budget ledger,
+containment and owned-process exit receipts, reservation state, the candidate
+worktree and `$OUT`.
+
+`$base` also holds secrets. Never copy it, or a plain archive of it, elsewhere:
+
+- `$base/state`: machine-global durable state with claim and retention bearer
+  tokens;
+- `machine-global-retention-<id>.private.json`: private receipts holding a
+  retention bearer token, written beside runtime logs under `$repo/.mars/`;
+- repository authentication keys (`*.key`, for example under
+  `$repo/.git/maco/state/`);
+- leftover `.mars-secure-*.tmp` files, provider credentials and `CODEX_HOME`.
+
+Check claims again after collection:
 
 ```bash
 "$mars" machine-global status --config "$base/machine-global.json" --json \
   > "$OUT/machine-global-status-after.json" || exit 1
-tar -C "$HOME/mars-qual" -czf "$HOME/mars-qual/$run_id.tar.gz" "$run_id" || exit 1
-tar -tzf "$HOME/mars-qual/$run_id.tar.gz" > /dev/null || exit 1
-sha256sum "$HOME/mars-qual/$run_id.tar.gz" > "$HOME/mars-qual/$run_id.tar.gz.sha256"
 ```
 
-`machine-global status` reports machine-global claims only; a clean result says
-nothing about budget or provider reservations. Those are local to each run, so
-before declaring qualification successful or deleting the VM, also inspect the
-budget ledger and budget/provider reservation evidence of the original run and
-every cascade/follow-up run under `.mars/o2/runs/<id>`. Record the finding for
-each run id in `$base/evidence/reservations.txt`, then rebuild the archive and
-digest. Missing, unreadable or unresolved reservation evidence for any run keeps
-qualification open: do not declare success and do not delete the VM. The ledger
-file layout is not specified here; confirm it against the reviewed build.
+`machine-global status` reports machine-global claims and retention operations.
+Neither establishes budget or provider reservation settlement. Those are local
+to each run, so inspect the budget ledger and budget/provider reservation
+evidence of the original run and every cascade/follow-up run under
+`.mars/o2/runs/<id>`, and record the finding for each run id in
+`$OUT/reservations.txt`. Missing, unreadable or unresolved reservation evidence
+for any run keeps qualification open: do not declare success and do not delete
+the VM. The ledger file layout is not specified here; confirm it against the
+reviewed build.
 
-Copy the archive and digest to a private location outside the guest (for example
-`limactl copy` or `orb pull`) and verify the digest there. Exclude credentials,
-`CODEX_HOME` and unrelated state; never publish the archive.
+Then build the credential-free export. It holds only the listed entries of
+`$base`, minus the secret patterns. The block checks the member names, and scans
+the archive for every token value found in the originals, without printing them:
+
+```bash
+archive="$HOME/mars-qual/$run_id.tar.gz"
+tar -C "$base" -czf "$archive" \
+  --exclude='machine-global-retention-*' --exclude='*.private.json' \
+  --exclude='.mars-secure-*' --exclude='*.key' --exclude='*.key.*' \
+  --exclude='auth.json' --exclude='codex-home' \
+  evidence goal.md machine-global.json repo || exit 1
+tar -tzf "$archive" > "$base/members.txt" || exit 1
+test -s "$base/members.txt" || exit 1
+grep -E '^(\./)?state(/|$)|(^|/)(machine-global-(retention|state)-|\.mars-secure-|auth\.json$|codex-home(/|$))|\.private\.json|\.key($|\.|/)' "$base/members.txt"
+test "$?" = 1 || exit 1
+find "$base/state" "$base/repo" -type f \( -name 'machine-global-state-v1.json' \
+  -o -name 'machine-global-retention-*' -o -name '.mars-secure-*' \) \
+  -exec cat {} + > "$base/secret-sources" || exit 1
+grep -ohE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' "$base/secret-sources" > "$base/token-fields"
+test "$?" -le 1 || exit 1
+sed -E 's/.*:[[:space:]]*"([^"]+)"$/\1/' "$base/token-fields" > "$base/token-values" || exit 1
+gzip -dc "$archive" > "$base/scan.tar" || exit 1
+grep -aqF -f "$base/token-values" "$base/scan.tar"
+test "$?" = 1 || exit 1
+sha256sum "$archive" > "$archive.sha256" || exit 1
+```
+
+The scan files stay in `$base`, outside the export. If any line fails, do not
+copy the archive. Only after the whole block succeeds, copy the archive and
+digest to a private location outside the guest (for example `limactl copy` or
+`orb pull`) and verify the digest there. The export is still private; never
+publish it. It omits the authentication key, so journal authentication can only
+be rechecked against the originals. Keep `$base/state`, the private receipts and
+keys on the originating guest or host until all audit and reservation checks are
+resolved. For a failed or unresolved run, keep the guest or host and `$base`
+intact; do not export credentials to make up for it.
 
 #### Cleanup
 
-Only after that verification, stop the recorded VM with the recorded provider
-(`limactl stop "$name"` or `orb stop "$name"`). Delete it
-(`limactl delete "$name"` or `orb delete "$name"`) only if the record shows this
-procedure created it, no retained state is needed, and every original and
+Proceed only after the export is verified elsewhere. Set `name` to the recorded
+VM name. First confirm that the live instance is the recorded one. For Lima:
+
+```sh
+record="$HOME/$name.vm-record"
+grep -qx 'created_by=mars-macos-interim-qualification-runbook' "$record" || exit 1
+grep -qx 'provider=lima' "$record" || exit 1
+grep -qx "name=$name" "$record" || exit 1
+live_id=$(limactl shell "$name" cat /etc/machine-id) || exit 1
+test -n "$live_id" || exit 1
+grep -qx "machine_id=$live_id" "$record" || exit 1
+limactl list "$name" || exit 1
+cat "$record" || exit 1
+```
+
+For OrbStack:
+
+```sh
+record="$HOME/$name.vm-record"
+grep -qx 'created_by=mars-macos-interim-qualification-runbook' "$record" || exit 1
+grep -qx 'provider=orbstack' "$record" || exit 1
+grep -qx "name=$name" "$record" || exit 1
+live_id=$(orb -m "$name" cat /etc/machine-id) || exit 1
+test -n "$live_id" || exit 1
+grep -qx "machine_id=$live_id" "$record" || exit 1
+orb info "$name" || exit 1
+cat "$record" || exit 1
+```
+
+Compare the live listing with the recorded one; run state may differ, identity
+fields must not. On any failure or mismatch, neither stop nor delete the VM.
+Otherwise stop it with the recorded provider (`limactl stop "$name"` or
+`orb stop "$name"`). Delete it (`limactl delete "$name"` or
+`orb delete "$name"`) only if no retained state is needed and every original and
 follow-up run's reservation evidence was inspected and found resolved. Retain
 failed or unresolved runs, their guest and `$base`. When in doubt, keep it.
 
@@ -330,8 +459,8 @@ qualification. `ssh user@host`, then do the
 (both shells on that host), with the same acceptance, evidence preservation and
 record list, replacing the Mac VM fields with host identity. Keep strict
 host-key checking. Do not delete or reset anything on the host beyond this run's
-`$base` and `$rt`, and only after the complete evidence archive is verified
-elsewhere and the run is resolved.
+`$base` and `$rt`, and only after the credential-free export is verified
+elsewhere and all audit and reservation checks are resolved.
 
 `systemd-run --user` needs a working user bus (normally `XDG_RUNTIME_DIR`).
 Doctor separately checks that `/run/user/<euid>` is owner-private and that the
