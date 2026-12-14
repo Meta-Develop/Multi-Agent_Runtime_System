@@ -58,6 +58,10 @@ impl DarwinSandboxProfileSpec<'_> {
             .copied()
     }
 
+    /// Callers must supply canonical, symlink-resolved roots because Seatbelt
+    /// evaluates resolved paths such as `/private/var/...` for `/var/...`.
+    /// This renderer validates path syntax. Enforcing canonical paths at the
+    /// call site is a prerequisite for Slice 5 production use.
     fn render(&self) -> io::Result<String> {
         for root in self.roots() {
             validate_root(root)?;
@@ -121,6 +125,23 @@ impl DarwinSandboxProfileSpec<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SignalStatus {
+    Signalable,
+    Gone,
+    Unsignalable,
+}
+
+fn classify_signal_errno(errno: i32) -> io::Result<SignalStatus> {
+    match errno {
+        0 => Ok(SignalStatus::Signalable),
+        libc::ESRCH => Ok(SignalStatus::Gone),
+        // XNU's killpg1 skips zombies, so even a zombie-only group returns EPERM.
+        libc::EPERM => Ok(SignalStatus::Unsignalable),
+        _ => Err(io::Error::from_raw_os_error(errno)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +149,25 @@ mod tests {
         classify_required_containment_backend, RequiredContainmentPlatform,
         RequiredContainmentRefusal,
     };
+
+    #[test]
+    fn macos_darwin_containment_classifies_signal_errno() {
+        assert_eq!(classify_signal_errno(0).unwrap(), SignalStatus::Signalable);
+        assert_eq!(
+            classify_signal_errno(libc::ESRCH).unwrap(),
+            SignalStatus::Gone
+        );
+        assert_eq!(
+            classify_signal_errno(libc::EPERM).unwrap(),
+            SignalStatus::Unsignalable
+        );
+        assert_eq!(
+            classify_signal_errno(libc::EINVAL)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
 
     #[test]
     fn macos_darwin_containment_sbpl_rejects_injection_and_relative_paths() {
@@ -255,7 +295,7 @@ mod live {
 
     const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
     const POLL: Duration = Duration::from_millis(10);
-    const WAIT: Duration = Duration::from_secs(2);
+    const WAIT: Duration = Duration::from_secs(10);
     const TERM_GRACE: Duration = Duration::from_millis(150);
     const ALARM_BOUND: Duration = Duration::from_millis(3100);
 
@@ -324,18 +364,15 @@ mod live {
     // Zero only probes existence. Positive IDs denote a PID and negative IDs a group.
     fn exists(id: pid_t) -> io::Result<bool> {
         assert!(id != 0 && id != -1);
-        signal_result(unsafe { libc::kill(id, 0) })
+        Ok(signal_result(unsafe { libc::kill(id, 0) })? != SignalStatus::Gone)
     }
 
-    fn signal_result(result: c_int) -> io::Result<bool> {
+    fn signal_result(result: c_int) -> io::Result<SignalStatus> {
         if result == 0 {
-            return Ok(true);
+            return classify_signal_errno(0);
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        Err(error)
+        classify_signal_errno(error.raw_os_error().ok_or(error)?)
     }
 
     struct Cleanup {
@@ -420,12 +457,17 @@ mod live {
         }
 
         fn signal(&mut self, signal: c_int) -> io::Result<bool> {
-            if !self.may_signal || !exists(-self.pgid)? {
+            if !self.may_signal {
+                return Ok(false);
+            }
+            let probe = signal_result(unsafe { libc::kill(-self.pgid, 0) })?;
+            if probe != SignalStatus::Signalable {
                 self.may_signal = false;
                 return Ok(false);
             }
             // A completed spawn installed this group. The leader has not been reaped.
-            let sent = signal_result(unsafe { libc::killpg(self.pgid, signal) })?;
+            let sent = signal_result(unsafe { libc::killpg(self.pgid, signal) })?
+                == SignalStatus::Signalable;
             self.may_signal = sent && signal != libc::SIGKILL;
             Ok(sent)
         }
@@ -448,8 +490,10 @@ mod live {
         }
 
         fn settle(&mut self) -> io::Result<ExitStatus> {
+            self.may_signal = false;
             let status = poll(WAIT, || {
                 let status = self.child.try_wait()?;
+                // Only ESRCH can prove the group is gone after the leader is reaped.
                 Ok(if exists(-self.pgid)? { None } else { status })
             })?;
             self.settled = true;
