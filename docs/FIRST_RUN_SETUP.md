@@ -23,6 +23,7 @@ Keep credentials in the provider's supported sign-in storage, never in setup JSO
   Verify the Linux coordinator's and workers' prerequisites and the
   [supervised SSH trust contract](qualification/supervised-ssh.md). Native macOS
   execution remains unqualified; a packaged binary alone does not qualify it.
+  See the [interim Linux route](qualification/macos.md#interim-supported-route).
 
 ## Follow the ordered plan
 
