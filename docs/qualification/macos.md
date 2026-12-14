@@ -58,6 +58,7 @@ Both options need:
   `findmnt` in `/usr/bin` or `/bin`;
 - Git, a C toolchain, the repository Rust toolchain, `bubblewrap` and
   `ripgrep`;
+- `python3` (standard on Ubuntu LTS), used by the residue and export checks;
 - a supported Codex CLI at a trusted root-owned non-symlink path, or the
   `/etc/mars/trusted-codex` pin (see the quickstart
   [Codex runtime](../OPERATOR_QUICKSTART.md#codex-runtime) section);
@@ -84,8 +85,7 @@ provider=lima
 stamp=$(date +%Y%m%d%H%M%S) || exit 1
 name="mars-qual-$stamp"
 existing=$(limactl list -q) || exit 1
-printf '%s\n' "$existing" | grep -qx "$name"
-test "$?" = 1 || exit 1
+case "$existing" in *"$name"*) exit 1 ;; esac   # refuse a name already in use
 limactl start --name="$name" template://ubuntu-lts || exit 1
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
 machine_id=$(limactl shell "$name" cat /etc/machine-id) || exit 1
@@ -104,8 +104,7 @@ provider=orbstack
 stamp=$(date +%Y%m%d%H%M%S) || exit 1
 name="mars-qual-$stamp"
 existing=$(orb list) || exit 1
-printf '%s\n' "$existing" | grep -qw "$name"
-test "$?" = 1 || exit 1
+case "$existing" in *"$name"*) exit 1 ;; esac   # refuse a name already in use
 orb create ubuntu "$name" || exit 1
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
 machine_id=$(orb -m "$name" cat /etc/machine-id) || exit 1
@@ -130,11 +129,26 @@ orb -m "$name"
 
 Run in Bash, in one login session, on a guest or host running no other MARS
 work. Build MARS from a clean reviewed checkout
-(`cargo build --locked --release --bin mars`), then set exact absolute paths:
+(`cargo build --locked --release --bin mars`).
+
+The runtime root used below is under `/run/user/<uid>`. It is transient:
+`pam_systemd` removes that directory on final logout when lingering is not
+configured, and a VM stop or reboot discards `/run`. Retained output staging
+and active retention operations can reference it, and `machine-global` rejects a
+declared root whose identity changed, so it cannot be recreated. Until every
+condition in [Release the runtime](#release-the-runtime) is met, keep the guest
+or host running, keep a login session open, and keep `$base` and `$rt`. A closed
+terminal or a dropped connection ends its session, so hold a second one open.
+
+First start a child shell with `bash` inside the login session and run the
+blocks there (in the second shell too). `exit 1` in a block then closes only
+that child, not the login session. If it closes, start another child and assign
+the variables you need again with the same values; do not rerun the setup block.
+Then set exact absolute paths:
 
 ```bash
-set -u
-umask 077
+set -uo pipefail   # pipefail covers every later pipeline in this shell
+umask 077 || exit 1
 mars=/absolute/path/to/mars-checkout/target/release/mars
 codex_executable=$(readlink -f /usr/bin/codex) || exit 1   # or the reviewed pin target
 stamp=$(date +%Y%m%d%H%M%S) || exit 1
@@ -162,7 +176,9 @@ Git and hook policy. The config shape is the one in the
 does not erase it. Then check the binary, the admission and the host:
 
 ```bash
-unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT
+unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT || exit 1
+test -z "${MARS_CAM_AUTHORITY_SOCKET+x}${CODEX_HOME+x}${MARS_SUPERVISE_WORKTREE_ROOT+x}" || exit 1
+command -v python3 > /dev/null || exit 1
 checkout=/absolute/path/to/mars-checkout
 "$mars" --version > "$OUT/mars-version.txt" || exit 1
 "$mars" --help > "$OUT/mars-help.txt" || exit 1
@@ -194,21 +210,30 @@ Units are named `mars-process-<pid>-<seq>.service`. Before the run this list
 must be empty:
 
 ```bash
-systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain || exit 1
+before=$(systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain) || exit 1
+test -z "$before" || exit 1
 ```
 
-In a second shell of the same guest, with the same `OUT`, sample the unit names
-while the run is live (bounded to one hour):
+In a second shell of the same guest (a child `bash` again), set `OUT` to the
+same value, then sample the unit names while the run is live (bounded to one
+hour):
 
 ```bash
+set -uo pipefail
 test -d "$OUT" || exit 1
 ticks=$(seq 3600) || exit 1
 for i in $ticks; do
   test -e "$OUT/run.done" && break
-  systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain \
-    >> "$OUT/units-during.txt" ||
-    echo observation-failed >> "$OUT/units-during.txt" || exit 1
-  sleep 1
+  if ! systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain \
+    >> "$OUT/units-during.txt"; then
+    printf 'observation-failed systemctl\n' >> "$OUT/units-during.txt" ||
+      { echo 'units-during write failed' >&2; exit 1; }
+  fi
+  sleep 1 || {
+    printf 'observation-failed sleep\n' >> "$OUT/units-during.txt" ||
+      { echo 'units-during write failed' >&2; exit 1; }
+    break
+  }
 done
 ```
 
@@ -220,21 +245,27 @@ Collection runs outside the scope:
 status=$(git -C "$repo" status --porcelain) || exit 1
 test -z "$status" || exit 1
 git -C "$repo" rev-parse HEAD > "$OUT/source-commit.txt" || exit 1
-timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
+# No early exit until collection has run; the `if` forms also hold under `set -e`.
+write_err=0
+if timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
   "$mars" run --runtime codex --repo . --run-id "$run_id" \
     --from-goal "$base/goal.md" --only-runtime codex --runtime-bin "$codex_executable" \
     --machine-global-config "$base/machine-global.json" \
-    --machine-global-runtime-root-id runtime --json > "$OUT/run.json"
-run_rc=$?
-# No early exit here: collection must run even after a failed run.
-echo "$run_rc" > "$OUT/run.exit" || echo 'run.exit write failed' >&2
-touch "$OUT/run.done" || echo 'run.done creation failed' >&2
-"$mars" collect "$run_id" --repo "$repo" --json > "$OUT/collect.json"
-collect_rc=$?
-echo "$collect_rc" > "$OUT/collect.exit" || exit 1
-test -e "$OUT/run.done" || exit 1
-test -s "$OUT/run.exit" || exit 1
+    --machine-global-runtime-root-id runtime --json > "$OUT/run.json"; then
+  run_rc=0
+else
+  run_rc=$?
+fi
+printf '%s\n' "$run_rc" > "$OUT/run.exit" || write_err=1
+touch "$OUT/run.done" || write_err=1
+if "$mars" collect "$run_id" --repo "$repo" --json > "$OUT/collect.json"; then
+  collect_rc=0
+else
+  collect_rc=$?
+fi
+printf '%s\n' "$collect_rc" > "$OUT/collect.exit" || write_err=1
+test "$write_err" = 0 || exit 1
 ```
 
 After the run, check only the exact unit names captured for this run. Keep the
@@ -243,50 +274,126 @@ does not delete them, so they are not residue. Never match `mars-process-*`
 against the filesystem.
 
 ```bash
-uid=$(id -u) || exit 1
-listed=$(awk '{print $1}' "$OUT/units-during.txt") || exit 1
-matched=$(printf '%s\n' "$listed" | grep -E '^mars-process-[0-9]+-[0-9]+\.service$') || exit 1
-printf '%s\n' "$matched" | sort -u > "$OUT/unit-names.txt" || exit 1
-test -s "$OUT/unit-names.txt" || exit 1
-: > "$OUT/residue.txt" || exit 1
-note() { printf '%s\n' "$*" >> "$OUT/residue.txt" || exit 1; }
-while IFS= read -r u; do
-  if got=$(systemctl --user list-units "$u" --all --no-legend --no-pager --plain); then
-    test -z "$got" || note "unit $got"
-  else note "observation-failed systemctl $u"; fi
-  d="/run/user/$uid/${u%.service}"
-  test ! -e "$d" || note "runtime $d"
-  if got=$(find "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service" -type d -name "$u"); then
-    test -z "$got" || note "cgroup $got"
-  else note "observation-failed cgroup $u"; fi
-  seen_self=0
-  for p in /proc/[0-9]*; do
-    test "$p" != "/proc/$$" || seen_self=1
-    if ! owner=$(LC_ALL=C stat -c %u "$p" 2>&1); then
-      case "$owner" in
-        *'No such file or directory'*|*'No such process'*) ;;   # process exited
-        *) note "observation-failed stat $p $u" ;;
-      esac
-      continue
-    fi
-    test "$owner" = "$uid" || continue
-    if args=$(export LC_ALL=C; { tr '\0' ' ' < "$p/cmdline"; } 2>&1); then
-      case "$args" in *"$u"*) note "process $p $u" ;; esac
-    else
-      case "$args" in
-        *'No such file or directory'*|*'No such process'*) ;;   # process exited
-        *) note "observation-failed cmdline $p $u" ;;
-      esac
-    fi
-  done
-  test "$seen_self" = 1 || note "observation-failed proc-listing $u"
-done < "$OUT/unit-names.txt" || exit 1
+python3 -I - "$OUT" <<'PY' || exit 1
+import os
+import re
+import subprocess
+import sys
+
+
+def references_unit(cmdline, unit):
+    """True if raw /proc cmdline bytes name the unit or its runtime directory."""
+    if unit in cmdline.split(b"\x00"):
+        return True
+    stem = unit[: -len(b".service")]
+    bounded = rb"(?:^|(?<=[/=\x00]))" + re.escape(stem) + rb"(?=[/\x00]|\Z)"
+    return re.search(bounded, cmdline) is not None
+
+
+def check_processes(unit, label, uid, note):
+    seen_self = False
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not (entry.isascii() and entry.isdigit()):
+            continue
+        path = "/proc/" + entry
+        try:
+            if os.stat(path).st_uid != uid:
+                continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # process exited
+        except OSError:
+            note(f"observation-failed stat {path} {label}")
+            continue
+        seen_self = seen_self or int(entry) == os.getpid()
+        try:
+            with open(path + "/cmdline", "rb") as stream:
+                cmdline = stream.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # process exited
+        except OSError:
+            note(f"observation-failed cmdline {path} {label}")
+            continue
+        if references_unit(cmdline, unit):
+            note(f"process {path} {label}")
+    if not seen_self:
+        note(f"observation-failed proc-listing {label}")
+
+
+def check_unit(unit, uid, note):
+    label = unit.decode("ascii")
+    try:
+        listed = subprocess.run(
+            ["systemctl", "--user", "list-units", label, "--all",
+             "--no-legend", "--no-pager", "--plain"],
+            capture_output=True, timeout=60, check=True,
+        ).stdout.strip()
+        if listed:
+            note("unit " + listed.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError):
+        note(f"observation-failed systemctl {label}")
+
+    user_runtime = f"/run/user/{uid}"
+    try:
+        os.stat(user_runtime)
+        try:
+            os.lstat(f"{user_runtime}/{label[: -len('.service')]}")
+            note(f"runtime {user_runtime}/{label[: -len('.service')]}")
+        except FileNotFoundError:
+            pass
+    except OSError:
+        note(f"observation-failed runtime {label}")
+
+    tree = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError) or error.filename == tree:
+            note(f"observation-failed cgroup {label}")
+
+    for root, directories, _ in os.walk(tree, onerror=walk_error):
+        if label in directories:
+            note(f"cgroup {root}/{label}")
+
+    check_processes(unit, label, uid, note)
+
+
+def main(out):
+    results = os.path.join(out, "residue.txt")
+    if os.path.lexists(results):
+        os.remove(results)  # an interrupted check must not leave a clean-looking file
+    with open(os.path.join(out, "units-during.txt"), "rb") as stream:
+        rows = [line.split() for line in stream.read().splitlines()]
+    units = sorted({
+        row[0] for row in rows
+        if row and re.fullmatch(rb"mars-process-[0-9]+-[0-9]+\.service", row[0])
+    })
+    if not units:
+        sys.exit("no unit names were captured")
+    with open(os.path.join(out, "unit-names.txt"), "wb") as stream:
+        stream.write(b"".join(unit + b"\n" for unit in units))
+    found = []
+    for unit in units:
+        check_unit(unit, os.geteuid(), found.append)
+    with open(results, "w", encoding="utf-8", errors="backslashreplace") as stream:
+        stream.write("".join(line + "\n" for line in found))
+    print(f"checked {len(units)} unit(s); {len(found)} residue line(s)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+PY
 ```
 
-The process check covers processes owned by the current effective user. A
-process that exits during the scan is skipped; any other read error is recorded.
-An empty `residue.txt` is a successful empty result; any `observation-failed`
-line is an observation error, not a clean result, and keeps qualification open.
+The process check covers processes owned by the current effective user. It
+compares whole arguments with the unit name, and also matches the unit's runtime
+directory name bounded by `/`, `=` or an argument edge. A process that exits
+during the scan is skipped; any other read error is recorded. An empty
+`residue.txt` is a successful empty result. A missing file means the check did
+not finish, and any `observation-failed` line is an observation error, not a
+clean result; both keep qualification open.
 
 #### Verify the candidate
 
@@ -307,7 +414,10 @@ test -z "$primary_status" || exit 1
 changed=$(git -C "$wt" diff --name-only "$src") || exit 1
 test "$changed" = README.md || exit 1
 git -C "$wt" status --porcelain --untracked-files=all > "$OUT/candidate-status.txt" || exit 1
-printf '# scratch\nHello from MARS\n' | cmp - "$wt/README.md" || exit 1
+cmp - "$wt/README.md" <<'EOF' || exit 1
+# scratch
+Hello from MARS
+EOF
 git -C "$wt" diff "$src" > "$OUT/candidate.diff" || exit 1
 ```
 
@@ -324,7 +434,7 @@ All are required:
 - `$repo/.mars/o2/runs/$run_id/reports/supervisor-final.json` has
   `success: true` and `accepted: true`, with review evidence.
 - `units-during.txt` has no `observation-failed`, `unit-names.txt` is not empty
-  and `residue.txt` is empty. Sampling can miss a short unit; record this as
+  and `residue.txt` exists and is empty. Sampling can miss a short unit; record this as
   observed cleanup, not a proof of containment.
 - The primary checkout's tracked content is unchanged from `source-commit.txt`,
   and the accepted candidate changes only `README.md`, appending exactly the
@@ -376,46 +486,245 @@ the VM. The ledger file layout is not specified here; confirm it against the
 reviewed build.
 
 Then build the credential-free export. It holds only the listed entries of
-`$base`, minus the secret patterns. The block checks the member names, and scans
-the archive for every token value found in the originals, without printing them:
+`$base`, minus the secret patterns. The verification step requires the durable
+state file and the post-run status to parse and agree, reads the secret values
+from the originals, and scans every member name, link name and file for them
+without printing them:
 
 ```bash
 archive="$HOME/mars-qual/$run_id.tar.gz"
+rm -f -- "$archive.sha256" || exit 1   # no digest may outlive a failed attempt
 tar -C "$base" -czf "$archive" \
-  --exclude='machine-global-retention-*' --exclude='*.private.json' \
-  --exclude='.mars-secure-*' --exclude='*.key' --exclude='*.key.*' \
-  --exclude='auth.json' --exclude='codex-home' \
+  --exclude='machine-global-state-*' --exclude='machine-global-retention-*' \
+  --exclude='*.private.json' --exclude='.mars-secure-*' --exclude='*.key' \
+  --exclude='*.key.*' --exclude='auth.json' --exclude='codex-home' \
   evidence goal.md machine-global.json repo || exit 1
-tar -tzf "$archive" > "$base/members.txt" || exit 1
-test -s "$base/members.txt" || exit 1
-grep -E '^(\./)?state(/|$)|(^|/)(machine-global-(retention|state)-|\.mars-secure-|auth\.json$|codex-home(/|$))|\.private\.json|\.key($|\.|/)' "$base/members.txt"
-test "$?" = 1 || exit 1
-find "$base/state" "$base/repo" -type f \( -name 'machine-global-state-v1.json' \
-  -o -name 'machine-global-retention-*' -o -name '.mars-secure-*' \) \
-  -exec cat {} + > "$base/secret-sources" || exit 1
-grep -ohE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' "$base/secret-sources" > "$base/token-fields"
-test "$?" -le 1 || exit 1
-sed -E 's/.*:[[:space:]]*"([^"]+)"$/\1/' "$base/token-fields" > "$base/token-values" || exit 1
-gzip -dc "$archive" > "$base/scan.tar" || exit 1
-grep -aqF -f "$base/token-values" "$base/scan.tar"
-test "$?" = 1 || exit 1
+python3 -I - "$base" "$OUT" "$archive" <<'PY' || exit 1
+import json
+import os
+import re
+import stat
+import sys
+import tarfile
+from fnmatch import fnmatchcase
+
+STATE_FILE = "machine-global-state-v1.json"
+JSON_SECRETS = (STATE_FILE, "machine-global-retention-*", "*.private.json")
+RAW_SECRETS = ("*.key", "*.key.*", ".mars-secure-*", "auth.json")
+FORBIDDEN = ("machine-global-state-*", "machine-global-retention-*", "*.private.json",
+             ".mars-secure-*", "*.key", "*.key.*", "auth.json", "codex-home")
+REQUIRED = {"goal.md", "machine-global.json", "evidence/run.exit",
+            "evidence/collect.exit", "evidence/machine-global-status-after.json"}
+TOKEN = re.compile(r"[0-9a-f]{64}")
+OPERATION_FIELDS = ("id", "owner", "created_at_epoch_seconds",
+                    "purge_after_epoch_seconds", "targets")
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit("export verification failed: " + message)
+
+
+def matches(name, patterns):
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def read_regular(path):
+    require(stat.S_ISREG(os.lstat(path).st_mode), "not a regular file: " + path)
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def unique_object(pairs):
+    value = dict(pairs)
+    require(len(value) == len(pairs), "duplicate JSON key")
+    return value
+
+
+def strict_json(path):
+    try:
+        text = read_regular(path).decode("utf-8")
+        return json.loads(text, object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError):
+        sys.exit("export verification failed: missing or malformed JSON: " + path)
+
+
+def secret_strings(value, secret=False):
+    """Every non-empty string below a key ending in "token" or "secret"."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from secret_strings(
+                item, secret or key.lower().endswith(("token", "secret")))
+    elif isinstance(value, list):
+        for item in value:
+            yield from secret_strings(item, secret)
+    elif secret and isinstance(value, str) and value:
+        yield value
+
+
+def canonical(items):
+    return sorted(json.dumps(item, sort_keys=True) for item in items)
+
+
+def verify(base, out, archive):
+    status = strict_json(os.path.join(out, "machine-global-status-after.json"))
+    require(set(status) == {"claims", "retention_operations"}
+            and all(isinstance(value, list) for value in status.values()),
+            "unexpected status shape")
+    envelope = strict_json(os.path.join(base, "state", STATE_FILE))
+    require(set(envelope) == {"version", "checksum", "payload"}
+            and envelope["version"] == 1, "unexpected durable state envelope")
+    claims = envelope["payload"]["claims"]
+    operations = envelope["payload"]["retention_operations"]
+    require(isinstance(claims, dict) and isinstance(operations, dict),
+            "unexpected durable state shape")
+
+    expected = set()
+    for key, claim in claims.items():
+        require(set(claim) == {"token", "owner", "targets"} and claim["token"] == key
+                and TOKEN.fullmatch(key), "claim token missing or inconsistent")
+        expected.add(key)
+    for key, operation in operations.items():
+        require(set(operation) == set(OPERATION_FIELDS) | {"token"}
+                and str(operation["id"]) == key
+                and TOKEN.fullmatch(operation["token"]),
+                "retention operation token missing or inconsistent")
+        expected.add(operation["token"])
+    require(canonical(status["claims"]) == canonical(
+        {"owner": c["owner"], "targets": c["targets"]} for c in claims.values()),
+        "claims differ between status and durable state")
+    require(canonical(status["retention_operations"]) == canonical(
+        {field: o[field] for field in OPERATION_FIELDS} for o in operations.values()),
+        "retention operations differ between status and durable state")
+
+    tokens, raw, receipts = set(claims), set(), 0
+
+    def walk_error(error):
+        raise error
+
+    for top in ("state", "repo"):
+        for root, directories, files in os.walk(os.path.join(base, top),
+                                                onerror=walk_error):
+            for name in directories + files:
+                if not matches(name, JSON_SECRETS + RAW_SECRETS):
+                    continue
+                path = os.path.join(root, name)
+                mode = os.lstat(path).st_mode
+                if stat.S_ISDIR(mode):
+                    continue  # its contents are visited by the walk
+                require(not fnmatchcase(name, ".mars-secure-*.tmp"),
+                        "leftover temporary file: " + path)
+                if matches(name, JSON_SECRETS):
+                    document = strict_json(path)
+                    tokens.update(secret_strings(document))
+                    if fnmatchcase(name, "machine-global-retention-*"):
+                        require(TOKEN.fullmatch(str(document.get("token", ""))),
+                                "receipt has no token: " + path)
+                        receipts += 1
+                    continue
+                data = read_regular(path)
+                raw.update((data, data.strip()))
+                if not matches(name, ("*.key", "*.key.*")):
+                    raw.update(re.findall(rb"[0-9a-f]{64}", data))
+                    raw.update(re.findall(
+                        rb'(?i)"[a-z0-9_]*(?:token|secret|api_key)"'
+                        rb'\s*:\s*"((?:\\.|[^"\\])+)"', data))
+
+    require(expected <= tokens, "an expected token was not extracted")
+    if not tokens:
+        require(not (claims or operations or status["claims"]
+                     or status["retention_operations"] or receipts),
+                "no token values despite claims, operations or receipts")
+    secrets = {token.encode("utf-8", "surrogatepass") for token in tokens} | raw
+    secrets.discard(b"")
+
+    def scan(data):
+        require(not any(secret in data for secret in secrets),
+                "a secret value is present in the archive")
+
+    names = set()
+    with tarfile.open(archive, "r:gz", encoding="utf-8") as bundle:
+        members = bundle.getmembers()
+        require(members, "empty archive")
+        for member in members:
+            for text in (member.name, member.linkname):
+                scan(text.encode("utf-8", "surrogateescape"))
+            parts = [part for part in member.name.split("/") if part not in ("", ".")]
+            require(parts and parts[0] != "state" and ".." not in parts
+                    and not any(matches(part, FORBIDDEN) for part in parts),
+                    "forbidden archive member")
+            names.add("/".join(parts))
+            if member.isfile():
+                scan(bundle.extractfile(member).read())
+            else:
+                require(member.isdir() or member.issym() or member.islnk(),
+                        "unexpected archive member type")
+    require(REQUIRED <= names and any(n.startswith("repo/") for n in names),
+            "required archive member is missing")
+    print(f"export verified: {len(names)} members, {len(secrets)} secret values")
+
+
+def main(arguments):
+    try:
+        verify(*arguments)
+    except Exception as error:  # never print details that could hold a secret
+        sys.exit("export verification failed: " + type(error).__name__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
+PY
 sha256sum "$archive" > "$archive.sha256" || exit 1
 ```
 
-The scan files stay in `$base`, outside the export. If any line fails, do not
-copy the archive. Only after the whole block succeeds, copy the archive and
-digest to a private location outside the guest (for example `limactl copy` or
-`orb pull`) and verify the digest there. The export is still private; never
-publish it. It omits the authentication key, so journal authentication can only
-be rechecked against the originals. Keep `$base/state`, the private receipts and
-keys on the originating guest or host until all audit and reservation checks are
-resolved. For a failed or unresolved run, keep the guest or host and `$base`
-intact; do not export credentials to make up for it.
+A missing or malformed durable state file fails the check: a run that used
+`--machine-global-config` is never treated as an empty one. The scan reads raw
+member bytes; it does not decompress Git objects or other compressed content.
+`$base/state`, private receipts, keys and any scan output stay outside the
+export. If any line fails, do not copy the archive. Only after the whole block
+succeeds, copy the archive and digest to a private location outside the guest
+(for example `limactl copy` or `orb pull`) and verify the digest there. The
+export is still private; never publish it. It omits the authentication key, so
+journal authentication can only be rechecked against the originals. Keep
+`$base/state`, the private receipts and keys on the originating guest or host
+until all audit and reservation checks are resolved. For a failed or unresolved
+run, keep the guest or host and `$base` intact; do not export credentials to
+make up for it.
+
+#### Release the runtime
+
+Copying the export does not release the originals. Do not stop the VM
+(`limactl stop` or `orb stop`), shut down or reboot the Mac or host, close the
+final login session, or delete `$base`, `$rt` or the VM until all of these are
+verified and resolved:
+
+1. The export archive is verified outside the guest or host.
+2. The live instance's provenance and identity are verified: the recorded VM
+   checks under [Cleanup](#cleanup), or the recorded host identity for Option B.
+3. `machine-global status` shows no outstanding claim and no unresolved
+   retention operation that still relies on `$rt/runtime` or `$base/state`. A
+   target that is `planned` or `quarantined` is unresolved. Before treating a
+   `restored` target as resolved, confirm nothing still needed exists only
+   under `$rt`.
+4. The budget and provider reservation evidence of every original and
+   follow-up run is inspected and resolved, and all audit checks are complete.
+
+A successful run can also leave quarantined output staging. With the
+`quarantine_grace_seconds` of 86400 set above, purge is refused for 24 hours, so
+plan to keep the environment and login session alive at least that long. See the
+[README](../../README.md) for `machine-global retention` restore and purge. A
+purge token is a secret: keep it out of evidence and logs. After any restore or
+purge, capture the status again and rebuild and re-verify the export.
+
+For a failed or unresolved run, or any active retention or quarantine that
+references `$rt/runtime`, keep the guest or host running and keep the login
+session alive, so that both `$base` and `$rt` stay intact and recoverable.
 
 #### Cleanup
 
 Proceed only after the export is verified elsewhere. Set `name` to the recorded
-VM name. First confirm that the live instance is the recorded one. For Lima:
+VM name. First confirm that the live instance is the recorded one; these checks
+only read, and on their own do not permit a stop. For Lima:
 
 ```sh
 record="$HOME/$name.vm-record"
@@ -445,11 +754,14 @@ cat "$record" || exit 1
 
 Compare the live listing with the recorded one; run state may differ, identity
 fields must not. On any failure or mismatch, neither stop nor delete the VM.
-Otherwise stop it with the recorded provider (`limactl stop "$name"` or
-`orb stop "$name"`). Delete it (`limactl delete "$name"` or
-`orb delete "$name"`) only if no retained state is needed and every original and
-follow-up run's reservation evidence was inspected and found resolved. Retain
-failed or unresolved runs, their guest and `$base`. When in doubt, keep it.
+Stop it with the recorded provider (`limactl stop "$name"` or
+`orb stop "$name"`), or close its final login session, only after every
+condition in [Release the runtime](#release-the-runtime) is met. A stop discards
+`/run`, including `$rt/runtime`. Delete it (`limactl delete "$name"` or
+`orb delete "$name"`) only after the same conditions are met and no retained
+state is needed. For a failed or unresolved run, keep the guest running, its
+login session open, and `$base` and `$rt` intact. When in doubt, keep it
+running.
 
 ### Option B: remote Linux host over SSH
 
@@ -459,8 +771,15 @@ qualification. `ssh user@host`, then do the
 (both shells on that host), with the same acceptance, evidence preservation and
 record list, replacing the Mac VM fields with host identity. Keep strict
 host-key checking. Do not delete or reset anything on the host beyond this run's
-`$base` and `$rt`, and only after the credential-free export is verified
-elsewhere and all audit and reservation checks are resolved.
+`$base` and `$rt`.
+
+`$rt` is transient here too. Do not end the final SSH session, stop or reboot
+the host, or delete `$base` or `$rt` until every condition in
+[Release the runtime](#release-the-runtime) is met: the export verified
+elsewhere, the host identity confirmed, no claim or unresolved retention
+operation left, and all reservation and audit checks resolved. A dropped
+connection ends its session, so for an unresolved run keep another login session
+open.
 
 `systemd-run --user` needs a working user bus (normally `XDG_RUNTIME_DIR`).
 Doctor separately checks that `/run/user/<euid>` is owner-private and that the
