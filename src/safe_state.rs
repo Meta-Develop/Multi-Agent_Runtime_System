@@ -5949,6 +5949,25 @@ fn validate_empty_coordination_lock_metadata(path: &Path, metadata: &fs::Metadat
 }
 
 #[cfg(target_os = "macos")]
+fn fstatat_optional_no_follow(
+    dir_fd: RawFd,
+    name: &std::ffi::CString,
+) -> Result<Option<libc::stat>> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: name is NUL-terminated and fstatat initializes stat on success.
+    if unsafe { libc::fstatat(dir_fd, name.as_ptr(), stat.as_mut_ptr(), flags) } == 0 {
+        return Ok(Some(unsafe { stat.assume_init() }));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        Ok(None)
+    } else {
+        Err(error).context("failed to inspect optional directory entry without following links")
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn darwin_mount_identity_for_fd(fd: RawFd) -> Result<u64> {
     let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fstatfs writes the platform statfs layout on success.
