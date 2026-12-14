@@ -1,5 +1,8 @@
 # Live qualification preparation
 
+For macOS hosts, see [macOS host qualification](macos.md), which documents an
+interim Linux route that has not been run on a physical Mac.
+
 These fixtures prepare separate acceptance gates for [nested token control](nested-codex-budget.md),
 [read-only source inspection](researcher-source-input.md), a
 [lower-effort writable lane](grok-lower-effort.md),

@@ -4,49 +4,990 @@ Native macOS supports building MARS and running read-only host diagnostics.
 Required containment refuses before spawning the target. Isolated Git commands
 and Git/`gh` publication contexts also refuse. The publication contexts check
 admission before provisioning their private runtimes or loading credentials.
+The [interim supported route](#interim-supported-route) is documented and not
+yet qualified on a physical Mac.
 
 ## Check a Mac
 
 With the repository Rust toolchain and a Git checkout, run from the repository root.
 
 ```sh
-cargo build --locked --bin mars
+cargo build --locked --bin mars &&
 target/debug/mars doctor --repo "$PWD" --json
 ```
 
-The command reports the architecture, trusted Git and `gh` file observations,
-and the containment result in `storage.observations.macos_route`. The expected
-exit status is nonzero with `MacOsHasNoReviewedProfile`. Git and `gh` candidates
-come from `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, and `/bin` and must
-pass the root ownership and file-mode policy. A user-owned Homebrew installation
-can therefore produce a tool failure even when the CLI is installed. The file
-checks invoke neither tool. They provide no evidence of protocol compatibility,
-login, or launch readiness.
+The command reports the architecture, trusted tool file observations, the
+interim-route observations, and the containment result in
+`storage.observations.macos_route`. The expected exit status is nonzero with
+`MacOsHasNoReviewedProfile`.
 
-## Run supervised work from a Mac
+`git`, `gh` and `codex` candidates are tried in `/opt/homebrew/bin` and
+`/usr/local/bin` first; `git` and `gh` then fall back to `/usr/bin` and `/bin`.
+`sh`, `env`, `sleep` and `stat` try the system entries first. System entries must
+be root-owned and must not be symlinks. Homebrew entries may also be owned by
+the effective user. Traversed directories and target files must not be group- or
+world-writable. Every traversed component, including each symlink, must be owned
+by root or (for Homebrew entries) the effective user; Unix symlink permission
+bits are ignored. Directory symlinks are rejected, and leaf symlinks must resolve
+inside the Homebrew prefix. A user-owned component reports `WARN`: the account
+that runs MARS can replace that file. No `PATH` lookup is used. These checks run
+no tool and prove nothing about protocol compatibility, login or launch
+readiness.
 
-Use a Linux VM or sign in to an already qualified Linux host and run the
-whole workflow there. Install the matching MARS version and the supported
-runtime on Linux. Keep the checkout and runtime state on the Linux filesystem,
-with provider authentication configured in that Linux environment. Run the
-diagnostic and the supervised command in the delegated systemd user scope.
+State-file and machine-global claim primitives have Darwin implementations.
+Machine-global relative paths must be ASCII, and case-only aliases are treated
+as the same path. External repository-state binding still requires Linux. These
+primitives do not admit a writable runtime on macOS.
+
+Doctor also reports whether `limactl`, `orb` and `ssh` exist at fixed paths.
+It does not execute or trust-check them, and presence is not readiness.
+
+## Interim supported route
+
+Run the whole workflow on Linux. macOS is only the terminal you connect from.
+The route is prepared from the Linux requirements; it has not been run on a
+physical Mac.
+
+### Guest or host prerequisites
+
+Both options need:
+
+- systemd with a user manager and unified cgroup v2;
+- `/run/user/<uid>` owned by you, mode `0700`;
+- root-owned `systemd-run`, `systemctl`, `sh`, `env`, `sleep`, `stat` and
+  `findmnt` in `/usr/bin` or `/bin`;
+- Git, a C toolchain, the repository Rust toolchain, `bubblewrap` and
+  `ripgrep`;
+- `python3` (standard on Ubuntu LTS), used by the residue and export checks;
+- a supported Codex CLI at a trusted root-owned non-symlink path, or the
+  `/etc/mars/trusted-codex` pin (see the quickstart
+  [Codex runtime](../OPERATOR_QUICKSTART.md#codex-runtime) section);
+- `MARS_CAM_AUTHORITY_SOCKET` and `CODEX_HOME` unset for that path.
+
+`jq` is optional for reading reports. Sign in inside Linux with the provider's
+supported login. Do not copy credentials from the Mac.
+
+### Option A: local Linux VM
+
+Use a new VM with a new name. Never reuse or delete a VM this procedure did not
+create.
+
+Choose exactly one provider. The two blocks are alternatives; never run both.
+Run the chosen block step by step or save it as its own script (`exit 1` closes
+an interactive shell). The record `$HOME/<name>.vm-record` states that this
+runbook created the VM, when, with which provider, and its guest machine id and
+initial listing. Cleanup uses only that record.
+
+Lima, on the Mac:
 
 ```sh
-systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$PWD" -- \
-  mars doctor --repo "$PWD"
+provider=lima
+stamp=$(date +%Y%m%d%H%M%S) || exit 1
+name="mars-qual-$stamp"
+existing=$(limactl list -q) || exit 1
+case "$existing" in *"$name"*) exit 1 ;; esac   # refuse a name already in use
+limactl start --name="$name" template://ubuntu-lts || exit 1
+created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
+machine_id=$(limactl shell "$name" cat /etc/machine-id) || exit 1
+test -n "$machine_id" || exit 1
+printf '%s\n' 'created_by=mars-macos-interim-qualification-runbook' \
+  "created_at=$created_at" "provider=$provider" "name=$name" \
+  "machine_id=$machine_id" > "$HOME/$name.vm-record" || exit 1
+limactl list "$name" >> "$HOME/$name.vm-record" || exit 1
+limactl shell "$name"
 ```
 
-Qualify the exact Linux host, runtime, and account before relying on a
-supervised run. Run `--ssh-trust` only from a qualified Linux coordinator.
-The remote Linux executor requires its own qualification and cannot perform
-acceptance or publication. See [Supervised SSH qualification](supervised-ssh.md).
+OrbStack, on the Mac (only if Lima was not chosen):
+
+```sh
+provider=orbstack
+stamp=$(date +%Y%m%d%H%M%S) || exit 1
+name="mars-qual-$stamp"
+existing=$(orb list) || exit 1
+case "$existing" in *"$name"*) exit 1 ;; esac   # refuse a name already in use
+orb create ubuntu "$name" || exit 1
+created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) || exit 1
+machine_id=$(orb -m "$name" cat /etc/machine-id) || exit 1
+test -n "$machine_id" || exit 1
+printf '%s\n' 'created_by=mars-macos-interim-qualification-runbook' \
+  "created_at=$created_at" "provider=$provider" "name=$name" \
+  "machine_id=$machine_id" > "$HOME/$name.vm-record" || exit 1
+orb info "$name" >> "$HOME/$name.vm-record" || exit 1
+orb -m "$name"
+```
+
+- Command and template spellings depend on the VM tool version; check its help.
+  They are not verified by this repository.
+- Clone into the guest's own filesystem. Do not put the checkout, state or
+  runtime roots on a macOS share (`/Users`, `/mnt/mac`). Confirm with
+  `findmnt -T "$repo"`.
+- The VM is not a boundary protecting the Mac if the tool shares Mac files into
+  the guest. Disable or limit shares where the tool allows it.
+- Use `$(id -u)`; do not assume uid 1000 (Lima normally reuses the macOS uid).
+
+### Inside the guest or Linux host
+
+Run in Bash, in one login session, on a guest or host running no other MARS
+work. Build MARS from a clean reviewed checkout
+(`cargo build --locked --release --bin mars`).
+
+The runtime root used below is under `/run/user/<uid>`. It is transient:
+`pam_systemd` removes that directory on final logout when lingering is not
+configured, and a VM stop or reboot discards `/run`. Retained output staging
+and active retention operations can reference it, and `machine-global` rejects a
+declared root whose identity changed, so it cannot be recreated. Until every
+condition in [Release the runtime](#release-the-runtime) is met, keep the guest
+or host running, keep a login session open, and keep `$base` and `$rt`. A closed
+terminal or a dropped connection ends its session, so hold a second one open.
+
+First start a child shell with `bash` inside the login session and run the
+blocks there (in the second shell too). `exit 1` in a block then closes only
+that child, not the login session. If it closes, start another child and assign
+the variables you need again with the same values; do not rerun the setup block.
+Then set exact absolute paths:
+
+```bash
+set -uo pipefail   # pipefail covers every later pipeline in this shell
+umask 077 || exit 1
+mars=/absolute/path/to/mars-checkout/target/release/mars
+codex_executable=$(readlink -f /usr/bin/codex) || exit 1   # or the reviewed pin target
+stamp=$(date +%Y%m%d%H%M%S) || exit 1
+uid=$(id -u) || exit 1
+run_id="mac-interim-$stamp"
+base="$HOME/mars-qual/$run_id"                   # persistent evidence and state
+rt="/run/user/$uid/$run_id"                      # transient runtime root
+repo="$base/repo"
+OUT="$base/evidence"
+mkdir -p "$HOME/mars-qual" || exit 1
+mkdir -m 700 "$base" "$base/state" "$OUT" "$rt" "$rt/runtime" || exit 1
+
+git init "$repo" && printf '# scratch\n' > "$repo/README.md" &&
+  git -C "$repo" add README.md && git -C "$repo" commit -m fixture || exit 1
+printf '%s\n' 'Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.' > "$base/goal.md" || exit 1
+
+cat > "$base/machine-global.json" <<EOF || exit 1
+{"version":1,"state_root":"$base/state","roots":[{"id":"runtime","path":"$rt/runtime","protected_paths":[],"quarantine_grace_seconds":86400}]}
+EOF
+```
+
+The fixture commit needs a configured Git identity; follow the guest's normal
+Git and hook policy. The config shape is the one in the
+[README](../../README.md); `state_root` is kept outside `/run` so a VM stop
+does not erase it. Then check the binary, the admission and the host:
+
+```bash
+unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT || exit 1
+test -z "${MARS_CAM_AUTHORITY_SOCKET+x}${CODEX_HOME+x}${MARS_SUPERVISE_WORKTREE_ROOT+x}" || exit 1
+command -v python3 > /dev/null || exit 1
+checkout=/absolute/path/to/mars-checkout
+"$mars" --version > "$OUT/mars-version.txt" || exit 1
+"$mars" --help > "$OUT/mars-help.txt" || exit 1
+awk '/^Commands:$/ {c=1; next} c && !/^  / {c=0} c && /^  [^ ]/ {f[$1]=1}
+     END {exit !(f["plan"] && f["run"] && f["collect"])}' "$OUT/mars-help.txt" || exit 1
+head_rev=$(git -C "$checkout" rev-parse HEAD) || exit 1
+grep -q "source_revision.*$head_rev" "$OUT/mars-version.txt" || exit 1
+grep -q 'source_state.*clean' "$OUT/mars-version.txt" || exit 1
+sha256sum "$mars" "$codex_executable" > "$OUT/sha256.txt" || exit 1
+"$codex_executable" --version > "$OUT/codex-version.txt" || exit 1
+"$mars" machine-global status --config "$base/machine-global.json" --json \
+  > "$OUT/machine-global-status.json" || exit 1
+cgroup_fs=$(stat -fc %T /sys/fs/cgroup) || exit 1
+test "$cgroup_fs" = cgroup2fs || exit 1
+systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$repo" -- \
+  "$mars" doctor --repo "$repo" --json > "$OUT/doctor.json" || exit 1
+```
+
+Stop before dispatch if any preflight line fails. Confirm the exact
+`--version` field spelling against the reviewed build; a mismatch is a stop,
+not a reason to drop the check.
+
+Expected: exit 0 and no `FAIL` row. `WARN` rows such as `live_qualification`
+remain and are not passes.
+
+#### Containment observation
+
+Units are named `mars-process-<pid>-<seq>.service`. Before the run this list
+must be empty:
+
+```bash
+before=$(systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain) || exit 1
+test -z "$before" || exit 1
+```
+
+In a second shell of the same guest (a child `bash` again), set `OUT` to the
+same value, then sample the unit names while the run is live (bounded to one
+hour):
+
+```bash
+set -uo pipefail
+test -d "$OUT" || exit 1
+ticks=$(seq 3600) || exit 1
+for i in $ticks; do
+  test -e "$OUT/run.done" && break
+  if ! systemctl --user list-units 'mars-process-*' --all --no-legend --no-pager --plain \
+    >> "$OUT/units-during.txt"; then
+    printf 'observation-failed systemctl\n' >> "$OUT/units-during.txt" ||
+      { echo 'units-during write failed' >&2; exit 1; }
+  fi
+  sleep 1 || {
+    printf 'observation-failed sleep\n' >> "$OUT/units-during.txt" ||
+      { echo 'units-during write failed' >&2; exit 1; }
+    break
+  }
+done
+```
+
+#### Qualification run and collection
+
+Collection runs outside the scope:
+
+```bash
+status=$(git -C "$repo" status --porcelain) || exit 1
+test -z "$status" || exit 1
+git -C "$repo" rev-parse HEAD > "$OUT/source-commit.txt" || exit 1
+# No early exit until collection has run; the `if` forms also hold under `set -e`.
+write_err=0
+if timeout --signal=TERM 3600 systemd-run --user --scope --quiet -p Delegate=yes \
+  --working-directory="$repo" -- \
+  "$mars" run --runtime codex --repo . --run-id "$run_id" \
+    --from-goal "$base/goal.md" --only-runtime codex --runtime-bin "$codex_executable" \
+    --machine-global-config "$base/machine-global.json" \
+    --machine-global-runtime-root-id runtime --json > "$OUT/run.json"; then
+  run_rc=0
+else
+  run_rc=$?
+fi
+printf '%s\n' "$run_rc" > "$OUT/run.exit" || write_err=1
+touch "$OUT/run.done" || write_err=1
+if "$mars" collect "$run_id" --repo "$repo" --json > "$OUT/collect.json"; then
+  collect_rc=0
+else
+  collect_rc=$?
+fi
+printf '%s\n' "$collect_rc" > "$OUT/collect.exit" || write_err=1
+test "$write_err" = 0 || exit 1
+```
+
+After the run, check only the exact unit names captured for this run. Keep the
+persistent `mars-process-runner-slot-<slot>.lock` files: the runner releases but
+does not delete them, so they are not residue. Never match `mars-process-*`
+against the filesystem.
+
+```bash
+python3 -I - "$OUT" <<'PY' || exit 1
+import os
+import re
+import subprocess
+import sys
+
+
+def references_unit(cmdline, unit):
+    """True if raw /proc cmdline bytes name the unit or its runtime directory."""
+    if unit in cmdline.split(b"\x00"):
+        return True
+    stem = unit[: -len(b".service")]
+    bounded = rb"(?:^|(?<=[/=\x00]))" + re.escape(stem) + rb"(?=[/\x00]|\Z)"
+    return re.search(bounded, cmdline) is not None
+
+
+def check_processes(unit, label, uid, note):
+    seen_self = False
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not (entry.isascii() and entry.isdigit()):
+            continue
+        path = "/proc/" + entry
+        try:
+            if os.stat(path).st_uid != uid:
+                continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # process exited
+        except OSError:
+            note(f"observation-failed stat {path} {label}")
+            continue
+        seen_self = seen_self or int(entry) == os.getpid()
+        try:
+            with open(path + "/cmdline", "rb") as stream:
+                cmdline = stream.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # process exited
+        except OSError:
+            note(f"observation-failed cmdline {path} {label}")
+            continue
+        if references_unit(cmdline, unit):
+            note(f"process {path} {label}")
+    if not seen_self:
+        note(f"observation-failed proc-listing {label}")
+
+
+def check_unit(unit, uid, note):
+    label = unit.decode("ascii")
+    try:
+        listed = subprocess.run(
+            ["systemctl", "--user", "list-units", label, "--all",
+             "--no-legend", "--no-pager", "--plain"],
+            capture_output=True, timeout=60, check=True,
+        ).stdout.strip()
+        if listed:
+            note("unit " + listed.decode("utf-8", "replace"))
+    except (OSError, subprocess.SubprocessError):
+        note(f"observation-failed systemctl {label}")
+
+    user_runtime = f"/run/user/{uid}"
+    try:
+        os.stat(user_runtime)
+        try:
+            os.lstat(f"{user_runtime}/{label[: -len('.service')]}")
+            note(f"runtime {user_runtime}/{label[: -len('.service')]}")
+        except FileNotFoundError:
+            pass
+    except OSError:
+        note(f"observation-failed runtime {label}")
+
+    tree = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError) or error.filename == tree:
+            note(f"observation-failed cgroup {label}")
+
+    for root, directories, _ in os.walk(tree, onerror=walk_error):
+        if label in directories:
+            note(f"cgroup {root}/{label}")
+
+    check_processes(unit, label, uid, note)
+
+
+def main(out):
+    results = os.path.join(out, "residue.txt")
+    if os.path.lexists(results):
+        os.remove(results)  # an interrupted check must not leave a clean-looking file
+    with open(os.path.join(out, "units-during.txt"), "rb") as stream:
+        rows = [line.split() for line in stream.read().splitlines()]
+    units = sorted({
+        row[0] for row in rows
+        if row and re.fullmatch(rb"mars-process-[0-9]+-[0-9]+\.service", row[0])
+    })
+    if not units:
+        sys.exit("no unit names were captured")
+    with open(os.path.join(out, "unit-names.txt"), "wb") as stream:
+        stream.write(b"".join(unit + b"\n" for unit in units))
+    found = []
+    for unit in units:
+        check_unit(unit, os.geteuid(), found.append)
+    with open(results, "w", encoding="utf-8", errors="backslashreplace") as stream:
+        stream.write("".join(line + "\n" for line in found))
+    print(f"checked {len(units)} unit(s); {len(found)} residue line(s)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
+PY
+```
+
+The process check covers processes owned by the current effective user. It
+compares whole arguments with the unit name, and also matches the unit's runtime
+directory name bounded by `/`, `=` or an argument edge. A process that exits
+during the scan is skipped; any other read error is recorded. An empty
+`residue.txt` is a successful empty result. A missing file means the check did
+not finish, and any `observation-failed` line is an observation error, not a
+clean result; both keep qualification open.
+
+#### Verify the candidate
+
+Verify the candidate in its managed child worktree. Supervisor acceptance does
+not apply changes to the primary checkout. Take the accepted child's `agent_id`
+and candidate binding from the collection output and supervisor report, find its
+worktree, and set `wt` to that exact path:
+
+```bash
+git -C "$repo" worktree list --porcelain || exit 1
+wt=/absolute/path/of/the/accepted/child/worktree
+src=$(cat "$OUT/source-commit.txt") || exit 1
+test -n "$src" || exit 1
+primary_head=$(git -C "$repo" rev-parse HEAD) || exit 1
+test "$primary_head" = "$src" || exit 1
+primary_status=$(git -C "$repo" status --porcelain --untracked-files=no) || exit 1
+test -z "$primary_status" || exit 1
+changed=$(git -C "$wt" diff --name-only "$src") || exit 1
+test "$changed" = README.md || exit 1
+git -C "$wt" status --porcelain --untracked-files=all > "$OUT/candidate-status.txt" || exit 1
+cmp - "$wt/README.md" <<'EOF' || exit 1
+# scratch
+Hello from MARS
+EOF
+git -C "$wt" diff "$src" > "$OUT/candidate.diff" || exit 1
+```
+
+Inspect `candidate-status.txt`: any entry other than `README.md` (apart from
+documented MARS runtime files) fails the check.
+
+#### Acceptance
+
+All are required:
+
+- `run.exit` and `collect.exit` are 0.
+- `run.json` (the printed cascade) has `follow_up_cascade_success: true`. That
+  field is not in the durable report.
+- `$repo/.mars/o2/runs/$run_id/reports/supervisor-final.json` has
+  `success: true` and `accepted: true`, with review evidence.
+- `units-during.txt` has no `observation-failed`, `unit-names.txt` is not empty
+  and `residue.txt` exists and is empty. Sampling can miss a short unit; record this as
+  observed cleanup, not a proof of containment.
+- The primary checkout's tracked content is unchanged from `source-commit.txt`,
+  and the accepted candidate changes only `README.md`, appending exactly the
+  requested line.
+- No outstanding machine-global claim remains, and no run (original or
+  follow-up) has missing or unresolved budget/provider reservation evidence
+  (checked below).
+
+A missing or failed observation leaves qualification open. Record: date, Mac
+model, architecture, macOS version, VM tool and version, guest image, kernel,
+systemd, run ids (including follow-up runs), exact command, exit statuses,
+source and executable hashes, evidence location, acceptance decision, reviewer
+identity, remaining unknowns and the selected account identity (no secrets).
+
+#### Preserve evidence before any cleanup
+
+Retain the complete private set on the originating guest or host: the whole
+`$base`, including every `.mars/o2/runs/<id>` (including cascade/follow-up
+runs), authenticated journals, command/result observations, schema bytes and
+digest, native usage, path claims and candidate manifest, budget ledger,
+containment and owned-process exit receipts, reservation state, the candidate
+worktree and `$OUT`.
+
+`$base` also holds secrets. Never copy it, or a plain archive of it, elsewhere:
+
+- `$base/state`: machine-global durable state with claim and retention bearer
+  tokens;
+- `machine-global-retention-<id>.private.json`: private receipts holding a
+  retention bearer token, written beside runtime logs under `$repo/.mars/`;
+- repository authentication keys (`*.key`, for example under
+  `$repo/.git/maco/state/`);
+- leftover `.mars-secure-*.tmp` files, provider credentials and `CODEX_HOME`.
+
+Check claims again after collection:
+
+```bash
+"$mars" machine-global status --config "$base/machine-global.json" --json \
+  > "$OUT/machine-global-status-after.json" || exit 1
+```
+
+`machine-global status` reports machine-global claims and retention operations.
+Neither establishes budget or provider reservation settlement. Those are local
+to each run, so inspect the budget ledger and budget/provider reservation
+evidence of the original run and every cascade/follow-up run under
+`.mars/o2/runs/<id>`, and record the finding for each run id in
+`$OUT/reservations.txt`. Missing, unreadable or unresolved reservation evidence
+for any run keeps qualification open: do not declare success and do not delete
+the VM. The ledger file layout is not specified here; confirm it against the
+reviewed build.
+
+Then build the credential-free export. It holds only the listed entries of
+`$base`, minus the secret patterns. The verification step requires the durable
+state file to pass strict schema and checksum validation and the reviewed
+`mars machine-global status` to accept it against `machine-global.json` and the
+live declared roots, without the file changing during that call. The live
+status, the post-run status and every private receipt must agree with it, and no
+`.mars-secure-*` entry may exist under `$base/state` or `$repo`. It reads the
+secret values from the originals and scans every member name, link name and file
+for them. A failure prints only a fixed code, never a path or value:
+
+```bash
+archive="$HOME/mars-qual/$run_id.tar.gz"
+rm -f -- "$archive.sha256" || exit 1   # no digest may outlive a failed attempt
+tar -C "$base" -czf "$archive" \
+  --exclude='machine-global-state-*' --exclude='machine-global-retention-*' \
+  --exclude='*.private.json' --exclude='.mars-secure-*' --exclude='*.key' \
+  --exclude='*.key.*' --exclude='auth.json' --exclude='codex-home' \
+  evidence goal.md machine-global.json repo || exit 1
+python3 -I - "$base" "$OUT" "$archive" "$mars" "$base/machine-global.json" <<'PY' || exit 1
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+from fnmatch import fnmatchcase
+
+STATE_FILE = "machine-global-state-v1.json"
+RECEIPTS = ("machine-global-retention-*", "*.private.json")
+TEMPORARY = ".mars-secure-*"
+RAW_SECRETS = ("*.key", "*.key.*", "auth.json")
+FORBIDDEN = ("machine-global-state-*", "machine-global-retention-*", "*.private.json",
+             ".mars-secure-*", "*.key", "*.key.*", "auth.json", "codex-home")
+REQUIRED = {"goal.md", "machine-global.json", "evidence/run.exit",
+            "evidence/collect.exit", "evidence/machine-global-status-after.json"}
+TOKEN = re.compile(r"[0-9a-f]{64}")
+IDENTIFIER = re.compile(r"[A-Za-z0-9._-]+")
+STATES = ("planned", "quarantined", "restored", "purged")
+
+
+def fail(code):
+    sys.stderr.write(f"export verification failed: {code}\n")
+    raise SystemExit(1)
+
+
+def require(condition, code):
+    if not condition:
+        fail(code)
+
+
+def matches(name, patterns):
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def read_regular(path):
+    require(stat.S_ISREG(os.lstat(path).st_mode), "not-a-regular-file")
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def unique_object(pairs):
+    value = dict(pairs)
+    require(len(value) == len(pairs), "duplicate-json-key")
+    return value
+
+
+def reject_constant(_):
+    fail("non-standard-json-constant")
+
+
+def parse_json(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_constant=reject_constant)
+
+
+def strict_json(path):
+    return parse_json(read_regular(path))
+
+
+# Each validator returns a copy in the field order of the Rust structs in
+# src/machine_global.rs, so that the payload checksum can be recomputed.
+def record(value, fields):
+    require(type(value) is dict and set(value) == set(fields), "schema-fields")
+    return {name: check(value[name]) for name, check in fields.items()}
+
+
+def number(value):
+    require(type(value) is int and 0 <= value < 2 ** 64, "schema-integer")
+    return value
+
+
+def positive(value):
+    require(number(value) > 0, "schema-integer")
+    return value
+
+
+def text(value):
+    require(type(value) is str and value != "", "schema-string")
+    return value
+
+
+def identifier(value):
+    require(IDENTIFIER.fullmatch(text(value)) and value not in (".", ".."),
+            "schema-identifier")
+    return value
+
+
+def bearer(value):
+    require(TOKEN.fullmatch(text(value)), "schema-token")
+    return value
+
+
+def relative_path(value):
+    require(all(part not in ("", ".", "..") for part in text(value).split("/"))
+            and not any(c < " " or "\x7f" <= c <= "\x9f" for c in value),
+            "schema-path")
+    return value
+
+
+def target_state(value):
+    require(type(value) is str and value in STATES, "schema-target-state")
+    return value
+
+
+def sequence(value, check):
+    require(type(value) is list and value, "schema-list")
+    return [check(item) for item in value]
+
+
+def mapping(value, check, order=None):
+    require(type(value) is dict, "schema-map")
+    return {key: check(value[key]) for key in sorted(value, key=order)}
+
+
+def identity(value):
+    return record(value, {"device": number, "file": number})
+
+
+def coordinate(value):
+    return record(value, {"root_id": identifier, "relative": relative_path})
+
+
+def claim(value):
+    return record(value, {
+        "token": bearer, "owner": identifier,
+        "targets": lambda v: sequence(v, coordinate)})
+
+
+def target(value):
+    return record(value, {
+        "coordinate": coordinate, "quarantine_name": text,
+        "cleanup_name": text, "identity": identity, "state": target_state})
+
+
+def operation(value):
+    checked = record(value, {
+        "id": positive, "token": bearer, "owner": identifier,
+        "created_at_epoch_seconds": number,
+        "purge_after_epoch_seconds": number,
+        "targets": lambda v: sequence(v, target)})
+    # The resumable prefixes of validate_retention_phases in
+    # src/machine_global.rs; an interrupted "planned" target is also refused.
+    codes = {"quarantined": "q", "restored": "r", "purged": "p", "planned": "-"}
+    phases = "".join(codes[item["state"]] for item in checked["targets"])
+    require(re.fullmatch(r"(?:r*|p*)q*", phases), "target-state-order")
+    return checked
+
+
+def operation_order(key):
+    require(re.fullmatch(r"[1-9][0-9]*", key), "operation-key")
+    return int(key)
+
+
+def payload(value):
+    return record(value, {
+        "config_fingerprint": text,
+        "root_identities": lambda v: mapping(v, identity),
+        "next_operation_id": positive,
+        "claims": lambda v: mapping(v, claim),
+        "retention_operations":
+            lambda v: mapping(v, operation, operation_order)})
+
+
+def stable_checksum(data):
+    """Same digest as stable_checksum in src/safe_state.rs."""
+    first, second, mask = 0xcbf29ce484222325, 0x84222325cbf29ce4, 2 ** 64 - 1
+    for byte in data:
+        first = ((first ^ byte) * 0x100000001b3) & mask
+        second = ((second ^ (byte << 1)) * 0x9e3779b185ebca87) & mask
+    return f"maco-v1-{first:016x}{second:016x}-{len(data)}"
+
+
+def durable_state(data):
+    envelope = parse_json(data)
+    require(type(envelope) is dict
+            and set(envelope) == {"version", "checksum", "payload"}
+            and type(envelope["version"]) is int and envelope["version"] == 1,
+            "state-envelope")
+    checksum = text(envelope["checksum"])
+    state = payload(envelope["payload"])
+    canonical_bytes = json.dumps(
+        state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    require(hmac.compare_digest(stable_checksum(canonical_bytes).encode("ascii"),
+                                checksum.encode("utf-8")), "state-checksum")
+    for key, item in state["claims"].items():
+        require(item["token"] == key, "claim-key-mismatch")
+    for key, item in state["retention_operations"].items():
+        require(str(item["id"]) == key, "operation-key-mismatch")
+        require(item["id"] < state["next_operation_id"], "operation-counter")
+    return state
+
+
+def check_receipt(name, document, operations):
+    receipt = operation(document)
+    require(name == f"machine-global-retention-{receipt['id']}.private.json",
+            "receipt-name")
+    durable = operations.get(str(receipt["id"]))
+    require(durable is not None, "receipt-unknown-operation")
+    require(hmac.compare_digest(receipt["token"], durable["token"]),
+            "receipt-token")
+    for field in ("owner", "created_at_epoch_seconds",
+                  "purge_after_epoch_seconds"):
+        require(receipt[field] == durable[field], "receipt-immutable-field")
+    require(len(receipt["targets"]) == len(durable["targets"]),
+            "receipt-immutable-field")
+    for before, after in zip(receipt["targets"], durable["targets"]):
+        for field in ("coordinate", "quarantine_name", "cleanup_name",
+                      "identity"):
+            require(before[field] == after[field], "receipt-immutable-field")
+        # A receipt is written once, after quarantine; only restore or purge
+        # may change the durable state afterwards.
+        require(before["state"] == "quarantined" and after["state"] != "planned",
+                "receipt-transition")
+
+
+def canonical(items):
+    return sorted(json.dumps(item, sort_keys=True) for item in items)
+
+
+def live_status(mars, config, state_path, state_bytes):
+    """Let Rust validate the state file, which must not change meanwhile."""
+    try:
+        result = subprocess.run(
+            [mars, "machine-global", "status", "--config", config, "--json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=False)
+    except OSError:
+        fail("rust-state-invalid")
+    require(result.returncode == 0, "rust-state-invalid")
+    require(hmac.compare_digest(
+        hashlib.sha256(read_regular(state_path)).hexdigest(),
+        hashlib.sha256(state_bytes).hexdigest()), "state-changed-during-verify")
+    return parse_json(result.stdout)
+
+
+def verify(base, out, archive, mars, config):
+    status = strict_json(os.path.join(out, "machine-global-status-after.json"))
+    require(type(status) is dict
+            and set(status) == {"claims", "retention_operations"}
+            and all(type(value) is list for value in status.values()),
+            "status-shape")
+    state_dir = os.path.join(base, "state")
+    cfg = strict_json(config)
+    require(type(cfg) is dict and type(cfg.get("state_root")) is str
+            and os.path.samefile(cfg["state_root"], state_dir),
+            "config-state-root-mismatch")
+    state_path = os.path.join(state_dir, STATE_FILE)
+    # Required before the call: Rust reports a missing state file as empty.
+    state_bytes = read_regular(state_path)
+    state = durable_state(state_bytes)
+    require(live_status(mars, config, state_path, state_bytes) == status,
+            "status-drift")
+    claims = state["claims"]
+    operations = state["retention_operations"]
+    require(canonical(status["claims"]) == canonical(
+        {"owner": c["owner"], "targets": c["targets"]} for c in claims.values()),
+        "status-claims-differ")
+    require(canonical(status["retention_operations"]) == canonical(
+        {k: v for k, v in o.items() if k != "token"} for o in operations.values()),
+        "status-retention-differs")
+
+    # Every receipt must match a durable operation, so these are all tokens.
+    # The set is empty only for a verified state without claims or operations.
+    tokens = set(claims) | {o["token"] for o in operations.values()}
+    raw = set()
+
+    def walk_error(_):
+        fail("unreadable-directory")
+
+    for top in ("state", "repo"):
+        for root, directories, files in os.walk(
+                os.path.join(base, top), topdown=True, onerror=walk_error,
+                followlinks=False):
+            entries = directories + files
+            require(not any(fnmatchcase(n, TEMPORARY) for n in entries),
+                    "leftover-temporary-entry")
+            for name in entries:
+                if not matches(name, (STATE_FILE,) + RECEIPTS + RAW_SECRETS):
+                    continue
+                path = os.path.join(root, name)
+                if stat.S_ISDIR(os.lstat(path).st_mode):
+                    continue  # its contents are visited by the walk
+                if name == STATE_FILE:
+                    require(path == state_path, "stray-state-file")
+                elif matches(name, RECEIPTS):
+                    check_receipt(name, strict_json(path), operations)
+                else:
+                    data = read_regular(path)
+                    raw.update((data, data.strip()))
+                    if not matches(name, ("*.key", "*.key.*")):
+                        raw.update(re.findall(rb"[0-9a-f]{64}", data))
+                        raw.update(re.findall(
+                            rb'(?i)"[a-z0-9_]*(?:token|secret|api_key)"'
+                            rb'\s*:\s*"((?:\\.|[^"\\])+)"', data))
+
+    secrets = {token.encode("ascii") for token in tokens} | raw
+    secrets.discard(b"")
+
+    def scan(data):
+        require(not any(secret in data for secret in secrets),
+                "secret-in-archive")
+
+    names = set()
+    with tarfile.open(archive, "r:gz", encoding="utf-8") as bundle:
+        members = bundle.getmembers()
+        require(members, "empty-archive")
+        for member in members:
+            for label in (member.name, member.linkname):
+                scan(label.encode("utf-8", "surrogateescape"))
+            parts = [part for part in member.name.split("/") if part not in ("", ".")]
+            require(parts and parts[0] != "state" and ".." not in parts
+                    and not any(matches(part, FORBIDDEN) for part in parts),
+                    "forbidden-archive-member")
+            names.add("/".join(parts))
+            if member.isfile():
+                scan(bundle.extractfile(member).read())
+            else:
+                require(member.isdir() or member.issym() or member.islnk(),
+                        "unexpected-member-type")
+    require(REQUIRED <= names and any(n.startswith("repo/") for n in names),
+            "missing-archive-member")
+    print(f"export verified: {len(names)} members, {len(secrets)} secret values")
+
+
+def main(arguments):
+    try:
+        verify(*arguments)
+    except Exception:  # exception text can hold a path or a secret
+        fail("unexpected-error")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
+PY
+sha256sum "$archive" > "$archive.sha256" || exit 1
+```
+
+A missing, malformed or checksum-mismatched durable state file fails the check:
+a run that used `--machine-global-config` is never treated as an empty one. So
+does a state that `mars` rejects, for example for another configuration or root
+identity. Multi-target operations must be restored or purged in target order. A
+receipt must name a durable operation and match its token and immutable
+fields; only a later restore or purge may differ. The scan reads raw
+member bytes; it does not decompress Git objects or other compressed content.
+`$base/state`, private receipts, keys and any scan output stay outside the
+export. If any line fails, do not copy the archive. Only after the whole block
+succeeds, copy the archive and digest to a private location outside the guest
+(for example `limactl copy` or `orb pull`) and verify the digest there. The
+export is still private; never publish it. It omits the authentication key, so
+journal authentication can only be rechecked against the originals. Keep
+`$base/state`, the private receipts and keys on the originating guest or host
+until all audit and reservation checks are resolved. For a failed or unresolved
+run, keep the guest or host and `$base` intact; do not export credentials to
+make up for it.
+
+#### Release the runtime
+
+Copying the export does not release the originals. Do not stop the VM
+(`limactl stop` or `orb stop`), shut down or reboot the Mac or host, close the
+final login session, or delete `$base`, `$rt` or the VM until all of these are
+verified and resolved:
+
+1. The export archive is verified outside the guest or host.
+2. The live instance's provenance and identity are verified: the recorded VM
+   checks under [Cleanup](#cleanup), or the recorded host identity for Option B.
+3. `machine-global status` shows no outstanding claim and no unresolved
+   retention operation that still relies on `$rt/runtime` or `$base/state`. A
+   target that is `planned` or `quarantined` is unresolved. Before treating a
+   `restored` target as resolved, confirm nothing still needed exists only
+   under `$rt`.
+4. The budget and provider reservation evidence of every original and
+   follow-up run is inspected and resolved, and all audit checks are complete.
+
+A successful run can also leave quarantined output staging. With the
+`quarantine_grace_seconds` of 86400 set above, purge is refused for 24 hours, so
+plan to keep the environment and login session alive at least that long. See the
+[README](../../README.md) for `machine-global retention` restore and purge. A
+purge token is a secret: keep it out of evidence and logs. After any restore or
+purge, capture the status again and rebuild and re-verify the export.
+
+For a failed or unresolved run, or any active retention or quarantine that
+references `$rt/runtime`, keep the guest or host running and keep the login
+session alive, so that both `$base` and `$rt` stay intact and recoverable.
+
+#### Cleanup
+
+Proceed only after the export is verified elsewhere. Set `name` to the recorded
+VM name. First confirm that the live instance is the recorded one; these checks
+only read, and on their own do not permit a stop. For Lima:
+
+```sh
+record="$HOME/$name.vm-record"
+grep -qx 'created_by=mars-macos-interim-qualification-runbook' "$record" || exit 1
+grep -qx 'provider=lima' "$record" || exit 1
+grep -qx "name=$name" "$record" || exit 1
+live_id=$(limactl shell "$name" cat /etc/machine-id) || exit 1
+test -n "$live_id" || exit 1
+grep -qx "machine_id=$live_id" "$record" || exit 1
+limactl list "$name" || exit 1
+cat "$record" || exit 1
+```
+
+For OrbStack:
+
+```sh
+record="$HOME/$name.vm-record"
+grep -qx 'created_by=mars-macos-interim-qualification-runbook' "$record" || exit 1
+grep -qx 'provider=orbstack' "$record" || exit 1
+grep -qx "name=$name" "$record" || exit 1
+live_id=$(orb -m "$name" cat /etc/machine-id) || exit 1
+test -n "$live_id" || exit 1
+grep -qx "machine_id=$live_id" "$record" || exit 1
+orb info "$name" || exit 1
+cat "$record" || exit 1
+```
+
+Compare the live listing with the recorded one; run state may differ, identity
+fields must not. On any failure or mismatch, neither stop nor delete the VM.
+Stop it with the recorded provider (`limactl stop "$name"` or
+`orb stop "$name"`), or close its final login session, only after every
+condition in [Release the runtime](#release-the-runtime) is met. A stop discards
+`/run`, including `$rt/runtime`. Delete it (`limactl delete "$name"` or
+`orb delete "$name"`) only after the same conditions are met and no retained
+state is needed. For a failed or unresolved run, keep the guest running, its
+login session open, and `$base` and `$rt` intact. When in doubt, keep it
+running.
+
+### Option B: remote Linux host over SSH
+
+Use a Linux host you already trust, with no other MARS work running during the
+qualification. `ssh user@host`, then do the
+[inside the guest or Linux host](#inside-the-guest-or-linux-host) steps there
+(both shells on that host), with the same acceptance, evidence preservation and
+record list, replacing the Mac VM fields with host identity. Keep strict
+host-key checking. Do not delete or reset anything on the host beyond this run's
+`$base` and `$rt`.
+
+`$rt` is transient here too. Do not end the final SSH session, stop or reboot
+the host, or delete `$base` or `$rt` until every condition in
+[Release the runtime](#release-the-runtime) is met: the export verified
+elsewhere, the host identity confirmed, no claim or unresolved retention
+operation left, and all reservation and audit checks resolved. A dropped
+connection ends its session, so for an unresolved run keep another login session
+open.
+
+`systemd-run --user` needs a working user bus (normally `XDG_RUNTIME_DIR`).
+Doctor separately checks that `/run/user/<euid>` is owner-private and that the
+user cgroup is delegated. For a run that must outlive the SSH session, the host
+administrator needs to arrange lingering; this is unverified here.
+
+Separately, a qualified Linux coordinator can place a bounded assignment on a
+second Linux host with `--ssh-trust`. That executor is candidate-only and not
+qualified. See [Supervised SSH qualification](supervised-ssh.md). A native macOS
+coordinator rejects the option.
+
+## What is prepared and what is qualified
+
+State as of 2026-12-14:
+
+| Item | State |
+| --- | --- |
+| Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
+| Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
+| VM and SSH runbooks | Documented, not executed |
+| Linux guest containment on a Mac (arm64 or x86_64) | Open |
+| Supervised SSH executor | Candidate-only, not qualified |
+| Native Darwin writable containment | Refused; open (later work) |
+
+On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
+no live MARS containment run on it is recorded here. Distribution restrictions
+on unprivileged user namespaces may block `bubblewrap` in some guests; record
+the refusal and do not weaken guest security settings to pass.
 
 ## Evidence required for native support
 
 - The `macos-latest` CI leg compiles all targets and test executables. It then
   runs the native doctor and CLI report tests, the pre-spawn refusal tests for
-  writable commands and Git/publication, and selected state-file tests. The
-  workflow must pass on the submitted revision for these results to count.
+  writable commands and Git/publication, and selected trusted-tool, state-file
+  and machine-global tests. The workflow must pass on the submitted revision for
+  these results to count.
 - A reviewed Darwin backend must limit filesystem and other side effects to
   the authorized scope and prove the full descendant tree is gone after
   completion, cancellation, timeout, or supervisor loss. Process-group cleanup
@@ -54,9 +995,9 @@ acceptance or publication. See [Supervised SSH qualification](supervised-ssh.md)
   descendant-lifetime proof.
 - The isolated writer and Git paths need reviewed equivalents for Linux's
   descriptor-relative, mount-confined lookup and pinned file identity checks.
-  Existing portable no-follow operations cover individual state-file paths.
-  Native qualification also needs evidence for mount boundaries, atomic
-  identity-checked updates, and isolated Git and `gh` process execution.
+  The Darwin state-file and machine-global primitives cover only their own
+  operations. Native qualification also needs evidence for mount boundaries,
+  atomic identity-checked updates, and isolated Git and `gh` process execution.
 - On a physical Mac, record the OS, architecture, MARS revision, exact runtime
   and account, containment evidence, reviewed worktree integrity, and a normal
   task that passes the review and merge gates. This qualification remains open.

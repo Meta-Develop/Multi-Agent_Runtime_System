@@ -173,21 +173,29 @@ file-policy readiness, and this containment refusal in the existing platform
 row; JSON also includes `storage.observations.macos_route`. These bounded offline
 observations never execute the tools, log in, or qualify a supervised launch.
 
-macOS checks fixed executable entries in `/opt/homebrew/bin`, `/usr/local/bin`,
-`/usr/bin`, then `/bin`, without ambient `PATH` fallback. Homebrew entries still
-require the existing canonical executable and ancestor trust checks: root
-ownership, no group/world write permissions, and symlink-free canonical paths.
-An ordinary user-owned Homebrew installation may therefore be refused.
+macOS checks fixed executable entries without ambient `PATH` fallback. `git`,
+`gh` and `codex` try `/opt/homebrew/bin` and `/usr/local/bin` first (`git` and
+`gh` then fall back to `/usr/bin` and `/bin`); `sh`, `env`, `sleep` and `stat`
+try the system entries first. System entries must be root-owned, not symlinks.
+Traversed directories and target files must not be group- or world-writable.
+Every traversed component and symlink must be owned by root or, for Homebrew,
+the effective user (reported as `WARN`); Unix symlink permission bits are
+ignored. See [Check a Mac](qualification/macos.md#check-a-mac) for the full file
+policy.
 
-Use a Linux VM with systemd and cgroup v2, run the matching Linux `mars doctor`
-inside a delegated systemd user service, and qualify containment there.
-Supervised remote SSH orchestration using `--ssh-trust TRUST.json` currently
-binds only on Linux coordinator hosts: `src/cli.rs` rejects the option on
-non-Linux hosts with `supervised SSH requires Linux`. Use a Linux coordinator
-for that interim route, subject to the existing [supervised SSH limitations and
-qualification gates](qualification/supervised-ssh.md): it is candidate-only and
-not qualified. Neither route grants local macOS writable admission or
-establishes native macOS `--ssh-trust` binding.
+Doctor also reports whether `limactl`, `orb` and `ssh` exist at fixed paths;
+presence is not qualification.
+
+Run the whole workflow on Linux, following the
+[interim supported route](qualification/macos.md#interim-supported-route):
+Option A uses a new local Linux VM, and Option B signs in to a Linux host over
+SSH. The route has not been run on a physical Mac. Separately, supervised remote
+SSH orchestration using `--ssh-trust TRUST.json` currently binds only on Linux
+coordinator hosts: `src/cli.rs` rejects the option on non-Linux hosts with
+`supervised SSH requires Linux`. It is subject to the existing [supervised SSH
+limitations and qualification gates](qualification/supervised-ssh.md): it is
+candidate-only and not qualified. Neither route grants local macOS writable
+admission or establishes native macOS `--ssh-trust` binding.
 
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
