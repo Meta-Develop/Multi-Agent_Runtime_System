@@ -11,9 +11,29 @@ Three files carry the version and must agree:
 - `src-tauri/Cargo.toml`
 - `src-tauri/tauri.conf.json`
 
-CI fails the release if they disagree.
+CI fails its version check if they disagree.
 
-## Steps
+## Current CI previews
+
+The `macos-dmg-preview` job in `.github/workflows/account-manager.yml` builds
+unsigned preview `.dmg` files for `aarch64-apple-darwin` and
+`x86_64-apple-darwin` on `macos-latest`. It runs on the workflow's pull requests,
+pushes to `main` and tags, and manual dispatches. The existing push ignore for
+`maco-coordination.json` still applies. Each workflow artifact is named
+`mars-workbench-macos-<arch>-<commit>` and contains the disk image,
+`SHA256SUMS.txt`, and a commit/status receipt, with 7-day retention. CI requires
+exactly one image per target, runs `hdiutil verify` and `file`, and checks the
+relative SHA-256 manifest with `shasum -a 256 -c SHA256SUMS.txt`.
+
+These previews are unsigned and not notarized. The job uses no Apple or Tauri
+signing secrets. Its failure does not change the required account-manager gate.
+Adding the job does not establish a successful CI build or real-Mac acceptance;
+installation, Keychain behavior, and account-authority verification remain open.
+
+## Planned release steps
+
+The release workflow and draft-release automation below are not yet implemented.
+Preview workflow artifacts do not satisfy these release gates.
 
 1. Confirm `main` is green on all three platforms.
 2. Move `CHANGELOG.md`'s `Unreleased` section under the new version heading with
@@ -21,23 +41,27 @@ CI fails the release if they disagree.
    changelog entry.
 3. Bump the version in the three files above in one commit:
    `chore(release): v0.2.0`.
-4. Tag `v0.2.0` and push the tag. The release workflow builds every platform,
-   attaches checksummed artifacts, and opens a draft release.
+4. After implementing and validating a release workflow, tag `v0.2.0` and push
+   the tag. That workflow must build every platform, attach checksummed
+   artifacts, and open a draft release. Current tag CI only provides checks
+   and previews.
 5. Review the draft: verify the artifact list is complete and the checksums are
    attached.
 6. Publish.
 
-## Artifacts
+## Planned release artifacts and open gates
 
-| Platform  | Artifacts                                             |
-| --------- | ----------------------------------------------------- |
-| Windows   | NSIS `.exe` installer                                 |
-| macOS     | `.dmg` for `aarch64` and `x86_64`                     |
-| Linux     | `.deb`, `.rpm`, AppImage                              |
-| Container | Multi-architecture image running the relay headlessly |
+| Platform  | Planned release artifacts and remaining gates                                                         |
+| --------- | ----------------------------------------------------------------------------------------------------- |
+| Windows   | Signed NSIS `.exe` installer; open (portable executable preview is separate)                          |
+| macOS     | Signed and notarized `.dmg` for `aarch64` and `x86_64`; open (CI job produces unsigned previews only) |
+| Linux     | `.deb`, `.rpm`, AppImage; open                                                                        |
+| Container | Multi-architecture image running the relay headlessly; open                                           |
 
-Each artifact ships with a SHA-256 checksum. Signing keys, when they exist, live
-in repository secrets and never in the tree.
+Every release artifact must ship with a SHA-256 checksum. Release automation,
+signing, notarization, and real-Mac Keychain/account-authority verification
+remain open gates. Future signing keys belong in repository secrets and never
+in the tree.
 
 ## Security releases
 
