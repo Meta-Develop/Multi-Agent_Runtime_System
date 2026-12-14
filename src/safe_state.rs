@@ -1050,6 +1050,20 @@ impl SafeRoot {
                 "directly opened root rebound",
             )?;
         }
+        #[cfg(target_os = "macos")]
+        {
+            let held_mount = darwin_mount_identity_for_fd(self.directory.as_raw_fd())?;
+            verify_darwin_mount_for_fd(
+                parent.as_raw_fd(),
+                held_mount,
+                "directly opened root parent",
+            )?;
+            verify_darwin_mount_for_fd(
+                rebound.as_raw_fd(),
+                held_mount,
+                "directly opened root rebound",
+            )?;
+        }
         #[cfg(all(test, target_os = "linux"))]
         check_injected_directory_sync_failure(parent_path)?;
         parent.sync_all().with_context(|| {
