@@ -45,11 +45,11 @@ pub const DEFAULT_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 #[error("{0}")]
 pub(crate) struct StateContentViolation(pub String);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_TREE_DEPTH: usize = 128;
 #[cfg(unix)]
 const MAX_TREE_ENTRIES: usize = 1_000_000;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENTRY_QUARANTINE_PREFIX: &str = ".mars-entry-quarantine-";
 #[cfg(target_os = "linux")]
 const LEGACY_ENTRY_QUARANTINE_PREFIX: &str = ".maco-entry-quarantine-";
@@ -136,6 +136,13 @@ impl DirectChildBinding {
             let name = c_string(&self.name)?;
             let rebound = fstatat_no_follow(root.directory.as_raw_fd(), &name)?;
             validate_owned_direct_child_stat(&rebound, &self.identity, self.kind)?;
+            #[cfg(target_os = "macos")]
+            {
+                let parent_fd = root.directory.as_raw_fd();
+                let mount = darwin_mount_identity_for_fd(parent_fd)?;
+                verify_darwin_mount_for_fd(self.file.as_raw_fd(), mount, "bound direct child")?;
+                darwin_entry_on_mount(parent_fd, &name, &rebound, mount)?;
+            }
             Ok(())
         }
         #[cfg(not(unix))]
@@ -212,7 +219,58 @@ impl DirectChildBinding {
             sync_directory(root)?;
             root.verify()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.verify(root)?;
+            let fd = root.directory.as_raw_fd();
+            let root_stat = fstat(fd)?;
+            let held = fstat(self.file.as_raw_fd())?;
+            validate_owned_direct_child_stat(
+                &root_stat,
+                root.identity(),
+                DirectChildType::Directory,
+            )?;
+            validate_owned_direct_child_stat(
+                &held,
+                &self.identity,
+                DirectChildType::SingleLinkRegularFile,
+            )?;
+            if root_stat.st_mode & 0o777 != 0o700 || held.st_mode & 0o777 != 0o600 {
+                bail!("direct child quarantine requires an owner-private root and file");
+            }
+            let quarantine = OsString::from(format!(
+                "{ENTRY_QUARANTINE_PREFIX}{}-{:016x}-{:016x}",
+                stable_checksum(self.name.as_bytes()),
+                self.identity.device,
+                self.identity.file
+            ));
+            let source = c_string(&self.name)?;
+            let quarantine = c_string(&quarantine)?;
+            darwin_rename_noreplace(fd, &source, &quarantine)?;
+            root.sync_directory_fenced()?;
+            let rebound = fstatat_no_follow(fd, &quarantine)?;
+            validate_owned_direct_child_stat(
+                &rebound,
+                &self.identity,
+                DirectChildType::SingleLinkRegularFile,
+            )?;
+            if rebound.st_mode & 0o777 != 0o600
+                || fstatat_optional_no_follow(fd, &source)?.is_some()
+            {
+                bail!("direct child binding changed during quarantine");
+            }
+            let mount = darwin_mount_identity_for_fd(fd)?;
+            darwin_entry_on_mount(fd, &quarantine, &rebound, mount)?;
+            darwin_unlink_entry(fd, &quarantine, &rebound)?;
+            if fstat(self.file.as_raw_fd())?.st_nlink != 0
+                || fstatat_optional_no_follow(fd, &source)?.is_some()
+                || fstatat_optional_no_follow(fd, &quarantine)?.is_some()
+            {
+                bail!("direct child binding changed during quarantine unlink");
+            }
+            root.sync_directory_fenced()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (self, root);
             bail!("atomic quarantine direct child unlink is unsupported on this platform")
@@ -326,6 +384,17 @@ impl ReservedDirectory {
                     self.path.display()
                 );
             }
+            #[cfg(target_os = "macos")]
+            {
+                let fd = root.directory.as_raw_fd();
+                let mount = darwin_mount_identity_for_fd(fd)?;
+                verify_darwin_mount_for_fd(
+                    self.directory.as_raw_fd(),
+                    mount,
+                    "reserved directory",
+                )?;
+                darwin_entry_on_mount(fd, &name, &rebound, mount)?;
+            }
             Ok(())
         }
         #[cfg(not(unix))]
@@ -357,6 +426,7 @@ impl SafeRoot {
 
     /// Creates or opens an owner-private directory, requiring the containing
     /// directory of every walked component to be flushed successfully.
+    #[cfg(target_os = "linux")]
     pub(crate) fn open_or_create_and_flush_parents(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_or_create_with_policy(path.as_ref(), RootPolicy::OwnerPrivate, true)
     }
@@ -426,22 +496,16 @@ impl SafeRoot {
     /// containing directory of every walked component. A failed parent
     /// open or flush is returned to the caller.
     /// A missing component fails with a downcastable `NotFound` io error.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn open_existing_and_flush_parents(path: impl AsRef<Path>) -> Result<Self> {
         let path = absolute_normalized(path.as_ref())?;
         let directory = open_unix_directory_with(&path, DirectoryWalk::FlushParents)?;
         Self::from_opened_directory(path, directory, RootPolicy::Managed)
     }
 
-    /// Opens an existing directory; non-unix platforms have no parent flush.
-    #[cfg(not(unix))]
-    pub(crate) fn open_existing_and_flush_parents(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_existing(path)
-    }
-
     /// Opens an owner-private directory through root- or current-user-owned ancestors.
     /// Ancestors with group or world write permission must have the sticky bit set.
-    #[cfg(unix)]
+    #[cfg(all(unix, any(target_os = "linux", test)))]
     pub(crate) fn open_existing_owner_private_with_safe_ancestors(
         path: impl AsRef<Path>,
     ) -> Result<Self> {
@@ -456,13 +520,6 @@ impl SafeRoot {
         let path = absolute_normalized(path)?;
         let directory = open_unix_directory_with(&path, DirectoryWalk::SafeAncestors)?;
         Self::from_opened_directory(path, directory, RootPolicy::OwnerPrivate)
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn open_existing_owner_private_with_safe_ancestors(
-        path: impl AsRef<Path>,
-    ) -> Result<Self> {
-        Self::open_existing(path)
     }
 
     /// Checks an existing scratch base and its ancestors before creating a child.
@@ -514,7 +571,7 @@ impl SafeRoot {
         Ok(metadata)
     }
 
-    /// Returns the Linux mount id shared by the held directory descriptor and its current
+    /// Returns the platform mount id shared by the held directory descriptor and its current
     /// pathname binding.
     ///
     /// Bind mounts can preserve device/inode identity while changing the kernel mount domain, so
@@ -526,7 +583,11 @@ impl SafeRoot {
         {
             Ok(linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            darwin_mount_identity_for_fd(self.directory.as_raw_fd())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         bail!(
             "safe-root mount identity verification requires Linux statx: {}",
             self.path.display()
@@ -549,8 +610,9 @@ impl SafeRoot {
 
     /// Returns the mount id of an existing direct child without following a symbolic link.
     ///
-    /// `None` denotes an absent child. The statx result is identity-checked against the same
-    /// descriptor-relative `fstatat` observation before it is returned.
+    /// `None` denotes an absent child. Linux verifies the statx result against the
+    /// descriptor-relative `fstatat` observation. Darwin checks the opened entry
+    /// against that observation and refuses links and special files.
     pub fn direct_child_linux_mount_id(&self, name: impl AsRef<OsStr>) -> Result<Option<u64>> {
         let name = name.as_ref();
         validate_single_component(name)?;
@@ -568,7 +630,21 @@ impl SafeRoot {
             self.verify_linux_mount_id(_root_mount_id)?;
             Ok(Some(mount))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let fd = self.directory.as_raw_fd();
+            let name = c_string(name)?;
+            let mount = match fstatat_optional_no_follow(fd, &name)? {
+                Some(stat) => {
+                    let opened = darwin_open_observed_entry(fd, &name, &stat)?;
+                    Some(darwin_mount_identity_for_fd(opened.as_raw_fd())?)
+                }
+                None => None,
+            };
+            self.verify_linux_mount_id(_root_mount_id)?;
+            Ok(mount)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         bail!(
             "direct-child mount identity verification requires Linux statx: {}",
             self.path.join(name).display()
@@ -630,13 +706,21 @@ impl SafeRoot {
                 self.verify_child_mount(parent, &path_handle)?;
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            let held_mount = darwin_mount_identity_for_fd(self.directory.as_raw_fd())?;
+            verify_darwin_mount_for_fd(path_handle.as_raw_fd(), held_mount, "safe root path")?;
+            if let Some(parent) = &self.parent {
+                self.verify_child_mount(parent, &path_handle)?;
+            }
+        }
         Ok(())
     }
 
     /// Validates the held directory and its parent-relative binding. The
     /// caller checks the top-level pathname at its transaction boundaries.
     #[cfg(unix)]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn verify_descriptor_pinned(&self) -> Result<()> {
         let held = fstat(self.directory.as_raw_fd())?;
         if held.st_nlink == 0 || identity_from_stat(&held) != self.identity {
@@ -656,7 +740,7 @@ impl SafeRoot {
             if stat.st_nlink == 0 || identity_from_stat(&stat) != self.identity {
                 bail!("safe root child binding changed at {}", self.path.display());
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.verify_child_mount(parent, &rebound)?;
         }
         Ok(())
@@ -677,6 +761,25 @@ impl SafeRoot {
             "safe child directory",
         )?;
         verify_linux_mount_for_fd(rebound.as_raw_fd(), parent_mount, "rebound child directory")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn verify_child_mount(&self, parent: &SafeRoot, rebound: &File) -> Result<()> {
+        let mount = darwin_mount_identity_for_fd(parent.directory.as_raw_fd())?;
+        verify_darwin_mount_for_fd(self.directory.as_raw_fd(), mount, "safe child directory")?;
+        verify_darwin_mount_for_fd(rebound.as_raw_fd(), mount, "rebound child directory")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_darwin_relative_directory(&self, relative: &Path) -> Result<SafeRoot> {
+        let relative = validated_relative_path(relative)?;
+        self.verify()?;
+        let mut directory = self.clone();
+        for name in relative.iter() {
+            directory = directory.open_direct_child_directory_pinned(name)?;
+        }
+        directory.verify()?;
+        Ok(directory)
     }
 
     fn reopen_directory_binding(&self) -> Result<File> {
@@ -947,6 +1050,20 @@ impl SafeRoot {
                 "directly opened root rebound",
             )?;
         }
+        #[cfg(target_os = "macos")]
+        {
+            let held_mount = darwin_mount_identity_for_fd(self.directory.as_raw_fd())?;
+            verify_darwin_mount_for_fd(
+                parent.as_raw_fd(),
+                held_mount,
+                "directly opened root parent",
+            )?;
+            verify_darwin_mount_for_fd(
+                rebound.as_raw_fd(),
+                held_mount,
+                "directly opened root rebound",
+            )?;
+        }
         #[cfg(all(test, target_os = "linux"))]
         check_injected_directory_sync_failure(parent_path)?;
         parent.sync_all().with_context(|| {
@@ -1024,6 +1141,12 @@ impl SafeRoot {
                     self.path.join(name).display()
                 )
             })?;
+            #[cfg(target_os = "macos")]
+            verify_darwin_mount_for_fd(
+                directory.as_raw_fd(),
+                darwin_mount_identity_for_fd(self.directory.as_raw_fd())?,
+                "reserved directory",
+            )?;
             if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
                 return Err(std::io::Error::last_os_error()).with_context(|| {
                     format!(
@@ -1256,7 +1379,7 @@ impl SafeRoot {
         self.open_direct_child_directory_with(name.as_ref(), Self::verify)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn open_direct_child_directory_pinned(
         &self,
         name: impl AsRef<OsStr>,
@@ -1536,6 +1659,12 @@ impl SafeRoot {
                 self.path.join(name).display()
             );
         }
+        #[cfg(target_os = "macos")]
+        verify_darwin_mount_for_fd(
+            directory.as_raw_fd(),
+            darwin_mount_identity_for_fd(self.directory.as_raw_fd())?,
+            "managed child directory",
+        )?;
         let mode = stat.st_mode & 0o777;
         if (require_private && mode != 0o700) || (!require_private && mode & 0o022 != 0) {
             bail!(
@@ -1822,7 +1951,7 @@ impl DirectoryBindingGuard {
 
     pub(crate) fn read_relative(&self, relative: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         let relative = validated_relative_path(relative)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut file =
                 open_repository_relative_linux_fd(self.directory.as_raw_fd(), &relative)?;
@@ -1830,7 +1959,7 @@ impl DirectoryBindingGuard {
                 open_repository_relative_linux_fd(self.directory.as_raw_fd(), &relative)
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         BoundedRegularReader::read_relative(&self.path, relative, max_bytes)
     }
 
@@ -1839,17 +1968,17 @@ impl DirectoryBindingGuard {
         relative: &Path,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.read_relative_optional_with_metadata(relative, max_bytes)
                 .map(|value| value.map(|(contents, _)| contents))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         BoundedRegularReader::read_relative_optional(&self.path, relative, max_bytes)
     }
 
     /// Content and mode come from the same held, no-follow descriptor.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn read_relative_optional_with_metadata(
         &self,
         relative: &Path,
@@ -1910,6 +2039,12 @@ impl DirectoryBindingGuard {
                     self.path.display()
                 );
             }
+            #[cfg(target_os = "macos")]
+            verify_darwin_mount_for_fd(
+                rebound_directory.as_raw_fd(),
+                darwin_mount_identity_for_fd(self.directory.as_raw_fd())?,
+                "directory pathname binding",
+            )?;
             Ok(())
         }
         #[cfg(windows)]
@@ -2605,7 +2740,7 @@ impl BoundedRegularReader {
         let root = absolute_normalized(root.as_ref())?;
         let relative = validated_relative_path(relative.as_ref())?;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut file = open_repository_relative_regular_linux(&root, &relative)?;
             read_bounded_file_with_reopen(&mut file, &root.join(&relative), max_bytes, || {
@@ -2613,7 +2748,7 @@ impl BoundedRegularReader {
             })
         }
 
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
         {
             let mut file = open_relative_regular_unix_allow_mounts(&root, &relative)?;
             read_bounded_file_with_reopen(&mut file, &root.join(&relative), max_bytes, || {
@@ -2643,11 +2778,11 @@ impl BoundedRegularReader {
             return Ok(None);
         };
         read_bounded_file_with_reopen(&mut file, &path, max_bytes, || {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 open_repository_relative_regular_linux(&root, &relative)
             }
-            #[cfg(all(unix, not(target_os = "linux")))]
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
             {
                 open_relative_regular_unix_allow_mounts(&root, &relative)
             }
@@ -2704,7 +2839,7 @@ impl BoundedRegularReader {
         let root = absolute_normalized(root.as_ref())?;
         let relative = validated_relative_path(relative.as_ref())?;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let Some(mut file) = open_repository_relative_optional_regular_linux(&root, &relative)?
             else {
@@ -2716,7 +2851,7 @@ impl BoundedRegularReader {
             .map(Some)
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         read_relative_optional_portable(&root, &relative, max_bytes)
     }
 
@@ -2760,6 +2895,16 @@ fn run_after_initial_relative_open_hook(path: &Path) {
 fn open_repository_relative_file_if_present(root: &Path, relative: &Path) -> Result<Option<File>> {
     #[cfg(unix)]
     let directory = open_unix_directory(root)?;
+    #[cfg(target_os = "macos")]
+    {
+        open_relative_no_follow_components_impl(
+            directory.as_raw_fd(),
+            relative,
+            libc::O_RDONLY,
+            true,
+            true,
+        )
+    }
     #[cfg(target_os = "linux")]
     {
         let root_fd = directory.as_raw_fd();
@@ -2782,7 +2927,7 @@ fn open_repository_relative_file_if_present(root: &Path, relative: &Path) -> Res
             )
         })
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         open_relative_no_follow_components_impl(
             directory.as_raw_fd(),
@@ -2834,7 +2979,7 @@ fn strict_relative_read_propagates_missing_mount_identity() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_relative_optional_portable(
     root: &Path,
     relative: &Path,
@@ -3869,7 +4014,8 @@ pub(crate) fn scavenge_private_random_directories_until(
 /// already be stopped and no writer may mutate the tree during quarantine or
 /// cleanup. Linux first tries `renameat2(RENAME_NOREPLACE)`. On `EINVAL` or
 /// `ENOSYS`, it exclusively reserves a private container, persists a sentinel,
-/// and moves the source into its `payload` slot. Other platforms fail closed.
+/// and moves the source into its `payload` slot. Darwin uses `renameatx_np(RENAME_EXCL)`
+/// and requires the filesystem to support it.
 ///
 /// `expected` and the returned identity always describe the payload, never
 /// the container inode. A direct quarantine retains that identity at its
@@ -3896,8 +4042,12 @@ pub fn quarantine_direct_child_directory(
     {
         quarantine_direct_child_directory_linux(root, child_name, quarantine_name, expected)
     }
+    #[cfg(target_os = "macos")]
+    {
+        move_darwin_quarantine(root, child_name, quarantine_name, expected)
+    }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = expected;
         bail!(
@@ -3911,9 +4061,9 @@ pub fn quarantine_direct_child_directory(
 /// quarantine name using an atomic no-replace rename.
 ///
 /// An already-restored source with the expected identity is accepted
-/// idempotently, including cleanup of its verified empty container. Conflicting
-/// payloads, both-absent states, and identity mismatches fail closed. Restore
-/// requires `renameat2(RENAME_NOREPLACE)` support even for container payloads.
+/// idempotently, including cleanup of its verified empty container on Linux. Conflicting
+/// payloads, both-absent states, and identity mismatches fail closed. Restore requires
+/// the platform's atomic no-replace primitive, including for Linux container payloads.
 /// `expected` and the returned identity refer to the restored payload. A
 /// `ContainerPrepared` slot can be removed while accepting its still-present
 /// source; a populated container must first move `payload` back to that source.
@@ -3943,8 +4093,12 @@ pub fn restore_quarantined_direct_child_directory(
             expected,
         )
     }
+    #[cfg(target_os = "macos")]
+    {
+        move_darwin_quarantine(root, quarantine_name, child_name, expected)
+    }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = expected;
         bail!(
@@ -3958,7 +4112,7 @@ pub fn restore_quarantined_direct_child_directory(
 /// the durable name and its deterministic cleanup name means cleanup already
 /// completed. The stopped-child/no-active-writer precondition from
 /// [`quarantine_direct_child_directory`] continues to apply.
-/// Both direct quarantines and fallback containers are supported. `expected`
+/// Linux also supports its fallback containers. `expected`
 /// identifies the payload, whose inode differs from a container's inode.
 /// `ContainerPrepared` has no payload to delete; populated containers are
 /// audited and emptied before their sentinel and container are removed.
@@ -3978,8 +4132,12 @@ pub fn remove_quarantined_direct_child_tree(
     {
         remove_quarantined_direct_child_tree_linux(root, quarantine_name, expected, policy)
     }
+    #[cfg(target_os = "macos")]
+    {
+        remove_darwin_quarantine(root, quarantine_name, expected, policy)
+    }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (expected, policy);
         bail!(
@@ -4079,9 +4237,8 @@ pub fn replace_reserved_directory_from(
 
 /// Removes one direct child of a previously verified root. The caller must
 /// first stop every process that can mutate the tree and hold its coordination
-/// lock. Linux deletion first moves the bound inode to a deterministic
-/// no-replace quarantine name, verifies the post-rename identity, and then
-/// performs a complete no-follow preflight. Platforms without the required
+/// lock. Deletion uses a deterministic no-replace quarantine name and a
+/// complete no-follow preflight before recursive unlinking. Platforms without the required
 /// atomic quarantine primitive fail closed.
 pub fn remove_direct_child_tree(
     root: &SafeRoot,
@@ -4097,8 +4254,25 @@ pub fn remove_direct_child_tree(
     {
         remove_direct_child_tree_unix(root, child_name, expected, policy)
     }
+    #[cfg(target_os = "macos")]
+    {
+        let identity;
+        let expected = match expected {
+            Some(identity) => identity,
+            None => {
+                let name = c_string(child_name)?;
+                identity =
+                    identity_from_stat(&fstatat_no_follow(root.directory.as_raw_fd(), &name)?);
+                &identity
+            }
+        };
+        if !remove_darwin_quarantine(root, child_name, expected, policy)? {
+            bail!("missing source has no bound deletion recovery evidence");
+        }
+        Ok(())
+    }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (expected, policy);
         bail!(
@@ -4170,6 +4344,18 @@ fn absolute_normalized(path: &Path) -> Result<PathBuf> {
 }
 
 fn validated_relative_path(path: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if path
+        .as_os_str()
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .any(|part| part.is_empty() || part == b"." || part == b"..")
+    {
+        bail!(
+            "expected a nonempty relative path without traversal: {}",
+            path.display()
+        );
+    }
     if path.as_os_str().is_empty() || path.is_absolute() {
         bail!("path must be a non-empty relative path: {}", path.display());
     }
@@ -4193,6 +4379,13 @@ fn validated_relative_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn validate_single_component(name: &OsStr) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if name.as_bytes().contains(&b'/') {
+        bail!(
+            "expected one safe path component: {}",
+            name.to_string_lossy()
+        );
+    }
     let path = Path::new(name);
     let mut components = path.components();
     if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
@@ -4516,11 +4709,13 @@ fn open_unix_directory(path: &Path) -> Result<File> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DirectoryWalk {
     Plain,
+    #[cfg(target_os = "linux")]
     FlushParents,
+    #[cfg(any(target_os = "linux", test))]
     SafeAncestors,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 fn check_safe_ancestor(directory: &File, path: &Path) -> Result<()> {
     let ancestor = fstat(directory.as_raw_fd())
         .with_context(|| format!("failed to inspect directory ancestor {}", path.display()))?;
@@ -4541,7 +4736,7 @@ fn check_safe_ancestor(directory: &File, path: &Path) -> Result<()> {
 
 /// Walks directory components without following links, with optional checks on their parents.
 #[cfg(unix)]
-fn open_unix_directory_with(path: &Path, walk: DirectoryWalk) -> Result<File> {
+fn open_unix_directory_with(path: &Path, _walk: DirectoryWalk) -> Result<File> {
     let path = absolute_normalized(path)?;
     let mut current = open_filesystem_root()?;
     let mut walked = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
@@ -4553,21 +4748,24 @@ fn open_unix_directory_with(path: &Path, walk: DirectoryWalk) -> Result<File> {
         })
         .collect::<Vec<_>>();
     for (index, segment) in segments.iter().enumerate() {
-        if walk == DirectoryWalk::SafeAncestors {
+        #[cfg(any(target_os = "linux", test))]
+        if _walk == DirectoryWalk::SafeAncestors {
             check_safe_ancestor(&current, &walked)?;
         }
         walked.push(segment);
         let name = c_string(segment)?;
-        let intent = directory_component_intent(
-            walk == DirectoryWalk::SafeAncestors || index + 1 == segments.len(),
-        );
+        let operate = index + 1 == segments.len();
+        #[cfg(any(target_os = "linux", test))]
+        let operate = _walk == DirectoryWalk::SafeAncestors || operate;
+        let intent = directory_component_intent(operate);
         let opened = open_directory_component_at(&current, &name, intent).with_context(|| {
             format!(
                 "failed to open directory component without following links: {}",
                 walked.display()
             )
         })?;
-        if walk == DirectoryWalk::FlushParents {
+        #[cfg(target_os = "linux")]
+        if _walk == DirectoryWalk::FlushParents {
             let parent = fstat(current.as_raw_fd())?;
             let parent_owned = parent.st_uid == unsafe { libc::geteuid() };
             flush_directory_creation_parent(&current, parent_owned, &walked, true)?;
@@ -4829,6 +5027,12 @@ fn open_regular_file_at(root: &SafeRoot, file_name: &OsStr, writable: bool) -> R
         let root_mount = linux_mount_identity_for_fd(root.directory.as_raw_fd())?.mount_id;
         verify_linux_mount_for_fd(file.as_raw_fd(), root_mount, "pinned regular file")?;
     }
+    #[cfg(target_os = "macos")]
+    verify_darwin_mount_for_fd(
+        file.as_raw_fd(),
+        darwin_mount_identity_for_fd(root.directory.as_raw_fd())?,
+        "pinned regular file",
+    )?;
     Ok(file)
 }
 
@@ -5070,6 +5274,10 @@ fn open_relative_no_follow_components_impl(
     let root_mount = same_mount
         .then(|| linux_mount_identity_for_fd(root_fd))
         .transpose()?;
+    #[cfg(target_os = "macos")]
+    let darwin_root_mount = same_mount
+        .then(|| darwin_mount_identity_for_fd(root_fd))
+        .transpose()?;
     let mut directory = None::<File>;
     let mut walked = PathBuf::new();
     for (index, component) in components.iter().enumerate() {
@@ -5080,6 +5288,29 @@ fn open_relative_no_follow_components_impl(
         let name = c_string(segment)?;
         let is_final = index + 1 == components.len();
         let parent_fd = directory.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
+        #[cfg(target_os = "macos")]
+        let observed = if same_mount {
+            let Some(stat) = fstatat_optional_no_follow(parent_fd, &name)? else {
+                if allow_missing {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::from_raw_os_error(libc::ENOENT).into());
+            };
+            let kind = stat.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFLNK {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP))
+                    .context("refusing symlink in component walk");
+            }
+            if kind != libc::S_IFDIR && (!is_final || kind != libc::S_IFREG) {
+                bail!(
+                    "refusing unsupported entry type in component walk: {}",
+                    walked.display()
+                );
+            }
+            Some(stat)
+        } else {
+            None
+        };
         // SAFETY: parent_fd is held; name is one NUL-terminated normal component.
         // Neither the leaf nor any ancestor can follow a symlink.
         let fd = unsafe {
@@ -5107,6 +5338,12 @@ fn open_relative_no_follow_components_impl(
         }
         // SAFETY: successful openat returned a new descriptor owned here.
         let opened = unsafe { File::from_raw_fd(fd) };
+        #[cfg(target_os = "macos")]
+        if let (Some(root_mount), Some(observed)) = (darwin_root_mount, observed) {
+            verify_darwin_mount_for_fd(opened.as_raw_fd(), root_mount, "component walk")?;
+            verify_darwin_entry_binding(&fstat(opened.as_raw_fd())?, &observed)?;
+            verify_darwin_entry_binding(&fstatat_no_follow(parent_fd, &name)?, &observed)?;
+        }
         if same_mount && fstat(opened.as_raw_fd())?.st_dev != root_device {
             return Err(std::io::Error::from_raw_os_error(libc::EXDEV))
                 .context("refusing filesystem device crossing in component walk");
@@ -5366,10 +5603,23 @@ fn verify_linux_mount_for_fd(fd: RawFd, expected_mount_id: u64, subject: &str) -
     require_linux_mount_id(expected_mount_id, observed, subject)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_repository_relative_linux(root: &Path, relative: &Path) -> Result<File> {
     let root = open_unix_directory(root)?;
     open_repository_relative_linux_fd(root.as_raw_fd(), relative)
+}
+
+#[cfg(target_os = "macos")]
+fn open_repository_relative_linux_fd(root_fd: RawFd, relative: &Path) -> Result<File> {
+    let relative = validated_relative_path(relative)?;
+    open_relative_no_follow_components(root_fd, &relative, libc::O_RDONLY, true).with_context(
+        || {
+            format!(
+                "failed to open mount-confined repository-relative path {}",
+                relative.display()
+            )
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -5479,14 +5729,14 @@ fn open_relative_openat2(
     Ok(unsafe { File::from_raw_fd(fd as RawFd) })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_repository_relative_regular_linux(root: &Path, relative: &Path) -> Result<File> {
     let file = open_repository_relative_linux(root, relative)?;
     identity_from_file(&file, &root.join(relative))?;
     Ok(file)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_repository_relative_optional_regular_linux(
     root: &Path,
     relative: &Path,
@@ -5712,12 +5962,446 @@ fn validate_empty_coordination_lock_metadata(path: &Path, metadata: &fs::Metadat
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn fstatat_optional_no_follow(
+    dir_fd: RawFd,
+    name: &std::ffi::CString,
+) -> Result<Option<libc::stat>> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: name is NUL-terminated and fstatat initializes stat on success.
+    if unsafe { libc::fstatat(dir_fd, name.as_ptr(), stat.as_mut_ptr(), flags) } == 0 {
+        return Ok(Some(unsafe { stat.assume_init() }));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        Ok(None)
+    } else {
+        Err(error).context("failed to inspect optional directory entry without following links")
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_mount_identity_for_fd(fd: RawFd) -> Result<u64> {
+    let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs writes the platform statfs layout on success.
+    if unsafe { libc::fstatfs(fd, filesystem.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to read Darwin mount identity");
+    }
+    // SAFETY: libc 0.2.189's repr(C) fsid_t consists of exactly two private i32 words.
+    let [first, second] =
+        unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(filesystem.assume_init().f_fsid) };
+    Ok((u64::from(first as u32) << 32) | u64::from(second as u32))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_darwin_mount_for_fd(fd: RawFd, expected: u64, subject: &str) -> Result<()> {
+    let observed = darwin_mount_identity_for_fd(fd)?;
+    if observed != expected {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV)).with_context(|| {
+            format!("refusing filesystem mount crossing for {subject} (expected {expected}, observed {observed})")
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_darwin_entry_binding(observed: &libc::stat, expected: &libc::stat) -> Result<()> {
+    if identity_from_stat(observed) != identity_from_stat(expected)
+        || observed.st_mode & libc::S_IFMT != expected.st_mode & libc::S_IFMT
+        || observed.st_nlink == 0
+    {
+        bail!("directory entry identity or type changed");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_open_observed_entry(fd: RawFd, name: &std::ffi::CStr, stat: &libc::stat) -> Result<File> {
+    let file = match stat.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => openat_directory(fd, name)?,
+        libc::S_IFREG => {
+            // Use a metadata-only handle. No read permission or file contents are needed.
+            // SAFETY: name is a single NUL-terminated component relative to the held fd.
+            let opened = unsafe {
+                libc::openat(
+                    fd,
+                    name.as_ptr(),
+                    libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if opened < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to open observed Darwin file");
+            }
+            // SAFETY: successful openat returned a new owned fd.
+            unsafe { File::from_raw_fd(opened) }
+        }
+        libc::S_IFLNK => {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP))
+                .context("refusing symbolic link")
+        }
+        _ => bail!("refusing to open a special file"),
+    };
+    verify_darwin_entry_binding(&fstat(file.as_raw_fd())?, stat)?;
+    verify_darwin_entry_binding(&fstatat_no_follow(fd, name)?, stat)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_entry_on_mount(
+    fd: RawFd,
+    name: &std::ffi::CStr,
+    stat: &libc::stat,
+    mount: u64,
+) -> Result<Option<File>> {
+    if stat.st_dev != fstat(fd)?.st_dev {
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+            .context("refusing filesystem device crossing at a Darwin directory entry");
+    }
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFDIR | libc::S_IFREG => {
+            let file = darwin_open_observed_entry(fd, name, stat)?;
+            verify_darwin_mount_for_fd(file.as_raw_fd(), mount, "Darwin directory entry")?;
+            Ok(Some(file))
+        }
+        // Links and special files are only inspected and unlinked by name, with no following open.
+        _ => Ok(None),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_rename_noreplace(
+    fd: RawFd,
+    source: &std::ffi::CStr,
+    target: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    // SAFETY: both NUL-terminated names are single components relative to a live fd.
+    if unsafe { libc::renameatx_np(fd, source.as_ptr(), fd, target.as_ptr(), libc::RENAME_EXCL) }
+        != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn open_darwin_quarantine_directory(
+    root: &SafeRoot,
+    name: &std::ffi::CStr,
+    expected: &FileIdentity,
+) -> Result<File> {
+    let fd = root.directory.as_raw_fd();
+    let stat = fstatat_no_follow(fd, name)?;
+    validate_owned_direct_child_stat(&stat, expected, DirectChildType::Directory)?;
+    let directory = darwin_entry_on_mount(fd, name, &stat, darwin_mount_identity_for_fd(fd)?)?
+        .context("quarantine directory has no descriptor")?;
+    validate_owned_direct_child_stat(
+        &fstat(directory.as_raw_fd())?,
+        expected,
+        DirectChildType::Directory,
+    )?;
+    Ok(directory)
+}
+
+#[cfg(target_os = "macos")]
+fn move_darwin_quarantine(
+    root: &SafeRoot,
+    source: &OsStr,
+    target: &OsStr,
+    expected: &FileIdentity,
+) -> Result<FileIdentity> {
+    root.verify()?;
+    let fd = root.directory.as_raw_fd();
+    let source = c_string(source)?;
+    let target = c_string(target)?;
+    let source_exists = fstatat_optional_no_follow(fd, &source)?.is_some();
+    if source_exists && fstatat_optional_no_follow(fd, &target)?.is_some() {
+        return Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+            .context("quarantine destination already exists");
+    }
+    let directory = open_darwin_quarantine_directory(
+        root,
+        if source_exists { &source } else { &target },
+        expected,
+    )?;
+    if fstat(directory.as_raw_fd())?.st_mode & 0o777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+        directory.sync_all()?;
+    }
+    if source_exists {
+        let rebound = fstatat_no_follow(fd, &source)?;
+        verify_darwin_entry_binding(&rebound, &fstat(directory.as_raw_fd())?)?;
+        if rebound.st_mode & 0o777 != 0o700 {
+            bail!("source directory is no longer owner-private");
+        }
+        darwin_rename_noreplace(fd, &source, &target)
+            .context("failed atomic no-replace quarantine rename")?;
+    }
+    let target_directory = open_darwin_quarantine_directory(root, &target, expected)?;
+    if fstat(target_directory.as_raw_fd())?.st_mode & 0o777 != 0o700 {
+        bail!("quarantine destination is no longer owner-private");
+    }
+    if fstatat_optional_no_follow(fd, &source)?.is_some() {
+        bail!("source name reappeared during quarantine move");
+    }
+    root.sync_directory_fenced()?;
+    Ok(expected.clone())
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_unlink_entry(fd: RawFd, name: &std::ffi::CStr, stat: &libc::stat) -> Result<()> {
+    verify_darwin_entry_binding(&fstatat_no_follow(fd, name)?, stat)?;
+    let flags = if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        libc::AT_REMOVEDIR
+    } else {
+        0
+    };
+    // SAFETY: name is a single NUL-terminated component; unlinkat never follows its leaf link.
+    if unsafe { libc::unlinkat(fd, name.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to unlink verified Darwin directory entry");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn walk_darwin_deletion_tree(
+    directory: &File,
+    mount: u64,
+    policy: TreeLinkPolicy,
+    depth: usize,
+    budget: &mut TreeBudget,
+    remove: bool,
+) -> Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        bail!("Darwin quarantine tree exceeded the directory depth limit");
+    }
+    let fd = directory.as_raw_fd();
+    verify_darwin_mount_for_fd(fd, mount, "Darwin quarantine tree")?;
+    for name in directory_entries(fd, budget)? {
+        let name = c_string(&name)?;
+        let stat = fstatat_no_follow(fd, &name)?;
+        let opened = darwin_entry_on_mount(fd, &name, &stat, mount)?;
+        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let child = opened.context("directory entry has no descriptor")?;
+            walk_darwin_deletion_tree(&child, mount, policy, depth + 1, budget, remove)?;
+        } else if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
+            && (stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1)
+        {
+            bail!("refusing linked or special file in Darwin quarantine tree: {name:?}");
+        }
+        if remove {
+            darwin_unlink_entry(fd, &name, &stat)?;
+        }
+    }
+    if remove {
+        directory.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_darwin_quarantine(
+    root: &SafeRoot,
+    source: &OsStr,
+    expected: &FileIdentity,
+    policy: TreeLinkPolicy,
+) -> Result<bool> {
+    root.verify()?;
+    let fd = root.directory.as_raw_fd();
+    let cleanup = quarantined_direct_child_cleanup_name(source, expected)?;
+    let source_name = c_string(source)?;
+    let cleanup_name = c_string(&cleanup)?;
+    let source_exists = fstatat_optional_no_follow(fd, &source_name)?.is_some();
+    let cleanup_exists = fstatat_optional_no_follow(fd, &cleanup_name)?.is_some();
+    if !source_exists && !cleanup_exists {
+        return Ok(false);
+    }
+    if source_exists && cleanup_exists {
+        return Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+            .context("quarantine cleanup destination already exists");
+    }
+    let mount = darwin_mount_identity_for_fd(fd)?;
+    let directory = open_darwin_quarantine_directory(
+        root,
+        if source_exists {
+            &source_name
+        } else {
+            &cleanup_name
+        },
+        expected,
+    )?;
+    // Complete the read-only audit before moving the tree or deleting any entry.
+    walk_darwin_deletion_tree(&directory, mount, policy, 0, &mut TreeBudget::new(), false)?;
+    move_darwin_quarantine(root, source, &cleanup, expected)?;
+    let directory = open_darwin_quarantine_directory(root, &cleanup_name, expected)?;
+    let stat = fstat(directory.as_raw_fd())?;
+    walk_darwin_deletion_tree(&directory, mount, policy, 0, &mut TreeBudget::new(), true)?;
+    root.verify()?;
+    darwin_unlink_entry(fd, &cleanup_name, &stat)?;
+    if fstatat_optional_no_follow(fd, &source_name)?.is_some()
+        || fstatat_optional_no_follow(fd, &cleanup_name)?.is_some()
+    {
+        bail!("quarantine deletion coordinate reappeared");
+    }
+    root.sync_directory_fenced()?;
+    Ok(true)
+}
+
 include!("safe_state/part2.rs");
 #[cfg(target_os = "linux")]
 include!("safe_state/quarantine.rs");
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    include!("safe_state/tests.rs");
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_mount_identity_matches_held_descriptors() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_existing(temp.path().canonicalize()?)?;
+        root.reserve_direct_child_directory("child")?;
+        let child = root.open_darwin_relative_directory(Path::new("child"))?;
+        let mount = root.linux_mount_id()?;
+        assert_eq!(root.direct_child_linux_mount_id("child")?, Some(mount));
+        assert_eq!(
+            darwin_mount_identity_for_fd(child.directory.as_raw_fd())?,
+            mount
+        );
+        let error =
+            verify_darwin_mount_for_fd(child.directory.as_raw_fd(), mount ^ 1, "test child")
+                .expect_err("mismatched mount identity must be refused");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::EXDEV)
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_pinned_walk_refuses_symlink_escapes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let root = SafeRoot::open_or_create(base.join("root"))?;
+        let outside = base.join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("data"), b"outside")?;
+        fs::write(root.path().join("data"), b"inside")?;
+        symlink(&outside, root.path().join("directory-link"))?;
+        symlink(outside.join("data"), root.path().join("file-link"))?;
+        let read = |relative| BoundedRegularReader::read_relative(root.path(), relative, 64);
+        assert_eq!(read("data")?, b"inside");
+        for name in ["directory-link/data", "file-link"] {
+            let error = read(name).expect_err("symlink lookup must fail");
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(libc::ELOOP)
+            );
+        }
+        assert!(root
+            .open_darwin_relative_directory(Path::new("directory-link"))
+            .is_err());
+        assert!(root.direct_child_linux_mount_id("directory-link/").is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_pinned_walk_refuses_traversal_and_invalid_components() -> Result<()> {
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let root = SafeRoot::open_or_create(base.join("root"))?;
+        root.reserve_direct_child_directory("nested")?;
+        fs::write(root.path().join("nested/data"), b"inside")?;
+        fs::write(base.join("data"), b"outside")?;
+        let read = |relative: &Path| BoundedRegularReader::read_relative(root.path(), relative, 64);
+        assert_eq!(read(Path::new("nested/data"))?, b"inside");
+        for invalid in [
+            "../data",
+            "nested/../../data",
+            "nested/./data",
+            "nested//data",
+            "",
+            "/",
+        ] {
+            assert!(read(Path::new(invalid)).is_err(), "accepted {invalid:?}");
+        }
+        assert!(read(&base.join("data")).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_rename_excl_preserves_destination_on_collision() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_existing(temp.path().canonicalize()?)?;
+        fs::write(root.path().join("source"), b"source")?;
+        fs::write(root.path().join("target"), b"target")?;
+        let error = darwin_rename_noreplace(root.directory.as_raw_fd(), c"source", c"target")
+            .expect_err("exclusive rename must refuse an existing target");
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(fs::read(root.path().join("target"))?, b"target");
+        assert_eq!(fs::read(root.path().join("source"))?, b"source");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_recursive_delete_never_follows_external_symlink() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new()?;
+        let base = temp.path().canonicalize()?;
+        let root = SafeRoot::open_or_create(base.join("root"))?;
+        let outside = base.join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("keep"), b"outside")?;
+        let child = root.reserve_direct_child_directory("source")?;
+        fs::create_dir(child.path().join("nested"))?;
+        fs::write(child.path().join("nested/local"), b"inside")?;
+        symlink(&outside, child.path().join("nested/link"))?;
+        quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::RejectLinksAndSpecialFiles,
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(root.path().join("quarantine/nested/local"))?,
+            b"inside"
+        );
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks,
+        )?);
+        assert!(!root.direct_child_exists("quarantine")?);
+        assert_eq!(fs::read(outside.join("keep"))?, b"outside");
+        assert!(!remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks,
+        )?);
+        Ok(())
+    }
+}
 
 #[cfg(all(test, unix))]
 #[test]

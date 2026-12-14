@@ -671,6 +671,8 @@ jobs:
             doctor::macos::tests:: \
             macos_ \
             required_containment_platform_contract_is_explicit_and_fail_closed \
+            safe_state::tests::darwin_ \
+            machine_global::tests::darwin_ \
             safe_state::tests::atomic_writer_uses_private_regular_files_and_preserves_lock_inode \
             safe_state::tests::safe_root_refuses_symlink_ancestor_and_names_the_failing_path
           cargo test --locked --test cli_smoke doctor_
