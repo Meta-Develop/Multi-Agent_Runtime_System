@@ -36,11 +36,11 @@ fn tool_check(id: &'static str, observation: &ToolObservation) -> Check {
             let (status, description) = match provenance {
                 MacOsExecutableProvenance::System => (Status::Pass, "root-owned system executable"),
                 MacOsExecutableProvenance::Homebrew { user_owned: false } => {
-                    (Status::Pass, "root-owned Homebrew executable")
+                    (Status::Pass, "root-owned Homebrew executable and path components")
                 }
                 MacOsExecutableProvenance::Homebrew { user_owned: true } => (
                     Status::Warn,
-                    "user-owned Homebrew executable with ancestors verified non-writable by group or others using Unix mode bits",
+                    "Homebrew executable has an effective-user-owned path component. Unix mode bits permit no group or other writes to the file or directories",
                 ),
             };
             check(
@@ -115,11 +115,7 @@ mod tests {
             arch: arch.to_owned(),
             tools: TOOLS.map(|name| {
                 let (path, provenance) = match name {
-                    "sh" | "sleep" => (format!("/bin/{name}"), MacOsExecutableProvenance::System),
-                    "gh" | "codex" => (
-                        format!("/opt/homebrew/Cellar/{name}/1/bin/{name}"),
-                        MacOsExecutableProvenance::Homebrew { user_owned: false },
-                    ),
+                    "sh" => (format!("/bin/{name}"), MacOsExecutableProvenance::System),
                     _ => (
                         format!("/usr/bin/{name}"),
                         MacOsExecutableProvenance::System,
@@ -232,7 +228,7 @@ mod tests {
         let report = crate::doctor::evaluate(&macos_snapshot(&observations));
         assert_report_contract(&report);
         let route = report.storage.observations.macos_route.as_ref().unwrap();
-        let warning = "user-owned Homebrew executable with ancestors verified non-writable";
+        let warning = "Homebrew executable has an effective-user-owned path component";
         for row in [
             &route.trusted_git,
             &route.trusted_gh,

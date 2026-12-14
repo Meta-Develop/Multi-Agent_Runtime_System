@@ -3364,15 +3364,28 @@ fn macos_trusted_executable_candidates_use_only_fixed_homebrew_and_system_entrie
     for (name, entries) in [
         ("git", &["/usr/bin/git", "/bin/git"][..]),
         ("gh", &["/usr/bin/gh", "/bin/gh"]),
-        ("sh", &["/bin/sh"]),
-        ("env", &["/usr/bin/env"]),
-        ("sleep", &["/bin/sleep"]),
-        ("stat", &["/usr/bin/stat"]),
+        ("sh", &["/bin/sh", "/usr/bin/sh"]),
+        ("env", &["/usr/bin/env", "/bin/env"]),
+        ("sleep", &["/usr/bin/sleep", "/bin/sleep"]),
+        ("stat", &["/usr/bin/stat", "/bin/stat"]),
         ("codex", &[]),
     ] {
         assert_eq!(macos_system_executable_entries(name), Some(entries));
     }
     assert_eq!(macos_system_executable_entries("../git"), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_native_git_resolves_as_system() {
+    use std::os::unix::fs::MetadataExt;
+
+    let git = Path::new("/usr/bin/git");
+    assert_eq!(
+        validate_macos_executable(git, Path::new("/"), None, 0, |_, metadata| metadata.uid())
+            .unwrap(),
+        (git.to_path_buf(), MacOsExecutableProvenance::System)
+    );
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3398,28 +3411,26 @@ fn macos_executable_fixture(path: &Path) {
 #[cfg(unix)]
 #[test]
 fn macos_system_executable_requires_root_ownership_and_rejects_symlinks() {
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
     let exe = root.join("usr/bin/git");
     macos_executable_fixture(&exe);
-    let owner = fs::metadata(&exe).unwrap().uid();
-    let is_root = |uid| uid == owner;
     assert_eq!(
-        validate_macos_executable(&exe, &root, None, is_root, |_| false).unwrap(),
+        validate_macos_executable(&exe, &root, None, 501, |_, _| 0).unwrap(),
         (exe.clone(), MacOsExecutableProvenance::System)
     );
-    assert!(validate_macos_executable(&exe, &root, None, |_| false, is_root).is_err());
+    assert!(validate_macos_executable(&exe, &root, None, 501, |_, _| 501).is_err());
     let link = exe.with_file_name("gh");
     symlink("git", &link).unwrap();
-    assert!(validate_macos_executable(&link, &root, None, is_root, |_| false).is_err());
+    assert!(validate_macos_executable(&link, &root, None, 501, |_, _| 0).is_err());
 }
 
 #[cfg(unix)]
 #[test]
 fn macos_homebrew_executable_validates_direct_and_cellar_paths() {
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -3431,11 +3442,9 @@ fn macos_homebrew_executable_validates_direct_and_cellar_paths() {
     symlink("Cellar/gh/1", prefix.join("linked-keg")).unwrap();
     let link = prefix.join("bin/gh");
     symlink("../linked-keg/bin/gh", &link).unwrap();
-    let owner = fs::metadata(&direct).unwrap().uid();
     for (entry, expected) in [(&direct, &direct), (&link, &cellar)] {
         let observed =
-            validate_macos_executable(entry, &root, Some(&prefix), |_| false, |uid| uid == owner)
-                .unwrap();
+            validate_macos_executable(entry, &root, Some(&prefix), 501, |_, _| 501).unwrap();
         assert_eq!(
             observed,
             (
@@ -3444,13 +3453,63 @@ fn macos_homebrew_executable_validates_direct_and_cellar_paths() {
             )
         );
     }
-    assert!(validate_macos_executable(&link, &root, Some(&prefix), |_| false, |_| false).is_err());
+    assert!(validate_macos_executable(&link, &root, Some(&prefix), 501, |_, _| 502).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_homebrew_provenance_tracks_effective_user_across_the_chain() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let opt = root.join("opt");
+    let prefix = opt.join("homebrew");
+    let bin = prefix.join("bin");
+    let cellar = prefix.join("Cellar");
+    let target = cellar.join("git/1/bin/git");
+    let link = bin.join("git");
+    macos_executable_fixture(&target);
+    fs::create_dir(&bin).unwrap();
+    symlink("../Cellar/git/1/bin/git", &link).unwrap();
+
+    const EFFECTIVE_UID: u32 = 501;
+    for user_component in [
+        None,
+        Some(&root),
+        Some(&opt),
+        Some(&prefix),
+        Some(&bin),
+        Some(&cellar),
+        Some(&link),
+        Some(&target),
+    ] {
+        let observed =
+            validate_macos_executable(&link, &root, Some(&prefix), EFFECTIVE_UID, |path, _| {
+                if user_component.is_some_and(|component| component == path) {
+                    EFFECTIVE_UID
+                } else {
+                    0
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            observed,
+            (
+                target.clone(),
+                MacOsExecutableProvenance::Homebrew {
+                    user_owned: user_component.is_some()
+                }
+            ),
+            "effective-user component: {user_component:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn macos_homebrew_executable_rejects_writable_components_and_prefix_escapes() {
-    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -3464,10 +3523,8 @@ fn macos_homebrew_executable_rejects_writable_components_and_prefix_escapes() {
     fs::create_dir(&bin).unwrap();
     let valid = bin.join("gh");
     symlink("../Cellar/gh/1/bin/gh", &valid).unwrap();
-    let owner = fs::metadata(&target).unwrap().uid();
-    let resolve = |entry: &Path| {
-        validate_macos_executable(entry, &root, Some(&prefix), |_| false, |uid| uid == owner)
-    };
+    let resolve =
+        |entry: &Path| validate_macos_executable(entry, &root, Some(&prefix), 501, |_, _| 501);
     assert!(resolve(&valid).is_ok());
     for (component, modes) in [
         (&root.join("opt"), [0o775, 0o777]),
