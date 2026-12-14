@@ -487,11 +487,13 @@ reviewed build.
 
 Then build the credential-free export. It holds only the listed entries of
 `$base`, minus the secret patterns. The verification step requires the durable
-state file to pass strict schema and checksum validation, the post-run status
-and every private receipt to agree with it, and no `.mars-secure-*` entry under
-`$base/state` or `$repo`. It reads the secret values from the originals and
-scans every member name, link name and file for them. A failure prints only a
-fixed code, never a path or value:
+state file to pass strict schema and checksum validation and the reviewed
+`mars machine-global status` to accept it against `machine-global.json` and the
+live declared roots, without the file changing during that call. The live
+status, the post-run status and every private receipt must agree with it, and no
+`.mars-secure-*` entry may exist under `$base/state` or `$repo`. It reads the
+secret values from the originals and scans every member name, link name and file
+for them. A failure prints only a fixed code, never a path or value:
 
 ```bash
 archive="$HOME/mars-qual/$run_id.tar.gz"
@@ -501,12 +503,14 @@ tar -C "$base" -czf "$archive" \
   --exclude='*.private.json' --exclude='.mars-secure-*' --exclude='*.key' \
   --exclude='*.key.*' --exclude='auth.json' --exclude='codex-home' \
   evidence goal.md machine-global.json repo || exit 1
-python3 -I - "$base" "$OUT" "$archive" <<'PY' || exit 1
+python3 -I - "$base" "$OUT" "$archive" "$mars" "$base/machine-global.json" <<'PY' || exit 1
+import hashlib
 import hmac
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tarfile
 from fnmatch import fnmatchcase
@@ -554,10 +558,13 @@ def reject_constant(_):
     fail("non-standard-json-constant")
 
 
-def strict_json(path):
-    return json.loads(read_regular(path).decode("utf-8"),
-                      object_pairs_hook=unique_object,
+def parse_json(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
                       parse_constant=reject_constant)
+
+
+def strict_json(path):
+    return parse_json(read_regular(path))
 
 
 # Each validator returns a copy in the field order of the Rust structs in
@@ -641,8 +648,11 @@ def operation(value):
         "created_at_epoch_seconds": number,
         "purge_after_epoch_seconds": number,
         "targets": lambda v: sequence(v, target)})
-    states = {item["state"] for item in checked["targets"]}
-    require(not {"restored", "purged"} <= states, "mixed-target-states")
+    # The resumable prefixes of validate_retention_phases in
+    # src/machine_global.rs; an interrupted "planned" target is also refused.
+    codes = {"quarantined": "q", "restored": "r", "purged": "p", "planned": "-"}
+    phases = "".join(codes[item["state"]] for item in checked["targets"])
+    require(re.fullmatch(r"(?:r*|p*)q*", phases), "target-state-order")
     return checked
 
 
@@ -670,8 +680,8 @@ def stable_checksum(data):
     return f"maco-v1-{first:016x}{second:016x}-{len(data)}"
 
 
-def durable_state(path):
-    envelope = strict_json(path)
+def durable_state(data):
+    envelope = parse_json(data)
     require(type(envelope) is dict
             and set(envelope) == {"version", "checksum", "payload"}
             and type(envelope["version"]) is int and envelope["version"] == 1,
@@ -717,14 +727,39 @@ def canonical(items):
     return sorted(json.dumps(item, sort_keys=True) for item in items)
 
 
-def verify(base, out, archive):
+def live_status(mars, config, state_path, state_bytes):
+    """Let Rust validate the state file, which must not change meanwhile."""
+    try:
+        result = subprocess.run(
+            [mars, "machine-global", "status", "--config", config, "--json"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=False)
+    except OSError:
+        fail("rust-state-invalid")
+    require(result.returncode == 0, "rust-state-invalid")
+    require(hmac.compare_digest(
+        hashlib.sha256(read_regular(state_path)).hexdigest(),
+        hashlib.sha256(state_bytes).hexdigest()), "state-changed-during-verify")
+    return parse_json(result.stdout)
+
+
+def verify(base, out, archive, mars, config):
     status = strict_json(os.path.join(out, "machine-global-status-after.json"))
     require(type(status) is dict
             and set(status) == {"claims", "retention_operations"}
             and all(type(value) is list for value in status.values()),
             "status-shape")
-    state_path = os.path.join(base, "state", STATE_FILE)
-    state = durable_state(state_path)
+    state_dir = os.path.join(base, "state")
+    cfg = strict_json(config)
+    require(type(cfg) is dict and type(cfg.get("state_root")) is str
+            and os.path.samefile(cfg["state_root"], state_dir),
+            "config-state-root-mismatch")
+    state_path = os.path.join(state_dir, STATE_FILE)
+    # Required before the call: Rust reports a missing state file as empty.
+    state_bytes = read_regular(state_path)
+    state = durable_state(state_bytes)
+    require(live_status(mars, config, state_path, state_bytes) == status,
+            "status-drift")
     claims = state["claims"]
     operations = state["retention_operations"]
     require(canonical(status["claims"]) == canonical(
@@ -811,7 +846,9 @@ sha256sum "$archive" > "$archive.sha256" || exit 1
 ```
 
 A missing, malformed or checksum-mismatched durable state file fails the check:
-a run that used `--machine-global-config` is never treated as an empty one. A
+a run that used `--machine-global-config` is never treated as an empty one. So
+does a state that `mars` rejects, for example for another configuration or root
+identity. Multi-target operations must be restored or purged in target order. A
 receipt must name a durable operation and match its token and immutable
 fields; only a later restore or purge may differ. The scan reads raw
 member bytes; it does not decompress Git objects or other compressed content.
