@@ -72,6 +72,8 @@ pub struct RepositoryStateSelection {
 impl RepositoryStateSelection {
     /// Reads configuration without opening stores, creating locks, or repairing state.
     pub fn load(path: &Path) -> Result<Self> {
+        // External repository-state authorization still depends on the Linux
+        // control-root policy even where local retention has a mount backend.
         #[cfg(not(target_os = "linux"))]
         {
             let bytes = BoundedRegularReader::read(path, CONFIG_MAX_BYTES)?;
@@ -89,6 +91,10 @@ impl RepositoryStateSelection {
             validate_machine_global_config_metadata,
         )?;
         let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+        #[cfg(target_os = "macos")]
+        if config.repository_state_root.is_some() {
+            bail!("external repository-state binding requires Linux mount and owner validation");
+        }
         if config.version != CONFIG_VERSION {
             bail!(
                 "unsupported machine-global config version {}",
@@ -162,7 +168,7 @@ impl RepositoryStateSelection {
     }
 
     /// Tests must explicitly inject one shared authority, never change process HOME/XDG.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn with_test_registry(mut self, path: PathBuf) -> Self {
         self.registry_override = Some(path);
         self
@@ -185,7 +191,7 @@ pub(crate) const REPOSITORY_STATE_REGISTRY_BASENAME: &str =
 /// Resolve from the OS account database, never from caller-controlled config or
 /// environment paths. Switching HOME, XDG_CONFIG_HOME, or --machine-global-config
 /// cannot create a new empty repository registration authority.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -231,7 +237,7 @@ pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
     Ok(home.join(REPOSITORY_STATE_REGISTRY_BASENAME))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
     bail!("external repository-state binding requires Linux mount and owner validation")
 }
@@ -261,7 +267,7 @@ pub(crate) fn repository_state_config_path() -> Result<PathBuf> {
 }
 
 pub(crate) fn default_repository_state_selection() -> Result<Option<RepositoryStateSelection>> {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     if let Some(selection) = TEST_REPOSITORY_STATE_SELECTION.with(|slot| slot.borrow().clone()) {
         selection.revalidate()?;
         return Ok(Some(selection));
@@ -285,12 +291,12 @@ pub(crate) fn default_repository_state_selection() -> Result<Option<RepositorySt
 
 // Unit tests inject a scoped authority without changing process HOME/XDG or
 // touching the real account registry. Production selection has no mutable slot.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 thread_local! {
     static TEST_REPOSITORY_STATE_SELECTION: std::cell::RefCell<Option<RepositoryStateSelection>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn with_test_repository_state_selection<T>(
     selection: RepositoryStateSelection,
     body: impl FnOnce() -> T,
@@ -308,7 +314,7 @@ pub(crate) fn with_test_repository_state_selection<T>(
 pub(crate) fn repository_state_selection_for_config(
     path: &Path,
 ) -> Result<Option<RepositoryStateSelection>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let selection = RepositoryStateSelection::load(path)?;
         #[cfg(test)]
@@ -327,7 +333,7 @@ pub(crate) fn repository_state_selection_for_config(
         };
         Ok(Some(selection))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         // Inspection can refuse unsupported external selection without claiming
         // that this platform authenticated an authority or opened a store.
@@ -702,6 +708,8 @@ impl MachineGlobalStore {
                 protected.validate().with_context(|| {
                     format!("root {} contains an invalid protected path", configured.id)
                 })?;
+                #[cfg(target_os = "macos")]
+                validate_darwin_coordinate(protected.coordinate())?;
                 if protected.coordinate().root_id() != configured.id {
                     bail!(
                         "protected path root id {} does not match enclosing root {}",
@@ -788,7 +796,7 @@ impl MachineGlobalStore {
         Ok(coordinate)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     pub(crate) fn reserve_random_direct_child_directory(
         &self,
         root_id: &str,
@@ -861,7 +869,10 @@ impl MachineGlobalStore {
             .values()
             .flat_map(operation_reserved_coordinates)
         {
-            if targets.iter().any(|target| target.intersects(&reservation)) {
+            if targets
+                .iter()
+                .any(|target| coordinates_intersect_for_host(target, &reservation))
+            {
                 let denial = GateDenial::from_machine_global_claim_conflict(
                     correction_correlation_id,
                     &owner,
@@ -917,7 +928,7 @@ impl MachineGlobalStore {
                 claim
                     .targets
                     .iter()
-                    .any(|claimed| claimed.intersects(target))
+                    .any(|claimed| coordinates_intersect_for_host(claimed, target))
             })
             .map(claim_summary)
             .collect())
@@ -1362,10 +1373,14 @@ impl MachineGlobalStore {
         for target in &targets {
             self.validate_coordinate(target, destructive)?;
         }
-        for pair in targets.windows(2) {
-            if pair[0].intersects(&pair[1]) {
-                bail!("target set contains duplicate or intersecting coordinates");
-            }
+        #[cfg(target_os = "macos")]
+        let intersects = darwin_sorted_coordinates_intersect(&targets);
+        #[cfg(not(target_os = "macos"))]
+        let intersects = targets
+            .windows(2)
+            .any(|pair| coordinates_intersect_for_host(&pair[0], &pair[1]));
+        if intersects {
+            bail!("target set contains duplicate or intersecting coordinates");
         }
         Ok(targets)
     }
@@ -1378,6 +1393,8 @@ impl MachineGlobalStore {
         coordinate
             .validate()
             .context("invalid declared coordinate")?;
+        #[cfg(target_os = "macos")]
+        validate_darwin_coordinate(coordinate)?;
         let root = self
             .roots
             .get(coordinate.root_id())
@@ -1500,14 +1517,23 @@ impl MachineGlobalStore {
             root.safe.verify_linux_mount_id(root.mount_id)?;
             return Ok(root.safe.clone());
         }
-        let parent =
-            SafeRoot::open_existing(root.safe.path().join(parent_relative)).with_context(|| {
-                format!(
-                    "declared coordinate parent is unsafe or non-canonical: {}:{}",
-                    coordinate.root_id(),
-                    parent_relative.display()
-                )
-            })?;
+        #[cfg(not(target_os = "macos"))]
+        let parent = SafeRoot::open_existing(root.safe.path().join(parent_relative));
+        #[cfg(target_os = "macos")]
+        let parent = root
+            .safe
+            .open_darwin_relative_directory(parent_relative)
+            .and_then(|parent| {
+                require_exact_canonical_directory(parent.path())?;
+                Ok(parent)
+            });
+        let parent = parent.with_context(|| {
+            format!(
+                "declared coordinate parent is unsafe or non-canonical: {}:{}",
+                coordinate.root_id(),
+                parent_relative.display()
+            )
+        })?;
         root.safe.verify_linux_mount_id(root.mount_id)?;
         parent
             .verify_linux_mount_id(root.mount_id)
@@ -1534,13 +1560,14 @@ impl MachineGlobalStore {
                 if let Some(active) = claim
                     .targets
                     .iter()
-                    .find(|active| active.intersects(target))
+                    .find(|active| coordinates_intersect_for_host(active, target))
                 {
+                    let (target, active) = intersection_denial_coordinates(target, active)?;
                     return GateDenial::from_destructive_active_claim_intersection(
                         correlation,
                         owner,
-                        target.clone(),
-                        active.clone(),
+                        target,
+                        active,
                     )
                     .context("failed to construct active-claim intersection denial")
                     .map(Some);
@@ -1552,16 +1579,17 @@ impl MachineGlobalStore {
                 .filter(|operation| Some(operation.id) != skip_operation)
                 .flat_map(operation_reserved_coordinates)
             {
-                if reservation.intersects(target) {
-                    let protected = ProtectedPathSpec::new(
-                        reservation,
-                        SandboxDenialRetryability::NotRetryable,
-                    );
+                if coordinates_intersect_for_host(&reservation, target) {
+                    let (target, reservation) =
+                        intersection_denial_coordinates(target, &reservation)?;
                     return GateDenial::from_protected_path_intersection(
                         correlation,
                         owner,
-                        target.clone(),
-                        protected,
+                        target,
+                        ProtectedPathSpec::new(
+                            reservation,
+                            SandboxDenialRetryability::NotRetryable,
+                        ),
                     )
                     .context("failed to construct retention-reservation denial")
                     .map(Some);
@@ -1574,13 +1602,15 @@ impl MachineGlobalStore {
             if let Some(protected) = root
                 .protected_paths
                 .iter()
-                .find(|protected| protected.intersects(target))
+                .find(|protected| coordinates_intersect_for_host(protected.coordinate(), target))
             {
+                let (target, coordinate) =
+                    intersection_denial_coordinates(target, protected.coordinate())?;
                 return GateDenial::from_protected_path_intersection(
                     correlation,
                     owner,
-                    target.clone(),
-                    protected.clone(),
+                    target,
+                    ProtectedPathSpec::new(coordinate, protected.retryability()),
                 )
                 .context("failed to construct protected-path intersection denial")
                 .map(Some);
@@ -1645,6 +1675,10 @@ fn validate_loaded_state(
         if claim.targets.is_empty() || claim.targets.len() > MAX_TARGETS_PER_OPERATION {
             bail!("durable claim target set is out of bounds");
         }
+        #[cfg(target_os = "macos")]
+        for target in &claim.targets {
+            validate_darwin_coordinate(target)?;
+        }
         validate_sorted_disjoint(&claim.targets, "durable claim")?;
         for target in &claim.targets {
             target
@@ -1655,7 +1689,7 @@ fn validate_loaded_state(
             }
             if claims_seen
                 .iter()
-                .any(|seen: &DeclaredPathCoordinate| seen.intersects(target))
+                .any(|seen: &DeclaredPathCoordinate| coordinates_intersect_for_host(seen, target))
             {
                 bail!("durable active claims intersect");
             }
@@ -1688,6 +1722,8 @@ fn validate_loaded_state(
                 .coordinate
                 .validate()
                 .context("durable retention coordinate is invalid")?;
+            #[cfg(target_os = "macos")]
+            validate_darwin_coordinate(&target.coordinate)?;
             let root = roots
                 .get(target.coordinate.root_id())
                 .context("durable retention target names an undeclared root")?;
@@ -1723,13 +1759,15 @@ fn validate_loaded_state(
         for coordinate in operation_reserved_coordinates(operation) {
             if claims_seen
                 .iter()
-                .any(|claim| claim.intersects(&coordinate))
+                .any(|claim| coordinates_intersect_for_host(claim, &coordinate))
             {
                 bail!("durable retention reservation intersects an active claim");
             }
             if reservations
                 .iter()
-                .any(|reserved: &DeclaredPathCoordinate| reserved.intersects(&coordinate))
+                .any(|reserved: &DeclaredPathCoordinate| {
+                    coordinates_intersect_for_host(reserved, &coordinate)
+                })
             {
                 bail!("durable retention reservations intersect");
             }
@@ -1742,14 +1780,99 @@ fn validate_loaded_state(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "machine-global relative paths on macOS must be ASCII to avoid Unicode normalization aliases"
+)]
+struct NonAsciiDarwinCoordinate;
+
+#[cfg(target_os = "macos")]
+fn validate_darwin_coordinate(
+    coordinate: &DeclaredPathCoordinate,
+) -> std::result::Result<(), NonAsciiDarwinCoordinate> {
+    if !coordinate.relative().as_os_str().as_bytes().is_ascii() {
+        return Err(NonAsciiDarwinCoordinate);
+    }
+    Ok(())
+}
+
+fn coordinates_intersect_for_host(
+    left: &DeclaredPathCoordinate,
+    right: &DeclaredPathCoordinate,
+) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        left.intersects(right)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // With the same root, matching every component of the shorter path is sufficient.
+        left.root_id() == right.root_id()
+            && left
+                .relative()
+                .components()
+                .zip(right.relative().components())
+                .all(|(left, right)| {
+                    left.as_os_str()
+                        .as_bytes()
+                        .eq_ignore_ascii_case(right.as_os_str().as_bytes())
+                })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_folded_relative(coordinate: &DeclaredPathCoordinate) -> PathBuf {
+    let folded = coordinate
+        .relative()
+        .as_os_str()
+        .as_bytes()
+        .to_ascii_lowercase();
+    PathBuf::from(OsStr::from_bytes(&folded))
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_sorted_coordinates_intersect(coordinates: &[DeclaredPathCoordinate]) -> bool {
+    // Keep the existing spelling and sort order in persisted records.
+    let mut folded_keys: Vec<_> = coordinates
+        .iter()
+        .map(|coordinate| (coordinate.root_id(), darwin_folded_relative(coordinate)))
+        .collect();
+    folded_keys.sort_unstable();
+    folded_keys
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[1].1.starts_with(&pair[0].1))
+}
+
+fn intersection_denial_coordinates(
+    target: &DeclaredPathCoordinate,
+    boundary: &DeclaredPathCoordinate,
+) -> Result<(DeclaredPathCoordinate, DeclaredPathCoordinate)> {
+    #[cfg(target_os = "macos")]
+    if !target.intersects(boundary) {
+        // The shared denial format verifies intersections byte-for-byte. Use the
+        // folded spellings only in alias denials, never to resolve a filesystem path.
+        return Ok((
+            DeclaredPathCoordinate::new(target.root_id(), darwin_folded_relative(target))?,
+            DeclaredPathCoordinate::new(boundary.root_id(), darwin_folded_relative(boundary))?,
+        ));
+    }
+    Ok((target.clone(), boundary.clone()))
+}
+
 fn validate_sorted_disjoint(coordinates: &[DeclaredPathCoordinate], label: &str) -> Result<()> {
     for pair in coordinates.windows(2) {
         if pair[0] >= pair[1] {
             bail!("{label} coordinates are not strictly sorted");
         }
-        if pair[0].intersects(&pair[1]) {
+        #[cfg(not(target_os = "macos"))]
+        if coordinates_intersect_for_host(&pair[0], &pair[1]) {
             bail!("{label} coordinates intersect");
         }
+    }
+    #[cfg(target_os = "macos")]
+    if darwin_sorted_coordinates_intersect(coordinates) {
+        bail!("{label} coordinates intersect");
     }
     Ok(())
 }
@@ -1762,7 +1885,7 @@ fn validate_disjoint_coordinates(
         if coordinates
             .iter()
             .skip(index.saturating_add(1))
-            .any(|right| left.intersects(right))
+            .any(|right| coordinates_intersect_for_host(left, right))
         {
             bail!("{label} set intersects");
         }
@@ -1830,8 +1953,11 @@ fn first_intersection<'a>(
     left: &'a [DeclaredPathCoordinate],
     right: &'a [DeclaredPathCoordinate],
 ) -> Option<&'a DeclaredPathCoordinate> {
-    left.iter()
-        .find(|candidate| right.iter().any(|other| candidate.intersects(other)))
+    left.iter().find(|candidate| {
+        right
+            .iter()
+            .any(|other| coordinates_intersect_for_host(candidate, other))
+    })
 }
 
 fn claim_summary(claim: &MachineGlobalClaim) -> MachineGlobalClaimSummary {
@@ -2054,7 +2180,10 @@ fn paths_intersect(left: &Path, right: &Path) -> bool {
 fn validate_configured_physical_bindings(bindings: &[PhysicalRootBinding]) -> Result<()> {
     for (index, left) in bindings.iter().enumerate() {
         for right in bindings.iter().skip(index.saturating_add(1)) {
-            if paths_intersect(&left.path, &right.path) {
+            let overlaps = paths_intersect(&left.path, &right.path);
+            #[cfg(target_os = "macos")]
+            let overlaps = overlaps || darwin_physical_ancestor(left, right)?;
+            if overlaps {
                 bail!(
                     "{} and {} overlap by canonical path components",
                     left.label,
@@ -2087,6 +2216,29 @@ fn validate_configured_physical_bindings(bindings: &[PhysicalRootBinding]) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_physical_ancestor(
+    left: &PhysicalRootBinding,
+    right: &PhysicalRootBinding,
+) -> Result<bool> {
+    // Resolve physical ancestry even if canonical path spellings differ by an APFS alias.
+    let left_depth = left.path.components().count();
+    let right_depth = right.path.components().count();
+    let (parent, child) = if left_depth < right_depth {
+        (left, right)
+    } else if right_depth < left_depth {
+        (right, left)
+    } else {
+        return Ok(false);
+    };
+    let ancestor = child
+        .path
+        .ancestors()
+        .nth(left_depth.abs_diff(right_depth))
+        .context("configured root ancestor disappeared")?;
+    Ok(identity_for_path(ancestor)? == parent.identity)
 }
 
 fn require_same_mount(expected: u64, observed: u64, label: &str) -> Result<()> {
@@ -2141,6 +2293,256 @@ fn run_before_recovery_mutation_hook() {
             hook();
         }
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn darwin_fixture(
+        protected_paths: Vec<ProtectedPathSpec>,
+    ) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let state_root = base.join("machine-state");
+        let external_root = base.join("external");
+        SafeRoot::open_or_create(&state_root)?;
+        SafeRoot::open_or_create(&external_root)?;
+        let config_path = base.join("machine-global.json");
+        let config = MachineGlobalConfig {
+            version: CONFIG_VERSION,
+            state_root,
+            repository_state_root: None,
+            supervisor_worktree_root: None,
+            roots: vec![DeclaredGlobalRootConfig {
+                id: "external".into(),
+                path: external_root.clone(),
+                protected_paths,
+                quarantine_grace_seconds: 30,
+            }],
+        };
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))?;
+        Ok((temp, config_path, external_root))
+    }
+
+    #[test]
+    fn darwin_protected_path_blocks_case_alias_quarantine_and_purge() -> Result<()> {
+        let protected = ProtectedPathSpec::new(
+            DeclaredPathCoordinate::new("external", "Keep")?,
+            SandboxDenialRetryability::NotRetryable,
+        );
+        let (_temp, config_path, root) = darwin_fixture(vec![protected])?;
+        let keep = root.join("keep");
+        fs::create_dir(&keep)?;
+        fs::write(keep.join("data"), b"retained")?;
+        let coordinate = DeclaredPathCoordinate::new("external", "keep")?;
+        let targets = || vec![DestructiveTargetInput::Declared(coordinate.clone())];
+        let mut store = MachineGlobalStore::open_config(&config_path)?;
+        assert!(matches!(
+            store.quarantine_at("cleanup", "protected", targets(), 100)?,
+            GateOutcome::Denied(_)
+        ));
+        assert_eq!(fs::read(keep.join("data"))?, b"retained");
+
+        // Stage older retained data, then check recovery with live protection in place.
+        store
+            .roots
+            .get_mut("external")
+            .context("fixture root")?
+            .protected_paths
+            .clear();
+        let GateOutcome::Allowed(operation) =
+            store.quarantine_at("cleanup", "stage-retention", targets(), 100)?
+        else {
+            bail!("quarantine was denied before protection was reapplied");
+        };
+        let store = MachineGlobalStore::open_config(&config_path)?;
+        assert!(matches!(
+            store.restore("cleanup", "protected-restore", operation.id)?,
+            GateOutcome::Denied(_)
+        ));
+        assert!(matches!(
+            store.purge_at(
+                "cleanup",
+                "protected-purge",
+                operation.id,
+                &operation.token,
+                130
+            )?,
+            GateOutcome::Denied(_)
+        ));
+        assert_eq!(
+            fs::read(
+                root.join(&operation.targets[0].quarantine_name)
+                    .join("data")
+            )?,
+            b"retained"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_absent_claim_blocks_case_alias_conflict() -> Result<()> {
+        let (_temp, config_path, root) = darwin_fixture(vec![])?;
+        let store = MachineGlobalStore::open_config(&config_path)?;
+        assert!(!root.join("Build").exists());
+        let original = DeclaredPathCoordinate::new("external", "Build")?;
+        let alias = DeclaredPathCoordinate::new("external", "build")?;
+        let unrelated = DeclaredPathCoordinate::new("external", "Other")?;
+        let overlapping = vec![original.clone(), unrelated, alias.clone()];
+        let error = store
+            .claim("first", "overlapping", overlapping.clone())
+            .expect_err("case aliases in a target set must be rejected");
+        assert!(error.to_string().contains("intersecting coordinates"));
+        assert!(validate_sorted_disjoint(&overlapping, "durable claim")
+            .expect_err("case aliases in durable state must be rejected")
+            .to_string()
+            .contains("coordinates intersect"));
+
+        assert!(matches!(
+            store.claim("first", "reserve", vec![original])?,
+            GateOutcome::Allowed(_)
+        ));
+        let reopened = MachineGlobalStore::open_config(&config_path)?;
+        assert_eq!(reopened.owner(&alias)?.len(), 1);
+        assert!(matches!(
+            reopened.claim("second", "conflict", vec![alias])?,
+            GateOutcome::Denied(_)
+        ));
+        fs::create_dir_all(root.join("build/out"))?;
+        let child = DeclaredPathCoordinate::new("external", "build/out")?;
+        assert!(matches!(
+            reopened.quarantine_at(
+                "second",
+                "blocked",
+                vec![DestructiveTargetInput::Declared(child)],
+                100
+            )?,
+            GateOutcome::Denied(_)
+        ));
+        assert!(root.join("build/out").is_dir());
+        assert!(matches!(
+            reopened.claim(
+                "second",
+                "distinct",
+                vec![DeclaredPathCoordinate::new("external", "builder")?]
+            )?,
+            GateOutcome::Allowed(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_non_ascii_coordinate_fails_closed() -> Result<()> {
+        let (_temp, config_path, _) = darwin_fixture(vec![])?;
+        let store = MachineGlobalStore::open_config(&config_path)?;
+        let composed = DeclaredPathCoordinate::new("external", "caf\u{e9}")?;
+        let decomposed = DeclaredPathCoordinate::new("external", "cafe\u{0301}")?;
+        for coordinate in [composed.clone(), decomposed] {
+            let error = store
+                .claim("worker", "unicode", vec![coordinate])
+                .expect_err("non-ASCII claims must be rejected before filesystem lookup");
+            assert!(error.is::<NonAsciiDarwinCoordinate>());
+        }
+        let protected = ProtectedPathSpec::new(composed, SandboxDenialRetryability::NotRetryable);
+        let (_temp, protected_config, _) = darwin_fixture(vec![protected])?;
+        let error = MachineGlobalStore::open_config(&protected_config)
+            .err()
+            .context("non-ASCII protected paths must be rejected")?;
+        assert!(error.is::<NonAsciiDarwinCoordinate>());
+        assert!(error.to_string().contains("Unicode normalization aliases"));
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_config_claim_quarantine_restore_round_trip() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let state_root = base.join("machine-state");
+        let external_root = base.join("external");
+        let root = SafeRoot::open_or_create(&external_root)?;
+        SafeRoot::open_or_create(&state_root)?;
+        let parent = root.reserve_direct_child_directory("nested")?;
+        let victim = parent.path().join("victim");
+        fs::create_dir(&victim)?;
+        fs::write(victim.join("data"), b"retained")?;
+        let config_path = base.join("machine-global.json");
+        let config = MachineGlobalConfig {
+            version: CONFIG_VERSION,
+            state_root,
+            repository_state_root: None,
+            supervisor_worktree_root: Some(external_root.clone()),
+            roots: vec![DeclaredGlobalRootConfig {
+                id: "external".into(),
+                path: external_root.clone(),
+                protected_paths: vec![],
+                quarantine_grace_seconds: 30,
+            }],
+        };
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o666))?;
+        assert!(RepositoryStateSelection::load(&config_path).is_err());
+        assert!(MachineGlobalStore::open_config(&config_path).is_err());
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))?;
+        let registry = base.join("registry");
+        let selection =
+            RepositoryStateSelection::load(&config_path)?.with_test_registry(registry.clone());
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            let explicit = repository_state_selection_for_config(&config_path)?
+                .context("missing Darwin repository-state selection")?;
+            assert_eq!(explicit.registry_path()?, registry);
+            let configured = explicit
+                .open_supervisor_worktree_root()?
+                .context("missing root")?;
+            assert_eq!(configured.path(), external_root);
+            Ok(())
+        })?;
+
+        let store = MachineGlobalStore::open_config(&config_path)?;
+        let reserved =
+            store.reserve_random_direct_child_directory("external", OsStr::new("probe-"))?;
+        store.remove_empty_reserved_direct_child_directory("external", reserved)?;
+        let coordinate = DeclaredPathCoordinate::new("external", "nested/victim")?;
+        let targets = || vec![DestructiveTargetInput::Declared(coordinate.clone())];
+        let GateOutcome::Allowed(claim) =
+            store.claim("worker", "claim", vec![coordinate.clone()])?
+        else {
+            bail!("claim was denied");
+        };
+        assert_eq!(
+            MachineGlobalStore::open_config(&config_path)?
+                .owner(&coordinate)?
+                .len(),
+            1
+        );
+        assert!(matches!(
+            store.quarantine_at("cleanup", "blocked", targets(), 100)?,
+            GateOutcome::Denied(_)
+        ));
+        assert_eq!(fs::read(victim.join("data"))?, b"retained");
+        assert!(store.release("worker", claim.token)?);
+
+        let GateOutcome::Allowed(operation) =
+            store.quarantine_at("cleanup", "quarantine", targets(), 100)?
+        else {
+            bail!("quarantine was denied");
+        };
+        let quarantined = parent.path().join(&operation.targets[0].quarantine_name);
+        assert!(!victim.exists());
+        assert_eq!(fs::read(quarantined.join("data"))?, b"retained");
+        let reopened = MachineGlobalStore::open_config(&config_path)?;
+        let GateOutcome::Allowed(restored) =
+            reopened.restore("cleanup", "restore", operation.id)?
+        else {
+            bail!("restore was denied");
+        };
+        assert_eq!(restored.targets[0].state, RetentionTargetState::Restored);
+        assert_eq!(fs::read(victim.join("data"))?, b"retained");
+        assert!(!quarantined.exists());
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
