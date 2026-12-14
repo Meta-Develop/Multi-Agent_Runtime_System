@@ -72,6 +72,8 @@ pub struct RepositoryStateSelection {
 impl RepositoryStateSelection {
     /// Reads configuration without opening stores, creating locks, or repairing state.
     pub fn load(path: &Path) -> Result<Self> {
+        // External repository-state authorization still depends on the Linux
+        // control-root policy even where local retention has a mount backend.
         #[cfg(not(target_os = "linux"))]
         {
             let bytes = BoundedRegularReader::read(path, CONFIG_MAX_BYTES)?;
@@ -89,6 +91,10 @@ impl RepositoryStateSelection {
             validate_machine_global_config_metadata,
         )?;
         let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+        #[cfg(target_os = "macos")]
+        if config.repository_state_root.is_some() {
+            bail!("external repository-state binding requires Linux mount and owner validation");
+        }
         if config.version != CONFIG_VERSION {
             bail!(
                 "unsupported machine-global config version {}",
@@ -162,7 +168,7 @@ impl RepositoryStateSelection {
     }
 
     /// Tests must explicitly inject one shared authority, never change process HOME/XDG.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn with_test_registry(mut self, path: PathBuf) -> Self {
         self.registry_override = Some(path);
         self
@@ -185,7 +191,7 @@ pub(crate) const REPOSITORY_STATE_REGISTRY_BASENAME: &str =
 /// Resolve from the OS account database, never from caller-controlled config or
 /// environment paths. Switching HOME, XDG_CONFIG_HOME, or --machine-global-config
 /// cannot create a new empty repository registration authority.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -231,7 +237,7 @@ pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
     Ok(home.join(REPOSITORY_STATE_REGISTRY_BASENAME))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
     bail!("external repository-state binding requires Linux mount and owner validation")
 }
@@ -261,7 +267,7 @@ pub(crate) fn repository_state_config_path() -> Result<PathBuf> {
 }
 
 pub(crate) fn default_repository_state_selection() -> Result<Option<RepositoryStateSelection>> {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     if let Some(selection) = TEST_REPOSITORY_STATE_SELECTION.with(|slot| slot.borrow().clone()) {
         selection.revalidate()?;
         return Ok(Some(selection));
@@ -285,12 +291,12 @@ pub(crate) fn default_repository_state_selection() -> Result<Option<RepositorySt
 
 // Unit tests inject a scoped authority without changing process HOME/XDG or
 // touching the real account registry. Production selection has no mutable slot.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 thread_local! {
     static TEST_REPOSITORY_STATE_SELECTION: std::cell::RefCell<Option<RepositoryStateSelection>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn with_test_repository_state_selection<T>(
     selection: RepositoryStateSelection,
     body: impl FnOnce() -> T,
@@ -308,7 +314,7 @@ pub(crate) fn with_test_repository_state_selection<T>(
 pub(crate) fn repository_state_selection_for_config(
     path: &Path,
 ) -> Result<Option<RepositoryStateSelection>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let selection = RepositoryStateSelection::load(path)?;
         #[cfg(test)]
@@ -327,7 +333,7 @@ pub(crate) fn repository_state_selection_for_config(
         };
         Ok(Some(selection))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         // Inspection can refuse unsupported external selection without claiming
         // that this platform authenticated an authority or opened a store.
@@ -788,7 +794,7 @@ impl MachineGlobalStore {
         Ok(coordinate)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     pub(crate) fn reserve_random_direct_child_directory(
         &self,
         root_id: &str,
@@ -1500,14 +1506,23 @@ impl MachineGlobalStore {
             root.safe.verify_linux_mount_id(root.mount_id)?;
             return Ok(root.safe.clone());
         }
-        let parent =
-            SafeRoot::open_existing(root.safe.path().join(parent_relative)).with_context(|| {
-                format!(
-                    "declared coordinate parent is unsafe or non-canonical: {}:{}",
-                    coordinate.root_id(),
-                    parent_relative.display()
-                )
-            })?;
+        #[cfg(not(target_os = "macos"))]
+        let parent = SafeRoot::open_existing(root.safe.path().join(parent_relative));
+        #[cfg(target_os = "macos")]
+        let parent = root
+            .safe
+            .open_darwin_relative_directory(parent_relative)
+            .and_then(|parent| {
+                require_exact_canonical_directory(parent.path())?;
+                Ok(parent)
+            });
+        let parent = parent.with_context(|| {
+            format!(
+                "declared coordinate parent is unsafe or non-canonical: {}:{}",
+                coordinate.root_id(),
+                parent_relative.display()
+            )
+        })?;
         root.safe.verify_linux_mount_id(root.mount_id)?;
         parent
             .verify_linux_mount_id(root.mount_id)
@@ -2141,6 +2156,100 @@ fn run_before_recovery_mutation_hook() {
             hook();
         }
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn darwin_config_claim_quarantine_restore_round_trip() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let state_root = base.join("machine-state");
+        let external_root = base.join("external");
+        let root = SafeRoot::open_or_create(&external_root)?;
+        SafeRoot::open_or_create(&state_root)?;
+        let parent = root.reserve_direct_child_directory("nested")?;
+        let victim = parent.path().join("victim");
+        fs::create_dir(&victim)?;
+        fs::write(victim.join("data"), b"retained")?;
+        let config_path = base.join("machine-global.json");
+        let config = MachineGlobalConfig {
+            version: CONFIG_VERSION,
+            state_root,
+            repository_state_root: None,
+            supervisor_worktree_root: Some(external_root.clone()),
+            roots: vec![DeclaredGlobalRootConfig {
+                id: "external".into(),
+                path: external_root.clone(),
+                protected_paths: vec![],
+                quarantine_grace_seconds: 30,
+            }],
+        };
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o666))?;
+        assert!(RepositoryStateSelection::load(&config_path).is_err());
+        assert!(MachineGlobalStore::open_config(&config_path).is_err());
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600))?;
+        let registry = base.join("registry");
+        let selection =
+            RepositoryStateSelection::load(&config_path)?.with_test_registry(registry.clone());
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            let explicit = repository_state_selection_for_config(&config_path)?
+                .context("missing Darwin repository-state selection")?;
+            assert_eq!(explicit.registry_path()?, registry);
+            let configured = explicit
+                .open_supervisor_worktree_root()?
+                .context("missing root")?;
+            assert_eq!(configured.path(), external_root);
+            Ok(())
+        })?;
+
+        let store = MachineGlobalStore::open_config(&config_path)?;
+        let reserved =
+            store.reserve_random_direct_child_directory("external", OsStr::new("probe-"))?;
+        store.remove_empty_reserved_direct_child_directory("external", reserved)?;
+        let coordinate = DeclaredPathCoordinate::new("external", "nested/victim")?;
+        let targets = || vec![DestructiveTargetInput::Declared(coordinate.clone())];
+        let GateOutcome::Allowed(claim) =
+            store.claim("worker", "claim", vec![coordinate.clone()])?
+        else {
+            bail!("claim was denied");
+        };
+        assert_eq!(
+            MachineGlobalStore::open_config(&config_path)?
+                .owner(&coordinate)?
+                .len(),
+            1
+        );
+        assert!(matches!(
+            store.quarantine_at("cleanup", "blocked", targets(), 100)?,
+            GateOutcome::Denied(_)
+        ));
+        assert_eq!(fs::read(victim.join("data"))?, b"retained");
+        assert!(store.release("worker", claim.token)?);
+
+        let GateOutcome::Allowed(operation) =
+            store.quarantine_at("cleanup", "quarantine", targets(), 100)?
+        else {
+            bail!("quarantine was denied");
+        };
+        let quarantined = parent.path().join(&operation.targets[0].quarantine_name);
+        assert!(!victim.exists());
+        assert_eq!(fs::read(quarantined.join("data"))?, b"retained");
+        let reopened = MachineGlobalStore::open_config(&config_path)?;
+        let GateOutcome::Allowed(restored) =
+            reopened.restore("cleanup", "restore", operation.id)?
+        else {
+            bail!("restore was denied");
+        };
+        assert_eq!(restored.targets[0].state, RetentionTargetState::Restored);
+        assert_eq!(fs::read(victim.join("data"))?, b"retained");
+        assert!(!quarantined.exists());
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
