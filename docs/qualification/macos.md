@@ -487,9 +487,11 @@ reviewed build.
 
 Then build the credential-free export. It holds only the listed entries of
 `$base`, minus the secret patterns. The verification step requires the durable
-state file and the post-run status to parse and agree, reads the secret values
-from the originals, and scans every member name, link name and file for them
-without printing them:
+state file to pass strict schema and checksum validation, the post-run status
+and every private receipt to agree with it, and no `.mars-secure-*` entry under
+`$base/state` or `$repo`. It reads the secret values from the originals and
+scans every member name, link name and file for them. A failure prints only a
+fixed code, never a path or value:
 
 ```bash
 archive="$HOME/mars-qual/$run_id.tar.gz"
@@ -500,6 +502,7 @@ tar -C "$base" -czf "$archive" \
   --exclude='*.key.*' --exclude='auth.json' --exclude='codex-home' \
   evidence goal.md machine-global.json repo || exit 1
 python3 -I - "$base" "$OUT" "$archive" <<'PY' || exit 1
+import hmac
 import json
 import os
 import re
@@ -509,20 +512,26 @@ import tarfile
 from fnmatch import fnmatchcase
 
 STATE_FILE = "machine-global-state-v1.json"
-JSON_SECRETS = (STATE_FILE, "machine-global-retention-*", "*.private.json")
-RAW_SECRETS = ("*.key", "*.key.*", ".mars-secure-*", "auth.json")
+RECEIPTS = ("machine-global-retention-*", "*.private.json")
+TEMPORARY = ".mars-secure-*"
+RAW_SECRETS = ("*.key", "*.key.*", "auth.json")
 FORBIDDEN = ("machine-global-state-*", "machine-global-retention-*", "*.private.json",
              ".mars-secure-*", "*.key", "*.key.*", "auth.json", "codex-home")
 REQUIRED = {"goal.md", "machine-global.json", "evidence/run.exit",
             "evidence/collect.exit", "evidence/machine-global-status-after.json"}
 TOKEN = re.compile(r"[0-9a-f]{64}")
-OPERATION_FIELDS = ("id", "owner", "created_at_epoch_seconds",
-                    "purge_after_epoch_seconds", "targets")
+IDENTIFIER = re.compile(r"[A-Za-z0-9._-]+")
+STATES = ("planned", "quarantined", "restored", "purged")
 
 
-def require(condition, message):
+def fail(code):
+    sys.stderr.write(f"export verification failed: {code}\n")
+    raise SystemExit(1)
+
+
+def require(condition, code):
     if not condition:
-        sys.exit("export verification failed: " + message)
+        fail(code)
 
 
 def matches(name, patterns):
@@ -530,36 +539,178 @@ def matches(name, patterns):
 
 
 def read_regular(path):
-    require(stat.S_ISREG(os.lstat(path).st_mode), "not a regular file: " + path)
+    require(stat.S_ISREG(os.lstat(path).st_mode), "not-a-regular-file")
     with open(path, "rb") as stream:
         return stream.read()
 
 
 def unique_object(pairs):
     value = dict(pairs)
-    require(len(value) == len(pairs), "duplicate JSON key")
+    require(len(value) == len(pairs), "duplicate-json-key")
     return value
 
 
+def reject_constant(_):
+    fail("non-standard-json-constant")
+
+
 def strict_json(path):
-    try:
-        text = read_regular(path).decode("utf-8")
-        return json.loads(text, object_pairs_hook=unique_object)
-    except (OSError, ValueError, RecursionError):
-        sys.exit("export verification failed: missing or malformed JSON: " + path)
+    return json.loads(read_regular(path).decode("utf-8"),
+                      object_pairs_hook=unique_object,
+                      parse_constant=reject_constant)
 
 
-def secret_strings(value, secret=False):
-    """Every non-empty string below a key ending in "token" or "secret"."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            yield from secret_strings(
-                item, secret or key.lower().endswith(("token", "secret")))
-    elif isinstance(value, list):
-        for item in value:
-            yield from secret_strings(item, secret)
-    elif secret and isinstance(value, str) and value:
-        yield value
+# Each validator returns a copy in the field order of the Rust structs in
+# src/machine_global.rs, so that the payload checksum can be recomputed.
+def record(value, fields):
+    require(type(value) is dict and set(value) == set(fields), "schema-fields")
+    return {name: check(value[name]) for name, check in fields.items()}
+
+
+def number(value):
+    require(type(value) is int and 0 <= value < 2 ** 64, "schema-integer")
+    return value
+
+
+def positive(value):
+    require(number(value) > 0, "schema-integer")
+    return value
+
+
+def text(value):
+    require(type(value) is str and value != "", "schema-string")
+    return value
+
+
+def identifier(value):
+    require(IDENTIFIER.fullmatch(text(value)) and value not in (".", ".."),
+            "schema-identifier")
+    return value
+
+
+def bearer(value):
+    require(TOKEN.fullmatch(text(value)), "schema-token")
+    return value
+
+
+def relative_path(value):
+    require(all(part not in ("", ".", "..") for part in text(value).split("/"))
+            and not any(c < " " or "\x7f" <= c <= "\x9f" for c in value),
+            "schema-path")
+    return value
+
+
+def target_state(value):
+    require(type(value) is str and value in STATES, "schema-target-state")
+    return value
+
+
+def sequence(value, check):
+    require(type(value) is list and value, "schema-list")
+    return [check(item) for item in value]
+
+
+def mapping(value, check, order=None):
+    require(type(value) is dict, "schema-map")
+    return {key: check(value[key]) for key in sorted(value, key=order)}
+
+
+def identity(value):
+    return record(value, {"device": number, "file": number})
+
+
+def coordinate(value):
+    return record(value, {"root_id": identifier, "relative": relative_path})
+
+
+def claim(value):
+    return record(value, {
+        "token": bearer, "owner": identifier,
+        "targets": lambda v: sequence(v, coordinate)})
+
+
+def target(value):
+    return record(value, {
+        "coordinate": coordinate, "quarantine_name": text,
+        "cleanup_name": text, "identity": identity, "state": target_state})
+
+
+def operation(value):
+    checked = record(value, {
+        "id": positive, "token": bearer, "owner": identifier,
+        "created_at_epoch_seconds": number,
+        "purge_after_epoch_seconds": number,
+        "targets": lambda v: sequence(v, target)})
+    states = {item["state"] for item in checked["targets"]}
+    require(not {"restored", "purged"} <= states, "mixed-target-states")
+    return checked
+
+
+def operation_order(key):
+    require(re.fullmatch(r"[1-9][0-9]*", key), "operation-key")
+    return int(key)
+
+
+def payload(value):
+    return record(value, {
+        "config_fingerprint": text,
+        "root_identities": lambda v: mapping(v, identity),
+        "next_operation_id": positive,
+        "claims": lambda v: mapping(v, claim),
+        "retention_operations":
+            lambda v: mapping(v, operation, operation_order)})
+
+
+def stable_checksum(data):
+    """Same digest as stable_checksum in src/safe_state.rs."""
+    first, second, mask = 0xcbf29ce484222325, 0x84222325cbf29ce4, 2 ** 64 - 1
+    for byte in data:
+        first = ((first ^ byte) * 0x100000001b3) & mask
+        second = ((second ^ (byte << 1)) * 0x9e3779b185ebca87) & mask
+    return f"maco-v1-{first:016x}{second:016x}-{len(data)}"
+
+
+def durable_state(path):
+    envelope = strict_json(path)
+    require(type(envelope) is dict
+            and set(envelope) == {"version", "checksum", "payload"}
+            and type(envelope["version"]) is int and envelope["version"] == 1,
+            "state-envelope")
+    checksum = text(envelope["checksum"])
+    state = payload(envelope["payload"])
+    canonical_bytes = json.dumps(
+        state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    require(hmac.compare_digest(stable_checksum(canonical_bytes).encode("ascii"),
+                                checksum.encode("utf-8")), "state-checksum")
+    for key, item in state["claims"].items():
+        require(item["token"] == key, "claim-key-mismatch")
+    for key, item in state["retention_operations"].items():
+        require(str(item["id"]) == key, "operation-key-mismatch")
+        require(item["id"] < state["next_operation_id"], "operation-counter")
+    return state
+
+
+def check_receipt(name, document, operations):
+    receipt = operation(document)
+    require(name == f"machine-global-retention-{receipt['id']}.private.json",
+            "receipt-name")
+    durable = operations.get(str(receipt["id"]))
+    require(durable is not None, "receipt-unknown-operation")
+    require(hmac.compare_digest(receipt["token"], durable["token"]),
+            "receipt-token")
+    for field in ("owner", "created_at_epoch_seconds",
+                  "purge_after_epoch_seconds"):
+        require(receipt[field] == durable[field], "receipt-immutable-field")
+    require(len(receipt["targets"]) == len(durable["targets"]),
+            "receipt-immutable-field")
+    for before, after in zip(receipt["targets"], durable["targets"]):
+        for field in ("coordinate", "quarantine_name", "cleanup_name",
+                      "identity"):
+            require(before[field] == after[field], "receipt-immutable-field")
+        # A receipt is written once, after quarantine; only restore or purge
+        # may change the durable state afterwards.
+        require(before["state"] == "quarantined" and after["state"] != "planned",
+                "receipt-transition")
 
 
 def canonical(items):
@@ -568,107 +719,89 @@ def canonical(items):
 
 def verify(base, out, archive):
     status = strict_json(os.path.join(out, "machine-global-status-after.json"))
-    require(set(status) == {"claims", "retention_operations"}
-            and all(isinstance(value, list) for value in status.values()),
-            "unexpected status shape")
-    envelope = strict_json(os.path.join(base, "state", STATE_FILE))
-    require(set(envelope) == {"version", "checksum", "payload"}
-            and envelope["version"] == 1, "unexpected durable state envelope")
-    claims = envelope["payload"]["claims"]
-    operations = envelope["payload"]["retention_operations"]
-    require(isinstance(claims, dict) and isinstance(operations, dict),
-            "unexpected durable state shape")
-
-    expected = set()
-    for key, claim in claims.items():
-        require(set(claim) == {"token", "owner", "targets"} and claim["token"] == key
-                and TOKEN.fullmatch(key), "claim token missing or inconsistent")
-        expected.add(key)
-    for key, operation in operations.items():
-        require(set(operation) == set(OPERATION_FIELDS) | {"token"}
-                and str(operation["id"]) == key
-                and TOKEN.fullmatch(operation["token"]),
-                "retention operation token missing or inconsistent")
-        expected.add(operation["token"])
+    require(type(status) is dict
+            and set(status) == {"claims", "retention_operations"}
+            and all(type(value) is list for value in status.values()),
+            "status-shape")
+    state_path = os.path.join(base, "state", STATE_FILE)
+    state = durable_state(state_path)
+    claims = state["claims"]
+    operations = state["retention_operations"]
     require(canonical(status["claims"]) == canonical(
         {"owner": c["owner"], "targets": c["targets"]} for c in claims.values()),
-        "claims differ between status and durable state")
+        "status-claims-differ")
     require(canonical(status["retention_operations"]) == canonical(
-        {field: o[field] for field in OPERATION_FIELDS} for o in operations.values()),
-        "retention operations differ between status and durable state")
+        {k: v for k, v in o.items() if k != "token"} for o in operations.values()),
+        "status-retention-differs")
 
-    tokens, raw, receipts = set(claims), set(), 0
+    # Every receipt must match a durable operation, so these are all tokens.
+    # The set is empty only for a verified state without claims or operations.
+    tokens = set(claims) | {o["token"] for o in operations.values()}
+    raw = set()
 
-    def walk_error(error):
-        raise error
+    def walk_error(_):
+        fail("unreadable-directory")
 
     for top in ("state", "repo"):
-        for root, directories, files in os.walk(os.path.join(base, top),
-                                                onerror=walk_error):
-            for name in directories + files:
-                if not matches(name, JSON_SECRETS + RAW_SECRETS):
+        for root, directories, files in os.walk(
+                os.path.join(base, top), topdown=True, onerror=walk_error,
+                followlinks=False):
+            entries = directories + files
+            require(not any(fnmatchcase(n, TEMPORARY) for n in entries),
+                    "leftover-temporary-entry")
+            for name in entries:
+                if not matches(name, (STATE_FILE,) + RECEIPTS + RAW_SECRETS):
                     continue
                 path = os.path.join(root, name)
-                mode = os.lstat(path).st_mode
-                if stat.S_ISDIR(mode):
+                if stat.S_ISDIR(os.lstat(path).st_mode):
                     continue  # its contents are visited by the walk
-                require(not fnmatchcase(name, ".mars-secure-*.tmp"),
-                        "leftover temporary file: " + path)
-                if matches(name, JSON_SECRETS):
-                    document = strict_json(path)
-                    tokens.update(secret_strings(document))
-                    if fnmatchcase(name, "machine-global-retention-*"):
-                        require(TOKEN.fullmatch(str(document.get("token", ""))),
-                                "receipt has no token: " + path)
-                        receipts += 1
-                    continue
-                data = read_regular(path)
-                raw.update((data, data.strip()))
-                if not matches(name, ("*.key", "*.key.*")):
-                    raw.update(re.findall(rb"[0-9a-f]{64}", data))
-                    raw.update(re.findall(
-                        rb'(?i)"[a-z0-9_]*(?:token|secret|api_key)"'
-                        rb'\s*:\s*"((?:\\.|[^"\\])+)"', data))
+                if name == STATE_FILE:
+                    require(path == state_path, "stray-state-file")
+                elif matches(name, RECEIPTS):
+                    check_receipt(name, strict_json(path), operations)
+                else:
+                    data = read_regular(path)
+                    raw.update((data, data.strip()))
+                    if not matches(name, ("*.key", "*.key.*")):
+                        raw.update(re.findall(rb"[0-9a-f]{64}", data))
+                        raw.update(re.findall(
+                            rb'(?i)"[a-z0-9_]*(?:token|secret|api_key)"'
+                            rb'\s*:\s*"((?:\\.|[^"\\])+)"', data))
 
-    require(expected <= tokens, "an expected token was not extracted")
-    if not tokens:
-        require(not (claims or operations or status["claims"]
-                     or status["retention_operations"] or receipts),
-                "no token values despite claims, operations or receipts")
-    secrets = {token.encode("utf-8", "surrogatepass") for token in tokens} | raw
+    secrets = {token.encode("ascii") for token in tokens} | raw
     secrets.discard(b"")
 
     def scan(data):
         require(not any(secret in data for secret in secrets),
-                "a secret value is present in the archive")
+                "secret-in-archive")
 
     names = set()
     with tarfile.open(archive, "r:gz", encoding="utf-8") as bundle:
         members = bundle.getmembers()
-        require(members, "empty archive")
+        require(members, "empty-archive")
         for member in members:
-            for text in (member.name, member.linkname):
-                scan(text.encode("utf-8", "surrogateescape"))
+            for label in (member.name, member.linkname):
+                scan(label.encode("utf-8", "surrogateescape"))
             parts = [part for part in member.name.split("/") if part not in ("", ".")]
             require(parts and parts[0] != "state" and ".." not in parts
                     and not any(matches(part, FORBIDDEN) for part in parts),
-                    "forbidden archive member")
+                    "forbidden-archive-member")
             names.add("/".join(parts))
             if member.isfile():
                 scan(bundle.extractfile(member).read())
             else:
                 require(member.isdir() or member.issym() or member.islnk(),
-                        "unexpected archive member type")
+                        "unexpected-member-type")
     require(REQUIRED <= names and any(n.startswith("repo/") for n in names),
-            "required archive member is missing")
+            "missing-archive-member")
     print(f"export verified: {len(names)} members, {len(secrets)} secret values")
 
 
 def main(arguments):
     try:
         verify(*arguments)
-    except Exception as error:  # never print details that could hold a secret
-        sys.exit("export verification failed: " + type(error).__name__)
+    except Exception:  # exception text can hold a path or a secret
+        fail("unexpected-error")
 
 
 if __name__ == "__main__":
@@ -677,8 +810,10 @@ PY
 sha256sum "$archive" > "$archive.sha256" || exit 1
 ```
 
-A missing or malformed durable state file fails the check: a run that used
-`--machine-global-config` is never treated as an empty one. The scan reads raw
+A missing, malformed or checksum-mismatched durable state file fails the check:
+a run that used `--machine-global-config` is never treated as an empty one. A
+receipt must name a durable operation and match its token and immutable
+fields; only a later restore or purge may differ. The scan reads raw
 member bytes; it does not decompress Git objects or other compressed content.
 `$base/state`, private receipts, keys and any scan output stay outside the
 export. If any line fails, do not copy the archive. Only after the whole block
