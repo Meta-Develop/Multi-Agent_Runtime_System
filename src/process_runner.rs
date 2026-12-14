@@ -13,6 +13,9 @@ use owned_active_session::OwnedTree;
 use owned_active_session::{ActiveSessionAdmission, ActiveSessionClock, ActiveSessionMonitor};
 #[cfg(target_os = "linux")]
 mod claude;
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)] // The proof harness is not wired to production admission.
+mod darwin_containment;
 #[cfg(target_os = "linux")]
 pub(crate) use claude::CLAUDE_CHILD_LOOPBACK_BASE_URL;
 
