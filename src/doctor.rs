@@ -442,16 +442,23 @@ fn evaluate(snapshot: &Snapshot) -> Report {
         storage.observations.wsl_route = Some(route.clone());
     }
     if let Some(route) = snapshot.macos_route.as_ref().filter(|_| !snapshot.linux) {
+        let helpers = route
+            .trusted_helpers
+            .iter()
+            .map(|row| format!("{}={} ({})", row.id, row.status.as_str(), row.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
         checks[0] = check(
             "platform",
             Status::Fail,
             &format!(
-                "macOS arch={}; trusted git={} ({}); trusted gh={} ({}); {}; interim routes: {}",
+                "macOS arch={}; trusted git={} ({}); trusted gh={} ({}); helper file policy: {}; {}; interim routes: {}",
                 route.arch,
                 route.trusted_git.status.as_str(),
                 route.trusted_git.reason,
                 route.trusted_gh.status.as_str(),
                 route.trusted_gh.reason,
+                helpers,
                 route.containment_status.reason,
                 route
                     .interim_routes

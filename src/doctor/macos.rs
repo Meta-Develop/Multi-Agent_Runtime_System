@@ -3,18 +3,22 @@
 
 use super::{check, one_line, Check, Status};
 use crate::host_storage::MacOsRoute;
+use crate::merge::MacOsExecutableProvenance;
 use crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL;
 
-const TOOL_REMEDY: &str = "check the root-owned executable and safe ancestors at a fixed system entry under /opt/homebrew/bin, /usr/local/bin, /usr/bin, or /bin; group/world-writable paths are refused; PATH is not used";
+const TOOL_REMEDY: &str = "check the root-owned system entry or the root- or effective-user-owned entry under /opt/homebrew/bin or /usr/local/bin; group/world-writable paths are refused; PATH is not used";
 const CONTAINMENT_REMEDY: &str =
     "run the entire workflow on a qualified Linux coordinator until a reviewed Darwin containment backend lands";
-const MAX_OBSERVATION_CHARS: usize = 1024;
+// Keep the combined text row bounded even when every tool observation needs escaping.
+const MAX_OBSERVATION_CHARS: usize = 384;
+const TOOLS: [&str; 7] = ["git", "gh", "sh", "env", "sleep", "stat", "codex"];
+
+type ToolObservation = Result<(String, MacOsExecutableProvenance), String>;
 
 /// Injectable observations keep evaluation independent of the host and ambient PATH.
 struct MacOsObservations {
     arch: String,
-    trusted_git: Result<String, String>,
-    trusted_gh: Result<String, String>,
+    tools: [ToolObservation; TOOLS.len()],
 }
 
 fn bounded_one_line(value: &str) -> String {
@@ -26,26 +30,46 @@ fn bounded_one_line(value: &str) -> String {
     )
 }
 
-fn tool_check(id: &'static str, observation: &Result<String, String>) -> Check {
+fn tool_check(id: &'static str, observation: &ToolObservation) -> Check {
     match observation {
-        Ok(path) => check(
-            id,
-            Status::Pass,
-            &format!(
-                "trusted executable (file policy only): {}",
-                bounded_one_line(path)
-            ),
-            TOOL_REMEDY,
-        ),
+        Ok((path, provenance)) => {
+            let (status, description) = match provenance {
+                MacOsExecutableProvenance::System => (Status::Pass, "root-owned system executable"),
+                MacOsExecutableProvenance::Homebrew { user_owned: false } => {
+                    (Status::Pass, "root-owned Homebrew executable")
+                }
+                MacOsExecutableProvenance::Homebrew { user_owned: true } => (
+                    Status::Warn,
+                    "user-owned Homebrew executable with ancestors verified non-writable by group or others using Unix mode bits",
+                ),
+            };
+            check(
+                id,
+                status,
+                &format!(
+                    "{description} (file policy only): {}",
+                    bounded_one_line(path)
+                ),
+                TOOL_REMEDY,
+            )
+        }
         Err(error) => check(id, Status::Fail, &bounded_one_line(error), TOOL_REMEDY),
     }
 }
 
 fn evaluate(observations: &MacOsObservations) -> MacOsRoute {
+    let [git, gh, sh, env, sleep, stat, codex] = &observations.tools;
     MacOsRoute {
         arch: bounded_one_line(&observations.arch),
-        trusted_git: tool_check("trusted_git", &observations.trusted_git),
-        trusted_gh: tool_check("trusted_gh", &observations.trusted_gh),
+        trusted_git: tool_check("trusted_git", git),
+        trusted_gh: tool_check("trusted_gh", gh),
+        trusted_helpers: vec![
+            tool_check("sh", sh),
+            tool_check("env", env),
+            tool_check("sleep", sleep),
+            tool_check("stat", stat),
+            tool_check("codex", codex),
+        ],
         containment_status: check(
             "containment_status",
             Status::Fail,
@@ -71,16 +95,13 @@ fn evaluate(observations: &MacOsObservations) -> MacOsRoute {
 
 #[cfg(target_os = "macos")]
 pub(super) fn collect_native() -> MacOsRoute {
-    // Resolve and inspect files through the existing trust policy; never execute git/gh.
-    let trusted = |name| {
-        crate::merge::resolve_trusted_executable(name)
-            .map(|path| path.to_string_lossy().into_owned())
-            .map_err(|error| error.to_string())
-    };
     evaluate(&MacOsObservations {
         arch: std::env::consts::ARCH.to_owned(),
-        trusted_git: trusted("git"),
-        trusted_gh: trusted("gh"),
+        tools: TOOLS.map(|name| {
+            crate::merge::resolve_macos_trusted_executable(name)
+                .map(|(path, provenance)| (path.to_string_lossy().into_owned(), provenance))
+                .map_err(|error| error.to_string())
+        }),
     })
 }
 
@@ -92,8 +113,20 @@ mod tests {
     fn healthy_observations(arch: &str) -> MacOsObservations {
         MacOsObservations {
             arch: arch.to_owned(),
-            trusted_git: Ok("/usr/bin/git".to_owned()),
-            trusted_gh: Ok("/opt/homebrew/Cellar/gh/1/bin/gh".to_owned()),
+            tools: TOOLS.map(|name| {
+                let (path, provenance) = match name {
+                    "sh" | "sleep" => (format!("/bin/{name}"), MacOsExecutableProvenance::System),
+                    "gh" | "codex" => (
+                        format!("/opt/homebrew/Cellar/{name}/1/bin/{name}"),
+                        MacOsExecutableProvenance::Homebrew { user_owned: false },
+                    ),
+                    _ => (
+                        format!("/usr/bin/{name}"),
+                        MacOsExecutableProvenance::System,
+                    ),
+                };
+                Ok((path, provenance))
+            }),
         }
     }
 
@@ -148,6 +181,18 @@ mod tests {
             assert_eq!(route.arch, arch);
             assert_eq!(route.trusted_git.status, Status::Pass);
             assert_eq!(route.trusted_gh.status, Status::Pass);
+            assert_eq!(
+                route
+                    .trusted_helpers
+                    .iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                ["sh", "env", "sleep", "stat", "codex"]
+            );
+            assert!(route
+                .trusted_helpers
+                .iter()
+                .all(|row| row.status == Status::Pass));
             assert!(route.trusted_git.reason.contains("file policy only"));
             assert!(route.trusted_gh.reason.contains("file policy only"));
             assert_eq!(route.containment_status.status, Status::Fail);
@@ -176,14 +221,53 @@ mod tests {
     }
 
     #[test]
+    fn user_owned_homebrew_tools_warn_in_json_and_text() {
+        let mut observations = healthy_observations("aarch64");
+        for (index, name) in [(0, "git"), (1, "gh"), (6, "codex")] {
+            observations.tools[index] = Ok((
+                format!("/opt/homebrew/Cellar/{name}/1/bin/{name}"),
+                MacOsExecutableProvenance::Homebrew { user_owned: true },
+            ));
+        }
+        let report = crate::doctor::evaluate(&macos_snapshot(&observations));
+        assert_report_contract(&report);
+        let route = report.storage.observations.macos_route.as_ref().unwrap();
+        let warning = "user-owned Homebrew executable with ancestors verified non-writable";
+        for row in [
+            &route.trusted_git,
+            &route.trusted_gh,
+            &route.trusted_helpers[4],
+        ] {
+            assert_eq!(row.status, Status::Warn);
+            assert!(row.reason.contains(warning));
+        }
+        let mut text = Vec::new();
+        crate::doctor::render(&report, false, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        for name in ["git", "gh", "codex"] {
+            assert!(text.contains(&format!("{name}=WARN ({warning}")));
+        }
+        let json = serde_json::to_value(&report).unwrap();
+        let json_route = &json["storage"]["observations"]["macos_route"];
+        assert_eq!(json_route["trusted_git"]["status"], "WARN");
+        assert_eq!(json_route["trusted_helpers"][4]["status"], "WARN");
+        assert_eq!(route.containment_status.status, Status::Fail);
+        assert_eq!(
+            route.containment_status.reason,
+            MACOS_REQUIRED_CONTAINMENT_REFUSAL
+        );
+        assert!(report.has_failures);
+    }
+
+    #[test]
     fn missing_or_untrusted_tools_are_reported_independently() {
         for (git_missing, gh_missing) in [(true, false), (false, true), (true, true)] {
             let mut observations = healthy_observations("aarch64");
             if git_missing {
-                observations.trusted_git = Err("no trusted git at fixed system entries".into());
+                observations.tools[0] = Err("no trusted git at fixed system entries".into());
             }
             if gh_missing {
-                observations.trusted_gh = Err("gh refused: unsafe owner or mode".into());
+                observations.tools[1] = Err("gh refused: unsafe owner or mode".into());
             }
             let report = crate::doctor::evaluate(&macos_snapshot(&observations));
             assert_report_contract(&report);
@@ -246,8 +330,14 @@ mod tests {
     #[test]
     fn macos_schema_v2_and_text_remain_bounded_and_sanitized() {
         let mut observations = healthy_observations("aarch64\n\r\t\0\u{1b}\u{2028}\u{2029}");
-        observations.trusted_git = Ok("/usr/bin/git\n\r\t\0\u{1b}".into());
-        observations.trusted_gh = Err("unsafe\n\r\t\0\u{1b}\u{2028}\u{2029}".repeat(2048));
+        observations.tools[0] = Ok((
+            "/usr/bin/git\n\r\t\0\u{1b}".into(),
+            MacOsExecutableProvenance::System,
+        ));
+        observations.tools[1] = Err("unsafe\n\r\t\0\u{1b}\u{2028}\u{2029}".repeat(2048));
+        for observation in &mut observations.tools[2..] {
+            *observation = Err("\n\r\t\0\u{1b}\u{2028}\u{2029}".repeat(2048));
+        }
         let report = crate::doctor::evaluate(&macos_snapshot(&observations));
         // Checks exact keys, all 11 host IDs, WARN rows 6.., all 10 storage IDs,
         // failure aggregation, and the fixed 24-line text layout on every OS.

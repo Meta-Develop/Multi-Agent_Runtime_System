@@ -3343,7 +3343,7 @@ fn trusted_executable_validation_rejects_user_owned_path_shadow() {
 
 #[test]
 fn trusted_executable_candidates_exclude_direct_nix_store_path_entries() {
-    let candidates = trusted_executable_entry_candidates_for_os("git", false);
+    let candidates = trusted_executable_entry_candidates("git");
     assert_eq!(
         candidates,
         [
@@ -3357,25 +3357,141 @@ fn trusted_executable_candidates_exclude_direct_nix_store_path_entries() {
         .all(|candidate| !candidate.starts_with("/nix/store")));
 }
 
+#[cfg(unix)]
 #[test]
 fn macos_trusted_executable_candidates_use_only_fixed_homebrew_and_system_entries() {
-    for name in ["git", "gh"] {
+    assert_eq!(MACOS_HOMEBREW_PREFIXES, ["/opt/homebrew", "/usr/local"]);
+    for (name, entries) in [
+        ("git", &["/usr/bin/git", "/bin/git"][..]),
+        ("gh", &["/usr/bin/gh", "/bin/gh"]),
+        ("sh", &["/bin/sh"]),
+        ("env", &["/usr/bin/env"]),
+        ("sleep", &["/bin/sleep"]),
+        ("stat", &["/usr/bin/stat"]),
+        ("codex", &[]),
+    ] {
+        assert_eq!(macos_system_executable_entries(name), Some(entries));
+    }
+    assert_eq!(macos_system_executable_entries("../git"), None);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn trusted_executable_resolver_keeps_macos_helpers_unsupported() {
+    for name in ["sh", "env", "sleep", "stat", "codex"] {
         assert_eq!(
-            trusted_executable_entry_candidates_for_os(name, true),
-            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-                .map(|directory| Path::new(directory).join(name))
-        );
-        assert_eq!(
-            trusted_executable_entry_candidates_for_os(name, false),
-            ["/run/current-system/sw/bin", "/usr/bin", "/bin"]
-                .map(|directory| Path::new(directory).join(name))
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            trusted_executable_entry_candidates(name),
-            trusted_executable_entry_candidates_for_os(name, cfg!(target_os = "macos"))
+            resolve_trusted_executable(name).unwrap_err().to_string(),
+            format!("unsupported trusted executable name '{name}'")
         );
     }
+}
+
+#[cfg(unix)]
+fn macos_executable_fixture(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"\xcf\xfa\xed\xfefixture").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_system_executable_requires_root_ownership_and_rejects_symlinks() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let exe = root.join("usr/bin/git");
+    macos_executable_fixture(&exe);
+    let owner = fs::metadata(&exe).unwrap().uid();
+    let is_root = |uid| uid == owner;
+    assert_eq!(
+        validate_macos_executable(&exe, &root, None, is_root, |_| false).unwrap(),
+        (exe.clone(), MacOsExecutableProvenance::System)
+    );
+    assert!(validate_macos_executable(&exe, &root, None, |_| false, is_root).is_err());
+    let link = exe.with_file_name("gh");
+    symlink("git", &link).unwrap();
+    assert!(validate_macos_executable(&link, &root, None, is_root, |_| false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_homebrew_executable_validates_direct_and_cellar_paths() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let prefix = root.join("homebrew");
+    let direct = prefix.join("bin/git");
+    let cellar = prefix.join("Cellar/gh/1/bin/gh");
+    macos_executable_fixture(&direct);
+    macos_executable_fixture(&cellar);
+    symlink("Cellar/gh/1", prefix.join("linked-keg")).unwrap();
+    let link = prefix.join("bin/gh");
+    symlink("../linked-keg/bin/gh", &link).unwrap();
+    let owner = fs::metadata(&direct).unwrap().uid();
+    for (entry, expected) in [(&direct, &direct), (&link, &cellar)] {
+        let observed =
+            validate_macos_executable(entry, &root, Some(&prefix), |_| false, |uid| uid == owner)
+                .unwrap();
+        assert_eq!(
+            observed,
+            (
+                expected.clone(),
+                MacOsExecutableProvenance::Homebrew { user_owned: true }
+            )
+        );
+    }
+    assert!(validate_macos_executable(&link, &root, Some(&prefix), |_| false, |_| false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_homebrew_executable_rejects_writable_components_and_prefix_escapes() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let prefix = root.join("opt/homebrew");
+    let bin = prefix.join("bin");
+    let cellar = prefix.join("Cellar");
+    let target = cellar.join("gh/1/bin/gh");
+    let outside = root.join("usr/local/bin/gh");
+    macos_executable_fixture(&target);
+    macos_executable_fixture(&outside);
+    fs::create_dir(&bin).unwrap();
+    let valid = bin.join("gh");
+    symlink("../Cellar/gh/1/bin/gh", &valid).unwrap();
+    let owner = fs::metadata(&target).unwrap().uid();
+    let resolve = |entry: &Path| {
+        validate_macos_executable(entry, &root, Some(&prefix), |_| false, |uid| uid == owner)
+    };
+    assert!(resolve(&valid).is_ok());
+    for (component, modes) in [
+        (&root.join("opt"), [0o775, 0o777]),
+        (&bin, [0o775, 0o777]),
+        (&cellar, [0o775, 0o777]),
+        (&target, [0o775, 0o757]),
+    ] {
+        let permissions = fs::metadata(component).unwrap().permissions();
+        for mode in modes {
+            fs::set_permissions(component, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                resolve(&valid).is_err(),
+                "accepted {component:?} at {mode:o}"
+            );
+        }
+        fs::set_permissions(component, permissions).unwrap();
+    }
+    let escape = bin.join("escape");
+    symlink(&outside, &escape).unwrap();
+    assert!(resolve(&escape).is_err());
+    let reentry = bin.join("reentry");
+    symlink("../../homebrew/Cellar/gh/1/bin/gh", &reentry).unwrap();
+    assert_eq!(fs::canonicalize(&reentry).unwrap(), target);
+    assert!(resolve(&reentry).is_err());
 }
 
 #[cfg(unix)]
