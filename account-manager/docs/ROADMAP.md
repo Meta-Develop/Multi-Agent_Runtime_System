@@ -230,9 +230,13 @@ reported identity, and advertises no capabilities. Adding, switching, and
 deleting remain blocked until the credential store and write path are
 `[verified-local]`.
 
-Packaging and signing work did not land in this wave. Platform-specific Windows
-and macOS verification is blocked on the current NixOS host and remains for
-platform CI or matching hosts. The headless Docker artifact is unimplemented.
+The `macos-dmg-preview` CI job builds unsigned preview `.dmg` artifacts for
+`aarch64` and `x86_64` on `macos-latest`, with verified `SHA256SUMS.txt` manifests
+and 7-day workflow-artifact retention. The job's existence does not establish
+a successful CI run or real-Mac acceptance. Signed/notarized macOS releases,
+Windows NSIS and Linux installers, the headless Docker image, and the release
+workflow remain open. Real-Mac installation, Keychain, and account-authority
+verification also remain open.
 
 **Exit criteria.** A user can install from a release artifact on each platform
 and complete a switch. Not met.
