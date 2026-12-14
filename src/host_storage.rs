@@ -83,6 +83,7 @@ pub(crate) struct MacOsRoute {
     pub(crate) arch: String,
     pub(crate) trusted_git: Check,
     pub(crate) trusted_gh: Check,
+    pub(crate) trusted_helpers: Vec<Check>,
     pub(crate) containment_status: Check,
     pub(crate) interim_routes: Vec<Check>,
 }

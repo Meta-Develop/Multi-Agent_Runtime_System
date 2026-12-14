@@ -1196,6 +1196,10 @@ pub(crate) fn resolve_trusted_executable(name: &str) -> Result<PathBuf> {
     if !matches!(name, "git" | "gh") {
         bail!("unsupported trusted executable name '{name}'");
     }
+    #[cfg(target_os = "macos")]
+    {
+        resolve_macos_trusted_executable(name).map(|(path, _)| path)
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = name;
@@ -1203,7 +1207,7 @@ pub(crate) fn resolve_trusted_executable(name: &str) -> Result<PathBuf> {
             "trusted Windows executable and ACL resolution is not implemented; refusing external command execution"
         );
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut inspected = BTreeSet::new();
         for candidate in trusted_executable_entry_candidates(name) {
@@ -1228,27 +1232,221 @@ pub(crate) fn resolve_trusted_executable(name: &str) -> Result<PathBuf> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn trusted_executable_entry_candidates(name: &str) -> Vec<PathBuf> {
-    trusted_executable_entry_candidates_for_os(name, false)
-}
-
-#[cfg(target_os = "macos")]
-fn trusted_executable_entry_candidates(name: &str) -> Vec<PathBuf> {
-    trusted_executable_entry_candidates_for_os(name, true)
-}
-
-#[cfg(any(unix, test))]
-fn trusted_executable_entry_candidates_for_os(name: &str, macos: bool) -> Vec<PathBuf> {
-    let directories: &[&str] = if macos {
-        &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-    } else {
-        &["/run/current-system/sw/bin", "/usr/bin", "/bin"]
-    };
-    directories
+    ["/run/current-system/sw/bin", "/usr/bin", "/bin"]
         .iter()
         .map(|directory| Path::new(directory).join(name))
         .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacOsExecutableProvenance {
+    System,
+    Homebrew { user_owned: bool },
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MACOS_HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_system_executable_entries(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "git" => &["/usr/bin/git", "/bin/git"],
+        "gh" => &["/usr/bin/gh", "/bin/gh"],
+        "sh" => &["/bin/sh", "/usr/bin/sh"],
+        "env" => &["/usr/bin/env", "/bin/env"],
+        "sleep" => &["/usr/bin/sleep", "/bin/sleep"],
+        "stat" => &["/usr/bin/stat", "/bin/stat"],
+        "codex" => &[],
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_macos_trusted_executable(
+    name: &str,
+) -> Result<(PathBuf, MacOsExecutableProvenance)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let system_entries = macos_system_executable_entries(name)
+        .with_context(|| format!("unsupported trusted executable name '{name}'"))?;
+    // SAFETY: geteuid has no preconditions and does not access Rust memory.
+    let effective_uid = unsafe { libc::geteuid() };
+    let system_candidates = || {
+        system_entries
+            .iter()
+            .map(|&entry| (PathBuf::from(entry), None))
+    };
+    let system_first = matches!(name, "sh" | "env" | "sleep" | "stat");
+    let mut candidates = Vec::new();
+    if system_first {
+        candidates.extend(system_candidates());
+    }
+    for prefix in MACOS_HOMEBREW_PREFIXES.map(Path::new) {
+        candidates.push((prefix.join("bin").join(name), Some(prefix)));
+    }
+    if !system_first {
+        candidates.extend(system_candidates());
+    }
+
+    let mut rejections = Vec::new();
+    for (candidate, prefix) in candidates {
+        match validate_macos_executable(
+            &candidate,
+            Path::new("/"),
+            prefix,
+            effective_uid,
+            |_, metadata| metadata.uid(),
+        ) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) => rejections.push(format!("{}: {error:#}", candidate.display())),
+        }
+    }
+    bail!(
+        "no executable met the macOS file policy for '{name}' at a fixed entry: {}",
+        rejections.join("; ")
+    )
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn validate_macos_executable(
+    candidate: &Path,
+    trust_root: &Path,
+    homebrew_prefix: Option<&Path>,
+    effective_uid: u32,
+    owner_uid: impl Fn(&Path, &fs::Metadata) -> u32,
+) -> Result<(PathBuf, MacOsExecutableProvenance)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let user_owned = std::cell::Cell::new(false);
+    let trusted_owner = |path: &Path, metadata: &fs::Metadata| {
+        let uid = owner_uid(path, metadata);
+        if uid == 0 {
+            return true;
+        }
+        if homebrew_prefix.is_some() && uid == effective_uid {
+            user_owned.set(true);
+            return true;
+        }
+        false
+    };
+    let base = homebrew_prefix.unwrap_or(trust_root);
+    let mut directory = base;
+    loop {
+        if !directory.starts_with(trust_root) {
+            bail!("trusted executable base is outside the trust root");
+        }
+        let metadata = fs::symlink_metadata(directory)?;
+        if !metadata.is_dir() || !trusted_owner(directory, &metadata) {
+            bail!(
+                "{} is not a directory with a trusted owner",
+                directory.display()
+            );
+        }
+        if metadata.mode() & 0o022 != 0 {
+            bail!("{} is group- or world-writable", directory.display());
+        }
+        if directory == trust_root {
+            break;
+        }
+        directory = directory
+            .parent()
+            .context("trusted executable omitted trust root")?;
+    }
+
+    let relative = candidate.strip_prefix(base)?;
+    let (canonical, metadata) = walk_macos_executable_path(
+        base,
+        base.to_path_buf(),
+        relative,
+        homebrew_prefix.is_some(),
+        &trusted_owner,
+        &mut 32,
+    )?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        bail!("trusted executable candidate is not an executable regular file");
+    }
+    if fs::canonicalize(candidate)? != canonical {
+        bail!("trusted executable candidate did not resolve to the inspected path");
+    }
+    validate_trusted_executable_header(&canonical)?;
+
+    let provenance = match homebrew_prefix {
+        None => MacOsExecutableProvenance::System,
+        Some(_) => MacOsExecutableProvenance::Homebrew {
+            user_owned: user_owned.get(),
+        },
+    };
+    Ok((canonical, provenance))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn walk_macos_executable_path(
+    base: &Path,
+    mut path: PathBuf,
+    relative: &Path,
+    allow_links: bool,
+    trusted_owner: &impl Fn(&Path, &fs::Metadata) -> bool,
+    remaining_links: &mut u8,
+) -> Result<(PathBuf, fs::Metadata)> {
+    use std::{os::unix::fs::MetadataExt, path::Component};
+
+    let mut metadata = fs::symlink_metadata(&path)?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        if !metadata.is_dir() {
+            bail!("trusted executable has a non-directory ancestor");
+        }
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir if allow_links && path != base => {
+                path.pop();
+                metadata = fs::symlink_metadata(&path)?;
+            }
+            Component::Normal(name) => {
+                path.push(name);
+                metadata = fs::symlink_metadata(&path)?;
+            }
+            _ => bail!("trusted executable path escaped its fixed base"),
+        }
+        if !trusted_owner(&path, &metadata) {
+            bail!("{} has a foreign owner", path.display());
+        }
+        if metadata.is_symlink() {
+            if components.peek().is_some() {
+                bail!("{} is a symlink in a directory component", path.display());
+            }
+            if !allow_links || *remaining_links == 0 {
+                bail!("trusted executable symlink is forbidden or exceeded the hop limit");
+            }
+            // Symlink permission bits are unused on Unix. Check its owner, its
+            // containing directory, and each component traversed by its target.
+            *remaining_links -= 1;
+            let target = fs::read_link(&path)?;
+            path.pop();
+            let (start, relative_target) = if target.is_absolute() {
+                (base.to_path_buf(), target.strip_prefix(base)?)
+            } else {
+                (path, target.as_path())
+            };
+            (path, metadata) = walk_macos_executable_path(
+                base,
+                start,
+                relative_target,
+                true,
+                trusted_owner,
+                remaining_links,
+            )?;
+            if path == base {
+                bail!("trusted executable symlink resolved to the prefix itself");
+            }
+        } else if metadata.mode() & 0o022 != 0 {
+            bail!("{} is group- or world-writable", path.display());
+        }
+    }
+    Ok((path, metadata))
 }
 
 #[cfg(unix)]
@@ -1353,6 +1551,11 @@ fn validate_trusted_unix_executable(path: &Path) -> Result<()> {
         }
         ancestor = directory.parent();
     }
+    validate_trusted_executable_header(path)
+}
+
+#[cfg(unix)]
+fn validate_trusted_executable_header(path: &Path) -> Result<()> {
     let mut magic = [0_u8; 4];
     fs::File::open(path)
         .with_context(|| format!("failed to open executable {}", path.display()))?
