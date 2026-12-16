@@ -645,9 +645,13 @@ impl ConsumedPermitStore {
         })
     }
 
-    /// Initializes a new store directory with owner-private permissions and an
+    /// Initializes a brand-new store directory with owner-private permissions and an
     /// authenticated `store-binding.json` anchoring `records/` identity across restarts,
     /// after verifying safe ancestry on all pre-existing components (zero symlinks).
+    ///
+    /// Strictly refuses any pre-existing directory, symlink, or ambiguous partial
+    /// store at `root` so missing authentication metadata can never be silently
+    /// regenerated for an existing consumed-permit store.
     pub fn init(root: impl Into<PathBuf>, store_key: [u8; 32]) -> Result<Self> {
         let root = root.into();
         ensure!(
@@ -655,68 +659,44 @@ impl ConsumedPermitStore {
             "consumed permit store {} must be an absolute path",
             root.display()
         );
-        // Verify every existing ancestor (and reject any symlink at root or records)
-        // BEFORE creating directories or modifying permissions.
-        let mut cursor = PathBuf::new();
-        let mut deepest_existing = None;
-        for component in root.components() {
-            match component {
-                std::path::Component::ParentDir | std::path::Component::CurDir => {
-                    anyhow::bail!(
-                        "consumed permit store {} must not contain '.' or '..'",
-                        root.display()
-                    );
-                }
-                std::path::Component::Prefix(p) => cursor.push(p.as_os_str()),
-                std::path::Component::RootDir => cursor.push(std::path::Path::new("/")),
-                std::path::Component::Normal(part) => cursor.push(part),
+        match fs::symlink_metadata(&root) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                anyhow::bail!(
+                    "refusing to initialize consumed permit store at pre-existing path {}; use open_existing or explicit reconciliation",
+                    root.display()
+                );
             }
-            match fs::symlink_metadata(&cursor) {
-                Ok(meta) => {
-                    ensure!(
-                        !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-                        "consumed permit store ancestor {} must be a real non-symlink directory",
-                        cursor.display()
-                    );
-                    deepest_existing = Some(cursor.clone());
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("lstat store ancestor {}", cursor.display()));
-                }
+            Err(err) => {
+                return Err(err).with_context(|| format!("lstat store root {}", root.display()));
             }
         }
-        let existing_base = deepest_existing.ok_or_else(|| {
+        let parent = root.parent().ok_or_else(|| {
             anyhow::anyhow!(
-                "consumed permit store {} has no existing ancestor",
+                "consumed permit store {} must have a parent directory",
                 root.display()
             )
         })?;
         ensure!(
-            verify_directory_ancestry_protected(&existing_base, false)?,
-            "consumed permit store existing ancestor {} failed protected ancestry checks",
-            existing_base.display()
+            verify_directory_ancestry_protected(parent, false)?,
+            "consumed permit store parent {} failed protected ancestry checks",
+            parent.display()
         );
-        let records = root.join(Self::RECORDS_DIR);
-        if let Ok(rmeta) = fs::symlink_metadata(&records) {
-            ensure!(
-                !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
-                "consumed permit records path {} must not be a symlink or non-directory",
-                records.display()
-            );
-        }
 
+        #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
         builder
+            .create(&root)
+            .with_context(|| format!("create consumed permit store root {}", root.display()))?;
+        let records = root.join(Self::RECORDS_DIR);
+        builder
             .create(&records)
-            .with_context(|| format!("create consumed permit store {}", records.display()))?;
+            .with_context(|| format!("create consumed permit records dir {}", records.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -731,46 +711,44 @@ impl ConsumedPermitStore {
             }
         }
 
-        // Persist authenticated store-binding.json once on initial creation.
+        // Persist authenticated store-binding.json exclusively for this new store.
         let binding_path = root.join(CONSUMED_PERMIT_STORE_BINDING_FILE);
-        if fs::symlink_metadata(&binding_path).is_err() {
-            #[cfg(unix)]
-            let (canonical_ns_path, records_dev, records_ino) = {
-                let sr = SafeRoot::open_existing(&root)?;
-                let (_fd, dev, ino) = open_owner_private_dir_fd(&records)?;
-                (sr.path().to_path_buf(), dev, ino)
-            };
-            #[cfg(not(unix))]
-            let (canonical_ns_path, records_dev, records_ino) = (root.clone(), 0u64, 0u64);
-            let namespace_sha256 = crate::artifacts::state_auth::sha256_hex(
-                canonical_ns_path.to_string_lossy().as_bytes(),
-            );
-            let binding = ConsumedPermitStoreBindingV1::new_authenticated(
-                &namespace_sha256,
-                records_dev,
-                records_ino,
-                &store_key,
-            )?;
-            let encoded = canonical_json_bytes(&binding)?;
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-            }
-            let mut file = opts
-                .open(&binding_path)
-                .with_context(|| format!("create {}", binding_path.display()))?;
-            file.write_all(&encoded)
-                .context("write store-binding.json")?;
-            file.sync_all().context("fsync store-binding.json")?;
-            drop(file);
-            #[cfg(unix)]
-            {
-                sync_directory(&root)?;
-            }
+        #[cfg(unix)]
+        let (canonical_ns_path, records_dev, records_ino) = {
+            let sr = SafeRoot::open_existing(&root)?;
+            let (_fd, dev, ino) = open_owner_private_dir_fd(&records)?;
+            (sr.path().to_path_buf(), dev, ino)
+        };
+        #[cfg(not(unix))]
+        let (canonical_ns_path, records_dev, records_ino) = (root.clone(), 0u64, 0u64);
+        let namespace_sha256 = crate::artifacts::state_auth::sha256_hex(
+            canonical_ns_path.to_string_lossy().as_bytes(),
+        );
+        let binding = ConsumedPermitStoreBindingV1::new_authenticated(
+            &namespace_sha256,
+            records_dev,
+            records_ino,
+            &store_key,
+        )?;
+        let encoded = canonical_json_bytes(&binding)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let mut file = opts
+            .open(&binding_path)
+            .with_context(|| format!("create {}", binding_path.display()))?;
+        file.write_all(&encoded)
+            .context("write store-binding.json")?;
+        file.sync_all().context("fsync store-binding.json")?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            sync_directory(&root)?;
         }
         Self::open_existing(root, store_key, false)
     }
@@ -930,19 +908,42 @@ impl ConsumedPermitStore {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::fs::MetadataExt;
 
-        let dup_fd =
-            unsafe { libc::fcntl(self.records_dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
+        // Open a fresh independent directory file description relative to the retained
+        // `records_dir_fd` so every enumeration starts at directory offset 0 without
+        // sharing stream position across repeated scans.
+        // SAFETY: `records_dir_fd` is a valid retained directory descriptor and `.\0` is NUL-terminated.
+        let list_fd = unsafe {
+            libc::openat(
+                self.records_dir_fd.as_raw_fd(),
+                b".\0".as_ptr().cast::<libc::c_char>(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if list_fd < 0 {
             return Err(std::io::Error::last_os_error())
-                .context("dup retained records directory fd for listing");
+                .context("open fresh directory stream relative to retained records_dir_fd");
         }
-        // SAFETY: `dup_fd` is a newly duplicated directory descriptor; `fdopendir` takes ownership.
-        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        let mut retained_st: libc::stat = unsafe { std::mem::zeroed() };
+        let mut list_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.records_dir_fd.as_raw_fd(), &mut retained_st) } != 0
+            || unsafe { libc::fstat(list_fd, &mut list_st) } != 0
+            || retained_st.st_dev != list_st.st_dev
+            || retained_st.st_ino != list_st.st_ino
+        {
+            unsafe { libc::close(list_fd) };
+            anyhow::bail!(
+                "fresh records listing fd did not match retained records_dir_fd identity"
+            );
+        }
+        // SAFETY: `list_fd` is a newly opened independent directory descriptor; `fdopendir` takes ownership.
+        let dir_ptr = unsafe { libc::fdopendir(list_fd) };
         if dir_ptr.is_null() {
             let err = std::io::Error::last_os_error();
-            unsafe { libc::close(dup_fd) };
+            unsafe { libc::close(list_fd) };
             return Err(err).context("fdopendir on retained records directory");
         }
+        // SAFETY: `dir_ptr` is a valid open DIR*.
+        unsafe { libc::rewinddir(dir_ptr) };
         struct DirGuard(*mut libc::DIR);
         impl Drop for DirGuard {
             fn drop(&mut self) {
@@ -1615,6 +1616,10 @@ pub(crate) mod tests {
             .to_string();
         assert!(err.contains("misnamed"), "{err}");
 
+        // Calling init() on an already existing store (even if store-binding.json was deleted)
+        // must fail closed rather than silently regenerating a fresh store binding.
+        assert!(ConsumedPermitStore::init(&store_path, [0x77; 32]).is_err());
+
         // On Unix, replacing the records/ directory with a fresh empty directory is detected
         // BOTH while live (retained records_safe_root) AND after reopening across restart
         // (persistent authenticated store-binding.json), and symlinked init targets fail.
@@ -1633,12 +1638,17 @@ pub(crate) mod tests {
                 .consume_once_with_clock(fresh, "inv-5", || Ok(1_765_001_025))
                 .is_err());
             let reopen_err = ConsumedPermitStore::open_existing(&store_path, [0x77; 32], false)
-                .unwrap_err()
+                .err()
+                .expect("expected open_existing to reject replaced records/ directory")
                 .to_string();
             assert!(
                 reopen_err.contains("authenticated store binding"),
                 "{reopen_err}"
             );
+
+            // Deleting store-binding.json and calling init() must still fail closed.
+            fs::remove_file(store_path.join(CONSUMED_PERMIT_STORE_BINDING_FILE)).unwrap();
+            assert!(ConsumedPermitStore::init(&store_path, [0x77; 32]).is_err());
 
             let link_store = temp.path().join("link-permits");
             symlink(&store_path, &link_store).unwrap();
