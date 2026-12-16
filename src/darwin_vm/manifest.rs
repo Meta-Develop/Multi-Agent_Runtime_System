@@ -800,12 +800,13 @@ pub(crate) fn inspect_relative_under_root(
     }
 
     let leaf_c = CString::new(components[components.len() - 1]).context("NUL in leaf name")?;
-    // SAFETY: `dir_fd` is a verified directory fd; O_NOFOLLOW rejects symlinks at open time.
+    // SAFETY: `dir_fd` is a verified directory fd; O_NOFOLLOW rejects symlinks and
+    // O_NONBLOCK prevents blocking indefinitely on FIFOs/devices before fstat validation.
     let leaf_raw = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
             leaf_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if leaf_raw < 0 {
@@ -1037,12 +1038,13 @@ pub(crate) fn read_relative_bounded_under_root(
 
     let leaf_name = components[components.len() - 1];
     let leaf_c = CString::new(leaf_name).context("NUL in leaf component")?;
-    // SAFETY: `dir_fd` is a verified directory fd; O_NOFOLLOW rejects symlink leaves.
+    // SAFETY: `dir_fd` is a verified directory fd; O_NOFOLLOW rejects symlink leaves and
+    // O_NONBLOCK prevents blocking indefinitely on FIFOs/devices before fstat validation.
     let leaf_raw = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
             leaf_c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if leaf_raw < 0 {

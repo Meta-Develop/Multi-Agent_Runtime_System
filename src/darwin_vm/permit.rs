@@ -19,6 +19,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const CONSUMED_PERMIT_LOCK_FILE: &str = "consumed_permits.lock";
+const CONSUMED_PERMIT_STORE_BINDING_FILE: &str = "store-binding.json";
+const DOMAIN_CONSUMED_PERMIT_STORE_BINDING_V1: &str =
+    "mars.darwin-vm.consumed-permit-store-binding.v1";
 const CONSUMED_PERMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Qualification phase explicitly authorized by a single-use permit.
@@ -435,8 +438,103 @@ struct PermitStoreLockGuard {
     path: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ConsumedPermitStoreBindingV1 {
+    schema_version: u32,
+    store_namespace_sha256: String,
+    records_dev: u64,
+    records_ino: u64,
+    binding_mac_hex: String,
+}
+
+impl ConsumedPermitStoreBindingV1 {
+    fn canonical_body_bytes(&self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            schema_version: u32,
+            store_namespace_sha256: &'a str,
+            records_dev: u64,
+            records_ino: u64,
+        }
+        canonical_json_bytes(&Body {
+            schema_version: self.schema_version,
+            store_namespace_sha256: &self.store_namespace_sha256,
+            records_dev: self.records_dev,
+            records_ino: self.records_ino,
+        })
+    }
+
+    fn compute_mac(store_key: &[u8; 32], body: &[u8]) -> String {
+        let mut msg =
+            Vec::with_capacity(DOMAIN_CONSUMED_PERMIT_STORE_BINDING_V1.len() + 1 + body.len());
+        msg.extend_from_slice(DOMAIN_CONSUMED_PERMIT_STORE_BINDING_V1.as_bytes());
+        msg.push(0);
+        msg.extend_from_slice(body);
+        hmac_sha256_hex(store_key, &msg)
+    }
+
+    fn new_authenticated(
+        store_namespace_sha256: &str,
+        records_dev: u64,
+        records_ino: u64,
+        store_key: &[u8; 32],
+    ) -> Result<Self> {
+        let mut binding = Self {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            store_namespace_sha256: store_namespace_sha256.to_owned(),
+            records_dev,
+            records_ino,
+            binding_mac_hex: String::new(),
+        };
+        let body = binding.canonical_body_bytes()?;
+        binding.binding_mac_hex = Self::compute_mac(store_key, &body);
+        Ok(binding)
+    }
+
+    fn verify_authenticated(
+        &self,
+        expected_namespace_sha256: &str,
+        expected_dev: u64,
+        expected_ino: u64,
+        store_key: &[u8; 32],
+    ) -> Result<()> {
+        ensure!(
+            self.schema_version == DARWIN_VM_SCHEMA_VERSION,
+            "unsupported consumed permit store binding schema_version {}",
+            self.schema_version
+        );
+        validate_sha256_hex(
+            &self.store_namespace_sha256,
+            "store_binding.store_namespace_sha256",
+        )?;
+        validate_sha256_hex(&self.binding_mac_hex, "store_binding.binding_mac_hex")?;
+        let expected_mac = Self::compute_mac(store_key, &self.canonical_body_bytes()?);
+        ensure!(
+            constant_time_eq(expected_mac.as_bytes(), self.binding_mac_hex.as_bytes()),
+            "consumed permit store binding MAC verification failed"
+        );
+        ensure!(
+            self.store_namespace_sha256 == expected_namespace_sha256,
+            "consumed permit store binding namespace mismatch"
+        );
+        #[cfg(unix)]
+        ensure!(
+            self.records_dev == expected_dev && self.records_ino == expected_ino,
+            "consumed permit records directory identity ({}, {}) does not match authenticated store binding ({}, {}); refusing replay after store substitution",
+            expected_dev,
+            expected_ino,
+            self.records_dev,
+            self.records_ino
+        );
+        #[cfg(not(unix))]
+        let _ = (expected_dev, expected_ino);
+        Ok(())
+    }
+}
+
 /// Host-wide durable consumed-permit store enforcing exclusive kernel locking,
-/// protected ancestry, retained `records` directory binding, namespace
+/// protected ancestry, persistent authenticated `records/` identity binding
+/// across restarts, descriptor-relative record I/O on Unix, namespace
 /// authentication, uniqueness, in-lock expiry checks, and upfront single-use
 /// consumption by BOTH `permit_id` and `permit_sha256`.
 pub struct ConsumedPermitStore {
@@ -445,6 +543,8 @@ pub struct ConsumedPermitStore {
     safe_root: SafeRoot,
     #[cfg(unix)]
     records_safe_root: SafeRoot,
+    #[cfg(unix)]
+    records_dir_fd: std::os::fd::OwnedFd,
     namespace_sha256: String,
     store_key: [u8; 32],
     require_root_owned: bool,
@@ -454,7 +554,8 @@ impl ConsumedPermitStore {
     const RECORDS_DIR: &'static str = "records";
 
     /// Opens an existing store directory without creating it, enforcing protected
-    /// ancestry and non-symlink directory bindings on both root and `records/`.
+    /// ancestry, persistent authenticated `store-binding.json` verification of
+    /// `records/` `(dev, ino)` across restarts, and retained descriptor bindings.
     pub fn open_existing(
         root: impl Into<PathBuf>,
         store_key: [u8; 32],
@@ -494,21 +595,29 @@ impl ConsumedPermitStore {
             records.display()
         );
         #[cfg(unix)]
-        {
+        let (records_safe_root, records_dir_fd, records_dev, records_ino) = {
             use std::os::unix::fs::MetadataExt;
             ensure!(
                 (rmeta.mode() & 0o077) == 0,
                 "consumed permit records dir {} must be owner-private (mode 0700)",
                 records.display()
             );
-        }
-        #[cfg(unix)]
-        let records_safe_root = SafeRoot::open_existing(&records).with_context(|| {
-            format!(
-                "open safe consumed permit records dir {}",
-                records.display()
-            )
-        })?;
+            let records_safe_root = SafeRoot::open_existing(&records).with_context(|| {
+                format!(
+                    "open safe consumed permit records dir {}",
+                    records.display()
+                )
+            })?;
+            let (fd, dev, ino) = open_owner_private_dir_fd(&records)?;
+            ensure!(
+                dev == rmeta.dev() && ino == rmeta.ino(),
+                "consumed permit records dir identity drifted during open"
+            );
+            (records_safe_root, fd, dev, ino)
+        };
+        #[cfg(not(unix))]
+        let (records_dev, records_ino) = (0u64, 0u64);
+
         #[cfg(unix)]
         let canonical_ns_path = safe_root.path().to_path_buf();
         #[cfg(not(unix))]
@@ -516,20 +625,29 @@ impl ConsumedPermitStore {
         let namespace_sha256 = crate::artifacts::state_auth::sha256_hex(
             canonical_ns_path.to_string_lossy().as_bytes(),
         );
+
+        let binding_bytes = read_store_binding_file(&root)?;
+        let binding: ConsumedPermitStoreBindingV1 = serde_json::from_slice(&binding_bytes)
+            .context("parse consumed permit store-binding.json")?;
+        binding.verify_authenticated(&namespace_sha256, records_dev, records_ino, &store_key)?;
+
         Ok(Self {
             root,
             #[cfg(unix)]
             safe_root,
             #[cfg(unix)]
             records_safe_root,
+            #[cfg(unix)]
+            records_dir_fd,
             namespace_sha256,
             store_key,
             require_root_owned,
         })
     }
 
-    /// Initializes a new store directory with owner-private permissions after
-    /// verifying safe ancestry on all pre-existing components (zero symlinks).
+    /// Initializes a new store directory with owner-private permissions and an
+    /// authenticated `store-binding.json` anchoring `records/` identity across restarts,
+    /// after verifying safe ancestry on all pre-existing components (zero symlinks).
     pub fn init(root: impl Into<PathBuf>, store_key: [u8; 32]) -> Result<Self> {
         let root = root.into();
         ensure!(
@@ -602,7 +720,6 @@ impl ConsumedPermitStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // Re-verify non-symlink identity before tightening permissions in case of umask/existing dir.
             for dir in [&root, &records] {
                 let meta = fs::symlink_metadata(dir)?;
                 ensure!(
@@ -611,6 +728,48 @@ impl ConsumedPermitStore {
                     dir.display()
                 );
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+
+        // Persist authenticated store-binding.json once on initial creation.
+        let binding_path = root.join(CONSUMED_PERMIT_STORE_BINDING_FILE);
+        if fs::symlink_metadata(&binding_path).is_err() {
+            #[cfg(unix)]
+            let (canonical_ns_path, records_dev, records_ino) = {
+                let sr = SafeRoot::open_existing(&root)?;
+                let (_fd, dev, ino) = open_owner_private_dir_fd(&records)?;
+                (sr.path().to_path_buf(), dev, ino)
+            };
+            #[cfg(not(unix))]
+            let (canonical_ns_path, records_dev, records_ino) = (root.clone(), 0u64, 0u64);
+            let namespace_sha256 = crate::artifacts::state_auth::sha256_hex(
+                canonical_ns_path.to_string_lossy().as_bytes(),
+            );
+            let binding = ConsumedPermitStoreBindingV1::new_authenticated(
+                &namespace_sha256,
+                records_dev,
+                records_ino,
+                &store_key,
+            )?;
+            let encoded = canonical_json_bytes(&binding)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            let mut file = opts
+                .open(&binding_path)
+                .with_context(|| format!("create {}", binding_path.display()))?;
+            file.write_all(&encoded)
+                .context("write store-binding.json")?;
+            file.sync_all().context("fsync store-binding.json")?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                sync_directory(&root)?;
             }
         }
         Self::open_existing(root, store_key, false)
@@ -726,16 +885,144 @@ impl ConsumedPermitStore {
 
     /// Loads, authenticates, and checks uniqueness and filename binding of every
     /// record while the caller holds the exclusive host-wide consumed-permit lock.
+    /// On Unix, enumerates and opens every record strictly relative to the
+    /// retained `records_dir_fd`.
     fn load_all_authenticated_locked(
         &self,
         lock: &PermitStoreLockGuard,
     ) -> Result<Vec<ConsumedPermitRecordV1>> {
         self.verify_lock_binding(lock)?;
         self.verify_records_binding()?;
-        let records_dir = self.root.join(Self::RECORDS_DIR);
+        let entries = self.read_raw_record_entries()?;
         let mut records = Vec::new();
         let mut seen_ids = BTreeSet::new();
         let mut seen_digests = BTreeSet::new();
+        for (file_name, bytes) in entries {
+            let record: ConsumedPermitRecordV1 = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse consumed permit record '{file_name}'"))?;
+            record.verify_authenticated(&self.namespace_sha256, &self.store_key)?;
+            let expected_name = format!("{}.json", record.permit_sha256);
+            ensure!(
+                file_name == expected_name,
+                "ambiguous misnamed consumed permit record '{}' (expected '{}')",
+                file_name,
+                expected_name
+            );
+            ensure!(
+                seen_ids.insert(record.permit_id.clone()),
+                "corrupt consumed permit store contains duplicate permit_id '{}'",
+                record.permit_id
+            );
+            ensure!(
+                seen_digests.insert(record.permit_sha256.clone()),
+                "corrupt consumed permit store contains duplicate permit_sha256 '{}'",
+                record.permit_sha256
+            );
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    #[cfg(unix)]
+    fn read_raw_record_entries(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        use std::ffi::{CStr, CString};
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+
+        let dup_fd =
+            unsafe { libc::fcntl(self.records_dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("dup retained records directory fd for listing");
+        }
+        // SAFETY: `dup_fd` is a newly duplicated directory descriptor; `fdopendir` takes ownership.
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(err).context("fdopendir on retained records directory");
+        }
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an open DIR* returned by `fdopendir`.
+                    unsafe { libc::closedir(self.0) };
+                }
+            }
+        }
+        let guard = DirGuard(dir_ptr);
+        let mut out = Vec::new();
+        loop {
+            clear_errno();
+            // SAFETY: `guard.0` is a valid open DIR*.
+            let entry = unsafe { libc::readdir(guard.0) };
+            if entry.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err).context("readdir on retained records directory");
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string inside `dirent`.
+            let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name_str = c_name
+                .to_str()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in consumed permit store"))?;
+            if name_str == "." || name_str == ".." {
+                continue;
+            }
+            let leaf_c = CString::new(name_str).context("NUL in record filename")?;
+            // SAFETY: `records_dir_fd` is a retained verified directory fd; O_NOFOLLOW + O_NONBLOCK.
+            let raw_fd = unsafe {
+                libc::openat(
+                    self.records_dir_fd.as_raw_fd(),
+                    leaf_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("openat consumed permit record '{name_str}'"));
+            }
+            // SAFETY: `raw_fd` is a newly opened valid file descriptor.
+            let file = unsafe { fs::File::from_raw_fd(raw_fd) };
+            let meta = file.metadata().context("fstat consumed permit record")?;
+            ensure!(
+                meta.file_type().is_file(),
+                "ambiguous non-regular entry in consumed permit store: '{name_str}'"
+            );
+            ensure!(
+                meta.nlink() == 1,
+                "consumed permit record '{name_str}' must have a single hard link"
+            );
+            ensure!(
+                (meta.mode() & 0o077) == 0,
+                "consumed permit record '{name_str}' must be owner-private"
+            );
+            ensure!(
+                meta.len() > 0 && meta.len() <= 64 * 1024,
+                "consumed permit record '{name_str}' has invalid size {}",
+                meta.len()
+            );
+            let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+            file.take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("read consumed permit record '{name_str}'"))?;
+            ensure!(
+                !bytes.is_empty() && bytes.len() <= 64 * 1024,
+                "consumed permit record '{name_str}' grew past 64 KiB cap"
+            );
+            out.push((name_str.to_owned(), bytes));
+        }
+        Ok(out)
+    }
+
+    #[cfg(not(unix))]
+    fn read_raw_record_entries(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let records_dir = self.root.join(Self::RECORDS_DIR);
+        let mut out = Vec::new();
         for entry in fs::read_dir(&records_dir)
             .with_context(|| format!("list consumed permit store {}", records_dir.display()))?
         {
@@ -760,49 +1047,94 @@ impl ConsumedPermitStore {
             );
             let bytes = fs::read(&path)
                 .with_context(|| format!("read consumed permit record {}", path.display()))?;
-            let record: ConsumedPermitRecordV1 = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse consumed permit record {}", path.display()))?;
-            record.verify_authenticated(&self.namespace_sha256, &self.store_key)?;
-            let expected_name = format!("{}.json", record.permit_sha256);
-            ensure!(
-                file_name == expected_name,
-                "ambiguous misnamed consumed permit record '{}' (expected '{}')",
-                file_name,
-                expected_name
-            );
-            ensure!(
-                seen_ids.insert(record.permit_id.clone()),
-                "corrupt consumed permit store contains duplicate permit_id '{}'",
-                record.permit_id
-            );
-            ensure!(
-                seen_digests.insert(record.permit_sha256.clone()),
-                "corrupt consumed permit store contains duplicate permit_sha256 '{}'",
-                record.permit_sha256
-            );
-            records.push(record);
+            out.push((file_name, bytes));
         }
-        Ok(records)
+        Ok(out)
+    }
+
+    #[cfg(unix)]
+    fn create_and_sync_record(&self, file_name: &str, encoded: &[u8]) -> Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let name_c = CString::new(file_name).context("NUL in record filename")?;
+        // SAFETY: `records_dir_fd` is retained and verified; mode promoted to c_uint for variadic openat.
+        let raw_fd = unsafe {
+            libc::openat(
+                self.records_dir_fd.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "create single-use consumed permit record '{file_name}' (possible concurrent replay)"
+                )
+            });
+        }
+        // SAFETY: `raw_fd` is a newly created valid file descriptor.
+        let mut file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        file.write_all(encoded)
+            .context("write consumed permit record")?;
+        file.sync_all().context("fsync consumed permit record")?;
+        drop(file);
+        // SAFETY: `records_dir_fd` is a valid retained open directory descriptor.
+        if unsafe { libc::fsync(self.records_dir_fd.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("fsync retained consumed-permit records directory");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn create_and_sync_record(&self, file_name: &str, encoded: &[u8]) -> Result<()> {
+        let target_path = self.root.join(Self::RECORDS_DIR).join(file_name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target_path)
+            .with_context(|| {
+                format!(
+                    "create single-use consumed permit record {} (possible concurrent replay)",
+                    target_path.display()
+                )
+            })?;
+        file.write_all(encoded)
+            .context("write consumed permit record")?;
+        file.sync_all().context("fsync consumed permit record")?;
+        Ok(())
     }
 
     /// Acquires the host-wide exclusive kernel lock, samples trusted system wall
     /// clock inside the critical section, validates the entire consumed-permit
     /// store and `records/` binding, checks BOTH `permit_id` and `permit_sha256`,
     /// atomically installs and fsyncs one authenticated consumption record +
-    /// directory, re-verifies BOTH the records directory and held lock, and
-    /// returns the invocation-bound [`ConsumedQualificationPermit`] capability.
+    /// retained directory fd, re-verifies BOTH the records directory and held
+    /// lock, and returns the invocation-bound [`ConsumedQualificationPermit`].
     pub fn consume_once(
         &self,
         verified: VerifiedQualificationPermit,
         invocation_id: &str,
     ) -> Result<ConsumedQualificationPermit> {
-        self.consume_once_with_clock(verified, invocation_id, system_unix_secs)
+        self.consume_once_inner(verified, invocation_id, system_unix_secs)
     }
 
-    /// Deterministic clock-injected variant of [`Self::consume_once`]. The clock
-    /// closure `now_fn` is ALWAYS evaluated inside the held exclusive lock after
-    /// scanning existing records, preventing expiry across lock contention.
-    pub fn consume_once_with_clock<F>(
+    #[cfg(test)]
+    pub(crate) fn consume_once_with_clock<F>(
+        &self,
+        verified: VerifiedQualificationPermit,
+        invocation_id: &str,
+        now_fn: F,
+    ) -> Result<ConsumedQualificationPermit>
+    where
+        F: FnOnce() -> Result<u64>,
+    {
+        self.consume_once_inner(verified, invocation_id, now_fn)
+    }
+
+    fn consume_once_inner<F>(
         &self,
         verified: VerifiedQualificationPermit,
         invocation_id: &str,
@@ -847,31 +1179,7 @@ impl ConsumedPermitStore {
         )?;
         let encoded = canonical_json_bytes(&record)?;
         self.verify_records_binding()?;
-        let records_dir = self.root.join(Self::RECORDS_DIR);
-        let target_path = records_dir.join(format!("{digest}.json"));
-        let mut open_opts = OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        }
-        let mut file = open_opts.open(&target_path).with_context(|| {
-            format!(
-                "create single-use consumed permit record {} (possible concurrent replay)",
-                target_path.display()
-            )
-        })?;
-        file.write_all(&encoded)
-            .context("write consumed permit record")?;
-        file.sync_all().context("fsync consumed permit record")?;
-        drop(file);
-        #[cfg(unix)]
-        {
-            sync_directory(&records_dir)?;
-        }
+        self.create_and_sync_record(&format!("{digest}.json"), &encoded)?;
         self.verify_records_binding()
             .context("consumed-permit records binding failed after install; fencing admission")?;
         self.verify_lock_binding(&lock)
@@ -1064,6 +1372,103 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
+fn open_owner_private_dir_fd(path: &std::path::Path) -> Result<(std::os::fd::OwnedFd, u64, u64)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).context("NUL in directory path")?;
+    // SAFETY: `c_path` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC pins a real dir.
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open owner-private dir {}", path.display()));
+    }
+    // SAFETY: `raw_fd` is a newly opened valid directory fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open and `st` is writable.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat owner-private dir");
+    }
+    ensure!(
+        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR,
+        "{} is not a real directory",
+        path.display()
+    );
+    ensure!(
+        (st.st_mode & 0o077) == 0,
+        "{} must be owner-private (mode 0700)",
+        path.display()
+    );
+    Ok((fd, st.st_dev as u64, st.st_ino as u64))
+}
+
+fn read_store_binding_file(root: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let binding_path = root.join(CONSUMED_PERMIT_STORE_BINDING_FILE);
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&binding_path)
+            .with_context(|| format!("open {}", binding_path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let lmeta = fs::symlink_metadata(&binding_path)
+            .with_context(|| format!("lstat {}", binding_path.display()))?;
+        ensure!(
+            !lmeta.file_type().is_symlink() && lmeta.file_type().is_file(),
+            "{} must be a regular non-symlink file",
+            binding_path.display()
+        );
+        fs::File::open(&binding_path).with_context(|| format!("open {}", binding_path.display()))?
+    };
+    let meta = file.metadata().context("fstat store-binding.json")?;
+    ensure!(
+        meta.file_type().is_file() && meta.len() > 0 && meta.len() <= 16 * 1024,
+        "store-binding.json must be a non-empty regular file <= 16 KiB"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.nlink() == 1 && (meta.mode() & 0o077) == 0,
+            "store-binding.json must be single-link and owner-private"
+        );
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(16 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .context("read store-binding.json")?;
+    ensure!(bytes.len() <= 16 * 1024, "store-binding.json exceeded cap");
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn clear_errno() {
+    // SAFETY: `__error()` returns the thread-local errno pointer on Darwin.
+    unsafe { *libc::__error() = 0 };
+}
+
+#[cfg(target_os = "linux")]
+fn clear_errno() {
+    // SAFETY: `__errno_location()` returns the thread-local errno pointer on Linux.
+    unsafe { *libc::__errno_location() = 0 };
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn clear_errno() {}
+
+#[cfg(unix)]
 fn sync_directory(path: &std::path::Path) -> Result<()> {
     let dir = std::fs::File::open(path)
         .with_context(|| format!("open dir {} for fsync", path.display()))?;
@@ -1211,7 +1616,8 @@ pub(crate) mod tests {
         assert!(err.contains("misnamed"), "{err}");
 
         // On Unix, replacing the records/ directory with a fresh empty directory is detected
-        // by the retained records_safe_root identity binding, and symlinked init targets fail.
+        // BOTH while live (retained records_safe_root) AND after reopening across restart
+        // (persistent authenticated store-binding.json), and symlinked init targets fail.
         #[cfg(unix)]
         {
             use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1226,6 +1632,13 @@ pub(crate) mod tests {
             assert!(store
                 .consume_once_with_clock(fresh, "inv-5", || Ok(1_765_001_025))
                 .is_err());
+            let reopen_err = ConsumedPermitStore::open_existing(&store_path, [0x77; 32], false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                reopen_err.contains("authenticated store binding"),
+                "{reopen_err}"
+            );
 
             let link_store = temp.path().join("link-permits");
             symlink(&store_path, &link_store).unwrap();

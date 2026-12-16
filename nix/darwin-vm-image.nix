@@ -122,14 +122,14 @@ let
       init_target="$(/bin/readlink /newroot/sbin/init)"
       case "$init_target" in
         /*)
-          if [ ! -x "/newroot${init_target}" ]; then
-            echo "mars-vm-initrd: /newroot/sbin/init target '/newroot${init_target}' is missing or not executable" >&2
+          if [ ! -x "/newroot''${init_target}" ]; then
+            echo "mars-vm-initrd: /newroot/sbin/init target '/newroot''${init_target}' is missing or not executable" >&2
             exit 1
           fi
           ;;
         *)
-          if [ ! -x "/newroot/sbin/${init_target}" ]; then
-            echo "mars-vm-initrd: /newroot/sbin/init relative target '/newroot/sbin/${init_target}' is missing or not executable" >&2
+          if [ ! -x "/newroot/sbin/''${init_target}" ]; then
+            echo "mars-vm-initrd: /newroot/sbin/init relative target '/newroot/sbin/''${init_target}' is missing or not executable" >&2
             exit 1
           fi
           ;;
