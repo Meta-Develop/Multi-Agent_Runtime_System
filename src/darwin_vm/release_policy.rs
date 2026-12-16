@@ -1,0 +1,598 @@
+//! Deny-by-default detached production release policy and monotonic revocation
+//! floor (`plan-v6.md` §1 & §8 5v-e).
+
+use crate::build_identity::{ExecutableBuildIdentity, SourceState};
+use crate::darwin_vm::{
+    canonical_json_bytes, validate_cdhash_hex, validate_git_revision_hex, validate_non_empty_token,
+    validate_sha256_hex, verify_domain_signature, DarwinArch, SignatureEnvelopeV1,
+    TrustRootPurpose, TrustedEd25519Key, DARWIN_VM_PROTOCOL_VERSION, DARWIN_VM_SCHEMA_VERSION,
+    DARWIN_VM_STORAGE_SCHEMA_VERSION, DOMAIN_POLICY_REVOCATION_V1, DOMAIN_PRODUCTION_POLICY_V1,
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Offline-signed detached production policy binding one exact qualified tuple.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductionReleasePolicyV1 {
+    pub schema_version: u32,
+    pub generation: u64,
+    pub issued_at_unix_secs: u64,
+    pub expires_at_unix_secs: u64,
+    pub revoked_before_generation: u64,
+    pub macos_build: String,
+    pub hardware_arch: DarwinArch,
+    pub package_version: String,
+    pub source_revision: String,
+    pub host_mars_sha256: String,
+    pub helper_sha256: String,
+    pub helper_cdhash_hex: String,
+    pub helper_team_id: String,
+    pub helper_designated_requirement: String,
+    pub manifest_sha256: String,
+    pub guest_kernel_sha256: String,
+    pub guest_initrd_sha256: String,
+    pub guest_rootfs_sha256: String,
+    pub guest_closure_sha256: String,
+    pub protocol_version: u32,
+    pub storage_schema_version: u32,
+    pub runtime_profile: String,
+    pub network_profile: String,
+    pub approved_capabilities: Vec<String>,
+    pub physical_qualification_receipt_digests: Vec<String>,
+}
+
+impl ProductionReleasePolicyV1 {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == DARWIN_VM_SCHEMA_VERSION,
+            "unsupported production policy schema_version {}",
+            self.schema_version
+        );
+        ensure!(self.generation > 0, "policy.generation must be positive");
+        ensure!(
+            self.issued_at_unix_secs > 0 && self.expires_at_unix_secs > self.issued_at_unix_secs,
+            "policy validity window must have 0 < issued_at_unix_secs < expires_at_unix_secs"
+        );
+        ensure!(
+            self.generation >= self.revoked_before_generation,
+            "policy generation {} is below its own revoked_before_generation {}",
+            self.generation,
+            self.revoked_before_generation
+        );
+        validate_non_empty_token(&self.macos_build, "policy.macos_build")?;
+        validate_non_empty_token(&self.package_version, "policy.package_version")?;
+        validate_git_revision_hex(&self.source_revision, "policy.source_revision")?;
+        validate_sha256_hex(&self.host_mars_sha256, "policy.host_mars_sha256")?;
+        validate_sha256_hex(&self.helper_sha256, "policy.helper_sha256")?;
+        validate_cdhash_hex(&self.helper_cdhash_hex, "policy.helper_cdhash_hex")?;
+        validate_non_empty_token(&self.helper_team_id, "policy.helper_team_id")?;
+        validate_non_empty_token(
+            &self.helper_designated_requirement,
+            "policy.helper_designated_requirement",
+        )?;
+        validate_sha256_hex(&self.manifest_sha256, "policy.manifest_sha256")?;
+        validate_sha256_hex(&self.guest_kernel_sha256, "policy.guest_kernel_sha256")?;
+        validate_sha256_hex(&self.guest_initrd_sha256, "policy.guest_initrd_sha256")?;
+        validate_sha256_hex(&self.guest_rootfs_sha256, "policy.guest_rootfs_sha256")?;
+        validate_sha256_hex(&self.guest_closure_sha256, "policy.guest_closure_sha256")?;
+        ensure!(
+            self.protocol_version == DARWIN_VM_PROTOCOL_VERSION,
+            "policy.protocol_version {} does not match supported {}",
+            self.protocol_version,
+            DARWIN_VM_PROTOCOL_VERSION
+        );
+        ensure!(
+            self.storage_schema_version == DARWIN_VM_STORAGE_SCHEMA_VERSION,
+            "policy.storage_schema_version {} does not match supported {}",
+            self.storage_schema_version,
+            DARWIN_VM_STORAGE_SCHEMA_VERSION
+        );
+        validate_non_empty_token(&self.runtime_profile, "policy.runtime_profile")?;
+        validate_non_empty_token(&self.network_profile, "policy.network_profile")?;
+        ensure!(
+            !self.approved_capabilities.is_empty(),
+            "policy.approved_capabilities must not be empty"
+        );
+        let mut caps = BTreeSet::new();
+        for (idx, cap) in self.approved_capabilities.iter().enumerate() {
+            validate_non_empty_token(cap, &format!("policy.approved_capabilities[{idx}]"))?;
+            ensure!(
+                caps.insert(cap.as_str()),
+                "duplicate capability '{cap}' in policy.approved_capabilities"
+            );
+        }
+        ensure!(
+            !self.physical_qualification_receipt_digests.is_empty(),
+            "production policy requires at least one physical qualification receipt digest"
+        );
+        let mut receipts = BTreeSet::new();
+        for (idx, digest) in self
+            .physical_qualification_receipt_digests
+            .iter()
+            .enumerate()
+        {
+            validate_sha256_hex(
+                digest,
+                &format!("policy.physical_qualification_receipt_digests[{idx}]"),
+            )?;
+            ensure!(
+                receipts.insert(digest.as_str()),
+                "duplicate physical qualification receipt digest '{digest}'"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        canonical_json_bytes(self)
+    }
+
+    pub fn policy_sha256(&self) -> Result<String> {
+        Ok(crate::artifacts::state_auth::sha256_hex(
+            &self.canonical_bytes()?,
+        ))
+    }
+}
+
+/// Signed envelope around [`ProductionReleasePolicyV1`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedProductionReleasePolicyV1 {
+    pub policy: ProductionReleasePolicyV1,
+    pub signature: SignatureEnvelopeV1,
+}
+
+/// Signed higher-generation revocation raising the local monotonic floor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRevocationV1 {
+    pub schema_version: u32,
+    pub generation_floor: u64,
+    pub issued_at_unix_secs: u64,
+    pub reason: String,
+}
+
+impl PolicyRevocationV1 {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == DARWIN_VM_SCHEMA_VERSION,
+            "unsupported revocation schema_version {}",
+            self.schema_version
+        );
+        ensure!(
+            self.generation_floor > 0,
+            "revocation.generation_floor must be positive"
+        );
+        ensure!(
+            self.issued_at_unix_secs > 0,
+            "revocation.issued_at_unix_secs must be positive"
+        );
+        validate_non_empty_token(&self.reason, "revocation.reason")?;
+        Ok(())
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        canonical_json_bytes(self)
+    }
+}
+
+/// Signed envelope around [`PolicyRevocationV1`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPolicyRevocationV1 {
+    pub revocation: PolicyRevocationV1,
+    pub signature: SignatureEnvelopeV1,
+}
+
+impl SignedPolicyRevocationV1 {
+    /// Verifies a signed revocation under the production-only trust root and
+    /// returns the raised monotonic generation floor.
+    pub fn verify_and_raise_floor(
+        &self,
+        trusted_keys: &[TrustedEd25519Key],
+        current_floor: u64,
+    ) -> Result<u64> {
+        self.revocation.validate()?;
+        let canonical = self.revocation.canonical_bytes()?;
+        verify_domain_signature(
+            DOMAIN_POLICY_REVOCATION_V1,
+            &canonical,
+            &self.signature,
+            trusted_keys,
+            TrustRootPurpose::Production,
+        )?;
+        ensure!(
+            self.revocation.generation_floor > current_floor,
+            "revocation generation_floor {} must strictly exceed current floor {}",
+            self.revocation.generation_floor,
+            current_floor
+        );
+        Ok(self.revocation.generation_floor)
+    }
+}
+
+/// Exact live host and artifact tuple evaluated against a detached production policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionPolicyEvaluationContext {
+    pub macos_build: String,
+    pub hardware_arch: DarwinArch,
+    pub host_identity: ExecutableBuildIdentity,
+    pub host_mars_sha256: String,
+    pub helper_sha256: String,
+    pub helper_cdhash_hex: String,
+    pub manifest_sha256: String,
+    pub guest_kernel_sha256: String,
+    pub guest_initrd_sha256: String,
+    pub guest_rootfs_sha256: String,
+    pub guest_closure_sha256: String,
+    pub local_generation_floor: u64,
+    pub now_unix_secs: u64,
+}
+
+/// Cryptographically verified production policy admitted for the current tuple.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedProductionPolicy {
+    policy: ProductionReleasePolicyV1,
+    policy_sha256: String,
+}
+
+impl VerifiedProductionPolicy {
+    pub fn policy(&self) -> &ProductionReleasePolicyV1 {
+        &self.policy
+    }
+
+    pub fn policy_sha256(&self) -> &str {
+        &self.policy_sha256
+    }
+}
+
+/// Deny-by-default admission outcome for production embedded-VM execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProductionPolicyDecision {
+    Admitted(Box<VerifiedProductionPolicy>),
+    Denied { code: &'static str, detail: String },
+}
+
+/// Evaluates an optional detached production policy under strict deny-by-default rules.
+///
+/// Missing policy, qualification-only keys, expired/revoked generations, dirty host
+/// builds, or any mismatch in macOS build, architecture, or artifact digests all deny.
+pub fn evaluate_production_policy(
+    installed_policy: Option<&SignedProductionReleasePolicyV1>,
+    trusted_keys: &[TrustedEd25519Key],
+    ctx: &ProductionPolicyEvaluationContext,
+) -> ProductionPolicyDecision {
+    let Some(signed) = installed_policy else {
+        return ProductionPolicyDecision::Denied {
+            code: "no_installed_production_policy",
+            detail: "embedded Darwin VM admission is denied by default until a signed detached production policy is installed".to_owned(),
+        };
+    };
+
+    match verify_production_policy_inner(signed, trusted_keys, ctx) {
+        Ok(verified) => ProductionPolicyDecision::Admitted(Box::new(verified)),
+        Err((code, detail)) => ProductionPolicyDecision::Denied { code, detail },
+    }
+}
+
+fn verify_production_policy_inner(
+    signed: &SignedProductionReleasePolicyV1,
+    trusted_keys: &[TrustedEd25519Key],
+    ctx: &ProductionPolicyEvaluationContext,
+) -> std::result::Result<VerifiedProductionPolicy, (&'static str, String)> {
+    signed
+        .policy
+        .validate()
+        .map_err(|e| ("invalid_policy_schema", e.to_string()))?;
+    let canonical = signed
+        .policy
+        .canonical_bytes()
+        .map_err(|e| ("canonicalization_failed", e.to_string()))?;
+    verify_domain_signature(
+        DOMAIN_PRODUCTION_POLICY_V1,
+        &canonical,
+        &signed.signature,
+        trusted_keys,
+        TrustRootPurpose::Production,
+    )
+    .map_err(|e| ("signature_verification_failed", e.to_string()))?;
+
+    let p = &signed.policy;
+    if p.generation < ctx.local_generation_floor {
+        return Err((
+            "policy_revoked_by_floor",
+            format!(
+                "policy generation {} is below local monotonic revocation floor {}",
+                p.generation, ctx.local_generation_floor
+            ),
+        ));
+    }
+    if ctx.now_unix_secs < p.issued_at_unix_secs || ctx.now_unix_secs >= p.expires_at_unix_secs {
+        return Err((
+            "policy_outside_validity_window",
+            format!(
+                "current timestamp {} is outside policy validity [{}..{})",
+                ctx.now_unix_secs, p.issued_at_unix_secs, p.expires_at_unix_secs
+            ),
+        ));
+    }
+    if ctx.host_identity.source_state != SourceState::Clean {
+        return Err((
+            "host_source_not_clean",
+            format!(
+                "host build identity must be clean, got {:?}",
+                ctx.host_identity.source_state
+            ),
+        ));
+    }
+    let host_rev = ctx.host_identity.source_revision.as_deref().ok_or((
+        "host_revision_missing",
+        "host source_revision is absent".to_owned(),
+    ))?;
+    if host_rev != p.source_revision || ctx.host_identity.package_version != p.package_version {
+        return Err((
+            "source_identity_mismatch",
+            "host package version or source revision does not match production policy".to_owned(),
+        ));
+    }
+    if p.macos_build != ctx.macos_build {
+        return Err((
+            "macos_build_mismatch",
+            format!(
+                "host macOS build '{}' does not match policy '{}'",
+                ctx.macos_build, p.macos_build
+            ),
+        ));
+    }
+    if p.hardware_arch != ctx.hardware_arch {
+        return Err((
+            "hardware_arch_mismatch",
+            format!(
+                "host arch '{}' does not match policy '{}'",
+                ctx.hardware_arch.as_str(),
+                p.hardware_arch.as_str()
+            ),
+        ));
+    }
+    for (label, expected, actual) in [
+        (
+            "host_mars_sha256",
+            p.host_mars_sha256.as_str(),
+            ctx.host_mars_sha256.as_str(),
+        ),
+        (
+            "helper_sha256",
+            p.helper_sha256.as_str(),
+            ctx.helper_sha256.as_str(),
+        ),
+        (
+            "helper_cdhash_hex",
+            p.helper_cdhash_hex.as_str(),
+            ctx.helper_cdhash_hex.as_str(),
+        ),
+        (
+            "manifest_sha256",
+            p.manifest_sha256.as_str(),
+            ctx.manifest_sha256.as_str(),
+        ),
+        (
+            "guest_kernel_sha256",
+            p.guest_kernel_sha256.as_str(),
+            ctx.guest_kernel_sha256.as_str(),
+        ),
+        (
+            "guest_initrd_sha256",
+            p.guest_initrd_sha256.as_str(),
+            ctx.guest_initrd_sha256.as_str(),
+        ),
+        (
+            "guest_rootfs_sha256",
+            p.guest_rootfs_sha256.as_str(),
+            ctx.guest_rootfs_sha256.as_str(),
+        ),
+        (
+            "guest_closure_sha256",
+            p.guest_closure_sha256.as_str(),
+            ctx.guest_closure_sha256.as_str(),
+        ),
+    ] {
+        if expected != actual {
+            return Err((
+                "artifact_tuple_mismatch",
+                format!("production policy {label} mismatch"),
+            ));
+        }
+    }
+
+    let policy_sha256 = crate::artifacts::state_auth::sha256_hex(&canonical);
+    Ok(VerifiedProductionPolicy {
+        policy: p.clone(),
+        policy_sha256,
+    })
+}
+
+/// Validates a signed production policy structurally and cryptographically
+/// against the pinned production trust root without checking live host match
+/// (used by offline preflight/doctor inspection when live boot metadata is partial).
+pub fn verify_detached_policy_signature(
+    signed: &SignedProductionReleasePolicyV1,
+    trusted_keys: &[TrustedEd25519Key],
+) -> Result<String> {
+    signed.policy.validate()?;
+    let canonical = signed
+        .policy
+        .canonical_bytes()
+        .context("encode production policy")?;
+    verify_domain_signature(
+        DOMAIN_PRODUCTION_POLICY_V1,
+        &canonical,
+        &signed.signature,
+        trusted_keys,
+        TrustRootPurpose::Production,
+    )?;
+    Ok(crate::artifacts::state_auth::sha256_hex(&canonical))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::darwin_vm::manifest::tests::{sha, CLEAN_REV};
+    use crate::darwin_vm::test_keys::TestSigningKey;
+
+    pub(crate) fn sample_policy(generation: u64) -> ProductionReleasePolicyV1 {
+        ProductionReleasePolicyV1 {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            generation,
+            issued_at_unix_secs: 1_765_000_000,
+            expires_at_unix_secs: 1_767_592_000,
+            revoked_before_generation: 1,
+            macos_build: "24D70".to_owned(),
+            hardware_arch: DarwinArch::Aarch64,
+            package_version: "0.3.0".to_owned(),
+            source_revision: CLEAN_REV.to_owned(),
+            host_mars_sha256: sha(b"host-mars-binary"),
+            helper_sha256: sha(b"helper-binary"),
+            helper_cdhash_hex: sha(b"helper-cdhash"),
+            helper_team_id: "TEAM123456".to_owned(),
+            helper_designated_requirement:
+                "anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\"".to_owned(),
+            manifest_sha256: sha(b"manifest"),
+            guest_kernel_sha256: sha(b"linux-kernel"),
+            guest_initrd_sha256: sha(b"linux-initrd"),
+            guest_rootfs_sha256: sha(b"linux-rootfs"),
+            guest_closure_sha256: sha(b"nix-closure"),
+            protocol_version: DARWIN_VM_PROTOCOL_VERSION,
+            storage_schema_version: DARWIN_VM_STORAGE_SCHEMA_VERSION,
+            runtime_profile: "strict_offline_v1".to_owned(),
+            network_profile: "none".to_owned(),
+            approved_capabilities: vec!["offline_run".to_owned()],
+            physical_qualification_receipt_digests: vec![sha(b"qual-receipt-5ve")],
+        }
+    }
+
+    pub(crate) fn sample_eval_context() -> ProductionPolicyEvaluationContext {
+        ProductionPolicyEvaluationContext {
+            macos_build: "24D70".to_owned(),
+            hardware_arch: DarwinArch::Aarch64,
+            host_identity: ExecutableBuildIdentity {
+                package_version: "0.3.0".to_owned(),
+                source_revision: Some(CLEAN_REV.to_owned()),
+                source_state: SourceState::Clean,
+                executable_sha256: Some(sha(b"host-mars-binary")),
+            },
+            host_mars_sha256: sha(b"host-mars-binary"),
+            helper_sha256: sha(b"helper-binary"),
+            helper_cdhash_hex: sha(b"helper-cdhash"),
+            manifest_sha256: sha(b"manifest"),
+            guest_kernel_sha256: sha(b"linux-kernel"),
+            guest_initrd_sha256: sha(b"linux-initrd"),
+            guest_rootfs_sha256: sha(b"linux-rootfs"),
+            guest_closure_sha256: sha(b"nix-closure"),
+            local_generation_floor: 1,
+            now_unix_secs: 1_765_100_000,
+        }
+    }
+
+    pub(crate) fn sign_policy(
+        policy: ProductionReleasePolicyV1,
+        key: &TestSigningKey,
+    ) -> SignedProductionReleasePolicyV1 {
+        let bytes = policy.canonical_bytes().unwrap();
+        let signature = key.sign_domain(DOMAIN_PRODUCTION_POLICY_V1, &bytes);
+        SignedProductionReleasePolicyV1 { policy, signature }
+    }
+
+    #[test]
+    fn production_policy_is_deny_by_default_and_rejects_qualification_keys() {
+        let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x51);
+        let qual_key =
+            TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x52);
+        let keys = [prod_key.trusted(), qual_key.trusted()];
+        let ctx = sample_eval_context();
+
+        // Missing policy denies by default.
+        assert!(matches!(
+            evaluate_production_policy(None, &keys, &ctx),
+            ProductionPolicyDecision::Denied {
+                code: "no_installed_production_policy",
+                ..
+            }
+        ));
+
+        // Policy signed with qualification key fails closed.
+        let qual_signed = sign_policy(sample_policy(2), &qual_key);
+        assert!(matches!(
+            evaluate_production_policy(Some(&qual_signed), &keys, &ctx),
+            ProductionPolicyDecision::Denied {
+                code: "signature_verification_failed",
+                ..
+            }
+        ));
+
+        // Exact tuple signed by production key admits.
+        let prod_signed = sign_policy(sample_policy(2), &prod_key);
+        assert!(matches!(
+            evaluate_production_policy(Some(&prod_signed), &keys, &ctx),
+            ProductionPolicyDecision::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn monotonic_revocation_blocks_older_policy_reactivation_and_drift_denies() {
+        let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x51);
+        let keys = [prod_key.trusted()];
+        let signed = sign_policy(sample_policy(2), &prod_key);
+        let mut ctx = sample_eval_context();
+
+        // Signed revocation raises floor from 1 to 3.
+        let revocation = PolicyRevocationV1 {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            generation_floor: 3,
+            issued_at_unix_secs: 1_765_100_000,
+            reason: "supersede generation 2 after security update".to_owned(),
+        };
+        let rev_bytes = revocation.canonical_bytes().unwrap();
+        let signed_rev = SignedPolicyRevocationV1 {
+            revocation,
+            signature: prod_key.sign_domain(DOMAIN_POLICY_REVOCATION_V1, &rev_bytes),
+        };
+        let raised_floor = signed_rev
+            .verify_and_raise_floor(&keys, ctx.local_generation_floor)
+            .unwrap();
+        assert_eq!(raised_floor, 3);
+        // Re-applying same or lower floor fails closed.
+        assert!(signed_rev
+            .verify_and_raise_floor(&keys, raised_floor)
+            .is_err());
+
+        // Generation 2 is now denied under raised floor 3.
+        ctx.local_generation_floor = raised_floor;
+        assert!(matches!(
+            evaluate_production_policy(Some(&signed), &keys, &ctx),
+            ProductionPolicyDecision::Denied {
+                code: "policy_revoked_by_floor",
+                ..
+            }
+        ));
+
+        // macOS build drift denies even below floor.
+        ctx.local_generation_floor = 1;
+        ctx.macos_build = "24E100".to_owned();
+        assert!(matches!(
+            evaluate_production_policy(Some(&signed), &keys, &ctx),
+            ProductionPolicyDecision::Denied {
+                code: "macos_build_mismatch",
+                ..
+            }
+        ));
+
+        // Substituted helper digest denies.
+        ctx.macos_build = "24D70".to_owned();
+        ctx.helper_sha256 = sha(b"substituted-helper");
+        assert!(matches!(
+            evaluate_production_policy(Some(&signed), &keys, &ctx),
+            ProductionPolicyDecision::Denied {
+                code: "artifact_tuple_mismatch",
+                ..
+            }
+        ));
+    }
+}
