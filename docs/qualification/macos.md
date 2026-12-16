@@ -981,23 +981,30 @@ State as of 2026-12-16:
 
 - `mars doctor` stays strictly offline and read-only. On macOS it adds only the
   optional `storage.observations.macos_route.embedded_vm` observation via
-  in-process `sysctlbyname`, bounded non-symlink file reads, and static
-  `Security.framework` inspection. It launches no helper or subprocess,
+  in-process `sysctlbyname`, root-to-target ancestry-checked bounded
+  non-symlink file reads, and static `Security.framework` inspection invoked
+  with `kSecCSNoNetworkAccess` (`1 << 29`) only on helper paths bound by a
+  cryptographically verified manifest. It launches no helper or subprocess,
   attaches no disk, boots no VM, creates no state, and performs no network or
   trust-server lookup. Schema v2, all 11 host checks, all 10 storage checks,
   the 24-line text layout, native `platform=FAIL`, and the failing exit status
   remain unchanged.
 - Qualification and production authorities stay cryptographically separated:
   qualification permits and receipts use the `Qualification` Ed25519 trust root
-  and single-use consumption records; detached production policies and
-  monotonic revocations use the separate `Production` Ed25519 trust root and
-  deny admission by default when absent.
-- `QualificationHelperIdentity` requires a verified qualification permit and
-  accepts only the permit's declared signing mode (`ad_hoc` or `developer_id`).
+  and single-use consumption records held under an exclusive host-wide lock;
+  detached production policies and monotonic revocations use the separate
+  `Production` Ed25519 trust root (with distinct key material enforced across
+  purposes) and deny admission by default when absent.
+- `QualificationHelperIdentity` requires an invocation-bound consumed
+  qualification permit token (`ConsumedQualificationPermit`) and accepts only
+  the permit's declared signing mode (`ad_hoc` or pinned `developer_id`).
   `ProductionHelperIdentity` requires a verified detached production policy,
   pinned Developer ID Team ID, pinned designated requirement, Hardened Runtime,
-  and `com.apple.security.virtualization=true`, and explicitly refuses
-  `SecCodeSignatureFlags::adhoc`.
+  and `com.apple.security.virtualization=true` (rejecting any presence of
+  `com.apple.vm.networking`), and explicitly refuses
+  `SecCodeSignatureFlags::adhoc`. Running-helper checks verify both an
+  on-disk `VerifiedOnDiskHelper` witness and the expected supervised PID and
+  high-resolution creation timestamp.
 - GitHub-hosted `macos-latest` (arm64) runners do not support nested
   virtualization, so CI validates portable Rust compilation, signature/policy
   fixtures, offline doctor contracts, and `Helper.swift` compilation/no-boot

@@ -619,7 +619,7 @@ mod tests {
             translation: "native",
             hv_support: "supported",
             install_root: "present_protected",
-            helper_identity: "production_valid",
+            helper_identity: "production_pinned_valid",
             production_policy: "installed_valid",
             source_parity: "matched_clean",
             detail: "offline static verification passed; doctor never boots the VM".to_owned(),
@@ -639,7 +639,7 @@ mod tests {
         let vm = &json["storage"]["observations"]["macos_route"]["embedded_vm"];
         assert_eq!(vm["route_state"], "offline_verified_unbooted");
         assert_eq!(vm["hv_support"], "supported");
-        assert_eq!(vm["helper_identity"], "production_valid");
+        assert_eq!(vm["helper_identity"], "production_pinned_valid");
         assert_eq!(vm["production_policy"], "installed_valid");
         assert!(crate::doctor::write_report(&snapshot, true, &mut Vec::new()).is_err());
         assert!(crate::doctor::write_report(&snapshot, false, &mut Vec::new()).is_err());

@@ -297,26 +297,37 @@ contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProf
   the existing Linux `mars` closure, pinned `flake.lock`, and a separate
   image-specific fileset (`nix/`, `packaging/`, lockfiles) so the default
   `mars` package fileset, installed outputs, and Darwin evaluation remain
-  independent of VM image and Xcode tooling. The derivation builds the native
-  kernel (`Image` on `aarch64-linux`, `vmlinuz` on `x86_64-linux`), minimal
-  virtio/ext4 `initrd.img`, an immutable ext4 `rootfs.ext4` strictly below
-  **5 GiB** containing `mars`, `systemd`, D-Bus, Git, ripgrep, and
-  `bubblewrap`, and a clean-source `image-receipt.json` with license
-  provenance.
+  independent of VM image and Xcode tooling. The derivation rejects dirty or
+  unknown source identities, requires the real `kernel.configfile` with
+  unified cgroup v2, namespaces, virtio, and ext4 enabled, packages a
+  statically linked initrd BusyBox with complete `kmod` closure and fail-closed
+  module loading, builds an immutable ext4 `rootfs.ext4` strictly below
+  **5 GiB** with `mars`, `systemd`, delegated user-manager drop-in, D-Bus, Git,
+  ripgrep, and `bubblewrap`, and emits a clean-source `image-receipt.json` with
+  license provenance.
 - **Dedicated Swift helper (`packaging/darwin-vm/Helper.swift`):** Built
   outside Cargo via `scripts/build-darwin-vm-helper.sh` with a **macOS 12.0**
   deployment floor (`VZGenericPlatformConfiguration` and destructive VM stop)
   and `packaging/darwin-vm/Virtualization.entitlements`
   (`com.apple.security.virtualization=true` only; `com.apple.vm.networking` is
-  excluded because Apple NAT is exempt). Local qualification uses
-  `--signing-mode adhoc` (`QualificationHelperIdentity`); production requires
+  excluded because Apple NAT is exempt). The helper build enforces clean-source
+  provenance, private staging, and refusal of symlinked or pre-existing
+  destinations, binding `Helper.swift` and entitlements digests into
+  `helper-build-receipt.json`. Local qualification uses `--signing-mode adhoc`
+  (`QualificationHelperIdentity`); production requires
   `--signing-mode developer-id` with Hardened Runtime, secure timestamps,
   notarization, and stapling (`ProductionHelperIdentity`).
 - **Release assembly and protected install root:**
-  `scripts/assemble-darwin-vm-release.sh` verifies a clean Git checkout,
-  clean-source revision/version parity between host `mars`, helper receipt, and
-  guest image receipt, and `< 5 GiB` rootfs bounds before staging immutable
-  generations for the protected macOS install root:
+  `scripts/assemble-darwin-vm-release.sh` verifies a clean Git checkout and
+  requires clean native-builder receipts for host `mars` (`--host-receipt`),
+  the Swift helper (`--helper-receipt`), and the Linux guest image
+  (`image-receipt.json`), checking exact revision, package version,
+  architecture, and `flake.lock`/`Cargo.lock` parity across all three plus
+  `< 5 GiB` rootfs bounds. It copies from symlink-free, descriptor-bound inputs
+  into a private staging directory, re-reads and verifies staged file sizes and
+  digests after `fsync`, emits canonical UTF-8 JSON matching Rust byte-for-byte,
+  and publishes the completed generation atomically for the protected macOS
+  install root:
 
   ```text
   /Library/Application Support/MARS/VM/generations/<manifest-sha256>/
@@ -326,4 +337,3 @@ contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProf
   staged files on the same filesystem while quiescent; production admission
   remains denied by default until an offline-signed detached production policy
   is installed after physical qualification (5v-b through 5v-e).
-

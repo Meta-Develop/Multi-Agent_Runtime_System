@@ -1,20 +1,23 @@
-//! Signed build provenance, clean-source parity, and generation layout checks
-//! for the embedded Darwin Linux micro-VM distribution.
+//! Signed build provenance, clean-source parity, and descriptor-bound
+//! generation layout verification for the embedded Darwin Linux micro-VM.
 
 use crate::build_identity::{ExecutableBuildIdentity, SourceState};
 use crate::darwin_vm::{
     canonical_json_bytes, validate_cdhash_hex, validate_git_revision_hex,
     validate_macos_version_floor, validate_non_empty_token, validate_safe_relative_path,
     validate_sha256_hex, verify_domain_signature, DarwinArch, HelperSigningMode,
-    SignatureEnvelopeV1, TrustRootPurpose, TrustedEd25519Key, DARWIN_VM_GENERATIONS_SUBDIR,
-    DARWIN_VM_MAX_ROOTFS_BYTES, DARWIN_VM_SCHEMA_VERSION, DOMAIN_RELEASE_MANIFEST_V1,
+    SignatureEnvelopeV1, StreamingSha256, TrustRootPurpose, TrustedEd25519Key,
+    DARWIN_VM_GENERATIONS_SUBDIR, DARWIN_VM_MAX_ROOTFS_BYTES, DARWIN_VM_SCHEMA_VERSION,
+    DOMAIN_RELEASE_MANIFEST_V1,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Digest and byte-size binding for one file artifact inside a generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,12 +36,14 @@ impl FileArtifactBinding {
     }
 }
 
-/// Post-signing metadata and identity binding for the dedicated Swift helper.
+/// Post-signing metadata and source provenance for the dedicated Swift helper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperArtifactBinding {
     pub relative_path: String,
     pub sha256: String,
     pub size_bytes: u64,
+    pub source_sha256: String,
+    pub entitlements_sha256: String,
     pub min_macos_version: String,
     pub signing_mode: HelperSigningMode,
     pub cdhash_hex: String,
@@ -54,6 +59,8 @@ impl HelperArtifactBinding {
         validate_safe_relative_path(&self.relative_path, "helper.relative_path")?;
         validate_sha256_hex(&self.sha256, "helper.sha256")?;
         ensure!(self.size_bytes > 0, "helper.size_bytes must be non-zero");
+        validate_sha256_hex(&self.source_sha256, "helper.source_sha256")?;
+        validate_sha256_hex(&self.entitlements_sha256, "helper.entitlements_sha256")?;
         validate_macos_version_floor(&self.min_macos_version, "helper.min_macos_version")?;
         validate_cdhash_hex(&self.cdhash_hex, "helper.cdhash_hex")?;
         ensure!(
@@ -323,7 +330,6 @@ impl DarwinVmReleaseManifestV1 {
         }
         self.guest_image.validate(self.architecture)?;
 
-        // Ensure all generation-relative file paths are distinct.
         let mut generation_paths = BTreeSet::new();
         for path in [
             self.host_mars.relative_path.as_str(),
@@ -384,9 +390,6 @@ impl VerifiedManifest {
 
     /// Enforces exact clean-source parity across the host compiled identity,
     /// signed manifest, and optional authenticated guest identity report.
-    ///
-    /// Architecture-specific executable digests remain independent across
-    /// Darwin host and Linux guest binaries.
     pub fn verify_source_parity(
         &self,
         host_identity: &ExecutableBuildIdentity,
@@ -472,8 +475,7 @@ impl SignedDarwinVmReleaseManifestV1 {
     }
 }
 
-/// Builds `/Library/Application Support/MARS/VM/generations/<manifest-sha256>`
-/// (or a test install root equivalent) after validating the digest.
+/// Builds `<install_root>/generations/<manifest-sha256>` after validating the digest.
 pub fn generation_directory(install_root: &Path, manifest_sha256: &str) -> Result<PathBuf> {
     validate_sha256_hex(manifest_sha256, "manifest_sha256")?;
     Ok(install_root
@@ -481,7 +483,7 @@ pub fn generation_directory(install_root: &Path, manifest_sha256: &str) -> Resul
         .join(manifest_sha256))
 }
 
-/// Measured file attributes returned by a bounded, non-symlink file inspector.
+/// Measured file attributes returned by a descriptor-bound streaming file inspector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedArtifactFile {
     pub regular_file: bool,
@@ -490,72 +492,93 @@ pub struct InspectedArtifactFile {
     pub sha256: String,
     pub protected_ancestry: bool,
     pub single_link: bool,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 /// Abstraction for verifying installed generation files without booting a VM.
 pub trait GenerationFileInspector {
     fn inspect_artifact(
         &self,
-        generation_root: &Path,
+        install_root: &Path,
+        manifest_sha256: &str,
         relative_path: &str,
         max_bytes: u64,
     ) -> Result<InspectedArtifactFile>;
 }
 
-/// Resolved file paths proven to match a verified manifest on disk.
+/// Resolved file path paired with its verified file-incarnation identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedArtifactLocation {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Resolved file paths and file identities proven to match a verified manifest on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedGenerationLayout {
     pub generation_dir: PathBuf,
-    pub host_mars: PathBuf,
-    pub helper: PathBuf,
-    pub kernel: PathBuf,
-    pub initrd: PathBuf,
-    pub rootfs: PathBuf,
+    pub host_mars: VerifiedArtifactLocation,
+    pub helper: VerifiedArtifactLocation,
+    pub kernel: VerifiedArtifactLocation,
+    pub initrd: VerifiedArtifactLocation,
+    pub rootfs: VerifiedArtifactLocation,
 }
 
 /// Verifies every installed artifact in `<install_root>/generations/<manifest-sha256>/`
 /// against the verified manifest, rejecting substituted, symlinked, multi-linked,
-/// unprotected, or size/hash-mismatched files.
+/// unprotected-ancestor, or size/hash-mismatched files.
 pub fn verify_installed_generation(
     install_root: &Path,
     verified: &VerifiedManifest,
     inspector: &dyn GenerationFileInspector,
 ) -> Result<VerifiedGenerationLayout> {
     let manifest = verified.manifest();
-    let generation_dir = generation_directory(install_root, verified.manifest_sha256())?;
+    let manifest_sha = verified.manifest_sha256();
+    let generation_dir = generation_directory(install_root, manifest_sha)?;
 
-    let check =
-        |label: &str, rel: &str, expected_sha: &str, expected_size: u64| -> Result<PathBuf> {
-            validate_safe_relative_path(rel, label)?;
-            let inspected = inspector
-                .inspect_artifact(&generation_dir, rel, expected_size)
-                .with_context(|| {
-                    format!("failed to inspect generation artifact {label} ({rel})")
-                })?;
-            ensure!(
-                !inspected.symlink && inspected.regular_file,
-                "generation artifact {label} ({rel}) must be a regular non-symlink file"
-            );
-            ensure!(
-                inspected.protected_ancestry,
-                "generation artifact {label} ({rel}) failed protected ownership/permission checks"
-            );
-            ensure!(
-                inspected.single_link,
-                "generation artifact {label} ({rel}) must have a single hard link"
-            );
-            ensure!(
-                inspected.size_bytes == expected_size,
-                "generation artifact {label} ({rel}) size {} does not match manifest {}",
-                inspected.size_bytes,
-                expected_size
-            );
-            ensure!(
-                inspected.sha256 == expected_sha,
-                "generation artifact {label} ({rel}) SHA-256 mismatch (possible substitution)"
-            );
-            Ok(generation_dir.join(rel))
-        };
+    let check = |label: &str,
+                 rel: &str,
+                 expected_sha: &str,
+                 expected_size: u64|
+     -> Result<VerifiedArtifactLocation> {
+        validate_safe_relative_path(rel, label)?;
+        let inspected = inspector
+            .inspect_artifact(install_root, manifest_sha, rel, expected_size)
+            .with_context(|| format!("failed to inspect generation artifact {label} ({rel})"))?;
+        ensure!(
+            !inspected.symlink && inspected.regular_file,
+            "generation artifact {label} ({rel}) must be a regular non-symlink file"
+        );
+        ensure!(
+            inspected.protected_ancestry,
+            "generation artifact {label} ({rel}) failed protected ancestor/ownership checks"
+        );
+        ensure!(
+            inspected.single_link,
+            "generation artifact {label} ({rel}) must have a single hard link"
+        );
+        ensure!(
+            inspected.size_bytes == expected_size,
+            "generation artifact {label} ({rel}) size {} does not match manifest {}",
+            inspected.size_bytes,
+            expected_size
+        );
+        ensure!(
+            inspected.sha256 == expected_sha,
+            "generation artifact {label} ({rel}) SHA-256 mismatch (possible substitution)"
+        );
+        Ok(VerifiedArtifactLocation {
+            path: generation_dir.join(rel),
+            size_bytes: inspected.size_bytes,
+            sha256: inspected.sha256,
+            dev: inspected.dev,
+            ino: inspected.ino,
+        })
+    };
 
     let host_mars = check(
         "host_mars",
@@ -598,7 +621,9 @@ pub fn verify_installed_generation(
     })
 }
 
-/// Concrete local filesystem inspector enforcing non-symlink traversal and bounded reads.
+/// Concrete local filesystem inspector enforcing full ancestor protection,
+/// descriptor-relative traversal (`openat(..., O_NOFOLLOW | O_CLOEXEC)` on Unix),
+/// and constant-memory streaming SHA-256 hashing.
 pub struct LocalGenerationFileInspector {
     /// Require root-owned (`uid == 0`) ancestry and non-group/world-writable modes on Unix.
     pub require_root_owned: bool,
@@ -612,35 +637,180 @@ impl LocalGenerationFileInspector {
     }
 }
 
+/// Verifies every ancestor directory from filesystem root through `target_dir`
+/// has zero symlink components and satisfies ownership/mode protections.
+pub(crate) fn verify_directory_ancestry_protected(
+    target_dir: &Path,
+    require_root_owned: bool,
+) -> Result<bool> {
+    ensure!(
+        target_dir.is_absolute(),
+        "protected root {} must be an absolute path",
+        target_dir.display()
+    );
+    let mut cursor = PathBuf::new();
+    for component in target_dir.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                bail!(
+                    "protected root {} must be canonical without '.' or '..'",
+                    target_dir.display()
+                );
+            }
+            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
+            Component::RootDir => cursor.push(Path::new("/")),
+            Component::Normal(part) => cursor.push(part),
+        }
+        let meta = fs::symlink_metadata(&cursor)
+            .with_context(|| format!("lstat ancestor {}", cursor.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Ok(false);
+        }
+        if !check_ancestor_metadata(&meta, cursor == target_dir, require_root_owned) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Streams a regular file through [`StreamingSha256`] using fixed 64 KiB buffers
+/// while enforcing a strict upper byte limit.
+pub(crate) fn stream_hash_bounded(mut file: File, max_bytes: u64) -> Result<(u64, String)> {
+    let mut hasher = StreamingSha256::new();
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    let hard_cap = max_bytes.saturating_add(1);
+    loop {
+        let remaining = hard_cap.saturating_sub(total);
+        if remaining == 0 {
+            break;
+        }
+        let want = usize::try_from(remaining)
+            .unwrap_or(STREAM_CHUNK_BYTES)
+            .min(STREAM_CHUNK_BYTES);
+        let n = file
+            .read(&mut buf[..want])
+            .context("stream-read artifact")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
 impl GenerationFileInspector for LocalGenerationFileInspector {
     fn inspect_artifact(
         &self,
-        generation_root: &Path,
+        install_root: &Path,
+        manifest_sha256: &str,
         relative_path: &str,
         max_bytes: u64,
     ) -> Result<InspectedArtifactFile> {
+        validate_sha256_hex(manifest_sha256, "manifest_sha256")?;
         validate_safe_relative_path(relative_path, "relative_path")?;
-        let mut cursor = generation_root.to_path_buf();
-        let mut protected_ancestry = check_directory_protection(&cursor, self.require_root_owned)?;
 
-        let components: Vec<&str> = relative_path.split('/').collect();
-        for dir_component in &components[..components.len() - 1] {
-            cursor.push(dir_component);
-            let meta = fs::symlink_metadata(&cursor)
-                .with_context(|| format!("stat intermediate directory {}", cursor.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                bail!(
-                    "intermediate path {} is not a real directory",
-                    cursor.display()
-                );
-            }
-            protected_ancestry &= check_metadata_protection(&meta, self.require_root_owned);
+        let ancestry_ok =
+            verify_directory_ancestry_protected(install_root, self.require_root_owned)?;
+        if !ancestry_ok {
+            return Ok(InspectedArtifactFile {
+                regular_file: false,
+                symlink: false,
+                size_bytes: 0,
+                sha256: String::new(),
+                protected_ancestry: false,
+                single_link: false,
+                dev: 0,
+                ino: 0,
+            });
         }
 
-        cursor.push(components[components.len() - 1]);
-        let lmeta = fs::symlink_metadata(&cursor)
-            .with_context(|| format!("lstat artifact {}", cursor.display()))?;
-        if lmeta.file_type().is_symlink() {
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        parts.push(DARWIN_VM_GENERATIONS_SUBDIR);
+        parts.push(manifest_sha256);
+        parts.extend(relative_path.split('/'));
+
+        inspect_relative_under_root(install_root, &parts, max_bytes, self.require_root_owned)
+    }
+}
+
+/// Descriptor-relative traversal on Unix using `openat(..., O_NOFOLLOW | O_CLOEXEC)`
+/// at every directory and leaf component so no intermediate symlink race can occur.
+#[cfg(unix)]
+pub(crate) fn inspect_relative_under_root(
+    root: &Path,
+    components: &[&str],
+    max_bytes: u64,
+    require_root_owned: bool,
+) -> Result<InspectedArtifactFile> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    ensure!(!components.is_empty(), "relative path must not be empty");
+    let root_c = CString::new(root.as_os_str().as_bytes()).context("NUL in root path")?;
+    // SAFETY: `root_c` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC opens only a real dir.
+    let raw_root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open protected root {}", root.display()));
+    }
+    // SAFETY: `raw_root_fd` is a newly opened valid file descriptor.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root_fd) };
+
+    let mut protected_ancestry = check_fd_metadata(&dir_fd, true, require_root_owned)?;
+
+    for dir_name in &components[..components.len() - 1] {
+        let name_c = CString::new(*dir_name).context("NUL in directory component")?;
+        // SAFETY: `dir_fd` is a valid directory fd and `name_c` is a single relative component.
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                return Ok(InspectedArtifactFile {
+                    regular_file: false,
+                    symlink: err.raw_os_error() == Some(libc::ELOOP),
+                    size_bytes: 0,
+                    sha256: String::new(),
+                    protected_ancestry: false,
+                    single_link: false,
+                    dev: 0,
+                    ino: 0,
+                });
+            }
+            return Err(err).with_context(|| format!("openat directory '{dir_name}'"));
+        }
+        // SAFETY: `next_raw` is a newly opened valid directory fd.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        protected_ancestry &= check_fd_metadata(&dir_fd, true, require_root_owned)?;
+    }
+
+    let leaf_c = CString::new(components[components.len() - 1]).context("NUL in leaf name")?;
+    // SAFETY: `dir_fd` is a verified directory fd; O_NOFOLLOW rejects symlinks at open time.
+    let leaf_raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
             return Ok(InspectedArtifactFile {
                 regular_file: false,
                 symlink: true,
@@ -648,123 +818,182 @@ impl GenerationFileInspector for LocalGenerationFileInspector {
                 sha256: String::new(),
                 protected_ancestry: false,
                 single_link: false,
+                dev: 0,
+                ino: 0,
             });
         }
-        if !lmeta.file_type().is_file() {
+        return Err(err).with_context(|| format!("openat artifact '{}'", components.join("/")));
+    }
+    // SAFETY: `leaf_raw` is a newly opened valid file descriptor.
+    let file = unsafe { File::from_raw_fd(leaf_raw) };
+    let fmeta = file.metadata().context("fstat opened artifact")?;
+    if !fmeta.file_type().is_file() {
+        return Ok(InspectedArtifactFile {
+            regular_file: false,
+            symlink: false,
+            size_bytes: 0,
+            sha256: String::new(),
+            protected_ancestry: false,
+            single_link: false,
+            dev: 0,
+            ino: 0,
+        });
+    }
+    protected_ancestry &= check_metadata_protection(&fmeta, require_root_owned);
+    let single_link = fmeta.nlink() == 1;
+    let dev = fmeta.dev();
+    let ino = fmeta.ino();
+    let declared_size = fmeta.len();
+    if declared_size > max_bytes.saturating_add(1) {
+        return Ok(InspectedArtifactFile {
+            regular_file: true,
+            symlink: false,
+            size_bytes: declared_size,
+            sha256: String::new(),
+            protected_ancestry,
+            single_link,
+            dev,
+            ino,
+        });
+    }
+    let (actual_size, sha256) = stream_hash_bounded(file, max_bytes)?;
+    Ok(InspectedArtifactFile {
+        regular_file: true,
+        symlink: false,
+        size_bytes: actual_size,
+        sha256,
+        protected_ancestry,
+        single_link,
+        dev,
+        ino,
+    })
+}
+
+#[cfg(unix)]
+fn check_fd_metadata(
+    fd: &std::os::fd::OwnedFd,
+    expect_dir: bool,
+    require_root_owned: bool,
+) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open file descriptor and `st` is writable.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat descriptor");
+    }
+    let ftype = st.st_mode & libc::S_IFMT;
+    if expect_dir && ftype != libc::S_IFDIR {
+        return Ok(false);
+    }
+    let owner_ok = !require_root_owned || st.st_uid == 0;
+    let mode_ok = (st.st_mode & 0o022) == 0;
+    Ok(owner_ok && mode_ok)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn inspect_relative_under_root(
+    root: &Path,
+    components: &[&str],
+    max_bytes: u64,
+    _require_root_owned: bool,
+) -> Result<InspectedArtifactFile> {
+    ensure!(!components.is_empty(), "relative path must not be empty");
+    let mut cursor = root.to_path_buf();
+    for dir_name in &components[..components.len() - 1] {
+        cursor.push(dir_name);
+        let meta = fs::symlink_metadata(&cursor)
+            .with_context(|| format!("lstat directory {}", cursor.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             return Ok(InspectedArtifactFile {
                 regular_file: false,
-                symlink: false,
+                symlink: meta.file_type().is_symlink(),
                 size_bytes: 0,
                 sha256: String::new(),
                 protected_ancestry: false,
                 single_link: false,
+                dev: 0,
+                ino: 0,
             });
         }
-
-        let file = open_regular_no_follow(&cursor)?;
-        let fmeta = file
-            .metadata()
-            .with_context(|| format!("fstat artifact {}", cursor.display()))?;
-        if !fmeta.file_type().is_file() {
-            bail!(
-                "opened descriptor for {} is not a regular file",
-                cursor.display()
-            );
-        }
-        protected_ancestry &= check_metadata_protection(&fmeta, self.require_root_owned);
-
-        let single_link = metadata_single_link(&fmeta);
-        let size_bytes = fmeta.len();
-        if size_bytes > max_bytes.saturating_add(1) {
-            return Ok(InspectedArtifactFile {
-                regular_file: true,
-                symlink: false,
-                size_bytes,
-                sha256: String::new(),
-                protected_ancestry,
-                single_link,
-            });
-        }
-
-        let mut buf = Vec::with_capacity(usize::try_from(size_bytes).unwrap_or(0));
-        let limit = max_bytes.saturating_add(1);
-        file.take(limit)
-            .read_to_end(&mut buf)
-            .with_context(|| format!("read artifact {}", cursor.display()))?;
-        let actual_size = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        let sha256 = crate::artifacts::state_auth::sha256_hex(&buf);
-
-        Ok(InspectedArtifactFile {
+    }
+    cursor.push(components[components.len() - 1]);
+    let lmeta = fs::symlink_metadata(&cursor)
+        .with_context(|| format!("lstat artifact {}", cursor.display()))?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Ok(InspectedArtifactFile {
+            regular_file: false,
+            symlink: lmeta.file_type().is_symlink(),
+            size_bytes: 0,
+            sha256: String::new(),
+            protected_ancestry: false,
+            single_link: false,
+            dev: 0,
+            ino: 0,
+        });
+    }
+    let file = File::open(&cursor).with_context(|| format!("open {}", cursor.display()))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        bail!("opened {} is not a regular file", cursor.display());
+    }
+    let declared_size = fmeta.len();
+    if declared_size > max_bytes.saturating_add(1) {
+        return Ok(InspectedArtifactFile {
             regular_file: true,
             symlink: false,
-            size_bytes: actual_size,
-            sha256,
-            protected_ancestry,
-            single_link,
-        })
+            size_bytes: declared_size,
+            sha256: String::new(),
+            protected_ancestry: true,
+            single_link: true,
+            dev: 0,
+            ino: 0,
+        });
     }
+    let (actual_size, sha256) = stream_hash_bounded(file, max_bytes)?;
+    Ok(InspectedArtifactFile {
+        regular_file: true,
+        symlink: false,
+        size_bytes: actual_size,
+        sha256,
+        protected_ancestry: true,
+        single_link: true,
+        dev: 0,
+        ino: 0,
+    })
 }
 
 #[cfg(unix)]
-fn open_regular_no_follow(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| {
-            format!(
-                "open artifact {} without following symlinks",
-                path.display()
-            )
-        })
-}
-
-#[cfg(not(unix))]
-fn open_regular_no_follow(path: &Path) -> Result<File> {
-    File::open(path).with_context(|| format!("open artifact {}", path.display()))
-}
-
-#[cfg(unix)]
-fn check_directory_protection(path: &Path, require_root_owned: bool) -> Result<bool> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("stat generation directory {}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Ok(false);
+fn check_ancestor_metadata(
+    meta: &fs::Metadata,
+    is_target_root: bool,
+    require_root_owned: bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = meta.mode();
+    let owner_ok = !require_root_owned || meta.uid() == 0;
+    if is_target_root || require_root_owned {
+        owner_ok && (mode & 0o022) == 0
+    } else {
+        // Non-root test roots under /tmp or /var/folders may traverse a sticky temp directory.
+        (mode & 0o022) == 0 || (mode & 0o1000) != 0
     }
-    Ok(check_metadata_protection(&meta, require_root_owned))
 }
 
 #[cfg(not(unix))]
-fn check_directory_protection(path: &Path, _require_root_owned: bool) -> Result<bool> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("stat generation directory {}", path.display()))?;
-    Ok(!meta.file_type().is_symlink() && meta.file_type().is_dir())
+fn check_ancestor_metadata(
+    _meta: &fs::Metadata,
+    _is_target_root: bool,
+    _require_root_owned: bool,
+) -> bool {
+    true
 }
 
 #[cfg(unix)]
 fn check_metadata_protection(meta: &fs::Metadata, require_root_owned: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let mode = meta.mode();
-    let writable_by_group_or_other = (mode & 0o022) != 0;
     let owner_ok = !require_root_owned || meta.uid() == 0;
-    owner_ok && !writable_by_group_or_other
-}
-
-#[cfg(not(unix))]
-fn check_metadata_protection(_meta: &fs::Metadata, _require_root_owned: bool) -> bool {
-    true
-}
-
-#[cfg(unix)]
-fn metadata_single_link(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.nlink() == 1
-}
-
-#[cfg(not(unix))]
-fn metadata_single_link(_meta: &fs::Metadata) -> bool {
-    true
+    owner_ok && (meta.mode() & 0o022) == 0
 }
 
 #[cfg(test)]
@@ -818,6 +1047,8 @@ pub(crate) mod tests {
                 relative_path: "libexec/mars-darwin-vm".to_owned(),
                 sha256: sha(b"helper-binary"),
                 size_bytes: 13,
+                source_sha256: sha(b"Helper.swift"),
+                entitlements_sha256: sha(b"Virtualization.entitlements"),
                 min_macos_version: "12.0".to_owned(),
                 signing_mode,
                 cdhash_hex: sha(b"helper-cdhash"),
@@ -947,17 +1178,38 @@ pub(crate) mod tests {
             .is_err());
     }
 
+    #[cfg(unix)]
+    pub(crate) fn harden_test_tree(root: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(root).unwrap();
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.file_type().is_dir() {
+            fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+            for entry in fs::read_dir(root).unwrap() {
+                harden_test_tree(&entry.unwrap().path());
+            }
+        } else if meta.file_type().is_file() {
+            fs::set_permissions(root, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn harden_test_tree(_root: &Path) {}
+
     #[test]
-    fn installed_generation_verification_detects_artifact_substitution() {
+    fn installed_generation_verification_detects_substitution_and_symlink_ancestors() {
         let key =
             TestSigningKey::from_seed_byte("manifest-1", TrustRootPurpose::ReleaseManifest, 0x31);
         let manifest = sample_manifest(DarwinArch::Aarch64, HelperSigningMode::AdHoc);
-        let verified = sign_manifest(manifest.clone(), &key)
+        let verified = sign_manifest(manifest, &key)
             .verify(&[key.trusted()])
             .unwrap();
 
         let temp = tempfile::tempdir().unwrap();
-        let gen_dir = generation_directory(temp.path(), verified.manifest_sha256()).unwrap();
+        let real_root = temp.path().join("vm-root");
+        let gen_dir = generation_directory(&real_root, verified.manifest_sha256()).unwrap();
         fs::create_dir_all(gen_dir.join("bin")).unwrap();
         fs::create_dir_all(gen_dir.join("libexec")).unwrap();
         fs::create_dir_all(gen_dir.join("guest")).unwrap();
@@ -972,16 +1224,33 @@ pub(crate) mod tests {
         for (rel, body) in files {
             fs::write(gen_dir.join(rel), body).unwrap();
         }
+        harden_test_tree(&real_root);
         let inspector = LocalGenerationFileInspector {
             require_root_owned: false,
         };
-        verify_installed_generation(temp.path(), &verified, &inspector).unwrap();
+        let layout = verify_installed_generation(&real_root, &verified, &inspector).unwrap();
+        assert_eq!(layout.helper.sha256, sha(b"helper-binary"));
 
         // Substitute helper with same length but different bytes -> refused.
         fs::write(gen_dir.join("libexec/mars-darwin-vm"), b"helper-tamper").unwrap();
-        let err = verify_installed_generation(temp.path(), &verified, &inspector)
+        harden_test_tree(&real_root);
+        let err = verify_installed_generation(&real_root, &verified, &inspector)
             .unwrap_err()
             .to_string();
         assert!(err.contains("SHA-256 mismatch"), "{err}");
+
+        // Restore and test symlink ancestor refusal on Unix.
+        fs::write(gen_dir.join("libexec/mars-darwin-vm"), b"helper-binary").unwrap();
+        harden_test_tree(&real_root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_root = temp.path().join("symlink-root");
+            symlink(&real_root, &link_root).unwrap();
+            let err = verify_installed_generation(&link_root, &verified, &inspector)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("protected ancestor"), "{err}");
+        }
     }
 }

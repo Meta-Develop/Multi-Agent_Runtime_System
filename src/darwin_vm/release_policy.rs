@@ -21,6 +21,7 @@ pub struct ProductionReleasePolicyV1 {
     pub expires_at_unix_secs: u64,
     pub revoked_before_generation: u64,
     pub macos_build: String,
+    pub hardware_model: String,
     pub hardware_arch: DarwinArch,
     pub package_version: String,
     pub source_revision: String,
@@ -61,6 +62,7 @@ impl ProductionReleasePolicyV1 {
             self.revoked_before_generation
         );
         validate_non_empty_token(&self.macos_build, "policy.macos_build")?;
+        validate_non_empty_token(&self.hardware_model, "policy.hardware_model")?;
         validate_non_empty_token(&self.package_version, "policy.package_version")?;
         validate_git_revision_hex(&self.source_revision, "policy.source_revision")?;
         validate_sha256_hex(&self.host_mars_sha256, "policy.host_mars_sha256")?;
@@ -209,10 +211,12 @@ impl SignedPolicyRevocationV1 {
     }
 }
 
-/// Exact live host and artifact tuple evaluated against a detached production policy.
+/// Complete live host, tuple, profile, capability, and receipt context required
+/// for full production admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProductionPolicyEvaluationContext {
     pub macos_build: String,
+    pub hardware_model: String,
     pub hardware_arch: DarwinArch,
     pub host_identity: ExecutableBuildIdentity,
     pub host_mars_sha256: String,
@@ -223,11 +227,17 @@ pub struct ProductionPolicyEvaluationContext {
     pub guest_initrd_sha256: String,
     pub guest_rootfs_sha256: String,
     pub guest_closure_sha256: String,
+    pub requested_runtime_profile: String,
+    pub requested_network_profile: String,
+    pub requested_capabilities: Vec<String>,
+    /// Digests of physical qualification receipts independently verified against
+    /// the qualification trust root.
+    pub verified_physical_receipt_digests: Vec<String>,
     pub local_generation_floor: u64,
     pub now_unix_secs: u64,
 }
 
-/// Cryptographically verified production policy admitted for the current tuple.
+/// Cryptographically verified production policy admitted for the complete scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedProductionPolicy {
     policy: ProductionReleasePolicyV1,
@@ -254,7 +264,8 @@ pub enum ProductionPolicyDecision {
 /// Evaluates an optional detached production policy under strict deny-by-default rules.
 ///
 /// Missing policy, qualification-only keys, expired/revoked generations, dirty host
-/// builds, or any mismatch in macOS build, architecture, or artifact digests all deny.
+/// builds, missing physical receipts, unapproved capabilities/profiles, or any mismatch
+/// in macOS build, hardware model/architecture, or artifact digests all deny.
 pub fn evaluate_production_policy(
     installed_policy: Option<&SignedProductionReleasePolicyV1>,
     trusted_keys: &[TrustedEd25519Key],
@@ -342,6 +353,15 @@ fn verify_production_policy_inner(
             ),
         ));
     }
+    if p.hardware_model != ctx.hardware_model {
+        return Err((
+            "hardware_model_mismatch",
+            format!(
+                "host hardware model '{}' does not match policy '{}'",
+                ctx.hardware_model, p.hardware_model
+            ),
+        ));
+    }
     if p.hardware_arch != ctx.hardware_arch {
         return Err((
             "hardware_arch_mismatch",
@@ -351,6 +371,55 @@ fn verify_production_policy_inner(
                 p.hardware_arch.as_str()
             ),
         ));
+    }
+    if p.runtime_profile != ctx.requested_runtime_profile {
+        return Err((
+            "runtime_profile_mismatch",
+            format!(
+                "requested runtime_profile '{}' does not match policy '{}'",
+                ctx.requested_runtime_profile, p.runtime_profile
+            ),
+        ));
+    }
+    if p.network_profile != ctx.requested_network_profile {
+        return Err((
+            "network_profile_mismatch",
+            format!(
+                "requested network_profile '{}' does not match policy '{}'",
+                ctx.requested_network_profile, p.network_profile
+            ),
+        ));
+    }
+    if ctx.requested_capabilities.is_empty() {
+        return Err((
+            "requested_capabilities_empty",
+            "at least one requested capability must be declared".to_owned(),
+        ));
+    }
+    let approved_caps: BTreeSet<&str> =
+        p.approved_capabilities.iter().map(String::as_str).collect();
+    for cap in &ctx.requested_capabilities {
+        if !approved_caps.contains(cap.as_str()) {
+            return Err((
+                "capability_not_approved",
+                format!("capability '{cap}' is not approved by production policy"),
+            ));
+        }
+    }
+    let verified_receipts: BTreeSet<&str> = ctx
+        .verified_physical_receipt_digests
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for required_digest in &p.physical_qualification_receipt_digests {
+        if !verified_receipts.contains(required_digest.as_str()) {
+            return Err((
+                "missing_verified_physical_receipt",
+                format!(
+                    "required physical qualification receipt digest '{required_digest}' is unverified or absent"
+                ),
+            ));
+        }
     }
     for (label, expected, actual) in [
         (
@@ -409,10 +478,13 @@ fn verify_production_policy_inner(
     })
 }
 
-/// Validates a signed production policy structurally and cryptographically
-/// against the pinned production trust root without checking live host match
-/// (used by offline preflight/doctor inspection when live boot metadata is partial).
-pub fn verify_detached_policy_signature(
+/// Structural and signature-only verification of a detached production policy
+/// against the pinned production trust root.
+///
+/// Does NOT establish runtime admission, expiry, revocation floor, hardware match,
+/// tuple match, or physical receipt presence; callers must never treat this result
+/// as admission eligibility.
+pub fn verify_detached_policy_signature_only(
     signed: &SignedProductionReleasePolicyV1,
     trusted_keys: &[TrustedEd25519Key],
 ) -> Result<String> {
@@ -445,6 +517,7 @@ pub(crate) mod tests {
             expires_at_unix_secs: 1_767_592_000,
             revoked_before_generation: 1,
             macos_build: "24D70".to_owned(),
+            hardware_model: "Mac15,12".to_owned(),
             hardware_arch: DarwinArch::Aarch64,
             package_version: "0.3.0".to_owned(),
             source_revision: CLEAN_REV.to_owned(),
@@ -471,6 +544,7 @@ pub(crate) mod tests {
     pub(crate) fn sample_eval_context() -> ProductionPolicyEvaluationContext {
         ProductionPolicyEvaluationContext {
             macos_build: "24D70".to_owned(),
+            hardware_model: "Mac15,12".to_owned(),
             hardware_arch: DarwinArch::Aarch64,
             host_identity: ExecutableBuildIdentity {
                 package_version: "0.3.0".to_owned(),
@@ -486,6 +560,10 @@ pub(crate) mod tests {
             guest_initrd_sha256: sha(b"linux-initrd"),
             guest_rootfs_sha256: sha(b"linux-rootfs"),
             guest_closure_sha256: sha(b"nix-closure"),
+            requested_runtime_profile: "strict_offline_v1".to_owned(),
+            requested_network_profile: "none".to_owned(),
+            requested_capabilities: vec!["offline_run".to_owned()],
+            verified_physical_receipt_digests: vec![sha(b"qual-receipt-5ve")],
             local_generation_floor: 1,
             now_unix_secs: 1_765_100_000,
         }
@@ -501,14 +579,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn production_policy_is_deny_by_default_and_rejects_qualification_keys() {
+    fn production_policy_is_deny_by_default_and_enforces_complete_scope() {
         let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x51);
         let qual_key =
             TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x52);
         let keys = [prod_key.trusted(), qual_key.trusted()];
         let ctx = sample_eval_context();
 
-        // Missing policy denies by default.
         assert!(matches!(
             evaluate_production_policy(None, &keys, &ctx),
             ProductionPolicyDecision::Denied {
@@ -517,7 +594,6 @@ pub(crate) mod tests {
             }
         ));
 
-        // Policy signed with qualification key fails closed.
         let qual_signed = sign_policy(sample_policy(2), &qual_key);
         assert!(matches!(
             evaluate_production_policy(Some(&qual_signed), &keys, &ctx),
@@ -527,11 +603,45 @@ pub(crate) mod tests {
             }
         ));
 
-        // Exact tuple signed by production key admits.
         let prod_signed = sign_policy(sample_policy(2), &prod_key);
         assert!(matches!(
             evaluate_production_policy(Some(&prod_signed), &keys, &ctx),
             ProductionPolicyDecision::Admitted(_)
+        ));
+
+        // Hardware model mismatch denies.
+        let mut wrong_model = ctx.clone();
+        wrong_model.hardware_model = "Mac14,2".to_owned();
+        assert!(matches!(
+            evaluate_production_policy(Some(&prod_signed), &keys, &wrong_model),
+            ProductionPolicyDecision::Denied {
+                code: "hardware_model_mismatch",
+                ..
+            }
+        ));
+
+        // Unapproved capability denies.
+        let mut extra_cap = ctx.clone();
+        extra_cap
+            .requested_capabilities
+            .push("online_publish".to_owned());
+        assert!(matches!(
+            evaluate_production_policy(Some(&prod_signed), &keys, &extra_cap),
+            ProductionPolicyDecision::Denied {
+                code: "capability_not_approved",
+                ..
+            }
+        ));
+
+        // Missing verified physical qualification receipt denies.
+        let mut missing_receipt = ctx;
+        missing_receipt.verified_physical_receipt_digests.clear();
+        assert!(matches!(
+            evaluate_production_policy(Some(&prod_signed), &keys, &missing_receipt),
+            ProductionPolicyDecision::Denied {
+                code: "missing_verified_physical_receipt",
+                ..
+            }
         ));
     }
 
@@ -542,7 +652,6 @@ pub(crate) mod tests {
         let signed = sign_policy(sample_policy(2), &prod_key);
         let mut ctx = sample_eval_context();
 
-        // Signed revocation raises floor from 1 to 3.
         let revocation = PolicyRevocationV1 {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
             generation_floor: 3,
@@ -558,12 +667,10 @@ pub(crate) mod tests {
             .verify_and_raise_floor(&keys, ctx.local_generation_floor)
             .unwrap();
         assert_eq!(raised_floor, 3);
-        // Re-applying same or lower floor fails closed.
         assert!(signed_rev
             .verify_and_raise_floor(&keys, raised_floor)
             .is_err());
 
-        // Generation 2 is now denied under raised floor 3.
         ctx.local_generation_floor = raised_floor;
         assert!(matches!(
             evaluate_production_policy(Some(&signed), &keys, &ctx),
@@ -573,7 +680,6 @@ pub(crate) mod tests {
             }
         ));
 
-        // macOS build drift denies even below floor.
         ctx.local_generation_floor = 1;
         ctx.macos_build = "24E100".to_owned();
         assert!(matches!(
@@ -584,7 +690,6 @@ pub(crate) mod tests {
             }
         ));
 
-        // Substituted helper digest denies.
         ctx.macos_build = "24D70".to_owned();
         ctx.helper_sha256 = sha(b"substituted-helper");
         assert!(matches!(

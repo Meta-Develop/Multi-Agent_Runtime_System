@@ -341,9 +341,12 @@
     in
     {
       packages = forEachSystem (system:
-        let pkgs = pkgsFor system;
-        in rec {
+        let
+          pkgs = pkgsFor system;
           mars = marsPackageFor system;
+        in
+        {
+          inherit mars;
           default = mars;
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           runtime-test-helpers = pkgs.runCommand "mars-runtime-test-helpers" { } ''
