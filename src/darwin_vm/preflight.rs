@@ -2311,5 +2311,30 @@ mod tests {
             "tampered helper binary must never be passed to Security.framework"
         );
         assert!(tampered_sig.is_some_and(|s| !s.valid));
+
+        // 7. On Unix, a FIFO at current-generation fails immediately without blocking (O_NONBLOCK).
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_root = temp.path().join("fifo-root");
+            fs::create_dir(&fifo_root).unwrap();
+            harden_test_tree(&fifo_root);
+            let fifo_path = fifo_root.join("current-generation");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let (_, fifo_m_state, fifo_sig, _) = inspect_install_root_offline(
+                &fifo_root,
+                &host,
+                &host_evidence,
+                &[],
+                1,
+                Some(1_765_100_000),
+                false,
+                |_| Some(dev_id_signature()),
+            );
+            assert!(matches!(fifo_m_state, OfflineManifestState::Invalid(_)));
+            assert!(fifo_sig.is_none());
+        }
     }
 }

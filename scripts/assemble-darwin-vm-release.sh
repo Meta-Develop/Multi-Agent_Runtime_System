@@ -293,7 +293,10 @@ def abs_canonical_path(raw: pathlib.Path, label: str) -> pathlib.Path:
 
 
 def open_protected_dir_chain(
-    path: pathlib.Path, label: str, strict_leaf_mode: bool = False
+    path: pathlib.Path,
+    label: str,
+    strict_leaf_mode: bool = False,
+    allow_group_writable_checkout: bool = False,
 ) -> int:
     path = abs_canonical_path(path, label)
     parts = path.parts
@@ -309,9 +312,13 @@ def open_protected_dir_chain(
                 raise SystemExit(f"error: {label} component {cursor} is not a real directory")
         return -1
 
+    euid = os.geteuid()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
+        st_root = os.fstat(cur_fd)
+        if st_root.st_uid != 0 or (st_root.st_mode & 0o022) != 0:
+            raise SystemExit("error: filesystem root '/' failed ownership/mode check")
         for idx, comp in enumerate(parts[1:]):
             is_leaf = idx == len(parts) - 2
             next_fd = os.open(comp, flags, dir_fd=cur_fd)
@@ -320,14 +327,28 @@ def open_protected_dir_chain(
             st = os.fstat(cur_fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise SystemExit(f"error: {label} ancestor '{comp}' is not a directory")
+            if st.st_uid not in (0, euid):
+                raise SystemExit(
+                    f"error: {label} component '{comp}' has untrusted owner uid={st.st_uid}"
+                )
             writable = (st.st_mode & 0o022) != 0
             world_writable = (st.st_mode & 0o002) != 0
-            sticky = (st.st_mode & 0o1000) != 0
-            if is_leaf and strict_leaf_mode:
-                if writable:
-                    raise SystemExit(f"error: {label} ({path}) must not be group/world-writable")
-            elif world_writable and not sticky:
-                raise SystemExit(f"error: {label} ancestor '{comp}' is world-writable without sticky bit")
+            root_sticky = st.st_uid == 0 and (st.st_mode & 0o1000) != 0
+            if allow_group_writable_checkout and not strict_leaf_mode:
+                if world_writable and (is_leaf or not root_sticky):
+                    raise SystemExit(
+                        f"error: {label} component '{comp}' must not be world-writable"
+                    )
+            else:
+                if is_leaf:
+                    if writable:
+                        raise SystemExit(
+                            f"error: {label} ({path}) must not be group/world-writable"
+                        )
+                elif writable and not root_sticky:
+                    raise SystemExit(
+                        f"error: {label} ancestor '{comp}' is group/world-writable without root-owned sticky bit"
+                    )
         return cur_fd
     except Exception:
         os.close(cur_fd)
@@ -335,15 +356,24 @@ def open_protected_dir_chain(
 
 
 def open_regular_nofollow(
-    path: pathlib.Path, label: str, require_exec: bool = False
+    path: pathlib.Path,
+    label: str,
+    require_exec: bool = False,
+    strict_mode: bool = False,
+    allow_group_writable_checkout: bool = False,
 ) -> tuple[int, os.stat_result]:
     path = abs_canonical_path(path, label)
     if IS_POSIX:
-        parent_fd = open_protected_dir_chain(path.parent, f"{label} parent")
+        parent_fd = open_protected_dir_chain(
+            path.parent,
+            f"{label} parent",
+            strict_leaf_mode=strict_mode,
+            allow_group_writable_checkout=allow_group_writable_checkout,
+        )
         try:
             fd = os.open(
                 path.name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
                 dir_fd=parent_fd,
             )
         finally:
@@ -362,12 +392,21 @@ def open_regular_nofollow(
             raise SystemExit(f"error: {label} ({path}) is not a regular file")
         if st.st_size <= 0:
             raise SystemExit(f"error: {label} ({path}) must be non-empty")
-        if IS_POSIX and st.st_nlink != 1:
-            raise SystemExit(f"error: {label} ({path}) must have a single hard link")
-        if IS_POSIX and (st.st_mode & 0o002) != 0:
-            raise SystemExit(f"error: {label} ({path}) must not be world-writable")
-        if require_exec and IS_POSIX and (st.st_mode & 0o111) == 0:
-            raise SystemExit(f"error: {label} ({path}) is not executable")
+        if IS_POSIX:
+            euid = os.geteuid()
+            if st.st_uid not in (0, euid):
+                raise SystemExit(f"error: {label} ({path}) has untrusted owner uid={st.st_uid}")
+            if st.st_nlink != 1:
+                raise SystemExit(f"error: {label} ({path}) must have a single hard link")
+            if strict_mode:
+                if (st.st_mode & 0o022) != 0:
+                    raise SystemExit(
+                        f"error: {label} ({path}) must not be group/world-writable"
+                    )
+            elif (st.st_mode & 0o002) != 0:
+                raise SystemExit(f"error: {label} ({path}) must not be world-writable")
+            if require_exec and (st.st_mode & 0o111) == 0:
+                raise SystemExit(f"error: {label} ({path}) is not executable")
         return fd, st
     except Exception:
         os.close(fd)
@@ -375,9 +414,18 @@ def open_regular_nofollow(
 
 
 def read_regular_bytes(
-    path: pathlib.Path, label: str, max_bytes: int = 4 * 1024 * 1024
+    path: pathlib.Path,
+    label: str,
+    max_bytes: int = 4 * 1024 * 1024,
+    strict_mode: bool = False,
+    allow_group_writable_checkout: bool = False,
 ) -> tuple[bytes, str, int]:
-    fd, st = open_regular_nofollow(path, label)
+    fd, st = open_regular_nofollow(
+        path,
+        label,
+        strict_mode=strict_mode,
+        allow_group_writable_checkout=allow_group_writable_checkout,
+    )
     try:
         if st.st_size > max_bytes:
             raise SystemExit(f"error: {label} ({path}) exceeds max read size {max_bytes}")
@@ -548,7 +596,7 @@ def exclusive_rename_dir(parent_fd: int, src_path: pathlib.Path, dst_path: pathl
 
 
 def load_builder_trust_roots(path: pathlib.Path) -> dict[str, tuple[str, bytes]]:
-    raw, _, _ = read_regular_bytes(path, "builder_trust_roots")
+    raw, _, _ = read_regular_bytes(path, "builder_trust_roots", strict_mode=True)
     doc = json.loads(raw.decode("utf-8"))
     if not isinstance(doc, dict) or doc.get("schema_version") != 1:
         raise SystemExit("error: builder trust roots must have schema_version=1")
@@ -583,7 +631,7 @@ def verify_signed_builder_receipt(
     trust_roots: dict[str, tuple[str, bytes]],
     label: str,
 ) -> tuple[dict, str]:
-    raw, envelope_sha, _ = read_regular_bytes(path, label)
+    raw, envelope_sha, _ = read_regular_bytes(path, label, strict_mode=True)
     envelope = json.loads(raw.decode("utf-8"))
     if not isinstance(envelope, dict) or "receipt" not in envelope or "signature" not in envelope:
         raise SystemExit(
@@ -619,7 +667,7 @@ def verify_signed_builder_receipt(
 # 0. Load builder trust roots and verify repo/checkout provenance.
 trust_roots = load_builder_trust_roots(pathlib.Path(trust_roots_s))
 repo_root = abs_canonical_path(pathlib.Path(repo_root_s), "repo_root")
-repo_fd = open_protected_dir_chain(repo_root, "repo_root")
+repo_fd = open_protected_dir_chain(repo_root, "repo_root", allow_group_writable_checkout=True)
 if IS_POSIX and repo_fd >= 0:
     os.close(repo_fd)
 
@@ -667,22 +715,32 @@ try:
     if not HEX40_RE.fullmatch(source_revision):
         raise SystemExit(f"error: invalid Git HEAD revision '{source_revision}'")
 
-    cargo_toml_bytes, _, _ = read_regular_bytes(repo_root / "Cargo.toml", "Cargo.toml")
+    cargo_toml_bytes, _, _ = read_regular_bytes(
+        repo_root / "Cargo.toml", "Cargo.toml", allow_group_writable_checkout=True
+    )
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml_bytes.decode("utf-8"))
     if not m:
         raise SystemExit("error: unable to read package version from Cargo.toml")
     package_version = m.group(1)
 
-    _, flake_lock_sha, _ = read_regular_bytes(repo_root / "flake.lock", "flake.lock")
+    _, flake_lock_sha, _ = read_regular_bytes(
+        repo_root / "flake.lock", "flake.lock", allow_group_writable_checkout=True
+    )
     _, cargo_lock_sha, _ = read_regular_bytes(
-        repo_root / "Cargo.lock", "Cargo.lock", max_bytes=16 * 1024 * 1024
+        repo_root / "Cargo.lock",
+        "Cargo.lock",
+        max_bytes=16 * 1024 * 1024,
+        allow_group_writable_checkout=True,
     )
     _, actual_helper_src_sha, _ = read_regular_bytes(
-        repo_root / "packaging/darwin-vm/Helper.swift", "Helper.swift"
+        repo_root / "packaging/darwin-vm/Helper.swift",
+        "Helper.swift",
+        allow_group_writable_checkout=True,
     )
     _, actual_entitlements_sha, _ = read_regular_bytes(
         repo_root / "packaging/darwin-vm/Virtualization.entitlements",
         "Virtualization.entitlements",
+        allow_group_writable_checkout=True,
     )
 
     # 2. Cryptographically verify ALL THREE signed builder receipts BEFORE staging.

@@ -71,6 +71,7 @@ private struct DeviceGraphConfigInput: Codable {
     let scratch: AttachmentInput?
     let credential_disk: AttachmentInput?
     let network_profile: String
+    let require_root_owned_immutable: Bool?
     let directory_sharing_devices: Int?
     let console_devices: Int?
     let usb_devices: Int?
@@ -113,10 +114,13 @@ private struct PinnedRegularFile {
     let parentFd: Int32
     let parentDev: UInt64
     let parentIno: UInt64
+    let parentUid: uid_t
     let fd: Int32
     let dev: UInt64
     let ino: UInt64
     let size: UInt64
+    let ownerUid: uid_t
+    let requireRootOwned: Bool
 
     func closeHandle() {
         _ = Darwin.close(fd)
@@ -129,9 +133,12 @@ private struct PinnedRegularFile {
             throw HelperError.message("\(label) post-attach parent fstat failed (errno=\(errno))")
         }
         guard (parentSt.st_mode & S_IFMT) == S_IFDIR,
+              isTrustedOwner(parentSt.st_uid, requireRootOwned: requireRootOwned),
+              parentSt.st_uid == parentUid,
+              (parentSt.st_mode & 0o022) == 0,
               UInt64(bitPattern: Int64(parentSt.st_dev)) == parentDev,
               UInt64(parentSt.st_ino) == parentIno else {
-            throw HelperError.message("\(label) retained parent directory identity changed")
+            throw HelperError.message("\(label) retained parent directory identity or protection changed")
         }
         let resolvedParent = try resolveDescriptorPath(parentFd, label: "\(label) parent")
         guard resolvedParent == parentPath else {
@@ -146,6 +153,11 @@ private struct PinnedRegularFile {
         guard (leafSt.st_mode & S_IFMT) == S_IFREG else {
             throw HelperError.message("\(label) ceased to be a regular non-symlink file")
         }
+        guard isTrustedOwner(leafSt.st_uid, requireRootOwned: requireRootOwned),
+              leafSt.st_uid == ownerUid,
+              (leafSt.st_mode & 0o022) == 0 else {
+            throw HelperError.message("\(label) ownership or mode protection failed post-attach verification")
+        }
         guard leafSt.st_nlink == 1 else {
             throw HelperError.message("\(label) hard-link count changed around VZ attachment")
         }
@@ -159,6 +171,13 @@ private struct PinnedRegularFile {
             throw HelperError.message("\(label) descriptor path drifted ('\(resolvedLeaf)' != '\(path)')")
         }
     }
+}
+
+private func isTrustedOwner(_ uid: uid_t, requireRootOwned: Bool) -> Bool {
+    if requireRootOwned {
+        return uid == 0
+    }
+    return uid == 0 || uid == geteuid()
 }
 
 private func currentArch() -> String {
@@ -267,13 +286,19 @@ private struct VerifiedParentDir {
     let fd: Int32
     let dev: UInt64
     let ino: UInt64
+    let uid: uid_t
 }
 
 /// Walks every directory component from `/` down to the parent of `path` using
 /// `open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `fstat` +
-/// `fcntl(F_GETPATH)` to ensure zero symlink ancestors and protected modes,
-/// returning a retained file descriptor for the parent directory.
-private func openProtectedParentDirectory(_ path: String, label: String) throws -> VerifiedParentDir {
+/// `fcntl(F_GETPATH)` to ensure zero symlink ancestors, trusted ownership
+/// (`uid == 0` when `requireRootOwned`, else `uid == 0 || uid == geteuid()`),
+/// and protected modes, returning a retained file descriptor for the parent.
+private func openProtectedParentDirectory(
+    _ path: String,
+    label: String,
+    requireRootOwned: Bool
+) throws -> VerifiedParentDir {
     guard path.hasPrefix("/") else {
         throw HelperError.message("\(label) must be an absolute path")
     }
@@ -290,6 +315,7 @@ private func openProtectedParentDirectory(_ path: String, label: String) throws 
     var parentFd: Int32 = -1
     var parentDev: UInt64 = 0
     var parentIno: UInt64 = 0
+    var parentUid: uid_t = 0
 
     let dirComponents: [String]
     if parts.count == 2 {
@@ -327,6 +353,11 @@ private func openProtectedParentDirectory(_ path: String, label: String) throws 
             if parentFd >= 0 { _ = Darwin.close(parentFd) }
             throw HelperError.message("\(label) ancestor '\(dirPath)' is not a real directory")
         }
+        guard isTrustedOwner(st.st_uid, requireRootOwned: requireRootOwned) else {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' has untrusted owner uid=\(st.st_uid)")
+        }
         let resolved: String
         do {
             resolved = try resolveDescriptorPath(fd, label: "\(label) ancestor '\(dirPath)'")
@@ -341,7 +372,7 @@ private func openProtectedParentDirectory(_ path: String, label: String) throws 
             throw HelperError.message("\(label) ancestor '\(dirPath)' resolved through symlink/alias to '\(resolved)'")
         }
         let groupOrWorldWritable = (st.st_mode & 0o022) != 0
-        let isSticky = (st.st_mode & 0o1000) != 0
+        let rootSticky = st.st_uid == 0 && (st.st_mode & 0o1000) != 0
         if isParentDir {
             if groupOrWorldWritable {
                 _ = Darwin.close(fd)
@@ -352,12 +383,13 @@ private func openProtectedParentDirectory(_ path: String, label: String) throws 
             parentFd = fd
             parentDev = UInt64(bitPattern: Int64(st.st_dev))
             parentIno = UInt64(st.st_ino)
+            parentUid = st.st_uid
             cursor = dirPath
         } else {
-            if groupOrWorldWritable && !isSticky {
+            if groupOrWorldWritable && !rootSticky {
                 _ = Darwin.close(fd)
                 if parentFd >= 0 { _ = Darwin.close(parentFd) }
-                throw HelperError.message("\(label) ancestor '\(dirPath)' is group/world-writable without sticky bit")
+                throw HelperError.message("\(label) ancestor '\(dirPath)' is group/world-writable without root-owned sticky bit")
             }
             _ = Darwin.close(fd)
         }
@@ -368,20 +400,22 @@ private func openProtectedParentDirectory(_ path: String, label: String) throws 
         leafName: leaf,
         fd: parentFd,
         dev: parentDev,
-        ino: parentIno
+        ino: parentIno,
+        uid: parentUid
     )
 }
 
 private func pinRegularNonSymlinkFile(
     _ path: String,
     label: String,
+    requireRootOwned: Bool,
     expectedSize: UInt64?,
     expectedDev: UInt64?,
     expectedIno: UInt64?,
     strictUpperBoundBytes: UInt64? = nil
 ) throws -> PinnedRegularFile {
-    let parent = try openProtectedParentDirectory(path, label: label)
-    let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+    let parent = try openProtectedParentDirectory(path, label: label, requireRootOwned: requireRootOwned)
+    let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) }
     guard fd >= 0 else {
         _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) open(O_NOFOLLOW) failed (errno=\(errno))")
@@ -397,6 +431,11 @@ private func pinRegularNonSymlinkFile(
         _ = Darwin.close(fd)
         _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) must be a regular non-symlink file")
+    }
+    guard isTrustedOwner(st.st_uid, requireRootOwned: requireRootOwned) else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) has untrusted owner uid=\(st.st_uid)")
     }
     guard (st.st_mode & 0o022) == 0 else {
         _ = Darwin.close(fd)
@@ -418,6 +457,7 @@ private func pinRegularNonSymlinkFile(
     let atRc = parent.leafName.withCString { fstatat(parent.fd, $0, &atSt, AT_SYMLINK_NOFOLLOW) }
     guard atRc == 0,
           (atSt.st_mode & S_IFMT) == S_IFREG,
+          atSt.st_uid == st.st_uid,
           UInt64(bitPattern: Int64(atSt.st_dev)) == actualDev,
           UInt64(atSt.st_ino) == actualIno else {
         _ = Darwin.close(fd)
@@ -470,16 +510,20 @@ private func pinRegularNonSymlinkFile(
         parentFd: parent.fd,
         parentDev: parent.dev,
         parentIno: parent.ino,
+        parentUid: parent.uid,
         fd: fd,
         dev: actualDev,
         ino: actualIno,
-        size: actualSize
+        size: actualSize,
+        ownerUid: st.st_uid,
+        requireRootOwned: requireRootOwned
     )
 }
 
 private func pinRequiredArtifact(
     path: String,
     label: String,
+    requireRootOwned: Bool,
     expectedSize: UInt64,
     expectedDev: UInt64,
     expectedIno: UInt64,
@@ -488,6 +532,7 @@ private func pinRequiredArtifact(
     try pinRegularNonSymlinkFile(
         path,
         label: label,
+        requireRootOwned: requireRootOwned,
         expectedSize: expectedSize,
         expectedDev: expectedDev,
         expectedIno: expectedIno,
@@ -499,6 +544,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     let pinnedConfig = try pinRegularNonSymlinkFile(
         configPath,
         label: "config_file",
+        requireRootOwned: false,
         expectedSize: nil,
         expectedDev: nil,
         expectedIno: nil,
@@ -557,9 +603,11 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         }
     }
 
+    let requireRootImmutable = input.require_root_owned_immutable ?? true
     let pinnedKernel = try pinRequiredArtifact(
         path: input.kernel.path,
         label: "kernel",
+        requireRootOwned: requireRootImmutable,
         expectedSize: input.kernel.expected_size_bytes,
         expectedDev: input.kernel.expected_dev,
         expectedIno: input.kernel.expected_ino
@@ -568,6 +616,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     let pinnedInitrd = try pinRequiredArtifact(
         path: input.initrd.path,
         label: "initrd",
+        requireRootOwned: requireRootImmutable,
         expectedSize: input.initrd.expected_size_bytes,
         expectedDev: input.initrd.expected_dev,
         expectedIno: input.initrd.expected_ino
@@ -576,6 +625,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     let pinnedRootfs = try pinRequiredArtifact(
         path: input.rootfs.path,
         label: "rootfs",
+        requireRootOwned: requireRootImmutable,
         expectedSize: input.rootfs.expected_size_bytes,
         expectedDev: input.rootfs.expected_dev,
         expectedIno: input.rootfs.expected_ino,
@@ -602,6 +652,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         let pinnedScratch = try pinRequiredArtifact(
             path: scratch.path,
             label: "scratch",
+            requireRootOwned: false,
             expectedSize: scratch.expected_size_bytes,
             expectedDev: scratch.expected_dev,
             expectedIno: scratch.expected_ino
@@ -619,6 +670,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         let pinnedCred = try pinRequiredArtifact(
             path: cred.path,
             label: "credential_disk",
+            requireRootOwned: false,
             expectedSize: cred.expected_size_bytes,
             expectedDev: cred.expected_dev,
             expectedIno: cred.expected_ino

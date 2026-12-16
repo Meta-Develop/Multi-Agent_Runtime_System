@@ -5,9 +5,10 @@ use crate::build_identity::{ExecutableBuildIdentity, SourceState};
 use crate::darwin_vm::permit::{QualificationOutcome, VerifiedQualificationReceipt};
 use crate::darwin_vm::{
     canonical_json_bytes, validate_cdhash_hex, validate_git_revision_hex, validate_non_empty_token,
-    validate_sha256_hex, verify_domain_signature, DarwinArch, SignatureEnvelopeV1,
-    TrustRootPurpose, TrustedEd25519Key, DARWIN_VM_PROTOCOL_VERSION, DARWIN_VM_SCHEMA_VERSION,
-    DARWIN_VM_STORAGE_SCHEMA_VERSION, DOMAIN_POLICY_REVOCATION_V1, DOMAIN_PRODUCTION_POLICY_V1,
+    validate_sha256_hex, verify_domain_signature, DarwinArch, HelperSigningMode,
+    SignatureEnvelopeV1, TrustRootPurpose, TrustedEd25519Key, DARWIN_VM_PROTOCOL_VERSION,
+    DARWIN_VM_SCHEMA_VERSION, DARWIN_VM_STORAGE_SCHEMA_VERSION, DOMAIN_POLICY_REVOCATION_V1,
+    DOMAIN_PRODUCTION_POLICY_V1,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -423,6 +424,7 @@ fn verify_production_policy_inner(
         };
         let r = matched.receipt();
         if r.outcome != QualificationOutcome::Passed
+            || r.artifact_tuple.helper_signing_mode != HelperSigningMode::DeveloperId
             || r.architecture != p.hardware_arch
             || r.macos_build != p.macos_build
             || r.artifact_tuple.manifest_sha256 != p.manifest_sha256
@@ -436,7 +438,7 @@ fn verify_production_policy_inner(
             return Err((
                 "physical_receipt_scope_mismatch",
                 format!(
-                    "verified qualification receipt '{required_digest}' does not match production policy scope or artifact tuple"
+                    "verified qualification receipt '{required_digest}' does not match production policy scope, Developer ID signing mode, or artifact tuple"
                 ),
             ));
         }
@@ -532,7 +534,7 @@ pub(crate) mod tests {
         SignedQualificationReceiptV1,
     };
     use crate::darwin_vm::test_keys::TestSigningKey;
-    use crate::darwin_vm::{HelperSigningMode, DOMAIN_QUALIFICATION_RECEIPT_V1};
+    use crate::darwin_vm::DOMAIN_QUALIFICATION_RECEIPT_V1;
     use std::collections::BTreeMap;
 
     pub(crate) fn sample_verified_qualification_receipt(
@@ -744,6 +746,27 @@ pub(crate) mod tests {
         let ctx_other = sample_eval_context(other_verified);
         assert!(matches!(
             evaluate_production_policy(Some(&signed_mismatch), &keys, &ctx_other),
+            ProductionPolicyDecision::Denied {
+                code: "physical_receipt_scope_mismatch",
+                ..
+            }
+        ));
+
+        // Passing receipt using AdHoc helper signing mode is rejected for production admission.
+        let mut adhoc_raw = verified_receipt.receipt().clone();
+        adhoc_raw.artifact_tuple.helper_signing_mode = HelperSigningMode::AdHoc;
+        let adhoc_bytes = adhoc_raw.canonical_bytes().unwrap();
+        let adhoc_verified = SignedQualificationReceiptV1 {
+            receipt: adhoc_raw,
+            signature: qual_key.sign_domain(DOMAIN_QUALIFICATION_RECEIPT_V1, &adhoc_bytes),
+        }
+        .verify_passed_evidence(&[qual_key.trusted()])
+        .unwrap();
+        let policy_with_adhoc = sample_policy(2, &adhoc_verified);
+        let signed_adhoc = sign_policy(policy_with_adhoc, &prod_key);
+        let ctx_adhoc = sample_eval_context(adhoc_verified);
+        assert!(matches!(
+            evaluate_production_policy(Some(&signed_adhoc), &keys, &ctx_adhoc),
             ProductionPolicyDecision::Denied {
                 code: "physical_receipt_scope_mismatch",
                 ..
