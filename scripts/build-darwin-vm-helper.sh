@@ -211,7 +211,7 @@ def open_protected_dir_chain(path: pathlib.Path, label: str) -> int:
         raise
 
 
-def read_and_hash_regular(path: pathlib.Path, label: str) -> tuple[bytes, str, int]:
+def read_and_hash_regular(path: pathlib.Path, label: str) -> tuple[bytes, str, int, int, int]:
     path = abs_canonical(path, label)
     pfd = open_protected_dir_chain(path.parent, f"{label} parent")
     try:
@@ -226,8 +226,10 @@ def read_and_hash_regular(path: pathlib.Path, label: str) -> tuple[bytes, str, i
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_nlink != 1:
             raise SystemExit(f"error: {label} ({path}) must be a non-empty single-link regular file")
-        if st.st_uid not in (0, EUID) or (st.st_mode & 0o002) != 0:
-            raise SystemExit(f"error: {label} ({path}) failed ownership/mode protection checks")
+        if st.st_uid not in (0, EUID) or (st.st_mode & 0o022) != 0:
+            raise SystemExit(
+                f"error: {label} ({path}) failed trusted-owner or non-group/world-writable checks"
+            )
         chunks = []
         h = hashlib.sha256()
         total = 0
@@ -238,7 +240,7 @@ def read_and_hash_regular(path: pathlib.Path, label: str) -> tuple[bytes, str, i
             h.update(chunk)
             chunks.append(chunk)
             total += len(chunk)
-        return b"".join(chunks), h.hexdigest(), total
+        return b"".join(chunks), h.hexdigest(), total, st.st_dev, st.st_ino
     finally:
         os.close(fd)
 
@@ -269,11 +271,15 @@ if len(out_dir.parts) < 2:
 
 helper_src = repo_root / "packaging/darwin-vm/Helper.swift"
 entitlements = repo_root / "packaging/darwin-vm/Virtualization.entitlements"
-_, helper_src_sha256, _ = read_and_hash_regular(helper_src, "Helper.swift")
-_, entitlements_sha256, _ = read_and_hash_regular(entitlements, "Virtualization.entitlements")
-cargo_toml_bytes, _, _ = read_and_hash_regular(repo_root / "Cargo.toml", "Cargo.toml")
-_, flake_lock_sha256, _ = read_and_hash_regular(repo_root / "flake.lock", "flake.lock")
-_, cargo_lock_sha256, _ = read_and_hash_regular(repo_root / "Cargo.lock", "Cargo.lock")
+helper_src_bytes, helper_src_sha256, _, helper_src_dev, helper_src_ino = read_and_hash_regular(
+    helper_src, "Helper.swift"
+)
+entitlements_bytes, entitlements_sha256, _, entitlements_dev, entitlements_ino = read_and_hash_regular(
+    entitlements, "Virtualization.entitlements"
+)
+cargo_toml_bytes, _, _, _, _ = read_and_hash_regular(repo_root / "Cargo.toml", "Cargo.toml")
+_, flake_lock_sha256, _, _, _ = read_and_hash_regular(repo_root / "flake.lock", "flake.lock")
+_, cargo_lock_sha256, _, _, _ = read_and_hash_regular(repo_root / "Cargo.lock", "Cargo.lock")
 
 m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml_bytes.decode("utf-8"))
 if not m_ver:
@@ -304,6 +310,7 @@ except Exception:
 
 parent_fd = open_protected_dir_chain(out_dir.parent, "--out-dir parent")
 stage_name: str | None = None
+inputs_name: str | None = None
 stage_fd = -1
 try:
     try:
@@ -312,6 +319,40 @@ try:
         pass
     else:
         raise SystemExit(f"error: refusing to overwrite pre-existing --out-dir {out_dir}")
+
+    # Materialize the exact hashed Helper.swift and entitlements bytes inside a
+    # private 0700 directory so swiftc and codesign consume ONLY verified bytes.
+    inputs_name = f".helper-inputs-{secrets.token_hex(8)}"
+    os.mkdir(inputs_name, 0o700, dir_fd=parent_fd)
+    inputs_fd = os.open(
+        inputs_name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=parent_fd,
+    )
+    try:
+        for fname, payload in (
+            ("Helper.swift", helper_src_bytes),
+            ("Virtualization.entitlements", entitlements_bytes),
+        ):
+            ifd = os.open(
+                fname,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o400,
+                dir_fd=inputs_fd,
+            )
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(ifd, view)
+                    view = view[written:]
+                os.fchmod(ifd, 0o400)
+                os.fsync(ifd)
+            finally:
+                os.close(ifd)
+    finally:
+        os.close(inputs_fd)
+    verified_src_path = out_dir.parent / inputs_name / "Helper.swift"
+    verified_entitlements_path = out_dir.parent / inputs_name / "Virtualization.entitlements"
 
     stage_name = f".helper-stage-{secrets.token_hex(8)}"
     os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
@@ -345,7 +386,7 @@ try:
             "Virtualization",
             "-o",
             str(staged_bin_path),
-            str(helper_src),
+            str(verified_src_path),
         ],
         check=True,
     )
@@ -353,7 +394,7 @@ try:
 
     if signing_mode == "adhoc":
         subprocess.run(
-            ["codesign", "--force", "--sign", "-", "--entitlements", str(entitlements), str(staged_bin_path)],
+            ["codesign", "--force", "--sign", "-", "--entitlements", str(verified_entitlements_path), str(staged_bin_path)],
             check=True,
         )
     else:
@@ -366,12 +407,22 @@ try:
             "runtime",
             "--timestamp",
             "--entitlements",
-            str(entitlements),
+            str(verified_entitlements_path),
         ]
         if designated_req:
             sign_cmd.extend(["--requirements", f"=designated => {designated_req}"])
         sign_cmd.append(str(staged_bin_path))
         subprocess.run(sign_cmd, check=True)
+
+    # Confirm checkout inputs remained unchanged across compile and signing.
+    _, src_sha_after, _, src_dev_after, src_ino_after = read_and_hash_regular(helper_src, "Helper.swift")
+    _, ent_sha_after, _, ent_dev_after, ent_ino_after = read_and_hash_regular(
+        entitlements, "Virtualization.entitlements"
+    )
+    if (src_sha_after, src_dev_after, src_ino_after) != (helper_src_sha256, helper_src_dev, helper_src_ino):
+        raise SystemExit("error: Helper.swift changed during compilation")
+    if (ent_sha_after, ent_dev_after, ent_ino_after) != (entitlements_sha256, entitlements_dev, entitlements_ino):
+        raise SystemExit("error: Virtualization.entitlements changed during signing")
 
     subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(staged_bin_path)], check=True)
 
@@ -482,10 +533,17 @@ try:
 
     os.fchmod(stage_fd, 0o755)
     os.fsync(stage_fd)
-    os.close(stage_fd)
-    stage_fd = -1
 
-    # Exclusive atomic publish bound to retained parent_fd.
+    # Revalidate staging entry against the continuously retained stage_fd right before publish.
+    pre_pub_stage_st = os.fstat(stage_fd)
+    pre_pub_entry_st = os.lstat(stage_name, dir_fd=parent_fd)
+    if (
+        (pre_pub_stage_st.st_dev, pre_pub_stage_st.st_ino) != (stage_dev, stage_ino)
+        or (pre_pub_entry_st.st_dev, pre_pub_entry_st.st_ino) != (stage_dev, stage_ino)
+    ):
+        raise SystemExit("error: staging directory identity drifted immediately before publish")
+
+    # Exclusive atomic publish bound to retained parent_fd while stage_fd stays open.
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
     renameatx_np = libc.renameatx_np
     renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -503,7 +561,7 @@ try:
     os.fsync(parent_fd)
     stage_name = None
 
-    # Verify published directory inode equals staged inode and verify BOTH files.
+    # Compare published directory directly against live retained stage_fd and verify BOTH files.
     pub_fd = os.open(
         out_dir.name,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -511,8 +569,12 @@ try:
     )
     try:
         pub_st = os.fstat(pub_fd)
-        if (pub_st.st_dev, pub_st.st_ino) != (stage_dev, stage_ino):
-            raise SystemExit("error: published helper directory identity drifted after rename")
+        live_stage_st = os.fstat(stage_fd)
+        if (
+            (pub_st.st_dev, pub_st.st_ino) != (live_stage_st.st_dev, live_stage_st.st_ino)
+            or (pub_st.st_dev, pub_st.st_ino) != (stage_dev, stage_ino)
+        ):
+            raise SystemExit("error: published helper directory identity does not match retained staging descriptor")
         pub_bin_sha, pub_bin_sz = hash_fd_under_dir(pub_fd, "mars-darwin-vm", "published helper")
         pub_rec_sha, pub_rec_sz = hash_fd_under_dir(pub_fd, "helper-build-receipt.json", "published receipt")
         if pub_bin_sha != helper_sha256 or pub_bin_sz != helper_size:
@@ -534,6 +596,10 @@ try:
 finally:
     if stage_fd >= 0:
         os.close(stage_fd)
+    if inputs_name is not None:
+        leftover_in = out_dir.parent / inputs_name
+        if leftover_in.exists():
+            shutil.rmtree(leftover_in, ignore_errors=True)
     if stage_name is not None:
         leftover = out_dir.parent / stage_name
         if leftover.exists():
