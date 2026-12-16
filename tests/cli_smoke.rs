@@ -411,6 +411,32 @@ fn doctor_json_reports_the_eleven_rows_in_order() -> Result<()> {
     }
 
     let any_fail = checks.iter().any(|check| check["status"] == "FAIL");
+    #[cfg(target_os = "macos")]
+    {
+        let embedded = &storage["observations"]["macos_route"]["embedded_vm"];
+        assert!(
+            embedded.is_object(),
+            "macOS doctor report must expose optional storage.observations.macos_route.embedded_vm"
+        );
+        for key in [
+            "route_state",
+            "native_arch",
+            "translation",
+            "hv_support",
+            "install_root",
+            "helper_identity",
+            "production_policy",
+            "source_parity",
+            "detail",
+        ] {
+            assert!(
+                embedded[key].is_string(),
+                "embedded_vm.{key} must be a string"
+            );
+        }
+        assert_eq!(checks[0]["status"], "FAIL");
+        assert!(has_failures);
+    }
     assert_eq!(
         has_failures,
         any_fail || report["storage"]["has_failures"] == true

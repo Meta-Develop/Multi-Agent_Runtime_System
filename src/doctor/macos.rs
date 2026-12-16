@@ -2,7 +2,7 @@
 //! Compiled for tests on every target; only native collection depends on macOS.
 
 use super::{check, one_line, Check, Status};
-use crate::host_storage::MacOsRoute;
+use crate::host_storage::{EmbeddedVmObservation, MacOsRoute};
 use crate::merge::MacOsExecutableProvenance;
 use crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL;
 
@@ -30,6 +30,7 @@ struct MacOsObservations {
     limactl: RouteTool,
     orb: RouteTool,
     ssh: RouteTool,
+    embedded_vm: Option<EmbeddedVmObservation>,
 }
 
 /// Stats the candidates in order, following symlinks. A later executable file
@@ -153,6 +154,20 @@ fn evaluate(observations: &MacOsObservations) -> MacOsRoute {
             linux_vm_check(&observations.limactl, &observations.orb),
             remote_linux_check(&observations.ssh),
         ],
+        embedded_vm: observations
+            .embedded_vm
+            .as_ref()
+            .map(|obs| EmbeddedVmObservation {
+                route_state: obs.route_state,
+                native_arch: bounded_one_line(&obs.native_arch),
+                translation: obs.translation,
+                hv_support: obs.hv_support,
+                install_root: obs.install_root,
+                helper_identity: obs.helper_identity,
+                production_policy: obs.production_policy,
+                source_parity: obs.source_parity,
+                detail: bounded_one_line(&obs.detail),
+            }),
     }
 }
 
@@ -184,6 +199,7 @@ pub(super) fn collect_native() -> MacOsRoute {
         limactl: probe(&LIMACTL),
         orb: probe(&ORB),
         ssh: probe(&SSH),
+        embedded_vm: Some(crate::darwin_vm::preflight::collect_offline_observation_native()),
     })
 }
 
@@ -208,6 +224,7 @@ mod tests {
             limactl: RouteTool::Present("/opt/homebrew/bin/limactl".into()),
             orb: RouteTool::Present("/usr/local/bin/orb".into()),
             ssh: RouteTool::Present("/usr/bin/ssh".into()),
+            embedded_vm: None,
         }
     }
 
@@ -245,6 +262,7 @@ mod tests {
     fn native_collection_reports_darwin_admission_and_architecture() {
         let route = collect_native();
         assert_eq!(route.arch, std::env::consts::ARCH);
+        assert!(route.embedded_vm.is_some());
         assert_eq!(route.containment_status.status, Status::Fail);
         assert_eq!(
             route.containment_status.reason,
@@ -544,7 +562,18 @@ mod tests {
         let hostile = "\n\r\t\0\u{1b}\u{2028}\u{2029}".repeat(2048);
         observations.limactl = RouteTool::Present(hostile.clone());
         observations.orb = RouteTool::Unknown(hostile.clone());
-        observations.ssh = RouteTool::Unknown(hostile);
+        observations.ssh = RouteTool::Unknown(hostile.clone());
+        observations.embedded_vm = Some(EmbeddedVmObservation {
+            route_state: "policy_denied",
+            native_arch: hostile.clone(),
+            translation: "native",
+            hv_support: "supported",
+            install_root: "present_protected",
+            helper_identity: "adhoc_only",
+            production_policy: "absent_denied",
+            source_parity: "unknown",
+            detail: hostile,
+        });
         let report = crate::doctor::evaluate(&macos_snapshot(&observations));
         // Checks exact keys, all 11 host IDs, WARN rows 6.., all 10 storage IDs,
         // failure aggregation, and the fixed 24-line text layout on every OS.
@@ -579,6 +608,41 @@ mod tests {
             let json = serde_json::to_value(&report).unwrap();
             assert!(json["storage"]["observations"].get("macos_route").is_none());
         }
+    }
+
+    #[test]
+    fn embedded_vm_observation_preserves_schema_v2_24_lines_and_native_fail() {
+        let mut observations = healthy_observations("aarch64");
+        observations.embedded_vm = Some(EmbeddedVmObservation {
+            route_state: "offline_verified_unbooted",
+            native_arch: "aarch64".to_owned(),
+            translation: "native",
+            hv_support: "supported",
+            install_root: "present_protected",
+            helper_identity: "production_valid",
+            production_policy: "installed_valid",
+            source_parity: "matched_clean",
+            detail: "offline static verification passed; doctor never boots the VM".to_owned(),
+        });
+        let snapshot = macos_snapshot(&observations);
+        let report = crate::doctor::evaluate(&snapshot);
+        assert_report_contract(&report);
+        assert!(report.has_failures);
+        assert_eq!(report.checks[0].status, Status::Fail);
+        let route = report.storage.observations.macos_route.as_ref().unwrap();
+        assert_eq!(route.containment_status.status, Status::Fail);
+        assert!(route
+            .containment_status
+            .reason
+            .contains("MacOsHasNoReviewedProfile"));
+        let json = serde_json::to_value(&report).unwrap();
+        let vm = &json["storage"]["observations"]["macos_route"]["embedded_vm"];
+        assert_eq!(vm["route_state"], "offline_verified_unbooted");
+        assert_eq!(vm["hv_support"], "supported");
+        assert_eq!(vm["helper_identity"], "production_valid");
+        assert_eq!(vm["production_policy"], "installed_valid");
+        assert!(crate::doctor::write_report(&snapshot, true, &mut Vec::new()).is_err());
+        assert!(crate::doctor::write_report(&snapshot, false, &mut Vec::new()).is_err());
     }
 
     #[test]

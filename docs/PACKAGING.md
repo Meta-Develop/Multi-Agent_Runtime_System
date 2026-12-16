@@ -282,3 +282,48 @@ identity is the one recorded at compile time.
 
 Enforcement of a repository minimum or required orchestrator version stays
 deferred and is not part of this identity surface.
+
+## macOS embedded Linux VM distribution (Phase 5v-a contracts)
+
+The embedded macOS containment architecture runs one headless,
+native-architecture Linux micro-VM per admitted invocation via Apple
+`Virtualization.framework` (`aarch64` first; `x86_64` separately qualified).
+Phase 5v-a establishes the build, provenance, signing, and offline preflight
+contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProfile`):
+
+- **Linux guest image derivation (`nix/darwin-vm-image.nix`):** On Linux
+  systems (`aarch64-linux` and `x86_64-linux`), `flake.nix` exposes a
+  separately evaluable `packages.<system>.darwin-vm-image` attribute. It uses
+  the existing Linux `mars` closure, pinned `flake.lock`, and a separate
+  image-specific fileset (`nix/`, `packaging/`, lockfiles) so the default
+  `mars` package fileset, installed outputs, and Darwin evaluation remain
+  independent of VM image and Xcode tooling. The derivation builds the native
+  kernel (`Image` on `aarch64-linux`, `vmlinuz` on `x86_64-linux`), minimal
+  virtio/ext4 `initrd.img`, an immutable ext4 `rootfs.ext4` strictly below
+  **5 GiB** containing `mars`, `systemd`, D-Bus, Git, ripgrep, and
+  `bubblewrap`, and a clean-source `image-receipt.json` with license
+  provenance.
+- **Dedicated Swift helper (`packaging/darwin-vm/Helper.swift`):** Built
+  outside Cargo via `scripts/build-darwin-vm-helper.sh` with a **macOS 12.0**
+  deployment floor (`VZGenericPlatformConfiguration` and destructive VM stop)
+  and `packaging/darwin-vm/Virtualization.entitlements`
+  (`com.apple.security.virtualization=true` only; `com.apple.vm.networking` is
+  excluded because Apple NAT is exempt). Local qualification uses
+  `--signing-mode adhoc` (`QualificationHelperIdentity`); production requires
+  `--signing-mode developer-id` with Hardened Runtime, secure timestamps,
+  notarization, and stapling (`ProductionHelperIdentity`).
+- **Release assembly and protected install root:**
+  `scripts/assemble-darwin-vm-release.sh` verifies a clean Git checkout,
+  clean-source revision/version parity between host `mars`, helper receipt, and
+  guest image receipt, and `< 5 GiB` rootfs bounds before staging immutable
+  generations for the protected macOS install root:
+
+  ```text
+  /Library/Application Support/MARS/VM/generations/<manifest-sha256>/
+  ```
+
+  Live installation switches the generation selector atomically after fsyncing
+  staged files on the same filesystem while quiescent; production admission
+  remains denied by default until an offline-signed detached production policy
+  is installed after physical qualification (5v-b through 5v-e).
+
