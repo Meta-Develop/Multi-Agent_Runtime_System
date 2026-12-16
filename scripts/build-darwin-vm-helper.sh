@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build and sign the dedicated macOS Virtualization.framework Swift helper outside Cargo.
-# Enforces the macOS 12.0 deployment floor, clean-source provenance, protected
-# staging, virtualization entitlement, and post-signing receipt generation.
+# Enforces the macOS 12.0 deployment floor, clean-source provenance, descriptor-bound
+# protected staging, virtualization entitlement, exclusive atomic directory publication,
+# and post-publication digest verification of both binary and receipt.
 
 set -euo pipefail
 
@@ -152,22 +153,68 @@ PY
 FLAKE_LOCK_SHA256="$(shasum -a 256 "$REPO_ROOT/flake.lock" | awk '{print $1}')"
 CARGO_LOCK_SHA256="$(shasum -a 256 "$REPO_ROOT/Cargo.lock" | awk '{print $1}')"
 
-# Refuse symlink destinations and unsafe pre-existing targets.
-if [[ -L "$OUT_DIR" ]]; then
-  echo "error: --out-dir must not be a symbolic link" >&2
-  exit 1
-fi
-mkdir -p "$OUT_DIR"
-OUT_DIR_REAL="$(cd "$OUT_DIR" && pwd -P)"
-if [[ -e "${OUT_DIR_REAL}/mars-darwin-vm" || -L "${OUT_DIR_REAL}/mars-darwin-vm" || -e "${OUT_DIR_REAL}/helper-build-receipt.json" || -L "${OUT_DIR_REAL}/helper-build-receipt.json" ]]; then
-  echo "error: refusing to overwrite pre-existing helper outputs in ${OUT_DIR_REAL}" >&2
-  exit 1
-fi
+# Validate complete ancestor chain of --out-dir via descriptor-relative openat,
+# refuse symlinked/writable ancestors or any existing destination, and create a
+# private 0700 sibling staging directory under the verified parent.
+STAGE_INFO="$(python3 - "$OUT_DIR" <<'PY'
+import os
+import pathlib
+import secrets
+import stat
+import sys
 
-STAGE_DIR="$(mktemp -d "${OUT_DIR_REAL}/.helper-stage.XXXXXX")"
-chmod 0700 "$STAGE_DIR"
+out_raw = pathlib.Path(sys.argv[1])
+if not out_raw.is_absolute():
+    out_raw = pathlib.Path.cwd() / out_raw
+parts = out_raw.parts
+if len(parts) < 2 or parts[0] != "/":
+    raise SystemExit("error: --out-dir must be an absolute path below /")
+for part in parts[1:]:
+    if part in ("", ".", ".."):
+        raise SystemExit(f"error: --out-dir contains non-canonical component '{part}'")
+
+parent_parts = parts[1:-1]
+leaf_name = parts[-1]
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+try:
+    for idx, comp in enumerate(parent_parts):
+        is_parent = idx == len(parent_parts) - 1
+        next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = next_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"error: --out-dir ancestor '{comp}' is not a directory")
+        writable = (st.st_mode & 0o022) != 0
+        sticky = (st.st_mode & 0o1000) != 0
+        if is_parent:
+            if writable:
+                raise SystemExit(f"error: --out-dir parent '{out_raw.parent}' must not be group/world-writable")
+        elif writable and not sticky:
+            raise SystemExit(f"error: --out-dir ancestor '{comp}' is group/world-writable without sticky bit")
+
+    # Refuse any existing destination (regular file, symlink, or directory).
+    try:
+        os.lstat(leaf_name, dir_fd=cur_fd)
+    except FileNotFoundError:
+        pass
+    else:
+        raise SystemExit(f"error: refusing to overwrite pre-existing --out-dir {out_raw}")
+
+    stage_name = f".helper-stage-{secrets.token_hex(8)}"
+    os.mkdir(stage_name, 0o700, dir_fd=cur_fd)
+    print(str(out_raw.parent / stage_name))
+finally:
+    os.close(cur_fd)
+PY
+)"
+STAGE_DIR="$STAGE_INFO"
 cleanup() {
-  rm -rf "$STAGE_DIR"
+  if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
 }
 trap cleanup EXIT
 
@@ -260,7 +307,12 @@ HELPER_SRC_SHA256="$(shasum -a 256 "$HELPER_SRC" | awk '{print $1}')"
 ENTITLEMENTS_SHA256="$(shasum -a 256 "$ENTITLEMENTS" | awk '{print $1}')"
 HELPER_SIZE="$(stat -f '%z' "$STAGED_BIN")"
 
-python3 - "$STAGED_RECEIPT" \
+# Write receipt, fsync all staged files + staging dir, exclusively & atomically
+# publish the complete directory via Darwin renameatx_np(RENAME_EXCL), fsync
+# parent, and re-verify BOTH published binary and receipt via O_NOFOLLOW.
+python3 - \
+  "$STAGE_DIR" \
+  "$OUT_DIR" \
   "$MANIFEST_ARCH" \
   "$SIGNING_MODE" \
   "$PACKAGE_VERSION" \
@@ -278,12 +330,19 @@ python3 - "$STAGED_RECEIPT" \
   "$XCODE_VERSION" \
   "$SDK_VERSION" \
   "$SWIFT_VERSION" <<'PY'
+import ctypes
+import hashlib
 import json
+import os
 import pathlib
+import stat
 import sys
 
+RENAME_EXCL = 0x00000004
+
 (
-    out_path,
+    stage_dir_s,
+    out_dir_s,
     arch,
     signing_mode,
     package_version,
@@ -292,7 +351,7 @@ import sys
     flake_lock_sha256,
     cargo_lock_sha256,
     helper_sha256,
-    helper_size,
+    helper_size_s,
     cdhash,
     team_id,
     designated_req,
@@ -303,8 +362,15 @@ import sys
     swift_version,
 ) = sys.argv[1:]
 
+helper_size = int(helper_size_s)
+stage_dir = pathlib.Path(stage_dir_s)
+out_dir = pathlib.Path(out_dir_s)
+if not out_dir.is_absolute():
+    out_dir = pathlib.Path.cwd() / out_dir
+
 receipt = {
     "schema_version": 1,
+    "builder_role": "helper_builder",
     "architecture": arch,
     "package_version": package_version,
     "source_revision": source_revision,
@@ -313,7 +379,7 @@ receipt = {
     "cargo_lock_sha256": cargo_lock_sha256,
     "relative_path": "libexec/mars-darwin-vm",
     "sha256": helper_sha256,
-    "size_bytes": int(helper_size),
+    "size_bytes": helper_size,
     "min_macos_version": "12.0",
     "signing_mode": "developer_id" if signing_mode == "developer-id" else "ad_hoc",
     "cdhash_hex": cdhash,
@@ -329,24 +395,120 @@ if team_id:
 if designated_req:
     receipt["designated_requirement"] = designated_req
 
-pathlib.Path(out_path).write_text(
-    json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
-    encoding="utf-8",
-)
+receipt_bytes = (
+    json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+).encode("utf-8")
+receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+
+
+def open_protected_dir_chain(path: pathlib.Path) -> int:
+    parts = path.parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for idx, comp in enumerate(parts[1:]):
+            is_leaf = idx == len(parts) - 2
+            next_fd = os.open(comp, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f"error: ancestor '{comp}' is not a directory")
+            writable = (st.st_mode & 0o022) != 0
+            sticky = (st.st_mode & 0o1000) != 0
+            if is_leaf and writable:
+                raise SystemExit(f"error: parent '{path}' must not be group/world-writable")
+            if not is_leaf and writable and not sticky:
+                raise SystemExit(f"error: ancestor '{comp}' is group/world-writable without sticky bit")
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def verify_file_under_dir(dir_fd: int, name: str, expected_sha: str, expected_size: int) -> None:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"error: published {name} is not a single-link regular file")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+        if total != expected_size or h.hexdigest() != expected_sha:
+            raise SystemExit(f"error: published {name} digest/size verification failed")
+    finally:
+        os.close(fd)
+
+
+parent_fd = open_protected_dir_chain(out_dir.parent)
+try:
+    stage_fd = os.open(stage_dir.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        # Write and fsync receipt inside private staging directory.
+        rfd = os.open(
+            "helper-build-receipt.json",
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o644,
+            dir_fd=stage_fd,
+        )
+        try:
+            view = memoryview(receipt_bytes)
+            while view:
+                written = os.write(rfd, view)
+                view = view[written:]
+            os.fsync(rfd)
+        finally:
+            os.close(rfd)
+
+        # Fsync the signed helper executable as well.
+        bfd = os.open("mars-darwin-vm", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=stage_fd)
+        try:
+            os.fsync(bfd)
+        finally:
+            os.close(bfd)
+
+        os.fchmod(stage_fd, 0o755)
+        os.fsync(stage_fd)
+    finally:
+        os.close(stage_fd)
+
+    # Atomic, exclusive directory publish via Darwin renameatx_np(..., RENAME_EXCL).
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    renameatx_np = libc.renameatx_np
+    renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameatx_np.restype = ctypes.c_int
+    rc = renameatx_np(
+        parent_fd,
+        os.fsencode(stage_dir.name),
+        parent_fd,
+        os.fsencode(out_dir.name),
+        RENAME_EXCL,
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise SystemExit(f"error: exclusive atomic publish of {out_dir} failed (errno={err})")
+    os.fsync(parent_fd)
+
+    # Verify BOTH published artifacts under the published directory descriptor.
+    pub_fd = os.open(out_dir.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        verify_file_under_dir(pub_fd, "mars-darwin-vm", helper_sha256, helper_size)
+        verify_file_under_dir(pub_fd, "helper-build-receipt.json", receipt_sha256, len(receipt_bytes))
+    finally:
+        os.close(pub_fd)
+finally:
+    os.close(parent_fd)
 PY
-chmod 0644 "$STAGED_RECEIPT"
 
-# Publish completed artifacts atomically from private staging into OUT_DIR.
-HELPER_BIN="${OUT_DIR_REAL}/mars-darwin-vm"
-RECEIPT_PATH="${OUT_DIR_REAL}/helper-build-receipt.json"
-mv -n "$STAGED_BIN" "$HELPER_BIN"
-mv -n "$STAGED_RECEIPT" "$RECEIPT_PATH"
-
-FINAL_SHA="$(shasum -a 256 "$HELPER_BIN" | awk '{print $1}')"
-if [[ "$FINAL_SHA" != "$HELPER_SHA256" ]]; then
-  echo "error: final helper digest changed after move" >&2
-  exit 1
-fi
+# Publication succeeded; prevent trap from touching published output.
+STAGE_DIR=""
+HELPER_BIN="${OUT_DIR}/mars-darwin-vm"
 
 if [[ "$RUN_PREFLIGHT" -eq 1 ]]; then
   "$HELPER_BIN" --version

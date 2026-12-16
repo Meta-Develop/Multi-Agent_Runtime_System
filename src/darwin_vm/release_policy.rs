@@ -2,6 +2,7 @@
 //! floor (`plan-v6.md` §1 & §8 5v-e).
 
 use crate::build_identity::{ExecutableBuildIdentity, SourceState};
+use crate::darwin_vm::permit::{QualificationOutcome, VerifiedQualificationReceipt};
 use crate::darwin_vm::{
     canonical_json_bytes, validate_cdhash_hex, validate_git_revision_hex, validate_non_empty_token,
     validate_sha256_hex, verify_domain_signature, DarwinArch, SignatureEnvelopeV1,
@@ -230,9 +231,10 @@ pub struct ProductionPolicyEvaluationContext {
     pub requested_runtime_profile: String,
     pub requested_network_profile: String,
     pub requested_capabilities: Vec<String>,
-    /// Digests of physical qualification receipts independently verified against
-    /// the qualification trust root.
-    pub verified_physical_receipt_digests: Vec<String>,
+    /// Authenticated physical qualification receipts independently verified via
+    /// [`crate::darwin_vm::permit::SignedQualificationReceiptV1::verify_passed_evidence`]
+    /// against the separate `Qualification` trust root.
+    pub verified_qualification_receipts: Vec<VerifiedQualificationReceipt>,
     pub local_generation_floor: u64,
     pub now_unix_secs: u64,
 }
@@ -406,17 +408,35 @@ fn verify_production_policy_inner(
             ));
         }
     }
-    let verified_receipts: BTreeSet<&str> = ctx
-        .verified_physical_receipt_digests
-        .iter()
-        .map(String::as_str)
-        .collect();
     for required_digest in &p.physical_qualification_receipt_digests {
-        if !verified_receipts.contains(required_digest.as_str()) {
+        let Some(matched) = ctx
+            .verified_qualification_receipts
+            .iter()
+            .find(|verified| verified.receipt_sha256() == required_digest.as_str())
+        else {
             return Err((
                 "missing_verified_physical_receipt",
                 format!(
                     "required physical qualification receipt digest '{required_digest}' is unverified or absent"
+                ),
+            ));
+        };
+        let r = matched.receipt();
+        if r.outcome != QualificationOutcome::Passed
+            || r.architecture != p.hardware_arch
+            || r.macos_build != p.macos_build
+            || r.artifact_tuple.manifest_sha256 != p.manifest_sha256
+            || r.artifact_tuple.host_mars_sha256 != p.host_mars_sha256
+            || r.artifact_tuple.helper_sha256 != p.helper_sha256
+            || r.artifact_tuple.helper_cdhash_hex != p.helper_cdhash_hex
+            || r.artifact_tuple.kernel_sha256 != p.guest_kernel_sha256
+            || r.artifact_tuple.initrd_sha256 != p.guest_initrd_sha256
+            || r.artifact_tuple.rootfs_sha256 != p.guest_rootfs_sha256
+        {
+            return Err((
+                "physical_receipt_scope_mismatch",
+                format!(
+                    "verified qualification receipt '{required_digest}' does not match production policy scope or artifact tuple"
                 ),
             ));
         }
@@ -507,9 +527,56 @@ pub fn verify_detached_policy_signature_only(
 pub(crate) mod tests {
     use super::*;
     use crate::darwin_vm::manifest::tests::{sha, CLEAN_REV};
+    use crate::darwin_vm::permit::{
+        QualificationArtifactTuple, QualificationPhase, QualificationReceiptV1,
+        SignedQualificationReceiptV1,
+    };
     use crate::darwin_vm::test_keys::TestSigningKey;
+    use crate::darwin_vm::{HelperSigningMode, DOMAIN_QUALIFICATION_RECEIPT_V1};
+    use std::collections::BTreeMap;
 
-    pub(crate) fn sample_policy(generation: u64) -> ProductionReleasePolicyV1 {
+    pub(crate) fn sample_verified_qualification_receipt(
+        qual_key: &TestSigningKey,
+    ) -> VerifiedQualificationReceipt {
+        let receipt = QualificationReceiptV1 {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            permit_id: "permit-5ve-001".to_owned(),
+            permit_sha256: sha(b"permit-5ve-001"),
+            invocation_id: "inv-qual-5ve-1".to_owned(),
+            physical_host_id: "mac-studio-m4-01".to_owned(),
+            host_boot_uuid: "8a9b3c4d-1234-4567-89ab-cdef01234567".to_owned(),
+            macos_build: "24D70".to_owned(),
+            architecture: DarwinArch::Aarch64,
+            phase: QualificationPhase::Phase5vE,
+            artifact_tuple: QualificationArtifactTuple {
+                manifest_sha256: sha(b"manifest"),
+                host_mars_sha256: sha(b"host-mars-binary"),
+                helper_sha256: sha(b"helper-binary"),
+                helper_cdhash_hex: sha(b"helper-cdhash"),
+                helper_signing_mode: HelperSigningMode::DeveloperId,
+                kernel_sha256: sha(b"linux-kernel"),
+                initrd_sha256: sha(b"linux-initrd"),
+                rootfs_sha256: sha(b"linux-rootfs"),
+            },
+            fixtures_executed: vec!["phase-5ve-matrix".to_owned()],
+            outcome: QualificationOutcome::Passed,
+            evidence_digests: BTreeMap::from([("matrix.json".to_owned(), sha(b"matrix"))]),
+            recorded_at_unix_secs: 1_765_050_000,
+        };
+        let bytes = receipt.canonical_bytes().unwrap();
+        let signed = SignedQualificationReceiptV1 {
+            receipt,
+            signature: qual_key.sign_domain(DOMAIN_QUALIFICATION_RECEIPT_V1, &bytes),
+        };
+        signed
+            .verify_passed_evidence(&[qual_key.trusted()])
+            .unwrap()
+    }
+
+    pub(crate) fn sample_policy(
+        generation: u64,
+        verified_receipt: &VerifiedQualificationReceipt,
+    ) -> ProductionReleasePolicyV1 {
         ProductionReleasePolicyV1 {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
             generation,
@@ -537,11 +604,15 @@ pub(crate) mod tests {
             runtime_profile: "strict_offline_v1".to_owned(),
             network_profile: "none".to_owned(),
             approved_capabilities: vec!["offline_run".to_owned()],
-            physical_qualification_receipt_digests: vec![sha(b"qual-receipt-5ve")],
+            physical_qualification_receipt_digests: vec![verified_receipt
+                .receipt_sha256()
+                .to_owned()],
         }
     }
 
-    pub(crate) fn sample_eval_context() -> ProductionPolicyEvaluationContext {
+    pub(crate) fn sample_eval_context(
+        verified_receipt: VerifiedQualificationReceipt,
+    ) -> ProductionPolicyEvaluationContext {
         ProductionPolicyEvaluationContext {
             macos_build: "24D70".to_owned(),
             hardware_model: "Mac15,12".to_owned(),
@@ -563,7 +634,7 @@ pub(crate) mod tests {
             requested_runtime_profile: "strict_offline_v1".to_owned(),
             requested_network_profile: "none".to_owned(),
             requested_capabilities: vec!["offline_run".to_owned()],
-            verified_physical_receipt_digests: vec![sha(b"qual-receipt-5ve")],
+            verified_qualification_receipts: vec![verified_receipt],
             local_generation_floor: 1,
             now_unix_secs: 1_765_100_000,
         }
@@ -584,7 +655,8 @@ pub(crate) mod tests {
         let qual_key =
             TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x52);
         let keys = [prod_key.trusted(), qual_key.trusted()];
-        let ctx = sample_eval_context();
+        let verified_receipt = sample_verified_qualification_receipt(&qual_key);
+        let ctx = sample_eval_context(verified_receipt.clone());
 
         assert!(matches!(
             evaluate_production_policy(None, &keys, &ctx),
@@ -594,7 +666,7 @@ pub(crate) mod tests {
             }
         ));
 
-        let qual_signed = sign_policy(sample_policy(2), &qual_key);
+        let qual_signed = sign_policy(sample_policy(2, &verified_receipt), &qual_key);
         assert!(matches!(
             evaluate_production_policy(Some(&qual_signed), &keys, &ctx),
             ProductionPolicyDecision::Denied {
@@ -603,7 +675,7 @@ pub(crate) mod tests {
             }
         ));
 
-        let prod_signed = sign_policy(sample_policy(2), &prod_key);
+        let prod_signed = sign_policy(sample_policy(2, &verified_receipt), &prod_key);
         assert!(matches!(
             evaluate_production_policy(Some(&prod_signed), &keys, &ctx),
             ProductionPolicyDecision::Admitted(_)
@@ -635,11 +707,45 @@ pub(crate) mod tests {
 
         // Missing verified physical qualification receipt denies.
         let mut missing_receipt = ctx;
-        missing_receipt.verified_physical_receipt_digests.clear();
+        missing_receipt.verified_qualification_receipts.clear();
         assert!(matches!(
             evaluate_production_policy(Some(&prod_signed), &keys, &missing_receipt),
             ProductionPolicyDecision::Denied {
                 code: "missing_verified_physical_receipt",
+                ..
+            }
+        ));
+
+        // Non-passing qualification receipt cannot produce VerifiedQualificationReceipt.
+        let mut failed_raw = verified_receipt.receipt().clone();
+        failed_raw.outcome = QualificationOutcome::Failed;
+        let failed_bytes = failed_raw.canonical_bytes().unwrap();
+        let failed_signed = SignedQualificationReceiptV1 {
+            receipt: failed_raw,
+            signature: qual_key.sign_domain(DOMAIN_QUALIFICATION_RECEIPT_V1, &failed_bytes),
+        };
+        assert!(failed_signed
+            .verify_passed_evidence(&[qual_key.trusted()])
+            .is_err());
+
+        // Mismatched-tuple verified receipt (e.g. different manifest) denies admission.
+        let mut other_raw = verified_receipt.receipt().clone();
+        other_raw.artifact_tuple.manifest_sha256 = sha(b"different-manifest");
+        let other_bytes = other_raw.canonical_bytes().unwrap();
+        let other_verified = SignedQualificationReceiptV1 {
+            receipt: other_raw,
+            signature: qual_key.sign_domain(DOMAIN_QUALIFICATION_RECEIPT_V1, &other_bytes),
+        }
+        .verify_passed_evidence(&[qual_key.trusted()])
+        .unwrap();
+        let mut policy_with_other = sample_policy(2, &other_verified);
+        policy_with_other.manifest_sha256 = sha(b"manifest");
+        let signed_mismatch = sign_policy(policy_with_other, &prod_key);
+        let ctx_other = sample_eval_context(other_verified);
+        assert!(matches!(
+            evaluate_production_policy(Some(&signed_mismatch), &keys, &ctx_other),
+            ProductionPolicyDecision::Denied {
+                code: "physical_receipt_scope_mismatch",
                 ..
             }
         ));
@@ -648,9 +754,12 @@ pub(crate) mod tests {
     #[test]
     fn monotonic_revocation_blocks_older_policy_reactivation_and_drift_denies() {
         let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x51);
+        let qual_key =
+            TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x52);
         let keys = [prod_key.trusted()];
-        let signed = sign_policy(sample_policy(2), &prod_key);
-        let mut ctx = sample_eval_context();
+        let verified_receipt = sample_verified_qualification_receipt(&qual_key);
+        let signed = sign_policy(sample_policy(2, &verified_receipt), &prod_key);
+        let mut ctx = sample_eval_context(verified_receipt);
 
         let revocation = PolicyRevocationV1 {
             schema_version: DARWIN_VM_SCHEMA_VERSION,

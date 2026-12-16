@@ -118,7 +118,23 @@ let
 
     mkdir -p /newroot
     mount -t ext4 -o ro /dev/vda /newroot
-    if [ ! -x /newroot/sbin/init ]; then
+    if [ -L /newroot/sbin/init ]; then
+      init_target="$(/bin/readlink /newroot/sbin/init)"
+      case "$init_target" in
+        /*)
+          if [ ! -x "/newroot${init_target}" ]; then
+            echo "mars-vm-initrd: /newroot/sbin/init target '/newroot${init_target}' is missing or not executable" >&2
+            exit 1
+          fi
+          ;;
+        *)
+          if [ ! -x "/newroot/sbin/${init_target}" ]; then
+            echo "mars-vm-initrd: /newroot/sbin/init relative target '/newroot/sbin/${init_target}' is missing or not executable" >&2
+            exit 1
+          fi
+          ;;
+      esac
+    elif [ ! -x /newroot/sbin/init ]; then
       echo "mars-vm-initrd: /newroot/sbin/init is missing or not executable" >&2
       exit 1
     fi
@@ -195,7 +211,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
 
     ${pkgs.coreutils}/bin/cp "${initrdBusybox}/bin/busybox" "$initrd_dir/bin/busybox"
     ${pkgs.coreutils}/bin/chmod 0755 "$initrd_dir/bin/busybox"
-    for applet in sh mount mkdir switch_root test sleep echo true; do
+    for applet in sh mount mkdir switch_root readlink test sleep echo true; do
       ${pkgs.coreutils}/bin/ln -s busybox "$initrd_dir/bin/$applet"
     done
 
@@ -243,8 +259,13 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         "CONFIG_MEMCG",
         "CONFIG_CGROUP_PIDS",
         "CONFIG_FAIR_GROUP_SCHED",
+        "CONFIG_CFS_BANDWIDTH",
         "CONFIG_NAMESPACES",
         "CONFIG_USER_NS",
+        "CONFIG_PID_NS",
+        "CONFIG_NET_NS",
+        "CONFIG_IPC_NS",
+        "CONFIG_UTS_NS",
         "CONFIG_DEVTMPFS",
         "CONFIG_TMPFS",
     ]
@@ -458,7 +479,9 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     RuntimeDirectorySize=20%
     EOF
 
-    # Verify required guest prerequisites exist before formatting rootfs.ext4.
+    # Verify required guest prerequisites and concrete systemd target exist inside rootfs
+    # before formatting rootfs.ext4.
+    test -x "$rootfs_dir${pkgs.systemd}/lib/systemd/systemd"
     for req in \
       "$rootfs_dir/sbin/init" \
       "$rootfs_dir/usr/bin/mars" \
@@ -616,6 +639,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
 
     receipt = {
         "schema_version": 1,
+        "builder_role": "guest_image_builder",
         "nix_system": nix_system,
         "package_version": package_version,
         "source_revision": source_revision,

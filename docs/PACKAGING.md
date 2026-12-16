@@ -311,23 +311,28 @@ contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProf
   and `packaging/darwin-vm/Virtualization.entitlements`
   (`com.apple.security.virtualization=true` only; `com.apple.vm.networking` is
   excluded because Apple NAT is exempt). The helper build enforces clean-source
-  provenance, private staging, and refusal of symlinked or pre-existing
-  destinations, binding `Helper.swift` and entitlements digests into
-  `helper-build-receipt.json`. Local qualification uses `--signing-mode adhoc`
+  provenance, descriptor-bound ancestor checks, private `0700` staging,
+  exclusive atomic directory publication (`renameatx_np` with `RENAME_EXCL`),
+  and post-publication digest verification of both binary and receipt, binding
+  `Helper.swift` and entitlements digests into `helper-build-receipt.json`.
+  Local qualification uses `--signing-mode adhoc`
   (`QualificationHelperIdentity`); production requires
   `--signing-mode developer-id` with Hardened Runtime, secure timestamps,
   notarization, and stapling (`ProductionHelperIdentity`).
 - **Release assembly and protected install root:**
   `scripts/assemble-darwin-vm-release.sh` verifies a clean Git checkout and
-  requires clean native-builder receipts for host `mars` (`--host-receipt`),
-  the Swift helper (`--helper-receipt`), and the Linux guest image
-  (`image-receipt.json`), checking exact revision, package version,
-  architecture, and `flake.lock`/`Cargo.lock` parity across all three plus
-  `< 5 GiB` rootfs bounds. It copies from symlink-free, descriptor-bound inputs
-  into a private staging directory, re-reads and verifies staged file sizes and
-  digests after `fsync`, emits canonical UTF-8 JSON matching Rust byte-for-byte,
-  and publishes the completed generation atomically for the protected macOS
-  install root:
+  requires Ed25519-authenticated native-builder receipt envelopes
+  (`--builder-trust-roots` with distinct keys per builder role) for host `mars`
+  (`--host-receipt`), the Swift helper (`--helper-receipt`), and the Linux
+  guest image (`--image-receipt` / `image-receipt.signed.json`), checking exact
+  revision, package version, architecture, `flake.lock`/`Cargo.lock`,
+  `Helper.swift`/`Virtualization.entitlements` checkout digests, authenticated
+  `rust_version`, and `< 5 GiB` rootfs bounds. It copies from descriptor-bound
+  `openat(O_NOFOLLOW)` inputs into a private `0700` staging directory, emits
+  canonical UTF-8 JSON matching Rust byte-for-byte, publishes the generation
+  directory exclusively and atomically (`renameatx_np`/`renameat2`), and
+  re-verifies every published artifact digest for the protected macOS install
+  root:
 
   ```text
   /Library/Application Support/MARS/VM/generations/<manifest-sha256>/

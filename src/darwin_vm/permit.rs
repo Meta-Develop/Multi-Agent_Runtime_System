@@ -436,12 +436,15 @@ struct PermitStoreLockGuard {
 }
 
 /// Host-wide durable consumed-permit store enforcing exclusive kernel locking,
-/// protected ancestry, namespace authentication, uniqueness, expiry checks, and
-/// upfront single-use consumption by BOTH `permit_id` and `permit_sha256`.
+/// protected ancestry, retained `records` directory binding, namespace
+/// authentication, uniqueness, in-lock expiry checks, and upfront single-use
+/// consumption by BOTH `permit_id` and `permit_sha256`.
 pub struct ConsumedPermitStore {
     root: PathBuf,
     #[cfg(unix)]
     safe_root: SafeRoot,
+    #[cfg(unix)]
+    records_safe_root: SafeRoot,
     namespace_sha256: String,
     store_key: [u8; 32],
     require_root_owned: bool,
@@ -451,7 +454,7 @@ impl ConsumedPermitStore {
     const RECORDS_DIR: &'static str = "records";
 
     /// Opens an existing store directory without creating it, enforcing protected
-    /// ancestry and non-symlink directory bindings.
+    /// ancestry and non-symlink directory bindings on both root and `records/`.
     pub fn open_existing(
         root: impl Into<PathBuf>,
         store_key: [u8; 32],
@@ -500,6 +503,13 @@ impl ConsumedPermitStore {
             );
         }
         #[cfg(unix)]
+        let records_safe_root = SafeRoot::open_existing(&records).with_context(|| {
+            format!(
+                "open safe consumed permit records dir {}",
+                records.display()
+            )
+        })?;
+        #[cfg(unix)]
         let canonical_ns_path = safe_root.path().to_path_buf();
         #[cfg(not(unix))]
         let canonical_ns_path = root.clone();
@@ -510,25 +520,98 @@ impl ConsumedPermitStore {
             root,
             #[cfg(unix)]
             safe_root,
+            #[cfg(unix)]
+            records_safe_root,
             namespace_sha256,
             store_key,
             require_root_owned,
         })
     }
 
-    /// Initializes a new store directory with owner-private permissions (setup/tests).
+    /// Initializes a new store directory with owner-private permissions after
+    /// verifying safe ancestry on all pre-existing components (zero symlinks).
     pub fn init(root: impl Into<PathBuf>, store_key: [u8; 32]) -> Result<Self> {
         let root = root.into();
-        fs::create_dir_all(root.join(Self::RECORDS_DIR))
-            .with_context(|| format!("create consumed permit store {}", root.display()))?;
+        ensure!(
+            root.is_absolute(),
+            "consumed permit store {} must be an absolute path",
+            root.display()
+        );
+        // Verify every existing ancestor (and reject any symlink at root or records)
+        // BEFORE creating directories or modifying permissions.
+        let mut cursor = PathBuf::new();
+        let mut deepest_existing = None;
+        for component in root.components() {
+            match component {
+                std::path::Component::ParentDir | std::path::Component::CurDir => {
+                    anyhow::bail!(
+                        "consumed permit store {} must not contain '.' or '..'",
+                        root.display()
+                    );
+                }
+                std::path::Component::Prefix(p) => cursor.push(p.as_os_str()),
+                std::path::Component::RootDir => cursor.push(std::path::Path::new("/")),
+                std::path::Component::Normal(part) => cursor.push(part),
+            }
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+                        "consumed permit store ancestor {} must be a real non-symlink directory",
+                        cursor.display()
+                    );
+                    deepest_existing = Some(cursor.clone());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("lstat store ancestor {}", cursor.display()));
+                }
+            }
+        }
+        let existing_base = deepest_existing.ok_or_else(|| {
+            anyhow::anyhow!(
+                "consumed permit store {} has no existing ancestor",
+                root.display()
+            )
+        })?;
+        ensure!(
+            verify_directory_ancestry_protected(&existing_base, false)?,
+            "consumed permit store existing ancestor {} failed protected ancestry checks",
+            existing_base.display()
+        );
+        let records = root.join(Self::RECORDS_DIR);
+        if let Ok(rmeta) = fs::symlink_metadata(&records) {
+            ensure!(
+                !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
+                "consumed permit records path {} must not be a symlink or non-directory",
+                records.display()
+            );
+        }
+
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&records)
+            .with_context(|| format!("create consumed permit store {}", records.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-            fs::set_permissions(
-                root.join(Self::RECORDS_DIR),
-                fs::Permissions::from_mode(0o700),
-            )?;
+            // Re-verify non-symlink identity before tightening permissions in case of umask/existing dir.
+            for dir in [&root, &records] {
+                let meta = fs::symlink_metadata(dir)?;
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+                    "{} ceased to be a real directory during init",
+                    dir.display()
+                );
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
         }
         Self::open_existing(root, store_key, false)
     }
@@ -625,6 +708,22 @@ impl ConsumedPermitStore {
         }
     }
 
+    fn verify_records_binding(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            self.records_safe_root
+                .verify()
+                .context("consumed permit records directory identity changed")?;
+        }
+        let records_dir = self.root.join(Self::RECORDS_DIR);
+        let rmeta = fs::symlink_metadata(&records_dir)?;
+        ensure!(
+            !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
+            "consumed permit records directory was replaced"
+        );
+        Ok(())
+    }
+
     /// Loads, authenticates, and checks uniqueness and filename binding of every
     /// record while the caller holds the exclusive host-wide consumed-permit lock.
     fn load_all_authenticated_locked(
@@ -632,12 +731,8 @@ impl ConsumedPermitStore {
         lock: &PermitStoreLockGuard,
     ) -> Result<Vec<ConsumedPermitRecordV1>> {
         self.verify_lock_binding(lock)?;
+        self.verify_records_binding()?;
         let records_dir = self.root.join(Self::RECORDS_DIR);
-        let rmeta = fs::symlink_metadata(&records_dir)?;
-        ensure!(
-            !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
-            "consumed permit records directory was replaced"
-        );
         let mut records = Vec::new();
         let mut seen_ids = BTreeSet::new();
         let mut seen_digests = BTreeSet::new();
@@ -690,17 +785,36 @@ impl ConsumedPermitStore {
         Ok(records)
     }
 
-    /// Acquires the host-wide exclusive kernel lock, re-verifies permit expiry,
-    /// validates the entire consumed-permit store for tampering/ambiguity, checks
-    /// BOTH `permit_id` and `permit_sha256`, atomically installs and fsyncs one
-    /// authenticated consumption record + directory, re-verifies the held lock,
-    /// and returns the invocation-bound [`ConsumedQualificationPermit`] capability.
+    /// Acquires the host-wide exclusive kernel lock, samples trusted system wall
+    /// clock inside the critical section, validates the entire consumed-permit
+    /// store and `records/` binding, checks BOTH `permit_id` and `permit_sha256`,
+    /// atomically installs and fsyncs one authenticated consumption record +
+    /// directory, re-verifies BOTH the records directory and held lock, and
+    /// returns the invocation-bound [`ConsumedQualificationPermit`] capability.
     pub fn consume_once(
         &self,
         verified: VerifiedQualificationPermit,
         invocation_id: &str,
-        consumed_at_unix_secs: u64,
     ) -> Result<ConsumedQualificationPermit> {
+        self.consume_once_with_clock(verified, invocation_id, system_unix_secs)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::consume_once`]. The clock
+    /// closure `now_fn` is ALWAYS evaluated inside the held exclusive lock after
+    /// scanning existing records, preventing expiry across lock contention.
+    pub fn consume_once_with_clock<F>(
+        &self,
+        verified: VerifiedQualificationPermit,
+        invocation_id: &str,
+        now_fn: F,
+    ) -> Result<ConsumedQualificationPermit>
+    where
+        F: FnOnce() -> Result<u64>,
+    {
+        let lock = self.acquire_exclusive_lock()?;
+        let existing = self.load_all_authenticated_locked(&lock)?;
+        let consumed_at_unix_secs =
+            now_fn().context("read trusted clock inside consumed-permit critical section")?;
         let permit = verified.permit();
         ensure!(
             consumed_at_unix_secs >= permit.issued_at_unix_secs
@@ -709,9 +823,6 @@ impl ConsumedPermitStore {
             permit.permit_id,
             consumed_at_unix_secs
         );
-
-        let lock = self.acquire_exclusive_lock()?;
-        let existing = self.load_all_authenticated_locked(&lock)?;
         let digest = verified.permit_sha256();
         for prior in &existing {
             ensure!(
@@ -735,6 +846,7 @@ impl ConsumedPermitStore {
             &self.store_key,
         )?;
         let encoded = canonical_json_bytes(&record)?;
+        self.verify_records_binding()?;
         let records_dir = self.root.join(Self::RECORDS_DIR);
         let target_path = records_dir.join(format!("{digest}.json"));
         let mut open_opts = OpenOptions::new();
@@ -760,6 +872,8 @@ impl ConsumedPermitStore {
         {
             sync_directory(&records_dir)?;
         }
+        self.verify_records_binding()
+            .context("consumed-permit records binding failed after install; fencing admission")?;
         self.verify_lock_binding(&lock)
             .context("consumed-permit lock verification failed after install; fencing admission")?;
         Ok(ConsumedQualificationPermit { verified, record })
@@ -839,6 +953,26 @@ impl QualificationReceiptV1 {
     }
 }
 
+/// Cryptographically verified, passed qualification receipt capability required
+/// as physical-qualification evidence for production release admission.
+///
+/// Constructible only by [`SignedQualificationReceiptV1::verify_passed_evidence`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedQualificationReceipt {
+    receipt: QualificationReceiptV1,
+    receipt_sha256: String,
+}
+
+impl VerifiedQualificationReceipt {
+    pub fn receipt(&self) -> &QualificationReceiptV1 {
+        &self.receipt
+    }
+
+    pub fn receipt_sha256(&self) -> &str {
+        &self.receipt_sha256
+    }
+}
+
 /// Signed envelope around [`QualificationReceiptV1`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedQualificationReceiptV1 {
@@ -859,6 +993,33 @@ impl SignedQualificationReceiptV1 {
         )?;
         Ok(crate::artifacts::state_auth::sha256_hex(&canonical))
     }
+
+    /// Verifies the qualification receipt signature under `TrustRootPurpose::Qualification`
+    /// and requires `outcome == QualificationOutcome::Passed`, returning an opaque
+    /// capability accepted by production policy evaluation.
+    pub fn verify_passed_evidence(
+        &self,
+        trusted_keys: &[TrustedEd25519Key],
+    ) -> Result<VerifiedQualificationReceipt> {
+        let receipt_sha256 = self.verify(trusted_keys)?;
+        ensure!(
+            self.receipt.outcome == QualificationOutcome::Passed,
+            "qualification receipt '{}' has non-passing outcome {:?}",
+            self.receipt.permit_id,
+            self.receipt.outcome
+        );
+        Ok(VerifiedQualificationReceipt {
+            receipt: self.receipt.clone(),
+            receipt_sha256,
+        })
+    }
+}
+
+fn system_unix_secs() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .context("system clock precedes UNIX_EPOCH")
 }
 
 fn validate_unique_tokens(values: &[String], field: &str) -> Result<()> {
@@ -999,24 +1160,27 @@ pub(crate) mod tests {
             .is_err());
 
         let temp = tempfile::tempdir().unwrap();
+        crate::darwin_vm::manifest::tests::harden_temp_root(temp.path());
         let store_path = temp.path().join("permits");
         let store = ConsumedPermitStore::init(&store_path, [0x77; 32]).unwrap();
 
-        // Expiry is rechecked at consumption time under the exclusive lock.
+        // Expiry is sampled and enforced inside the exclusive lock critical section.
         assert!(store
-            .consume_once(verified.clone(), "inv-late", permit.expires_at_unix_secs)
+            .consume_once_with_clock(verified.clone(), "inv-late", || Ok(
+                permit.expires_at_unix_secs
+            ))
             .is_err());
 
         // Single-use locked consumption succeeds once and produces capability token.
         let consumed = store
-            .consume_once(verified.clone(), "inv-1", 1_765_001_000)
+            .consume_once_with_clock(verified.clone(), "inv-1", || Ok(1_765_001_000))
             .unwrap();
         assert_eq!(consumed.invocation_id(), "inv-1");
         assert_eq!(consumed.permit().permit_id, "permit-001");
 
         // Same permit replayed -> refused.
         assert!(store
-            .consume_once(verified.clone(), "inv-2", 1_765_001_005)
+            .consume_once_with_clock(verified.clone(), "inv-2", || Ok(1_765_001_005))
             .is_err());
 
         // Different payload reusing the same permit_id -> refused.
@@ -1025,7 +1189,7 @@ pub(crate) mod tests {
         let verified_same_id = sign_permit(same_id, &qual_key).verify(&keys, &ctx).unwrap();
         assert_ne!(verified_same_id.permit_sha256(), verified.permit_sha256());
         assert!(store
-            .consume_once(verified_same_id, "inv-3", 1_765_001_010)
+            .consume_once_with_clock(verified_same_id, "inv-3", || Ok(1_765_001_010))
             .is_err());
 
         // Renaming an authenticated record file makes store ambiguous and fences admission.
@@ -1041,10 +1205,32 @@ pub(crate) mod tests {
         .verify(&keys, &ctx)
         .unwrap();
         let err = store
-            .consume_once(fresh, "inv-4", 1_765_001_020)
+            .consume_once_with_clock(fresh.clone(), "inv-4", || Ok(1_765_001_020))
             .unwrap_err()
             .to_string();
         assert!(err.contains("misnamed"), "{err}");
+
+        // On Unix, replacing the records/ directory with a fresh empty directory is detected
+        // by the retained records_safe_root identity binding, and symlinked init targets fail.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let swapped_records = store_path.join("records-old");
+            fs::rename(store_path.join("records"), &swapped_records).unwrap();
+            fs::create_dir(store_path.join("records")).unwrap();
+            fs::set_permissions(
+                store_path.join("records"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            assert!(store
+                .consume_once_with_clock(fresh, "inv-5", || Ok(1_765_001_025))
+                .is_err());
+
+            let link_store = temp.path().join("link-permits");
+            symlink(&store_path, &link_store).unwrap();
+            assert!(ConsumedPermitStore::init(&link_store, [0x77; 32]).is_err());
+        }
     }
 
     #[test]

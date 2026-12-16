@@ -550,12 +550,12 @@ pub fn verify_installed_generation(
             .inspect_artifact(install_root, manifest_sha, rel, expected_size)
             .with_context(|| format!("failed to inspect generation artifact {label} ({rel})"))?;
         ensure!(
-            !inspected.symlink && inspected.regular_file,
-            "generation artifact {label} ({rel}) must be a regular non-symlink file"
-        );
-        ensure!(
             inspected.protected_ancestry,
             "generation artifact {label} ({rel}) failed protected ancestor/ownership checks"
+        );
+        ensure!(
+            !inspected.symlink && inspected.regular_file,
+            "generation artifact {label} ({rel}) must be a regular non-symlink file"
         );
         ensure!(
             inspected.single_link,
@@ -963,6 +963,189 @@ pub(crate) fn inspect_relative_under_root(
     })
 }
 
+/// Descriptor-relative bounded file reader enforcing protected directory
+/// ancestry from `root` through every intermediate component and the leaf file.
+///
+/// Returns `Ok(None)` if any component along `components` does not exist.
+/// Rejects symlinks (`O_NOFOLLOW`), non-regular leaves, group/world-writable
+/// directories/files, and files exceeding `max_bytes`.
+#[cfg(unix)]
+pub(crate) fn read_relative_bounded_under_root(
+    root: &Path,
+    components: &[&str],
+    max_bytes: u64,
+    require_root_owned: bool,
+) -> Result<Option<Vec<u8>>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    ensure!(!components.is_empty(), "relative path must not be empty");
+    let root_c = CString::new(root.as_os_str().as_bytes()).context("NUL in root path")?;
+    // SAFETY: `root_c` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC pins a real dir.
+    let raw_root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| format!("open protected root {}", root.display()));
+    }
+    // SAFETY: `raw_root_fd` is a newly opened valid directory descriptor.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root_fd) };
+    ensure!(
+        check_fd_metadata(&dir_fd, true, require_root_owned)?,
+        "protected root {} failed ownership/mode checks",
+        root.display()
+    );
+
+    for dir_name in &components[..components.len() - 1] {
+        let name_c = CString::new(*dir_name).context("NUL in directory component")?;
+        // SAFETY: `dir_fd` is a valid directory fd and `name_c` is a single component.
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "openat protected directory '{dir_name}' under {}",
+                    root.display()
+                )
+            });
+        }
+        // SAFETY: `next_raw` is a newly opened valid directory descriptor.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        ensure!(
+            check_fd_metadata(&dir_fd, true, require_root_owned)?,
+            "directory '{dir_name}' under {} failed ownership/mode checks",
+            root.display()
+        );
+    }
+
+    let leaf_name = components[components.len() - 1];
+    let leaf_c = CString::new(leaf_name).context("NUL in leaf component")?;
+    // SAFETY: `dir_fd` is a verified directory fd; O_NOFOLLOW rejects symlink leaves.
+    let leaf_raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "openat file '{}' under {}",
+                components.join("/"),
+                root.display()
+            )
+        });
+    }
+    // SAFETY: `leaf_raw` is a newly opened valid file descriptor.
+    let file = unsafe { File::from_raw_fd(leaf_raw) };
+    let fmeta = file.metadata().context("fstat opened file")?;
+    ensure!(
+        fmeta.file_type().is_file(),
+        "{} under {} must be a regular non-symlink file",
+        components.join("/"),
+        root.display()
+    );
+    ensure!(
+        check_metadata_protection(&fmeta, require_root_owned),
+        "{} under {} failed ownership/mode checks",
+        components.join("/"),
+        root.display()
+    );
+    ensure!(
+        fmeta.len() <= max_bytes,
+        "{} exceeds maximum offline read size of {max_bytes} bytes",
+        components.join("/")
+    );
+    let mut out = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .with_context(|| format!("read {}", components.join("/")))?;
+    ensure!(
+        u64::try_from(out.len()).unwrap_or(u64::MAX) <= max_bytes,
+        "{} grew past offline read cap of {max_bytes} bytes",
+        components.join("/")
+    );
+    Ok(Some(out))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_relative_bounded_under_root(
+    root: &Path,
+    components: &[&str],
+    max_bytes: u64,
+    _require_root_owned: bool,
+) -> Result<Option<Vec<u8>>> {
+    ensure!(!components.is_empty(), "relative path must not be empty");
+    let mut cursor = root.to_path_buf();
+    for dir_name in &components[..components.len() - 1] {
+        cursor.push(dir_name);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+                "{} must be a real non-symlink directory",
+                cursor.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("lstat {}", cursor.display())),
+        }
+    }
+    cursor.push(components[components.len() - 1]);
+    let lmeta = match fs::symlink_metadata(&cursor) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("lstat {}", cursor.display())),
+    };
+    ensure!(
+        !lmeta.file_type().is_symlink() && lmeta.file_type().is_file(),
+        "{} must be a regular non-symlink file",
+        cursor.display()
+    );
+    ensure!(
+        lmeta.len() <= max_bytes,
+        "{} exceeds maximum offline read size of {max_bytes} bytes",
+        cursor.display()
+    );
+    let file = File::open(&cursor).with_context(|| format!("open {}", cursor.display()))?;
+    let fmeta = file.metadata()?;
+    ensure!(
+        fmeta.file_type().is_file(),
+        "{} descriptor is not a regular file",
+        cursor.display()
+    );
+    let mut out = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .with_context(|| format!("read {}", cursor.display()))?;
+    ensure!(
+        u64::try_from(out.len()).unwrap_or(u64::MAX) <= max_bytes,
+        "{} grew past offline read cap of {max_bytes} bytes",
+        cursor.display()
+    );
+    Ok(Some(out))
+}
+
 #[cfg(unix)]
 fn check_ancestor_metadata(
     meta: &fs::Metadata,
@@ -1179,6 +1362,15 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    pub(crate) fn harden_temp_root(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn harden_temp_root(_dir: &Path) {}
+
+    #[cfg(unix)]
     pub(crate) fn harden_test_tree(root: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let meta = fs::symlink_metadata(root).unwrap();
@@ -1208,6 +1400,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let temp = tempfile::tempdir().unwrap();
+        harden_temp_root(temp.path());
         let real_root = temp.path().join("vm-root");
         let gen_dir = generation_directory(&real_root, verified.manifest_sha256()).unwrap();
         fs::create_dir_all(gen_dir.join("bin")).unwrap();
