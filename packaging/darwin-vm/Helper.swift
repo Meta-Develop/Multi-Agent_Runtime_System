@@ -29,8 +29,8 @@ private struct PreflightReport: Codable {
     let rosetta_translated: String
     let hv_support: String
     let vz_supported: Bool
-    let virtualization_entitlement: Bool
-    let forbidden_networking_entitlement: Bool
+    let virtualization_entitlement: String
+    let forbidden_networking_entitlement: String
     let boot_implemented: Bool
 }
 
@@ -83,6 +83,38 @@ private enum HelperError: Error, CustomStringConvertible {
     }
 }
 
+private enum SysctlIntResult {
+    case value(Int32)
+    case failure(Int32)
+}
+
+private struct PinnedRegularFile {
+    let url: URL
+    let path: String
+    let fd: Int32
+    let dev: UInt64
+    let ino: UInt64
+    let size: UInt64
+
+    func closeHandle() {
+        _ = Darwin.close(fd)
+    }
+
+    func verifyUnchangedAtPath(label: String) throws {
+        var st = stat()
+        let rc = path.withCString { lstat($0, &st) }
+        guard rc == 0 else {
+            throw HelperError.message("\(label) post-attach lstat failed (errno=\(errno))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw HelperError.message("\(label) ceased to be a regular non-symlink file")
+        }
+        guard UInt64(bitPattern: Int64(st.st_dev)) == dev, UInt64(st.st_ino) == ino, UInt64(max(0, st.st_size)) == size else {
+            throw HelperError.message("\(label) file incarnation changed around VZ attachment")
+        }
+    }
+}
+
 private func currentArch() -> String {
     #if arch(arm64)
     return "arm64"
@@ -93,14 +125,14 @@ private func currentArch() -> String {
     #endif
 }
 
-private func readSysctlInt32(_ name: String) -> Result<Int32, Int32> {
+private func readSysctlInt32(_ name: String) -> SysctlIntResult {
     var value: Int32 = 0
     var size = MemoryLayout<Int32>.size
     let rc = name.withCString { cName in
         sysctlbyname(cName, &value, &size, nil, 0)
     }
     if rc == 0 {
-        return .success(value)
+        return .value(value)
     }
     return .failure(errno)
 }
@@ -120,93 +152,153 @@ private func readSysctlString(_ name: String) -> String? {
     guard second == 0 else {
         return nil
     }
-    return String(cString: buffer)
+    let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    return String(decoding: utf8Bytes, as: UTF8.self)
 }
 
 private func probeRosettaTranslation() -> String {
     switch readSysctlInt32("sysctl.proc_translated") {
-    case .success(0):
+    case .value(0):
         return "native"
-    case .success(1):
+    case .value(1):
         return "rosetta_translated"
     case .failure(ENOENT):
         return "native"
-    case .success, .failure:
+    case .value, .failure:
         return "unknown"
     }
 }
 
 private func probeHvSupport() -> String {
     switch readSysctlInt32("kern.hv_support") {
-    case .success(1):
+    case .value(1):
         return "supported"
-    case .success(0):
+    case .value(0):
         return "unsupported"
-    case .success, .failure:
+    case .value, .failure:
         return "unknown"
     }
 }
 
-private func hasBooleanEntitlement(_ key: String) -> Bool {
+private func probeEntitlementStatus(_ key: String) -> String {
     guard let task = SecTaskCreateFromSelf(nil) else {
-        return false
+        return "error"
     }
-    guard let rawValue = SecTaskCopyValueForEntitlement(task, key as CFString, nil) else {
-        return false
+    var cfError: Unmanaged<CFError>?
+    let rawValue = SecTaskCopyValueForEntitlement(task, key as CFString, &cfError)
+    if let err = cfError {
+        _ = err.takeRetainedValue()
+        return "error"
     }
-    if CFGetTypeID(rawValue) == CFBooleanGetTypeID() {
-        return CFBooleanGetValue((rawValue as! CFBoolean))
+    guard let value = rawValue else {
+        return "absent"
     }
-    return false
+    if CFGetTypeID(value) == CFBooleanGetTypeID() {
+        let flag = CFBooleanGetValue((value as! CFBoolean))
+        return flag ? "true" : "false"
+    }
+    return "other"
 }
 
-private func verifyRegularNonSymlinkFile(
+private func verifyNoSymlinkAncestors(_ path: String, label: String) throws {
+    guard path.hasPrefix("/") else {
+        throw HelperError.message("\(label) must be an absolute path")
+    }
+    let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count >= 2 else {
+        throw HelperError.message("\(label) must name a file below /")
+    }
+    var cursor = ""
+    // Check every directory component from root up to the parent directory.
+    for index in 1..<(parts.count - 1) {
+        let component = parts[index]
+        guard !component.isEmpty, component != ".", component != ".." else {
+            throw HelperError.message("\(label) contains non-canonical component '\(component)'")
+        }
+        cursor += "/\(component)"
+        var st = stat()
+        let rc = cursor.withCString { lstat($0, &st) }
+        guard rc == 0 else {
+            throw HelperError.message("\(label) ancestor '\(cursor)' lstat failed (errno=\(errno))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw HelperError.message("\(label) ancestor '\(cursor)' is not a real non-symlink directory")
+        }
+    }
+    let leaf = parts[parts.count - 1]
+    guard !leaf.isEmpty, leaf != ".", leaf != ".." else {
+        throw HelperError.message("\(label) has invalid leaf filename")
+    }
+}
+
+private func pinRegularNonSymlinkFile(
     _ path: String,
     label: String,
     expectedSize: UInt64? = nil,
     expectedDev: UInt64? = nil,
     expectedIno: UInt64? = nil,
     strictUpperBoundBytes: UInt64? = nil
-) throws -> URL {
-    guard path.hasPrefix("/") else {
-        throw HelperError.message("\(label) must be an absolute path")
+) throws -> PinnedRegularFile {
+    try verifyNoSymlinkAncestors(path, label: label)
+    let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+    guard fd >= 0 else {
+        throw HelperError.message("\(label) open(O_NOFOLLOW) failed (errno=\(errno))")
     }
     var st = stat()
-    let rc = path.withCString { lstat($0, &st) }
-    guard rc == 0 else {
-        throw HelperError.message("\(label) lstat failed (errno=\(errno))")
+    guard fstat(fd, &st) == 0 else {
+        let saved = errno
+        _ = Darwin.close(fd)
+        throw HelperError.message("\(label) fstat failed (errno=\(saved))")
     }
-    let fileType = st.st_mode & S_IFMT
-    guard fileType == S_IFREG else {
+    guard (st.st_mode & S_IFMT) == S_IFREG else {
+        _ = Darwin.close(fd)
         throw HelperError.message("\(label) must be a regular non-symlink file")
+    }
+    guard st.st_nlink == 1 else {
+        _ = Darwin.close(fd)
+        throw HelperError.message("\(label) must have a single hard link")
     }
     let actualSize = UInt64(max(0, st.st_size))
     guard actualSize > 0 else {
+        _ = Darwin.close(fd)
         throw HelperError.message("\(label) must be non-empty")
     }
     if let limit = strictUpperBoundBytes, actualSize >= limit {
+        _ = Darwin.close(fd)
         throw HelperError.message("\(label) size \(actualSize) meets or exceeds ceiling \(limit)")
     }
     if let expected = expectedSize, actualSize != expected {
+        _ = Darwin.close(fd)
         throw HelperError.message("\(label) size \(actualSize) does not match expected \(expected)")
     }
-    if let dev = expectedDev, UInt64(st.st_dev) != dev {
+    let actualDev = UInt64(bitPattern: Int64(st.st_dev))
+    if let dev = expectedDev, actualDev != dev {
+        _ = Darwin.close(fd)
         throw HelperError.message("\(label) device identity mismatch")
     }
     if let ino = expectedIno, UInt64(st.st_ino) != ino {
+        _ = Darwin.close(fd)
         throw HelperError.message("\(label) inode identity mismatch")
     }
-    return URL(fileURLWithPath: path, isDirectory: false)
+    return PinnedRegularFile(
+        url: URL(fileURLWithPath: path, isDirectory: false),
+        path: path,
+        fd: fd,
+        dev: actualDev,
+        ino: UInt64(st.st_ino),
+        size: actualSize
+    )
 }
 
-@available(macOS 12.0, *)
 private func validateConfigurationFixture(at configPath: String) throws -> ValidationReport {
-    let configURL = try verifyRegularNonSymlinkFile(
+    let pinnedConfig = try pinRegularNonSymlinkFile(
         configPath,
         label: "config_file",
         strictUpperBoundBytes: maxConfigFileBytes
     )
-    let rawData = try Data(contentsOf: configURL)
+    defer { pinnedConfig.closeHandle() }
+    let configHandle = FileHandle(fileDescriptor: pinnedConfig.fd, closeOnDealloc: false)
+    let rawData = try configHandle.readToEnd() ?? Data()
     let input = try JSONDecoder().decode(DeviceGraphConfigInput.self, from: rawData)
 
     guard input.schema_version == 1 else {
@@ -218,6 +310,15 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     }
     guard probeRosettaTranslation() == "native" else {
         throw HelperError.message("Rosetta translation is refused; native execution is required")
+    }
+    guard probeEntitlementStatus(virtualizationEntitlement) == "true" else {
+        throw HelperError.message("effective entitlement \(virtualizationEntitlement)=true is required")
+    }
+    guard probeEntitlementStatus(forbiddenNetworkingEntitlement) == "absent" else {
+        throw HelperError.message("forbidden entitlement \(forbiddenNetworkingEntitlement) must be absent")
+    }
+    guard VZVirtualMachine.isSupported else {
+        throw HelperError.message("VZVirtualMachine.isSupported is false on this host; configuration cannot be validated")
     }
     guard (input.directory_sharing_devices ?? 0) == 0 else {
         throw HelperError.message("VirtioFS and directory sharing devices are forbidden")
@@ -241,9 +342,18 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         throw HelperError.message("offline network_profile='none' must attach zero credential disks")
     }
 
-    let kernelURL = try verifyRegularNonSymlinkFile(input.kernel_path, label: "kernel")
-    let initrdURL = try verifyRegularNonSymlinkFile(input.initrd_path, label: "initrd")
-    let rootfsURL = try verifyRegularNonSymlinkFile(
+    var pinnedFiles: [PinnedRegularFile] = []
+    defer {
+        for pinned in pinnedFiles {
+            pinned.closeHandle()
+        }
+    }
+
+    let pinnedKernel = try pinRegularNonSymlinkFile(input.kernel_path, label: "kernel")
+    pinnedFiles.append(pinnedKernel)
+    let pinnedInitrd = try pinRegularNonSymlinkFile(input.initrd_path, label: "initrd")
+    pinnedFiles.append(pinnedInitrd)
+    let pinnedRootfs = try pinRegularNonSymlinkFile(
         input.rootfs.path,
         label: "rootfs",
         expectedSize: input.rootfs.expected_size_bytes,
@@ -251,48 +361,54 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         expectedIno: input.rootfs.expected_ino,
         strictUpperBoundBytes: maxRootfsBytes
     )
+    pinnedFiles.append(pinnedRootfs)
 
     let config = VZVirtualMachineConfiguration()
     config.platform = VZGenericPlatformConfiguration()
     config.cpuCount = input.cpu_count
     config.memorySize = input.memory_bytes
 
-    let bootLoader = VZLinuxBootLoader(kernelURL: kernelURL)
-    bootLoader.initialRamdiskURL = initrdURL
+    let bootLoader = VZLinuxBootLoader(kernelURL: pinnedKernel.url)
+    bootLoader.initialRamdiskURL = pinnedInitrd.url
     bootLoader.commandLine = input.kernel_cmdline
     config.bootLoader = bootLoader
 
     var storageDevices: [VZStorageDeviceConfiguration] = []
-    let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: rootfsURL, readOnly: true)
+    let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: pinnedRootfs.url, readOnly: true)
+    try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
     storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
 
     if let scratch = input.scratch {
-        let scratchURL = try verifyRegularNonSymlinkFile(
+        let pinnedScratch = try pinRegularNonSymlinkFile(
             scratch.path,
             label: "scratch",
             expectedSize: scratch.expected_size_bytes,
             expectedDev: scratch.expected_dev,
             expectedIno: scratch.expected_ino
         )
+        pinnedFiles.append(pinnedScratch)
         let scratchAttachment = try VZDiskImageStorageDeviceAttachment(
-            url: scratchURL,
+            url: pinnedScratch.url,
             readOnly: scratch.read_only
         )
+        try pinnedScratch.verifyUnchangedAtPath(label: "scratch")
         storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: scratchAttachment))
     }
 
     if let cred = input.credential_disk {
-        let credURL = try verifyRegularNonSymlinkFile(
+        let pinnedCred = try pinRegularNonSymlinkFile(
             cred.path,
             label: "credential_disk",
             expectedSize: cred.expected_size_bytes,
             expectedDev: cred.expected_dev,
             expectedIno: cred.expected_ino
         )
+        pinnedFiles.append(pinnedCred)
         let credAttachment = try VZDiskImageStorageDeviceAttachment(
-            url: credURL,
+            url: pinnedCred.url,
             readOnly: cred.read_only
         )
+        try pinnedCred.verifyUnchangedAtPath(label: "credential_disk")
         storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: credAttachment))
     }
 
@@ -300,8 +416,12 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
     config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
     config.directorySharingDevices = []
-    config.consoleDevices = []
     config.audioDevices = []
+    var consoleCount = 0
+    if #available(macOS 13.0, *) {
+        config.consoleDevices = []
+        consoleCount = config.consoleDevices.count
+    }
 
     if input.network_profile == "apple_nat" {
         let nic = VZVirtioNetworkDeviceConfiguration()
@@ -311,24 +431,22 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         config.networkDevices = []
     }
 
-    guard config.directorySharingDevices.isEmpty, config.consoleDevices.isEmpty else {
+    guard config.directorySharingDevices.isEmpty, consoleCount == 0 else {
         throw HelperError.message("forbidden device attachment present after construction")
     }
 
-    var vzValidated = false
-    if VZVirtualMachine.isSupported {
-        try config.validate()
-        vzValidated = true
-    }
+    try config.validate()
+    try pinnedKernel.verifyUnchangedAtPath(label: "kernel")
+    try pinnedInitrd.verifyUnchangedAtPath(label: "initrd")
 
     return ValidationReport(
         schema_version: 1,
         valid: true,
-        vz_validated: vzValidated,
+        vz_validated: true,
         architecture: hostArch,
         network_profile: input.network_profile,
         directory_sharing_devices: config.directorySharingDevices.count,
-        console_devices: config.consoleDevices.count,
+        console_devices: consoleCount,
         vsock_devices: config.socketDevices.count,
         entropy_devices: config.entropyDevices.count
     )
@@ -345,8 +463,8 @@ private func writeJSON<T: Encodable>(_ value: T) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(value)
-    FileHandle.standardOutput.write(data)
-    FileHandle.standardOutput.write(Data([0x0A]))
+    try FileHandle.standardOutput.write(contentsOf: data)
+    try FileHandle.standardOutput.write(contentsOf: Data([0x0A]))
 }
 
 private func runMain() -> Int32 {
@@ -368,8 +486,8 @@ private func runMain() -> Int32 {
             rosetta_translated: probeRosettaTranslation(),
             hv_support: probeHvSupport(),
             vz_supported: VZVirtualMachine.isSupported,
-            virtualization_entitlement: hasBooleanEntitlement(virtualizationEntitlement),
-            forbidden_networking_entitlement: hasBooleanEntitlement(forbiddenNetworkingEntitlement),
+            virtualization_entitlement: probeEntitlementStatus(virtualizationEntitlement),
+            forbidden_networking_entitlement: probeEntitlementStatus(forbiddenNetworkingEntitlement),
             boot_implemented: false
         )
         do {
@@ -381,19 +499,14 @@ private func runMain() -> Int32 {
         }
     }
     if args.count == 2 && args[0] == "--validate-config" {
-        if #available(macOS 12.0, *) {
-            do {
-                let report = try vzLifecycleQueue.sync {
-                    try validateConfigurationFixture(at: args[1])
-                }
-                try writeJSON(report)
-                return 0
-            } catch {
-                fputs("mars-darwin-vm validation failed: \(error)\n", stderr)
-                return 2
+        do {
+            let report = try vzLifecycleQueue.sync {
+                try validateConfigurationFixture(at: args[1])
             }
-        } else {
-            fputs("mars-darwin-vm requires macOS \(minMacOsVersion) or newer\n", stderr)
+            try writeJSON(report)
+            return 0
+        } catch {
+            fputs("mars-darwin-vm validation failed: \(error)\n", stderr)
             return 2
         }
     }

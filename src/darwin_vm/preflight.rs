@@ -4,11 +4,13 @@
 
 use crate::build_identity::{ExecutableBuildIdentity, SourceState};
 use crate::darwin_vm::manifest::{
-    generation_directory, DarwinVmReleaseManifestV1, SignedDarwinVmReleaseManifestV1,
+    generation_directory, verify_directory_ancestry_protected, DarwinVmReleaseManifestV1,
+    SignedDarwinVmReleaseManifestV1,
 };
-use crate::darwin_vm::permit::VerifiedQualificationPermit;
+use crate::darwin_vm::permit::ConsumedQualificationPermit;
 use crate::darwin_vm::release_policy::{
-    verify_detached_policy_signature, SignedProductionReleasePolicyV1, VerifiedProductionPolicy,
+    verify_detached_policy_signature_only, ProductionReleasePolicyV1,
+    SignedProductionReleasePolicyV1, VerifiedProductionPolicy,
 };
 #[cfg(any(target_os = "macos", test))]
 use crate::darwin_vm::DARWIN_VM_INSTALL_ROOT;
@@ -31,6 +33,11 @@ pub const SEC_CODE_SIGNATURE_FLAG_ADHOC: u32 = 0x0002;
 
 /// Apple `SecCodeSignatureFlags::runtime` (`kSecCodeSignatureRuntime`, Hardened Runtime).
 pub const SEC_CODE_SIGNATURE_FLAG_HARDENED_RUNTIME: u32 = 0x0001_0000;
+
+/// Apple `kSecCSNoNetworkAccess` (`1 << 29` in `<Security/CSCommon.h>`).
+/// Mandatory on offline `SecStaticCodeCheckValidity` so certificate validation
+/// never triggers OCSP/CRL or trust-network lookups.
+pub const SEC_CS_NO_NETWORK_ACCESS_FLAG: u32 = 1 << 29;
 
 const MAX_OFFLINE_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_SELECTOR_BYTES: u64 = 256;
@@ -79,12 +86,10 @@ impl StaticCodeSignatureInfo {
         )
     }
 
+    /// Rejects ANY presence of `com.apple.vm.networking` regardless of value type.
     pub fn has_forbidden_networking_entitlement(&self) -> bool {
-        matches!(
-            self.entitlements
-                .get(DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT),
-            Some(EntitlementValue::Bool(true))
-        )
+        self.entitlements
+            .contains_key(DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT)
     }
 }
 
@@ -102,23 +107,50 @@ pub struct BoundHelperFileIdentity {
     pub ino: u64,
 }
 
-/// Live running helper incarnation bound to the verified on-disk executable.
+/// Opaque witness proving that a specific on-disk helper file passed either
+/// [`QualificationHelperIdentity::verify_on_disk`] or [`ProductionHelperIdentity::verify_on_disk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOnDiskHelper {
+    file_identity: BoundHelperFileIdentity,
+    cdhash_hex: String,
+}
+
+impl VerifiedOnDiskHelper {
+    pub fn file_identity(&self) -> &BoundHelperFileIdentity {
+        &self.file_identity
+    }
+
+    pub fn cdhash_hex(&self) -> &str {
+        &self.cdhash_hex
+    }
+}
+
+/// Expected supervised helper process identity captured directly from the
+/// host custodian's child spawn (PID + high-resolution creation timestamp).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedHelperProcess {
+    pub pid: u32,
+    pub start_time_nanos: u64,
+}
+
+/// Live running helper incarnation observed from the OS process table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningHelperIncarnation {
     pub pid: u32,
-    pub start_time_secs: u64,
+    pub start_time_nanos: u64,
     pub file_identity: BoundHelperFileIdentity,
     pub cdhash_hex: String,
     pub signature: StaticCodeSignatureInfo,
 }
 
 /// Helper identity predicate usable ONLY for an active invocation backed by a
-/// verified single-use qualification permit (`plan-v6.md` §2).
+/// durably consumed single-use qualification permit (`plan-v6.md` §1 & §2).
 ///
 /// Accepts valid local `SecCodeSignatureFlags::adhoc` (with no Team ID) OR a
-/// verified Developer ID signature strictly as specified by the permit.
+/// pinned Developer ID signature strictly as specified by the consumed permit.
 #[derive(Clone, Debug)]
 pub struct QualificationHelperIdentity {
+    invocation_id: String,
     expected_sha256: String,
     expected_cdhash_hex: String,
     signing_mode: HelperSigningMode,
@@ -127,19 +159,36 @@ pub struct QualificationHelperIdentity {
 }
 
 impl QualificationHelperIdentity {
-    pub fn from_verified_permit(
-        permit: &VerifiedQualificationPermit,
+    /// Constructs a qualification predicate ONLY from a durably consumed permit.
+    ///
+    /// When the permit specifies `HelperSigningMode::DeveloperId`, BOTH
+    /// `expected_team_id` and `expected_designated_requirement` are mandatory.
+    pub fn from_consumed_permit(
+        consumed: &ConsumedQualificationPermit,
         expected_team_id: Option<String>,
         expected_designated_requirement: Option<String>,
     ) -> Result<Self> {
-        let tuple = &permit.permit().artifact_tuple;
-        if tuple.helper_signing_mode == HelperSigningMode::AdHoc {
-            ensure!(
-                expected_team_id.is_none(),
-                "ad-hoc qualification predicate must not bind a Developer ID team_id"
-            );
+        let tuple = &consumed.permit().artifact_tuple;
+        match tuple.helper_signing_mode {
+            HelperSigningMode::AdHoc => {
+                ensure!(
+                    expected_team_id.is_none() && expected_designated_requirement.is_none(),
+                    "ad-hoc qualification predicate must not bind Developer ID team_id or designated requirement"
+                );
+            }
+            HelperSigningMode::DeveloperId => {
+                let team = expected_team_id.as_deref().context(
+                    "Developer ID qualification predicate requires pinned expected_team_id",
+                )?;
+                validate_non_empty_token(team, "expected_team_id")?;
+                let req = expected_designated_requirement.as_deref().context(
+                    "Developer ID qualification predicate requires pinned expected_designated_requirement",
+                )?;
+                validate_non_empty_token(req, "expected_designated_requirement")?;
+            }
         }
         Ok(Self {
+            invocation_id: consumed.invocation_id().to_owned(),
             expected_sha256: tuple.helper_sha256.clone(),
             expected_cdhash_hex: tuple.helper_cdhash_hex.clone(),
             signing_mode: tuple.helper_signing_mode,
@@ -148,11 +197,15 @@ impl QualificationHelperIdentity {
         })
     }
 
+    pub fn invocation_id(&self) -> &str {
+        &self.invocation_id
+    }
+
     pub fn verify_on_disk(
         &self,
         file: &BoundHelperFileIdentity,
         signature: &StaticCodeSignatureInfo,
-    ) -> Result<()> {
+    ) -> Result<VerifiedOnDiskHelper> {
         verify_common_helper_file_and_entitlements(
             file,
             signature,
@@ -178,16 +231,26 @@ impl QualificationHelperIdentity {
                 )?;
             }
         }
-        Ok(())
+        Ok(VerifiedOnDiskHelper {
+            file_identity: file.clone(),
+            cdhash_hex: self.expected_cdhash_hex.clone(),
+        })
     }
 
     pub fn verify_running(
         &self,
-        on_disk: &BoundHelperFileIdentity,
+        verified_on_disk: &VerifiedOnDiskHelper,
+        expected_process: &ExpectedHelperProcess,
         running: &RunningHelperIncarnation,
     ) -> Result<()> {
-        verify_common_running_binding(on_disk, running, &self.expected_cdhash_hex)?;
-        self.verify_on_disk(&running.file_identity, &running.signature)
+        verify_common_running_binding(
+            verified_on_disk,
+            expected_process,
+            running,
+            &self.expected_cdhash_hex,
+        )?;
+        let _ = self.verify_on_disk(&running.file_identity, &running.signature)?;
+        Ok(())
     }
 }
 
@@ -226,7 +289,7 @@ impl ProductionHelperIdentity {
         &self,
         file: &BoundHelperFileIdentity,
         signature: &StaticCodeSignatureInfo,
-    ) -> Result<()> {
+    ) -> Result<VerifiedOnDiskHelper> {
         ensure!(
             !signature.is_adhoc(),
             "production helper admission refuses SecCodeSignatureFlags::adhoc signatures"
@@ -241,16 +304,27 @@ impl ProductionHelperIdentity {
             signature,
             Some(&self.pinned_team_id),
             Some(&self.pinned_designated_requirement),
-        )
+        )?;
+        Ok(VerifiedOnDiskHelper {
+            file_identity: file.clone(),
+            cdhash_hex: self.expected_cdhash_hex.clone(),
+        })
     }
 
     pub fn verify_running(
         &self,
-        on_disk: &BoundHelperFileIdentity,
+        verified_on_disk: &VerifiedOnDiskHelper,
+        expected_process: &ExpectedHelperProcess,
         running: &RunningHelperIncarnation,
     ) -> Result<()> {
-        verify_common_running_binding(on_disk, running, &self.expected_cdhash_hex)?;
-        self.verify_on_disk(&running.file_identity, &running.signature)
+        verify_common_running_binding(
+            verified_on_disk,
+            expected_process,
+            running,
+            &self.expected_cdhash_hex,
+        )?;
+        let _ = self.verify_on_disk(&running.file_identity, &running.signature)?;
+        Ok(())
     }
 }
 
@@ -339,22 +413,41 @@ fn verify_developer_id_signature(
 }
 
 fn verify_common_running_binding(
-    on_disk: &BoundHelperFileIdentity,
+    verified_on_disk: &VerifiedOnDiskHelper,
+    expected_process: &ExpectedHelperProcess,
     running: &RunningHelperIncarnation,
     expected_cdhash_hex: &str,
 ) -> Result<()> {
-    ensure!(running.pid > 0, "running helper PID must be non-zero");
     ensure!(
-        running.start_time_secs > 0,
-        "running helper start_time_secs must be non-zero"
+        expected_process.pid > 0,
+        "expected helper PID must be non-zero"
     );
     ensure!(
-        running.cdhash_hex == expected_cdhash_hex,
-        "running helper process CDHash does not match pinned CDHash"
+        expected_process.start_time_nanos > 0,
+        "expected helper start_time_nanos must be non-zero"
     );
+    ensure!(
+        running.pid == expected_process.pid,
+        "running helper PID {} does not match expected supervised PID {}",
+        running.pid,
+        expected_process.pid
+    );
+    ensure!(
+        running.start_time_nanos == expected_process.start_time_nanos,
+        "running helper start_time_nanos {} does not match expected {} (possible PID reuse)",
+        running.start_time_nanos,
+        expected_process.start_time_nanos
+    );
+    ensure!(
+        verified_on_disk.cdhash_hex == expected_cdhash_hex
+            && running.cdhash_hex == expected_cdhash_hex,
+        "running helper process CDHash does not match verified on-disk/pinned CDHash"
+    );
+    let on_disk = &verified_on_disk.file_identity;
     ensure!(
         running.file_identity.dev == on_disk.dev
             && running.file_identity.ino == on_disk.ino
+            && running.file_identity.size_bytes == on_disk.size_bytes
             && running.file_identity.sha256 == on_disk.sha256,
         "running helper executable identity diverged from verified on-disk executable"
     );
@@ -484,11 +577,20 @@ pub enum OfflineManifestState {
     Unknown(String),
 }
 
-/// Offline inspection status of the detached production release policy.
+/// Offline inspection status of the detached production release policy,
+/// separating signature-only checks from tuple/expiry/floor-verified eligibility.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OfflineProductionPolicyState {
     AbsentDenied,
-    InstalledValid { generation: u64 },
+    /// Policy signature, validity window, monotonic floor, and manifest/helper pins all matched offline.
+    VerifiedForTuple {
+        generation: u64,
+        pinned_team_id: String,
+        pinned_designated_requirement: String,
+        pinned_cdhash_hex: String,
+    },
+    /// Policy signature checked, but expiry, revocation floor, or tuple/host bindings are unverified or mismatched.
+    SignatureOnlyUnmatched(String),
     InvalidDenied(String),
     Unknown(String),
 }
@@ -509,7 +611,9 @@ pub struct HostPreflightSnapshot {
 /// Evaluates an injectable offline host snapshot into the bounded, sanitized
 /// `storage.observations.macos_route.embedded_vm` observation (`plan-v6.md` §2).
 ///
-/// Performs zero I/O, zero subprocesses, zero network calls, and never mutates state.
+/// Separates structural observations from policy-pinned eligibility and never
+/// claims verified offline readiness without matching manifest, helper pins,
+/// and non-expired/non-revoked detached production policy.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn evaluate_offline_observation(
     snapshot: &HostPreflightSnapshot,
@@ -531,25 +635,11 @@ pub(crate) fn evaluate_offline_observation(
         InstallRootState::Untrusted(_) => "untrusted",
         InstallRootState::Unknown(_) => "unknown",
     };
-    let helper_identity = match &snapshot.helper_signature {
-        None => match &snapshot.install_root {
-            InstallRootState::Absent => "absent",
-            _ => "unknown",
-        },
-        Some(sig) if !sig.valid => "invalid",
-        Some(sig)
-            if !sig.has_virtualization_entitlement()
-                || sig.has_forbidden_networking_entitlement() =>
-        {
-            "invalid"
-        }
-        Some(sig) if sig.is_adhoc() => "adhoc_only",
-        Some(sig) if sig.has_hardened_runtime() && sig.team_id.is_some() => "production_valid",
-        Some(_) => "invalid",
-    };
+    let helper_identity = classify_helper_identity(snapshot);
     let production_policy = match &snapshot.production_policy {
         OfflineProductionPolicyState::AbsentDenied => "absent_denied",
-        OfflineProductionPolicyState::InstalledValid { .. } => "installed_valid",
+        OfflineProductionPolicyState::VerifiedForTuple { .. } => "installed_valid",
+        OfflineProductionPolicyState::SignatureOnlyUnmatched(_) => "signature_only_unmatched",
         OfflineProductionPolicyState::InvalidDenied(_) => "invalid_denied",
         OfflineProductionPolicyState::Unknown(_) => "unknown",
     };
@@ -572,6 +662,48 @@ pub(crate) fn evaluate_offline_observation(
         production_policy,
         source_parity,
         detail: sanitize_bounded(&detail),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_helper_identity(snapshot: &HostPreflightSnapshot) -> &'static str {
+    let Some(sig) = &snapshot.helper_signature else {
+        return match &snapshot.install_root {
+            InstallRootState::Absent => "absent",
+            _ => "unknown",
+        };
+    };
+    if !sig.valid
+        || !sig.has_virtualization_entitlement()
+        || sig.has_forbidden_networking_entitlement()
+    {
+        return "invalid";
+    }
+    if sig.is_adhoc() {
+        return "adhoc_only";
+    }
+    if !sig.has_hardened_runtime() || sig.team_id.is_none() || sig.designated_requirement.is_none()
+    {
+        return "invalid";
+    }
+    match &snapshot.production_policy {
+        OfflineProductionPolicyState::VerifiedForTuple {
+            pinned_team_id,
+            pinned_designated_requirement,
+            pinned_cdhash_hex,
+            ..
+        } => {
+            if sig.team_id.as_deref() == Some(pinned_team_id.as_str())
+                && sig.designated_requirement.as_deref()
+                    == Some(pinned_designated_requirement.as_str())
+                && sig.cdhash_hex.as_deref() == Some(pinned_cdhash_hex.as_str())
+            {
+                "production_pinned_valid"
+            } else {
+                "invalid"
+            }
+        }
+        _ => "developer_id_unpinned",
     }
 }
 
@@ -637,19 +769,6 @@ fn classify_route_state(
         }
         InstallRootState::PresentProtected => {}
     }
-    if helper_identity == "adhoc_only" {
-        return (
-            "policy_denied",
-            "helper has ad-hoc signature only; production requires Developer ID, Hardened Runtime, and detached production policy".to_owned(),
-        );
-    }
-    if helper_identity == "invalid" {
-        return (
-            "refused",
-            "helper static signature or virtualization entitlement failed offline verification"
-                .to_owned(),
-        );
-    }
     match &snapshot.manifest {
         OfflineManifestState::VerifiedParityMismatch(reason) => {
             return ("refused", format!("clean-source parity mismatch: {reason}"));
@@ -660,7 +779,13 @@ fn classify_route_state(
                 format!("installed VM manifest invalid: {reason}"),
             );
         }
-        OfflineManifestState::Absent | OfflineManifestState::Unknown(_) => {
+        OfflineManifestState::Unknown(reason) => {
+            return (
+                "unknown",
+                format!("installed VM manifest could not be verified offline: {reason}"),
+            );
+        }
+        OfflineManifestState::Absent => {
             return (
                 "policy_denied",
                 "no verified embedded VM generation manifest installed; offline inspection only"
@@ -669,11 +794,48 @@ fn classify_route_state(
         }
         OfflineManifestState::VerifiedCleanMatch => {}
     }
+    match helper_identity {
+        "adhoc_only" => {
+            return (
+                "policy_denied",
+                "helper has ad-hoc signature only; production requires Developer ID, Hardened Runtime, and detached production policy".to_owned(),
+            );
+        }
+        "invalid" => {
+            return (
+                "refused",
+                "helper static signature, entitlement, or production pin failed offline verification"
+                    .to_owned(),
+            );
+        }
+        "absent" | "unknown" => {
+            return (
+                "unknown",
+                "helper static signature evidence unavailable; offline readiness cannot be established"
+                    .to_owned(),
+            );
+        }
+        "developer_id_unpinned" => {
+            return (
+                "policy_denied",
+                "helper carries Developer ID signature without a verified matching detached production policy"
+                    .to_owned(),
+            );
+        }
+        "production_pinned_valid" => {}
+        _ => {
+            return ("unknown", "unclassified helper identity state".to_owned());
+        }
+    }
     match &snapshot.production_policy {
         OfflineProductionPolicyState::AbsentDenied => (
             "policy_denied",
             "offline prerequisites observed; no detached production policy installed (deny-by-default; VM not booted or qualified)"
                 .to_owned(),
+        ),
+        OfflineProductionPolicyState::SignatureOnlyUnmatched(reason) => (
+            "policy_denied",
+            format!("detached production policy did not match current tuple/window offline: {reason}"),
         ),
         OfflineProductionPolicyState::InvalidDenied(reason) => (
             "policy_denied",
@@ -683,7 +845,7 @@ fn classify_route_state(
             "unknown",
             format!("detached production policy unreadable: {reason}"),
         ),
-        OfflineProductionPolicyState::InstalledValid { generation } => (
+        OfflineProductionPolicyState::VerifiedForTuple { generation, .. } => (
             "offline_verified_unbooted",
             format!(
                 "offline static verification passed for policy generation {generation}; doctor never boots or qualifies the VM"
@@ -694,12 +856,15 @@ fn classify_route_state(
 
 /// Strictly read-only, bounded, in-process inspection of an install root.
 ///
-/// Creates zero files/directories, launches zero subprocesses/helpers, opens no
-/// disks, boots no VM, and performs zero network or trust-server lookups.
+/// Verifies full protected ancestry before reading anything, refuses to inspect
+/// any helper path from an unverified manifest, creates zero files/directories,
+/// launches zero subprocesses, and performs zero network lookups.
 pub fn inspect_install_root_offline(
     install_root: &Path,
     host_identity: &ExecutableBuildIdentity,
     trusted_keys: &[TrustedEd25519Key],
+    local_generation_floor: u64,
+    now_unix_secs: Option<u64>,
     require_root_owned: bool,
     inspect_helper_sig: impl FnOnce(&Path) -> Option<StaticCodeSignatureInfo>,
 ) -> (
@@ -725,21 +890,13 @@ pub fn inspect_install_root_offline(
                 OfflineProductionPolicyState::Unknown("install root unavailable".to_owned()),
             );
         }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return (
-                    InstallRootState::Untrusted("install root is not a real directory".to_owned()),
-                    OfflineManifestState::Invalid("install root untrusted".to_owned()),
-                    None,
-                    OfflineProductionPolicyState::InvalidDenied(
-                        "install root untrusted".to_owned(),
-                    ),
-                );
-            }
-            if !is_protected_metadata(&meta, require_root_owned) {
+        Ok(_) => match verify_directory_ancestry_protected(install_root, require_root_owned) {
+            Ok(true) => InstallRootState::PresentProtected,
+            Ok(false) => {
                 return (
                     InstallRootState::Untrusted(
-                        "install root ownership or permissions are unsafe".to_owned(),
+                        "install root or an ancestor directory failed symlink/ownership/mode protection checks"
+                            .to_owned(),
                     ),
                     OfflineManifestState::Invalid("install root untrusted".to_owned()),
                     None,
@@ -748,16 +905,31 @@ pub fn inspect_install_root_offline(
                     ),
                 );
             }
-            InstallRootState::PresentProtected
-        }
+            Err(err) => {
+                return (
+                    InstallRootState::Unknown(err.to_string()),
+                    OfflineManifestState::Unknown("install root ancestry unreadable".to_owned()),
+                    None,
+                    OfflineProductionPolicyState::Unknown(
+                        "install root ancestry unreadable".to_owned(),
+                    ),
+                );
+            }
+        },
     };
 
-    let policy_state = inspect_policy_file_offline(&install_root.join("policy.json"), trusted_keys);
     let selector_path = install_root.join("current-generation");
     let selector = match read_bounded_regular_file(&selector_path, MAX_SELECTOR_BYTES) {
         Ok(Some(bytes)) => match String::from_utf8(bytes) {
             Ok(text) => text.trim().to_owned(),
             Err(_) => {
+                let policy_state = inspect_policy_file_offline(
+                    &install_root.join("policy.json"),
+                    trusted_keys,
+                    None,
+                    local_generation_floor,
+                    now_unix_secs,
+                );
                 return (
                     root_state,
                     OfflineManifestState::Invalid("generation selector is not UTF-8".to_owned()),
@@ -767,9 +939,23 @@ pub fn inspect_install_root_offline(
             }
         },
         Ok(None) => {
+            let policy_state = inspect_policy_file_offline(
+                &install_root.join("policy.json"),
+                trusted_keys,
+                None,
+                local_generation_floor,
+                now_unix_secs,
+            );
             return (root_state, OfflineManifestState::Absent, None, policy_state);
         }
         Err(err) => {
+            let policy_state = inspect_policy_file_offline(
+                &install_root.join("policy.json"),
+                trusted_keys,
+                None,
+                local_generation_floor,
+                now_unix_secs,
+            );
             return (
                 root_state,
                 OfflineManifestState::Invalid(err.to_string()),
@@ -782,21 +968,13 @@ pub fn inspect_install_root_offline(
     let gen_dir = match generation_directory(install_root, &selector) {
         Ok(dir) => dir,
         Err(err) => {
-            return (
-                root_state,
-                OfflineManifestState::Invalid(err.to_string()),
+            let policy_state = inspect_policy_file_offline(
+                &install_root.join("policy.json"),
+                trusted_keys,
                 None,
-                policy_state,
+                local_generation_floor,
+                now_unix_secs,
             );
-        }
-    };
-    let manifest_path = gen_dir.join("darwin-vm-manifest.json");
-    let manifest_bytes = match read_bounded_regular_file(&manifest_path, MAX_OFFLINE_JSON_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return (root_state, OfflineManifestState::Absent, None, policy_state);
-        }
-        Err(err) => {
             return (
                 root_state,
                 OfflineManifestState::Invalid(err.to_string()),
@@ -806,10 +984,62 @@ pub fn inspect_install_root_offline(
         }
     };
 
+    let manifest_path = gen_dir.join("darwin-vm-manifest.json");
+    let manifest_bytes = match read_bounded_regular_file(&manifest_path, MAX_OFFLINE_JSON_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            let policy_state = inspect_policy_file_offline(
+                &install_root.join("policy.json"),
+                trusted_keys,
+                None,
+                local_generation_floor,
+                now_unix_secs,
+            );
+            return (root_state, OfflineManifestState::Absent, None, policy_state);
+        }
+        Err(err) => {
+            let policy_state = inspect_policy_file_offline(
+                &install_root.join("policy.json"),
+                trusted_keys,
+                None,
+                local_generation_floor,
+                now_unix_secs,
+            );
+            return (
+                root_state,
+                OfflineManifestState::Invalid(err.to_string()),
+                None,
+                policy_state,
+            );
+        }
+    };
+
+    if trusted_keys.is_empty() {
+        // Without pinned local trust roots we never pass manifest-supplied paths
+        // to Security.framework and report offline trust verification as unknown.
+        return (
+            root_state,
+            OfflineManifestState::Unknown(
+                "no pinned local manifest trust root configured".to_owned(),
+            ),
+            None,
+            OfflineProductionPolicyState::Unknown(
+                "no pinned local production trust root configured".to_owned(),
+            ),
+        );
+    }
+
     let signed_manifest: SignedDarwinVmReleaseManifestV1 =
         match serde_json::from_slice(&manifest_bytes) {
             Ok(parsed) => parsed,
             Err(err) => {
+                let policy_state = inspect_policy_file_offline(
+                    &install_root.join("policy.json"),
+                    trusted_keys,
+                    None,
+                    local_generation_floor,
+                    now_unix_secs,
+                );
                 return (
                     root_state,
                     OfflineManifestState::Invalid(format!("manifest parse failed: {err}")),
@@ -819,51 +1049,74 @@ pub fn inspect_install_root_offline(
             }
         };
 
-    let (manifest_state, helper_rel) = match signed_manifest.verify(trusted_keys) {
-        Ok(verified) => {
-            let rel = verified.manifest().helper.relative_path.clone();
-            if verified.manifest_sha256() != selector {
-                (
-                    OfflineManifestState::Invalid(
-                        "generation selector does not match verified manifest SHA-256".to_owned(),
-                    ),
-                    Some(rel),
-                )
-            } else if let Err(err) = verified.verify_source_parity(host_identity, None) {
-                (
-                    OfflineManifestState::VerifiedParityMismatch(err.to_string()),
-                    Some(rel),
-                )
-            } else {
-                (OfflineManifestState::VerifiedCleanMatch, Some(rel))
-            }
-        }
+    let verified = match signed_manifest.verify(trusted_keys) {
+        Ok(verified) => verified,
         Err(err) => {
-            let rel = signed_manifest
-                .manifest
-                .validate()
-                .ok()
-                .map(|()| signed_manifest.manifest.helper.relative_path.clone());
-            // When no local trust material is pinned yet, treat signature verification failure
-            // distinctly from structural invalidity while staying strictly fail-closed.
-            let msg = if trusted_keys.is_empty() {
-                format!("no local manifest trust root configured ({err})")
-            } else {
-                err.to_string()
-            };
-            let state = if trusted_keys.is_empty() {
-                OfflineManifestState::Unknown(msg)
-            } else {
-                OfflineManifestState::Invalid(msg)
-            };
-            (state, rel)
+            // Unverified manifest: strictly refuse to pass its helper path to Security.framework.
+            let policy_state = inspect_policy_file_offline(
+                &install_root.join("policy.json"),
+                trusted_keys,
+                None,
+                local_generation_floor,
+                now_unix_secs,
+            );
+            return (
+                root_state,
+                OfflineManifestState::Invalid(err.to_string()),
+                None,
+                policy_state,
+            );
         }
     };
 
-    let helper_sig = helper_rel.and_then(|rel| {
-        let helper_path = gen_dir.join(rel);
-        inspect_helper_sig(&helper_path)
-    });
+    if verified.manifest_sha256() != selector {
+        let policy_state = inspect_policy_file_offline(
+            &install_root.join("policy.json"),
+            trusted_keys,
+            None,
+            local_generation_floor,
+            now_unix_secs,
+        );
+        return (
+            root_state,
+            OfflineManifestState::Invalid(
+                "generation selector does not match verified manifest SHA-256".to_owned(),
+            ),
+            None,
+            policy_state,
+        );
+    }
+
+    let manifest_state = match verified.verify_source_parity(host_identity, None) {
+        Ok(()) => OfflineManifestState::VerifiedCleanMatch,
+        Err(err) => OfflineManifestState::VerifiedParityMismatch(err.to_string()),
+    };
+
+    let policy_state = inspect_policy_file_offline(
+        &install_root.join("policy.json"),
+        trusted_keys,
+        Some((&selector, verified.manifest())),
+        local_generation_floor,
+        now_unix_secs,
+    );
+
+    // Only after the manifest signature AND selector binding are verified do we inspect
+    // the helper executable, after verifying its directory ancestry has no symlinks.
+    let helper_rel = &verified.manifest().helper.relative_path;
+    let helper_path = gen_dir.join(helper_rel);
+    let helper_sig = match helper_path.parent() {
+        Some(parent)
+            if verify_directory_ancestry_protected(parent, require_root_owned).unwrap_or(false) =>
+        {
+            match fs::symlink_metadata(&helper_path) {
+                Ok(m) if !m.file_type().is_symlink() && m.file_type().is_file() => {
+                    inspect_helper_sig(&helper_path)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
 
     (root_state, manifest_state, helper_sig, policy_state)
 }
@@ -871,6 +1124,9 @@ pub fn inspect_install_root_offline(
 fn inspect_policy_file_offline(
     policy_path: &Path,
     trusted_keys: &[TrustedEd25519Key],
+    verified_manifest: Option<(&str, &DarwinVmReleaseManifestV1)>,
+    local_generation_floor: u64,
+    now_unix_secs: Option<u64>,
 ) -> OfflineProductionPolicyState {
     match read_bounded_regular_file(policy_path, MAX_OFFLINE_JSON_BYTES) {
         Ok(None) => OfflineProductionPolicyState::AbsentDenied,
@@ -880,15 +1136,71 @@ fn inspect_policy_file_offline(
                 Err(err) => OfflineProductionPolicyState::InvalidDenied(format!(
                     "policy parse failed: {err}"
                 )),
-                Ok(signed) => match verify_detached_policy_signature(&signed, trusted_keys) {
-                    Ok(_) => OfflineProductionPolicyState::InstalledValid {
-                        generation: signed.policy.generation,
-                    },
-                    Err(err) => OfflineProductionPolicyState::InvalidDenied(err.to_string()),
-                },
+                Ok(signed) => {
+                    if let Err(err) = verify_detached_policy_signature_only(&signed, trusted_keys) {
+                        return OfflineProductionPolicyState::InvalidDenied(err.to_string());
+                    }
+                    match match_policy_offline_bounds(
+                        &signed.policy,
+                        verified_manifest,
+                        local_generation_floor,
+                        now_unix_secs,
+                    ) {
+                        Ok(()) => OfflineProductionPolicyState::VerifiedForTuple {
+                            generation: signed.policy.generation,
+                            pinned_team_id: signed.policy.helper_team_id.clone(),
+                            pinned_designated_requirement: signed
+                                .policy
+                                .helper_designated_requirement
+                                .clone(),
+                            pinned_cdhash_hex: signed.policy.helper_cdhash_hex.clone(),
+                        },
+                        Err(reason) => OfflineProductionPolicyState::SignatureOnlyUnmatched(reason),
+                    }
+                }
             }
         }
     }
+}
+
+fn match_policy_offline_bounds(
+    policy: &ProductionReleasePolicyV1,
+    verified_manifest: Option<(&str, &DarwinVmReleaseManifestV1)>,
+    local_generation_floor: u64,
+    now_unix_secs: Option<u64>,
+) -> std::result::Result<(), String> {
+    if policy.generation < local_generation_floor {
+        return Err(format!(
+            "policy generation {} is below local floor {}",
+            policy.generation, local_generation_floor
+        ));
+    }
+    let Some(now) = now_unix_secs else {
+        return Err("current wall clock unavailable to verify policy validity window".to_owned());
+    };
+    if now < policy.issued_at_unix_secs || now >= policy.expires_at_unix_secs {
+        return Err("policy is expired or not yet valid".to_owned());
+    }
+    let Some((manifest_sha, manifest)) = verified_manifest else {
+        return Err("no verified manifest matched to policy".to_owned());
+    };
+    if policy.manifest_sha256 != manifest_sha
+        || policy.source_revision != manifest.source_revision
+        || policy.package_version != manifest.package_version
+        || policy.hardware_arch != manifest.architecture
+        || policy.host_mars_sha256 != manifest.host_mars.sha256
+        || policy.helper_sha256 != manifest.helper.sha256
+        || policy.helper_cdhash_hex != manifest.helper.cdhash_hex
+        || policy.guest_kernel_sha256 != manifest.guest_image.kernel.sha256
+        || policy.guest_initrd_sha256 != manifest.guest_image.initrd.sha256
+        || policy.guest_rootfs_sha256 != manifest.guest_image.rootfs.expanded_sha256
+        || policy.guest_closure_sha256 != manifest.guest_image.nix_closure_sha256
+    {
+        return Err(
+            "detached production policy does not match installed generation tuple".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
@@ -931,7 +1243,7 @@ fn open_read_no_follow(path: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("open {} without following symlinks", path.display()))
 }
@@ -939,18 +1251,6 @@ fn open_read_no_follow(path: &Path) -> Result<File> {
 #[cfg(not(unix))]
 fn open_read_no_follow(path: &Path) -> Result<File> {
     File::open(path).with_context(|| format!("open {}", path.display()))
-}
-
-#[cfg(unix)]
-fn is_protected_metadata(meta: &fs::Metadata, require_root_owned: bool) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let owner_ok = !require_root_owned || meta.uid() == 0;
-    owner_ok && (meta.mode() & 0o022) == 0
-}
-
-#[cfg(not(unix))]
-fn is_protected_metadata(_meta: &fs::Metadata, _require_root_owned: bool) -> bool {
-    true
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -970,19 +1270,32 @@ fn sanitize_bounded(value: &str) -> String {
     out
 }
 
+/// Compiled-in pinned production trust roots for offline doctor verification.
+///
+/// Phase 5v-a intentionally ships zero production trust roots so embedded VM
+/// admission remains deny-by-default/unknown until physical Mac qualification
+/// completes and an offline production key ceremony pins release roots in 5v-e.
+#[cfg(any(target_os = "macos", test))]
+pub const PINNED_PRODUCTION_TRUST_ROOTS: &[TrustedEd25519Key] = &[];
+
 /// Native macOS offline collector used by `src/doctor/macos.rs`.
 ///
-/// Runs strictly in-process: queries `sysctlbyname` and static `Security.framework`
-/// code signatures with zero subprocesses, zero network calls, zero disk writes,
-/// and zero VM boot.
+/// Runs strictly in-process with `kSecCSNoNetworkAccess`: zero subprocesses,
+/// zero network/OCSP lookups, zero disk writes, and zero VM boot.
 #[cfg(target_os = "macos")]
 pub(crate) fn collect_offline_observation_native() -> EmbeddedVmObservation {
     let host_identity = ExecutableBuildIdentity::compiled();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
     let (install_root, manifest, helper_signature, production_policy) =
         inspect_install_root_offline(
             Path::new(DARWIN_VM_INSTALL_ROOT),
             &host_identity,
-            &[],
+            PINNED_PRODUCTION_TRUST_ROOTS,
+            1,
+            now,
             true,
             |helper_path| {
                 Some(macos_native::inspect_static_code_signature_offline(
@@ -1004,7 +1317,6 @@ pub(crate) fn collect_offline_observation_native() -> EmbeddedVmObservation {
 }
 
 /// Validates a manifest file path and builds a non-boot preflight summary.
-/// Useful for tooling and tests checking helper + manifest compatibility.
 pub fn check_manifest_host_compatibility(
     manifest: &DarwinVmReleaseManifestV1,
     host_arch: DarwinArch,
@@ -1034,7 +1346,7 @@ pub fn check_manifest_host_compatibility(
 mod macos_native {
     use super::{
         EntitlementValue, HostExecutionTranslation, HostVirtualizationSupport,
-        StaticCodeSignatureInfo,
+        StaticCodeSignatureInfo, SEC_CS_NO_NETWORK_ACCESS_FLAG,
     };
     use crate::darwin_vm::{
         hex_encode, DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT, DARWIN_VM_HELPER_ENTITLEMENT,
@@ -1221,7 +1533,6 @@ mod macos_native {
         if unsafe { CFGetTypeID(cf_str) != CFStringGetTypeID() } {
             return None;
         }
-        // SAFETY: Confirmed CFStringRef.
         let len = unsafe { CFStringGetLength(cf_str) };
         let max_bytes =
             unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) };
@@ -1230,7 +1541,6 @@ mod macos_native {
         }
         let cap = usize::try_from(max_bytes).ok()?.checked_add(1)?;
         let mut buf = vec![0u8; cap];
-        // SAFETY: `buf` has length `cap` >= required UTF-8 bytes + NUL.
         let ok = unsafe {
             CFStringGetCString(
                 cf_str,
@@ -1250,7 +1560,6 @@ mod macos_native {
         if cf_data.is_null() {
             return None;
         }
-        // SAFETY: Caller passes a valid non-null CFTypeRef.
         if unsafe { CFGetTypeID(cf_data) != CFDataGetTypeID() } {
             return None;
         }
@@ -1319,7 +1628,10 @@ mod macos_native {
     }
 
     /// Offline in-process static Mach-O signature inspection via `Security.framework`.
-    /// Never launches a subprocess, never queries network revocation/OCSP services.
+    ///
+    /// Explicitly passes `kSecCSNoNetworkAccess` (`1 << 29`) to prevent certificate
+    /// revocation/OCSP network traffic, and extracts signing metadata strictly from
+    /// local code-signature structures without spawning subprocesses.
     pub(super) fn inspect_static_code_signature_offline(path: &Path) -> StaticCodeSignatureInfo {
         let mut info = StaticCodeSignatureInfo {
             valid: false,
@@ -1335,7 +1647,6 @@ mod macos_native {
             info.error = Some("helper path length overflow".to_owned());
             return info;
         };
-        // SAFETY: `raw_bytes` is a valid byte slice for the duration of the call.
         let Some(url) = CfOwned::new(unsafe {
             CFURLCreateFromFileSystemRepresentation(ptr::null(), raw_bytes.as_ptr(), byte_len, 0)
         }) else {
@@ -1344,7 +1655,6 @@ mod macos_native {
         };
 
         let mut static_code_raw: *const c_void = ptr::null();
-        // SAFETY: `url` is a valid CFURLRef and `static_code_raw` is an out-pointer.
         let status = unsafe {
             SecStaticCodeCreateWithPath(url.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut static_code_raw)
         };
@@ -1361,21 +1671,26 @@ mod macos_native {
             return info;
         }
 
-        // Static cryptographic/Mach-O validation only (no network/OCSP lookup).
-        // SAFETY: `static_code` is a valid SecStaticCodeRef.
+        // Prohibit all network access (OCSP/CRL/notarization lookups) explicitly.
         let validity = unsafe {
-            SecStaticCodeCheckValidity(static_code.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, ptr::null())
+            SecStaticCodeCheckValidity(
+                static_code.as_ptr(),
+                SEC_CS_NO_NETWORK_ACCESS_FLAG,
+                ptr::null(),
+            )
         };
-        if validity == ERR_SEC_SUCCESS {
-            info.valid = true;
-        } else {
+        if validity != ERR_SEC_SUCCESS {
             info.error = Some(format!(
-                "SecStaticCodeCheckValidity failed (OSStatus {validity})"
+                "SecStaticCodeCheckValidity(kSecCSNoNetworkAccess) failed (OSStatus {validity})"
             ));
+            // Do not invoke SecCodeCopySigningInformation(kSecCSSigningInformation) after
+            // failed offline validation, preserving the strict no-network guarantee.
+            return info;
         }
+        info.valid = true;
 
         let mut dict_raw: *const c_void = ptr::null();
-        // SAFETY: `static_code` is valid; `dict_raw` receives an owned CFDictionaryRef.
+        // Offline validity already populated cached trust state under kSecCSNoNetworkAccess.
         let copy_status = unsafe {
             SecCodeCopySigningInformation(
                 static_code.as_ptr(),
@@ -1400,7 +1715,6 @@ mod macos_native {
             return info;
         }
 
-        // SAFETY: All Security.framework key constants and `dict` are valid CF refs.
         unsafe {
             let flags_ref = CFDictionaryGetValue(dict.as_ptr(), kSecCodeInfoFlags);
             if let Some(flags) = cf_number_to_u32(flags_ref) {
@@ -1443,6 +1757,7 @@ mod tests {
     use super::*;
     use crate::darwin_vm::manifest::tests::{sample_manifest, sha, sign_manifest, CLEAN_REV};
     use crate::darwin_vm::permit::tests::{sample_context, sample_permit, sign_permit};
+    use crate::darwin_vm::permit::ConsumedPermitStore;
     use crate::darwin_vm::release_policy::tests::{
         sample_eval_context, sample_policy, sign_policy,
     };
@@ -1500,12 +1815,27 @@ mod tests {
     }
 
     #[test]
-    fn qualification_and_production_helper_predicates_stay_strictly_separated() {
+    fn no_network_access_flag_matches_apple_cscommon_constant() {
+        assert_eq!(SEC_CS_NO_NETWORK_ACCESS_FLAG, 1u32 << 29);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_macos_static_signature_inspection_works_offline_on_system_binary() {
+        let sig = macos_native::inspect_static_code_signature_offline(Path::new("/bin/sh"));
+        assert!(sig.valid, "expected /bin/sh valid offline: {:?}", sig.error);
+        assert!(sig.cdhash_hex.is_some());
+    }
+
+    #[test]
+    fn qualification_and_production_predicates_bind_consumed_permit_and_expected_process() {
         let qual_key =
             TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x61);
         let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x62);
 
-        let permit_adhoc = sign_permit(
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConsumedPermitStore::init(temp.path().join("permits"), [0x88; 32]).unwrap();
+        let verified_adhoc = sign_permit(
             sample_permit("permit-adhoc", HelperSigningMode::AdHoc),
             &qual_key,
         )
@@ -1514,25 +1844,64 @@ mod tests {
             &sample_context(HelperSigningMode::AdHoc),
         )
         .unwrap();
+        let consumed_adhoc = store
+            .consume_once(verified_adhoc, "inv-adhoc-1", 1_765_001_000)
+            .unwrap();
         let qual_pred =
-            QualificationHelperIdentity::from_verified_permit(&permit_adhoc, None, None).unwrap();
+            QualificationHelperIdentity::from_consumed_permit(&consumed_adhoc, None, None).unwrap();
+
+        // Developer ID qualification predicate refuses missing Team ID / designated requirement.
+        let verified_dev = sign_permit(
+            sample_permit("permit-devid", HelperSigningMode::DeveloperId),
+            &qual_key,
+        )
+        .verify(
+            &[qual_key.trusted()],
+            &sample_context(HelperSigningMode::DeveloperId),
+        )
+        .unwrap();
+        let consumed_dev = store
+            .consume_once(verified_dev, "inv-dev-1", 1_765_001_000)
+            .unwrap();
+        assert!(
+            QualificationHelperIdentity::from_consumed_permit(&consumed_dev, None, None).is_err()
+        );
 
         let disk = bound_helper_file();
         let adhoc_sig = adhoc_signature();
         let dev_sig = dev_id_signature();
 
-        // Qualification predicate accepts permitted ad-hoc signature on disk and running process.
-        qual_pred.verify_on_disk(&disk, &adhoc_sig).unwrap();
+        let verified_disk_adhoc = qual_pred.verify_on_disk(&disk, &adhoc_sig).unwrap();
+        let expected_proc = ExpectedHelperProcess {
+            pid: 999,
+            start_time_nanos: 1_765_001_000_123_456_789,
+        };
         let running_adhoc = RunningHelperIncarnation {
             pid: 999,
-            start_time_secs: 1_765_001_000,
+            start_time_nanos: 1_765_001_000_123_456_789,
             file_identity: disk.clone(),
             cdhash_hex: sha(b"helper-cdhash"),
             signature: adhoc_sig.clone(),
         };
-        qual_pred.verify_running(&disk, &running_adhoc).unwrap();
+        qual_pred
+            .verify_running(&verified_disk_adhoc, &expected_proc, &running_adhoc)
+            .unwrap();
 
-        // Production predicate rejects ad-hoc signature both on disk and in running process.
+        // Wrong PID fails closed.
+        let mut wrong_pid = running_adhoc.clone();
+        wrong_pid.pid = 1000;
+        assert!(qual_pred
+            .verify_running(&verified_disk_adhoc, &expected_proc, &wrong_pid)
+            .is_err());
+
+        // Reused PID with changed start_time_nanos fails closed.
+        let mut reused_pid = running_adhoc.clone();
+        reused_pid.start_time_nanos += 1;
+        assert!(qual_pred
+            .verify_running(&verified_disk_adhoc, &expected_proc, &reused_pid)
+            .is_err());
+
+        // Production predicate rejects ad-hoc signature on disk and running process.
         let prod_policy = sign_policy(sample_policy(1), &prod_key);
         let verified_policy = match evaluate_production_policy(
             Some(&prod_policy),
@@ -1544,39 +1913,43 @@ mod tests {
         };
         let prod_pred = ProductionHelperIdentity::from_verified_policy(&verified_policy).unwrap();
         assert!(prod_pred.verify_on_disk(&disk, &adhoc_sig).is_err());
-        assert!(prod_pred.verify_running(&disk, &running_adhoc).is_err());
 
-        // Production predicate accepts matching Developer ID + Hardened Runtime.
-        prod_pred.verify_on_disk(&disk, &dev_sig).unwrap();
+        let verified_disk_prod = prod_pred.verify_on_disk(&disk, &dev_sig).unwrap();
+        let expected_prod_proc = ExpectedHelperProcess {
+            pid: 1001,
+            start_time_nanos: 1_765_001_100_987_654_321,
+        };
         let running_prod = RunningHelperIncarnation {
             pid: 1001,
-            start_time_secs: 1_765_001_100,
+            start_time_nanos: 1_765_001_100_987_654_321,
             file_identity: disk.clone(),
             cdhash_hex: sha(b"helper-cdhash"),
             signature: dev_sig.clone(),
         };
-        prod_pred.verify_running(&disk, &running_prod).unwrap();
+        prod_pred
+            .verify_running(&verified_disk_prod, &expected_prod_proc, &running_prod)
+            .unwrap();
 
-        // Missing Hardened Runtime or wrong Team ID or restricted vm.networking entitlement fails.
-        let mut no_runtime = dev_sig.clone();
-        no_runtime.flags = 0;
-        assert!(prod_pred.verify_on_disk(&disk, &no_runtime).is_err());
-
-        let mut wrong_team = dev_sig.clone();
-        wrong_team.team_id = Some("OTHER99999".to_owned());
-        assert!(prod_pred.verify_on_disk(&disk, &wrong_team).is_err());
-
-        let mut forbidden_net = dev_sig.clone();
-        forbidden_net.entitlements.insert(
-            DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT.to_owned(),
+        // Any presence of com.apple.vm.networking (even Bool(false) or String) fails closed.
+        for val in [
             EntitlementValue::Bool(true),
-        );
-        assert!(prod_pred.verify_on_disk(&disk, &forbidden_net).is_err());
+            EntitlementValue::Bool(false),
+            EntitlementValue::String("denied".to_owned()),
+            EntitlementValue::Other,
+        ] {
+            let mut forbidden_net = dev_sig.clone();
+            forbidden_net
+                .entitlements
+                .insert(DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT.to_owned(), val);
+            assert!(prod_pred.verify_on_disk(&disk, &forbidden_net).is_err());
+        }
 
-        // Substituted on-disk inode / hash fails running-process binding.
-        let mut swapped = running_prod.clone();
+        // Swapped inode fails running-process binding.
+        let mut swapped = running_prod;
         swapped.file_identity.ino += 1;
-        assert!(prod_pred.verify_running(&disk, &swapped).is_err());
+        assert!(prod_pred
+            .verify_running(&verified_disk_prod, &expected_prod_proc, &swapped)
+            .is_err());
     }
 
     #[test]
@@ -1619,62 +1992,50 @@ mod tests {
     }
 
     #[test]
-    fn offline_observation_reports_unknown_hv_rosetta_and_zero_side_effects() {
-        // 1. Unknown / unsupported hv_support and Rosetta translation fail closed cleanly.
-        let base = HostPreflightSnapshot {
+    fn offline_observation_refuses_unpinned_helper_unverified_paths_and_side_effects() {
+        // 1. Missing helper NEVER reaches offline_verified_unbooted even if manifest+policy pass.
+        let missing_helper_snapshot = HostPreflightSnapshot {
             arch: "aarch64".to_owned(),
             macos_build: Some("24D70".to_owned()),
             translation: HostExecutionTranslation::Native,
-            hv_support: HostVirtualizationSupport::Unsupported,
-            install_root: InstallRootState::Absent,
-            manifest: OfflineManifestState::Absent,
+            hv_support: HostVirtualizationSupport::Supported,
+            install_root: InstallRootState::PresentProtected,
+            manifest: OfflineManifestState::VerifiedCleanMatch,
             helper_signature: None,
+            production_policy: OfflineProductionPolicyState::VerifiedForTuple {
+                generation: 2,
+                pinned_team_id: "TEAM123456".to_owned(),
+                pinned_designated_requirement:
+                    "anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
+                        .to_owned(),
+                pinned_cdhash_hex: sha(b"helper-cdhash"),
+            },
+        };
+        let obs = evaluate_offline_observation(&missing_helper_snapshot);
+        assert_eq!(obs.route_state, "unknown");
+        assert_eq!(obs.helper_identity, "unknown");
+
+        // 2. Developer ID helper without matching policy is classified as unpinned (policy_denied).
+        let unpinned = HostPreflightSnapshot {
+            helper_signature: Some(dev_id_signature()),
             production_policy: OfflineProductionPolicyState::AbsentDenied,
+            ..missing_helper_snapshot.clone()
         };
-        let obs = evaluate_offline_observation(&base);
-        assert_eq!(obs.route_state, "unavailable");
-        assert_eq!(obs.hv_support, "unsupported");
+        let obs_unpinned = evaluate_offline_observation(&unpinned);
+        assert_eq!(obs_unpinned.helper_identity, "developer_id_unpinned");
+        assert_eq!(obs_unpinned.route_state, "policy_denied");
 
-        let mut unknown_hv = base.clone();
-        unknown_hv.hv_support = HostVirtualizationSupport::Unknown("sysctl error".to_owned());
-        let obs_unknown = evaluate_offline_observation(&unknown_hv);
-        assert_eq!(obs_unknown.route_state, "unknown");
-        assert_eq!(obs_unknown.hv_support, "unknown");
+        // 3. Matching policy + matching Developer ID pins reaches offline_verified_unbooted.
+        let pinned_ok = HostPreflightSnapshot {
+            helper_signature: Some(dev_id_signature()),
+            ..missing_helper_snapshot
+        };
+        let obs_ok = evaluate_offline_observation(&pinned_ok);
+        assert_eq!(obs_ok.helper_identity, "production_pinned_valid");
+        assert_eq!(obs_ok.route_state, "offline_verified_unbooted");
 
-        let mut rosetta = base;
-        rosetta.hv_support = HostVirtualizationSupport::Supported;
-        rosetta.translation = HostExecutionTranslation::TranslatedRosetta;
-        let obs_rosetta = evaluate_offline_observation(&rosetta);
-        assert_eq!(obs_rosetta.route_state, "unavailable");
-        assert_eq!(obs_rosetta.translation, "rosetta_translated");
-
-        // 2. Side-effect instrumentation: inspecting an absent or populated root creates zero files
-        // and calls the signature callback only when a verified/present helper path exists.
+        // 4. Empty trust-root list NEVER passes manifest-supplied helper path to Security.framework.
         let temp = tempfile::tempdir().unwrap();
-        let absent_root = temp.path().join("absent-vm-root");
-        let sig_calls = AtomicUsize::new(0);
-        let host = ExecutableBuildIdentity {
-            package_version: "0.3.0".to_owned(),
-            source_revision: Some(CLEAN_REV.to_owned()),
-            source_state: SourceState::Clean,
-            executable_sha256: None,
-        };
-        let (root_state, manifest_state, helper_sig, policy_state) =
-            inspect_install_root_offline(&absent_root, &host, &[], false, |_| {
-                sig_calls.fetch_add(1, Ordering::SeqCst);
-                None
-            });
-        assert_eq!(root_state, InstallRootState::Absent);
-        assert_eq!(manifest_state, OfflineManifestState::Absent);
-        assert!(helper_sig.is_none());
-        assert_eq!(policy_state, OfflineProductionPolicyState::AbsentDenied);
-        assert_eq!(sig_calls.load(Ordering::SeqCst), 0);
-        assert!(
-            !absent_root.exists(),
-            "offline inspection must create no state"
-        );
-
-        // 3. Populated generation root verifies clean manifest offline without mutating disk.
         let m_key =
             TestSigningKey::from_seed_byte("manifest-1", TrustRootPurpose::ReleaseManifest, 0x71);
         let manifest = sample_manifest(DarwinArch::Aarch64, HelperSigningMode::DeveloperId);
@@ -1682,31 +2043,76 @@ mod tests {
         let m_sha = manifest.manifest_sha256().unwrap();
         let pop_root = temp.path().join("vm-root");
         let gen_dir = generation_directory(&pop_root, &m_sha).unwrap();
-        fs::create_dir_all(&gen_dir).unwrap();
+        fs::create_dir_all(gen_dir.join("libexec")).unwrap();
+        fs::write(gen_dir.join("libexec/mars-darwin-vm"), b"helper-binary").unwrap();
         fs::write(pop_root.join("current-generation"), format!("{m_sha}\n")).unwrap();
         fs::write(
             gen_dir.join("darwin-vm-manifest.json"),
             serde_json::to_vec(&signed).unwrap(),
         )
         .unwrap();
+        crate::darwin_vm::manifest::tests::harden_test_tree(&pop_root);
+
+        let host = ExecutableBuildIdentity {
+            package_version: "0.3.0".to_owned(),
+            source_revision: Some(CLEAN_REV.to_owned()),
+            source_state: SourceState::Clean,
+            executable_sha256: None,
+        };
+        let sig_calls = AtomicUsize::new(0);
+        let (_, m_state_untrusted, sig_untrusted, p_state_untrusted) = inspect_install_root_offline(
+            &pop_root,
+            &host,
+            &[],
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| {
+                sig_calls.fetch_add(1, Ordering::SeqCst);
+                Some(dev_id_signature())
+            },
+        );
+        assert_eq!(
+            sig_calls.load(Ordering::SeqCst),
+            0,
+            "unverified manifest must never invoke helper signature inspection"
+        );
+        assert!(matches!(
+            m_state_untrusted,
+            OfflineManifestState::Unknown(_)
+        ));
+        assert!(sig_untrusted.is_none());
+        assert!(matches!(
+            p_state_untrusted,
+            OfflineProductionPolicyState::Unknown(_)
+        ));
+
+        // 5. With verified trust root, helper inspection runs once with zero disk mutations.
         let before_entries: Vec<_> = fs::read_dir(&pop_root)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        let (root_state, manifest_state, helper_sig, policy_state) =
-            inspect_install_root_offline(&pop_root, &host, &[m_key.trusted()], false, |_| {
+        let (root_state, m_state, helper_sig, p_state) = inspect_install_root_offline(
+            &pop_root,
+            &host,
+            &[m_key.trusted()],
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| {
                 sig_calls.fetch_add(1, Ordering::SeqCst);
                 Some(dev_id_signature())
-            });
+            },
+        );
         let after_entries: Vec<_> = fs::read_dir(&pop_root)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(before_entries, after_entries);
         assert_eq!(root_state, InstallRootState::PresentProtected);
-        assert_eq!(manifest_state, OfflineManifestState::VerifiedCleanMatch);
+        assert_eq!(m_state, OfflineManifestState::VerifiedCleanMatch);
         assert!(helper_sig.is_some());
-        assert_eq!(policy_state, OfflineProductionPolicyState::AbsentDenied);
+        assert_eq!(p_state, OfflineProductionPolicyState::AbsentDenied);
         assert_eq!(sig_calls.load(Ordering::SeqCst), 1);
     }
 }

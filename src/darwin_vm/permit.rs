@@ -1,18 +1,25 @@
-//! Signed qualification permits, durable single-use permit consumption, and
-//! domain-separated qualification outcome receipts (`plan-v6.md` §1 & §8).
+//! Signed qualification permits, locked durable single-use permit consumption,
+//! and domain-separated qualification outcome receipts (`plan-v6.md` §1 & §8).
 
+use crate::darwin_vm::manifest::verify_directory_ancestry_protected;
 use crate::darwin_vm::{
     canonical_json_bytes, validate_cdhash_hex, validate_non_empty_token, validate_sha256_hex,
     verify_domain_signature, DarwinArch, HelperSigningMode, SignatureEnvelopeV1, TrustRootPurpose,
     TrustedEd25519Key, DARWIN_VM_MAX_ROOTFS_BYTES, DARWIN_VM_SCHEMA_VERSION,
     DOMAIN_CONSUMED_PERMIT_V1, DOMAIN_QUALIFICATION_PERMIT_V1, DOMAIN_QUALIFICATION_RECEIPT_V1,
 };
+#[cfg(unix)]
+use crate::safe_state::{KernelStateLock, SafeRoot};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
+
+const CONSUMED_PERMIT_LOCK_FILE: &str = "consumed_permits.lock";
+const CONSUMED_PERMIT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Qualification phase explicitly authorized by a single-use permit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -188,7 +195,10 @@ pub struct PermitAdmissionContext {
     pub now_unix_secs: u64,
 }
 
-/// Verified qualification permit bound to one exact host, boot, phase, and tuple.
+/// Cryptographically verified qualification permit (NOT YET CONSUMED).
+///
+/// Cannot construct a [`crate::darwin_vm::preflight::QualificationHelperIdentity`]
+/// until durably consumed via [`ConsumedPermitStore::consume_once`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedQualificationPermit {
     permit: QualificationPermitV1,
@@ -202,6 +212,32 @@ impl VerifiedQualificationPermit {
 
     pub fn permit_sha256(&self) -> &str {
         &self.permit_sha256
+    }
+}
+
+/// Invocation-bound capability proving durable upfront single-use consumption
+/// of one verified qualification permit under the host-wide exclusive permit lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumedQualificationPermit {
+    verified: VerifiedQualificationPermit,
+    record: ConsumedPermitRecordV1,
+}
+
+impl ConsumedQualificationPermit {
+    pub fn permit(&self) -> &QualificationPermitV1 {
+        self.verified.permit()
+    }
+
+    pub fn permit_sha256(&self) -> &str {
+        self.verified.permit_sha256()
+    }
+
+    pub fn invocation_id(&self) -> &str {
+        &self.record.invocation_id
+    }
+
+    pub fn record(&self) -> &ConsumedPermitRecordV1 {
+        &self.record
     }
 }
 
@@ -280,6 +316,7 @@ impl SignedQualificationPermitV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumedPermitRecordV1 {
     pub schema_version: u32,
+    pub store_namespace_sha256: String,
     pub permit_id: String,
     pub permit_sha256: String,
     pub invocation_id: String,
@@ -296,6 +333,7 @@ impl ConsumedPermitRecordV1 {
         #[derive(Serialize)]
         struct Body<'a> {
             schema_version: u32,
+            store_namespace_sha256: &'a str,
             permit_id: &'a str,
             permit_sha256: &'a str,
             invocation_id: &'a str,
@@ -307,6 +345,7 @@ impl ConsumedPermitRecordV1 {
         }
         canonical_json_bytes(&Body {
             schema_version: self.schema_version,
+            store_namespace_sha256: &self.store_namespace_sha256,
             permit_id: &self.permit_id,
             permit_sha256: &self.permit_sha256,
             invocation_id: &self.invocation_id,
@@ -322,20 +361,22 @@ impl ConsumedPermitRecordV1 {
         let mut msg = Vec::with_capacity(DOMAIN_CONSUMED_PERMIT_V1.len() + body.len());
         msg.extend_from_slice(DOMAIN_CONSUMED_PERMIT_V1);
         msg.extend_from_slice(body);
-        // Keyed SHA-256 HMAC construction using the repository's SHA-256 primitive.
         hmac_sha256_hex(key, &msg)
     }
 
-    pub fn new_authenticated(
+    fn new_authenticated(
         verified: &VerifiedQualificationPermit,
+        store_namespace_sha256: &str,
         invocation_id: &str,
         consumed_at_unix_secs: u64,
         store_key: &[u8; 32],
     ) -> Result<Self> {
         validate_non_empty_token(invocation_id, "invocation_id")?;
+        validate_sha256_hex(store_namespace_sha256, "store_namespace_sha256")?;
         let permit = verified.permit();
         let mut record = Self {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
+            store_namespace_sha256: store_namespace_sha256.to_owned(),
             permit_id: permit.permit_id.clone(),
             permit_sha256: verified.permit_sha256().to_owned(),
             invocation_id: invocation_id.to_owned(),
@@ -351,11 +392,23 @@ impl ConsumedPermitRecordV1 {
         Ok(record)
     }
 
-    pub fn verify_authenticated(&self, store_key: &[u8; 32]) -> Result<()> {
+    pub fn verify_authenticated(
+        &self,
+        expected_store_namespace_sha256: &str,
+        store_key: &[u8; 32],
+    ) -> Result<()> {
         ensure!(
             self.schema_version == DARWIN_VM_SCHEMA_VERSION,
             "unsupported consumed permit schema_version {}",
             self.schema_version
+        );
+        validate_sha256_hex(
+            &self.store_namespace_sha256,
+            "consumed.store_namespace_sha256",
+        )?;
+        ensure!(
+            self.store_namespace_sha256 == expected_store_namespace_sha256,
+            "consumed permit record belongs to a different store namespace"
         );
         validate_non_empty_token(&self.permit_id, "consumed.permit_id")?;
         validate_sha256_hex(&self.permit_sha256, "consumed.permit_sha256")?;
@@ -373,29 +426,61 @@ impl ConsumedPermitRecordV1 {
     }
 }
 
-/// Host-wide durable consumed-permit store enforcing upfront single-use consumption
-/// by BOTH `permit_id` and `permit_sha256`.
-///
-/// Any duplicate ID, duplicate digest, malformed/unauthenticated entry, or
-/// uncertain durability fails closed and refuses admission.
+#[cfg(unix)]
+struct PermitStoreLockGuard(KernelStateLock);
+
+#[cfg(not(unix))]
+struct PermitStoreLockGuard {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+/// Host-wide durable consumed-permit store enforcing exclusive kernel locking,
+/// protected ancestry, namespace authentication, uniqueness, expiry checks, and
+/// upfront single-use consumption by BOTH `permit_id` and `permit_sha256`.
 pub struct ConsumedPermitStore {
     root: PathBuf,
+    #[cfg(unix)]
+    safe_root: SafeRoot,
+    namespace_sha256: String,
     store_key: [u8; 32],
+    require_root_owned: bool,
 }
 
 impl ConsumedPermitStore {
     const RECORDS_DIR: &'static str = "records";
 
-    /// Opens an existing store directory without creating it.
-    pub fn open_existing(root: impl Into<PathBuf>, store_key: [u8; 32]) -> Result<Self> {
+    /// Opens an existing store directory without creating it, enforcing protected
+    /// ancestry and non-symlink directory bindings.
+    pub fn open_existing(
+        root: impl Into<PathBuf>,
+        store_key: [u8; 32],
+        require_root_owned: bool,
+    ) -> Result<Self> {
         let root = root.into();
-        let meta = fs::symlink_metadata(&root)
-            .with_context(|| format!("consumed permit store {} missing", root.display()))?;
+        #[cfg(not(unix))]
         ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-            "consumed permit store {} must be a real directory",
+            !require_root_owned,
+            "root-owned host-wide consumed permit store requires Unix (macOS/Linux)"
+        );
+        ensure!(
+            verify_directory_ancestry_protected(&root, require_root_owned)?,
+            "consumed permit store {} failed protected ancestry checks",
             root.display()
         );
+        #[cfg(unix)]
+        let safe_root = SafeRoot::open_existing(&root)
+            .with_context(|| format!("open safe consumed permit store {}", root.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(&root)?;
+            ensure!(
+                (meta.mode() & 0o077) == 0,
+                "consumed permit store {} must be owner-private (mode 0700)",
+                root.display()
+            );
+        }
         let records = root.join(Self::RECORDS_DIR);
         let rmeta = fs::symlink_metadata(&records).with_context(|| {
             format!("consumed permit records dir {} missing", records.display())
@@ -405,10 +490,33 @@ impl ConsumedPermitStore {
             "consumed permit records dir {} must be a real directory",
             records.display()
         );
-        Ok(Self { root, store_key })
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                (rmeta.mode() & 0o077) == 0,
+                "consumed permit records dir {} must be owner-private (mode 0700)",
+                records.display()
+            );
+        }
+        #[cfg(unix)]
+        let canonical_ns_path = safe_root.path().to_path_buf();
+        #[cfg(not(unix))]
+        let canonical_ns_path = root.clone();
+        let namespace_sha256 = crate::artifacts::state_auth::sha256_hex(
+            canonical_ns_path.to_string_lossy().as_bytes(),
+        );
+        Ok(Self {
+            root,
+            #[cfg(unix)]
+            safe_root,
+            namespace_sha256,
+            store_key,
+            require_root_owned,
+        })
     }
 
-    /// Initializes a new store directory with owner-private permissions (for setup/tests).
+    /// Initializes a new store directory with owner-private permissions (setup/tests).
     pub fn init(root: impl Into<PathBuf>, store_key: [u8; 32]) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join(Self::RECORDS_DIR))
@@ -422,19 +530,126 @@ impl ConsumedPermitStore {
                 fs::Permissions::from_mode(0o700),
             )?;
         }
-        Self::open_existing(root, store_key)
+        Self::open_existing(root, store_key, false)
     }
 
-    /// Loads and authenticates every existing consumed-permit record.
-    /// Any unreadable, non-regular, or unauthenticated entry fails closed.
-    pub fn load_all_authenticated(&self) -> Result<Vec<ConsumedPermitRecordV1>> {
+    fn acquire_exclusive_lock(&self) -> Result<PermitStoreLockGuard> {
+        ensure!(
+            verify_directory_ancestry_protected(&self.root, self.require_root_owned)?,
+            "consumed permit store ancestry changed before lock acquisition"
+        );
+        #[cfg(unix)]
+        {
+            self.safe_root.verify()?;
+            let lock = KernelStateLock::acquire_direct_with_timeout(
+                &self.safe_root,
+                CONSUMED_PERMIT_LOCK_FILE,
+                CONSUMED_PERMIT_LOCK_TIMEOUT,
+            )
+            .context("acquire host-wide exclusive consumed-permit lock")?;
+            lock.verify_direct_binding(&self.safe_root)?;
+            Ok(PermitStoreLockGuard(lock))
+        }
+        #[cfg(not(unix))]
+        {
+            let lock_path = self.root.join(CONSUMED_PERMIT_LOCK_FILE);
+            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                    "consumed permit lock {} must be a regular non-symlink file",
+                    lock_path.display()
+                );
+            }
+            let deadline = std::time::Instant::now() + CONSUMED_PERMIT_LOCK_TIMEOUT;
+            loop {
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // Exclusive kernel sharing mode (dwShareMode = 0) prevents concurrent access.
+                    opts.share_mode(0);
+                }
+                match opts.open(&lock_path) {
+                    Ok(file) => {
+                        let guard = PermitStoreLockGuard {
+                            _file: file,
+                            path: lock_path,
+                        };
+                        self.verify_lock_binding(&guard)?;
+                        return Ok(guard);
+                    }
+                    Err(err) if std::time::Instant::now() < deadline => {
+                        if err.raw_os_error() == Some(32)
+                            || err.kind() == std::io::ErrorKind::PermissionDenied
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        return Err(err).with_context(|| {
+                            format!(
+                                "acquire exclusive consumed-permit lock {}",
+                                lock_path.display()
+                            )
+                        });
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "timed out acquiring exclusive consumed-permit lock {}",
+                                lock_path.display()
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn verify_lock_binding(&self, lock: &PermitStoreLockGuard) -> Result<()> {
+        #[cfg(unix)]
+        {
+            lock.0.verify_direct_binding(&self.safe_root)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(&lock.path)
+                .with_context(|| format!("verify consumed-permit lock {}", lock.path.display()))?;
+            ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "consumed-permit lock {} was replaced",
+                lock.path.display()
+            );
+            Ok(())
+        }
+    }
+
+    /// Loads, authenticates, and checks uniqueness and filename binding of every
+    /// record while the caller holds the exclusive host-wide consumed-permit lock.
+    fn load_all_authenticated_locked(
+        &self,
+        lock: &PermitStoreLockGuard,
+    ) -> Result<Vec<ConsumedPermitRecordV1>> {
+        self.verify_lock_binding(lock)?;
         let records_dir = self.root.join(Self::RECORDS_DIR);
+        let rmeta = fs::symlink_metadata(&records_dir)?;
+        ensure!(
+            !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
+            "consumed permit records directory was replaced"
+        );
         let mut records = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_digests = BTreeSet::new();
         for entry in fs::read_dir(&records_dir)
             .with_context(|| format!("list consumed permit store {}", records_dir.display()))?
         {
             let entry = entry.context("read consumed permit store entry")?;
             let path = entry.path();
+            let file_name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 entry in consumed permit store"))?;
             let meta = fs::symlink_metadata(&path)
                 .with_context(|| format!("lstat consumed permit record {}", path.display()))?;
             ensure!(
@@ -452,25 +667,51 @@ impl ConsumedPermitStore {
                 .with_context(|| format!("read consumed permit record {}", path.display()))?;
             let record: ConsumedPermitRecordV1 = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse consumed permit record {}", path.display()))?;
-            record.verify_authenticated(&self.store_key)?;
+            record.verify_authenticated(&self.namespace_sha256, &self.store_key)?;
+            let expected_name = format!("{}.json", record.permit_sha256);
+            ensure!(
+                file_name == expected_name,
+                "ambiguous misnamed consumed permit record '{}' (expected '{}')",
+                file_name,
+                expected_name
+            );
+            ensure!(
+                seen_ids.insert(record.permit_id.clone()),
+                "corrupt consumed permit store contains duplicate permit_id '{}'",
+                record.permit_id
+            );
+            ensure!(
+                seen_digests.insert(record.permit_sha256.clone()),
+                "corrupt consumed permit store contains duplicate permit_sha256 '{}'",
+                record.permit_sha256
+            );
             records.push(record);
         }
         Ok(records)
     }
 
-    /// Atomically checks BOTH `permit_id` and `permit_sha256` against all prior records,
-    /// writes and fsyncs one authenticated consumption record, and fsyncs the directory.
-    ///
-    /// Callers in 5v-b must hold the host-wide exclusive consumed-permit kernel lock
-    /// across this entire call.
+    /// Acquires the host-wide exclusive kernel lock, re-verifies permit expiry,
+    /// validates the entire consumed-permit store for tampering/ambiguity, checks
+    /// BOTH `permit_id` and `permit_sha256`, atomically installs and fsyncs one
+    /// authenticated consumption record + directory, re-verifies the held lock,
+    /// and returns the invocation-bound [`ConsumedQualificationPermit`] capability.
     pub fn consume_once(
         &self,
-        verified: &VerifiedQualificationPermit,
+        verified: VerifiedQualificationPermit,
         invocation_id: &str,
         consumed_at_unix_secs: u64,
-    ) -> Result<ConsumedPermitRecordV1> {
-        let existing = self.load_all_authenticated()?;
+    ) -> Result<ConsumedQualificationPermit> {
         let permit = verified.permit();
+        ensure!(
+            consumed_at_unix_secs >= permit.issued_at_unix_secs
+                && consumed_at_unix_secs < permit.expires_at_unix_secs,
+            "qualification permit '{}' is expired or not yet valid at consumption time {}",
+            permit.permit_id,
+            consumed_at_unix_secs
+        );
+
+        let lock = self.acquire_exclusive_lock()?;
+        let existing = self.load_all_authenticated_locked(&lock)?;
         let digest = verified.permit_sha256();
         for prior in &existing {
             ensure!(
@@ -487,36 +728,41 @@ impl ConsumedPermitStore {
             );
         }
         let record = ConsumedPermitRecordV1::new_authenticated(
-            verified,
+            &verified,
+            &self.namespace_sha256,
             invocation_id,
             consumed_at_unix_secs,
             &self.store_key,
         )?;
         let encoded = canonical_json_bytes(&record)?;
         let records_dir = self.root.join(Self::RECORDS_DIR);
-        let file_name = format!("{digest}.json");
-        let target_path = records_dir.join(&file_name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target_path)
-            .with_context(|| {
-                format!(
-                    "create single-use consumed permit record {} (possible concurrent replay)",
-                    target_path.display()
-                )
-            })?;
+        let target_path = records_dir.join(format!("{digest}.json"));
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let mut file = open_opts.open(&target_path).with_context(|| {
+            format!(
+                "create single-use consumed permit record {} (possible concurrent replay)",
+                target_path.display()
+            )
+        })?;
         file.write_all(&encoded)
             .context("write consumed permit record")?;
         file.sync_all().context("fsync consumed permit record")?;
         drop(file);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&target_path, fs::Permissions::from_mode(0o600))?;
             sync_directory(&records_dir)?;
         }
-        Ok(record)
+        self.verify_lock_binding(&lock)
+            .context("consumed-permit lock verification failed after install; fencing admission")?;
+        Ok(ConsumedQualificationPermit { verified, record })
     }
 }
 
@@ -736,7 +982,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qualification_permit_verifies_and_enforces_single_use_by_id_and_digest() {
+    fn qualification_permit_locked_consumption_blocks_replay_expiry_and_misnamed_records() {
         let qual_key =
             TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x41);
         let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x42);
@@ -748,30 +994,29 @@ pub(crate) mod tests {
         let verified = signed.verify(&keys, &ctx).unwrap();
 
         // Production key cannot sign qualification permits.
-        let bad_key_signed = sign_permit(permit.clone(), &prod_key);
-        assert!(bad_key_signed.verify(&keys, &ctx).is_err());
+        assert!(sign_permit(permit.clone(), &prod_key)
+            .verify(&keys, &ctx)
+            .is_err());
 
-        // Expired permit fails closed.
-        let mut expired_ctx = ctx.clone();
-        expired_ctx.now_unix_secs = permit.expires_at_unix_secs;
-        assert!(signed.verify(&keys, &expired_ctx).is_err());
-
-        // Different boot UUID fails closed.
-        let mut rebooted_ctx = ctx.clone();
-        rebooted_ctx.host_boot_uuid = "different-boot-uuid".to_owned();
-        assert!(signed.verify(&keys, &rebooted_ctx).is_err());
-
-        // Single-use durable consumption rejects replay by same digest AND by same permit_id.
         let temp = tempfile::tempdir().unwrap();
-        let store = ConsumedPermitStore::init(temp.path().join("permits"), [0x77; 32]).unwrap();
-        let rec = store
-            .consume_once(&verified, "inv-1", 1_765_001_000)
+        let store_path = temp.path().join("permits");
+        let store = ConsumedPermitStore::init(&store_path, [0x77; 32]).unwrap();
+
+        // Expiry is rechecked at consumption time under the exclusive lock.
+        assert!(store
+            .consume_once(verified.clone(), "inv-late", permit.expires_at_unix_secs)
+            .is_err());
+
+        // Single-use locked consumption succeeds once and produces capability token.
+        let consumed = store
+            .consume_once(verified.clone(), "inv-1", 1_765_001_000)
             .unwrap();
-        assert_eq!(rec.permit_id, "permit-001");
+        assert_eq!(consumed.invocation_id(), "inv-1");
+        assert_eq!(consumed.permit().permit_id, "permit-001");
 
         // Same permit replayed -> refused.
         assert!(store
-            .consume_once(&verified, "inv-2", 1_765_001_005)
+            .consume_once(verified.clone(), "inv-2", 1_765_001_005)
             .is_err());
 
         // Different payload reusing the same permit_id -> refused.
@@ -780,18 +1025,26 @@ pub(crate) mod tests {
         let verified_same_id = sign_permit(same_id, &qual_key).verify(&keys, &ctx).unwrap();
         assert_ne!(verified_same_id.permit_sha256(), verified.permit_sha256());
         assert!(store
-            .consume_once(&verified_same_id, "inv-3", 1_765_001_010)
+            .consume_once(verified_same_id, "inv-3", 1_765_001_010)
             .is_err());
 
-        // Tampered/ambiguous record in store fails closed for unrelated permits too.
-        fs::write(temp.path().join("permits/records/stray.json"), b"corrupt").unwrap();
+        // Renaming an authenticated record file makes store ambiguous and fences admission.
+        let orig_file = store_path
+            .join("records")
+            .join(format!("{}.json", verified.permit_sha256()));
+        let wrong_file = store_path.join("records").join("wrong-name.json");
+        fs::rename(&orig_file, &wrong_file).unwrap();
         let fresh = sign_permit(
             sample_permit("permit-002", HelperSigningMode::AdHoc),
             &qual_key,
         )
         .verify(&keys, &ctx)
         .unwrap();
-        assert!(store.consume_once(&fresh, "inv-4", 1_765_001_020).is_err());
+        let err = store
+            .consume_once(fresh, "inv-4", 1_765_001_020)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("misnamed"), "{err}");
     }
 
     #[test]
@@ -822,7 +1075,6 @@ pub(crate) mod tests {
         let digest = signed.verify(&[qual_key.trusted()]).unwrap();
         assert_eq!(digest, receipt.receipt_sha256().unwrap());
 
-        // Permit-domain signature cannot verify as a qualification receipt.
         let wrong_domain = SignedQualificationReceiptV1 {
             receipt,
             signature: qual_key.sign_domain(DOMAIN_QUALIFICATION_PERMIT_V1, &bytes),

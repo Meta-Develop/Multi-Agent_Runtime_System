@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ed25519_compact::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Schema version for Slice 5-VM manifests, permits, receipts, and policies.
 pub const DARWIN_VM_SCHEMA_VERSION: u32 = 1;
@@ -94,7 +94,7 @@ impl DarwinArch {
         }
     }
 
-    /// Expected uncompressed/native Linux kernel filename for this architecture.
+    /// Expected native Linux kernel filename for this architecture.
     pub fn expected_kernel_filename(self) -> &'static str {
         match self {
             Self::Aarch64 => "Image",
@@ -124,7 +124,7 @@ impl DarwinArch {
 #[serde(rename_all = "snake_case")]
 pub enum HelperSigningMode {
     /// Local ad-hoc signature (`SecCodeSignatureFlags::adhoc`, no Team ID).
-    /// Admissible ONLY under a matching qualification permit; always refused in production.
+    /// Admissible ONLY under a matching consumed qualification permit; refused in production.
     AdHoc,
     /// Developer ID Application signature with pinned Team ID, designated requirement,
     /// and Hardened Runtime (`SecCodeSignatureFlags::runtime`).
@@ -160,7 +160,7 @@ impl TrustedEd25519Key {
     }
 }
 
-/// Detached Ed25519 signature envelope over canonical payload bytes.
+/// Detached Ed25519 signature envelope over canonical UTF-8 JSON bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureEnvelopeV1 {
     pub algorithm: String,
@@ -182,8 +182,10 @@ impl SignatureEnvelopeV1 {
     }
 }
 
-/// Serializes any `Serialize` value into deterministic compact canonical JSON bytes
-/// with all object keys recursively sorted in lexicographical order.
+/// Serializes any `Serialize` value into deterministic compact canonical UTF-8 JSON
+/// bytes with all object keys recursively sorted in lexicographical order and non-ASCII
+/// UTF-8 characters emitted directly (matching Python `json.dumps(..., sort_keys=True,
+/// separators=(",", ":"), ensure_ascii=False)`).
 pub fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let raw = serde_json::to_value(value).context("serialize value to JSON")?;
     let canonical = canonicalize_json_value(raw);
@@ -210,7 +212,7 @@ fn canonicalize_json_value(value: Value) -> Value {
     }
 }
 
-/// Computes the lowercase 64-hex SHA-256 of canonical JSON bytes.
+/// Computes the lowercase 64-hex SHA-256 of canonical UTF-8 JSON bytes.
 pub fn canonical_json_sha256<T: Serialize>(value: &T) -> Result<String> {
     let bytes = canonical_json_bytes(value)?;
     Ok(crate::artifacts::state_auth::sha256_hex(&bytes))
@@ -226,10 +228,38 @@ pub fn domain_separated_message(domain: &[u8], payload_bytes: &[u8]) -> Vec<u8> 
     message
 }
 
+/// Validates a complete trust-root key set, ensuring every `key_id` AND every
+/// Ed25519 public key byte sequence is globally unique across all purposes.
+///
+/// Reusing the same public key material across qualification, manifest, and
+/// production trust roots fails closed even under distinct `key_id` labels.
+pub fn validate_trust_root_set(trusted_keys: &[TrustedEd25519Key]) -> Result<()> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_pubkeys = BTreeSet::new();
+    for key in trusted_keys {
+        let pk = key.validate()?;
+        ensure!(
+            seen_ids.insert(key.key_id.as_str()),
+            "duplicate trusted key_id '{}' in trust-root set",
+            key.key_id
+        );
+        let pk_bytes: [u8; ED25519_PUBKEY_BYTES] = pk
+            .as_ref()
+            .try_into()
+            .map_err(|_| anyhow!("unexpected Ed25519 public key byte length"))?;
+        ensure!(
+            seen_pubkeys.insert(pk_bytes),
+            "duplicate Ed25519 public key material registered across trust roots (key_id '{}')",
+            key.key_id
+        );
+    }
+    Ok(())
+}
+
 /// Verifies an Ed25519 signature under a required domain tag and trust-root purpose.
 ///
-/// Keys from any other trust root are explicitly rejected so qualification keys
-/// can never authenticate production policies or manifests, and vice versa.
+/// Validates trust-root key-material isolation first, then rejects any key whose
+/// purpose differs from `required_purpose`.
 pub fn verify_domain_signature(
     domain: &[u8],
     payload_bytes: &[u8],
@@ -237,6 +267,7 @@ pub fn verify_domain_signature(
     trusted_keys: &[TrustedEd25519Key],
     required_purpose: TrustRootPurpose,
 ) -> Result<()> {
+    validate_trust_root_set(trusted_keys)?;
     let signature = envelope.validate()?;
     let mut matched: Option<&TrustedEd25519Key> = None;
     for key in trusted_keys {
@@ -249,11 +280,6 @@ pub fn verify_domain_signature(
             key.key_id,
             key.purpose,
             required_purpose
-        );
-        ensure!(
-            matched.is_none(),
-            "ambiguous duplicate trusted key_id '{}'",
-            key.key_id
         );
         matched = Some(key);
     }
@@ -268,6 +294,153 @@ pub fn verify_domain_signature(
     public_key
         .verify(&message, &signature)
         .map_err(|err| anyhow!("Ed25519 signature verification failed: {err}"))
+}
+
+/// Incremental constant-memory FIPS 180-4 SHA-256 hasher for large image files
+/// (such as immutable ext4 rootfs images up to 5 GiB).
+#[derive(Clone, Debug)]
+pub struct StreamingSha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for StreamingSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingSha256 {
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    pub fn new() -> Self {
+        Self {
+            state: Self::INITIAL,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self
+            .total_bytes
+            .wrapping_add(u64::try_from(input.len()).unwrap_or(u64::MAX));
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(input.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
+            self.buffer_len += take;
+            input = &input[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                Self::compress(&mut self.state, &block);
+                self.buffer_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let block: &[u8; 64] = input[..64].try_into().expect("64-byte chunk");
+            Self::compress(&mut self.state, block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buffer_len = input.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            Self::compress(&mut self.state, &block);
+            self.buffer = [0u8; 64];
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = [0u8; 32];
+        for (idx, word) in self.state.iter().enumerate() {
+            out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        hex_encode(&self.finalize())
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&ki, &wi) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
 }
 
 /// Validates a lowercase 64-hex SHA-256 string.
@@ -373,7 +546,6 @@ fn is_lower_hex_byte(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'a'..=b'f')
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -464,7 +636,6 @@ mod tests {
 
     #[test]
     fn ed25519_matches_rfc_8032_vector_1() {
-        // RFC 8032 Section 7.1 TEST 1 (empty message)
         let seed_bytes = decode_exact_hex::<32>(
             "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
             "seed",
@@ -483,7 +654,28 @@ mod tests {
     }
 
     #[test]
-    fn domain_separation_and_trust_root_purpose_fail_closed() {
+    fn streaming_sha256_matches_one_shot_across_chunk_boundaries() {
+        let empty = StreamingSha256::new().finalize_hex();
+        assert_eq!(
+            empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut payload = Vec::new();
+        for i in 0..500u32 {
+            payload.extend_from_slice(&i.to_le_bytes());
+        }
+        let expected = crate::artifacts::state_auth::sha256_hex(&payload);
+        for chunk_size in [1usize, 7, 55, 56, 63, 64, 65, 257] {
+            let mut hasher = StreamingSha256::new();
+            for chunk in payload.chunks(chunk_size) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finalize_hex(), expected, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn domain_separation_and_trust_root_key_material_isolation_fail_closed() {
         let qual_key =
             TestSigningKey::from_seed_byte("qual-root-1", TrustRootPurpose::Qualification, 0x11);
         let prod_key =
@@ -521,6 +713,22 @@ mod tests {
         )
         .is_err());
 
+        // Identical public key material registered under two key_ids/purposes fails closed.
+        let duplicated_material = TrustedEd25519Key {
+            key_id: "prod-alias-of-qual".to_owned(),
+            purpose: TrustRootPurpose::Production,
+            public_key_hex: qual_key.trusted().public_key_hex,
+        };
+        let poisoned_keys = [qual_key.trusted(), duplicated_material];
+        assert!(verify_domain_signature(
+            DOMAIN_QUALIFICATION_PERMIT_V1,
+            payload,
+            &sig,
+            &poisoned_keys,
+            TrustRootPurpose::Qualification,
+        )
+        .is_err());
+
         // Single-bit payload tamper fails closed.
         assert!(verify_domain_signature(
             DOMAIN_QUALIFICATION_PERMIT_V1,
@@ -533,16 +741,24 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_sorts_nested_keys_deterministically() {
-        let a = serde_json::json!({ "z": 1, "a": { "d": true, "b": [3, 2, 1] } });
-        let b = serde_json::json!({ "a": { "b": [3, 2, 1], "d": true }, "z": 1 });
+    fn canonical_json_uses_raw_utf8_and_sorted_keys_matching_python() {
+        let a = serde_json::json!({
+            "z": 1,
+            "installer": "MARS-é.pkg",
+            "a": { "β": 2, "α": 1 }
+        });
+        let b = serde_json::json!({
+            "a": { "α": 1, "β": 2 },
+            "installer": "MARS-é.pkg",
+            "z": 1
+        });
+        let bytes = canonical_json_bytes(&a).unwrap();
+        assert_eq!(bytes, canonical_json_bytes(&b).unwrap());
+        let expected_utf8 = "{\"a\":{\"α\":1,\"β\":2},\"installer\":\"MARS-é.pkg\",\"z\":1}";
+        assert_eq!(String::from_utf8(bytes.clone()).unwrap(), expected_utf8);
         assert_eq!(
-            canonical_json_bytes(&a).unwrap(),
-            canonical_json_bytes(&b).unwrap()
-        );
-        assert_eq!(
-            String::from_utf8(canonical_json_bytes(&a).unwrap()).unwrap(),
-            r#"{"a":{"b":[3,2,1],"d":true},"z":1}"#
+            canonical_json_sha256(&a).unwrap(),
+            crate::artifacts::state_auth::sha256_hex(expected_utf8.as_bytes())
         );
     }
 
