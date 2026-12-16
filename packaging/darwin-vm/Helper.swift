@@ -11,6 +11,16 @@ import Virtualization
 // - Deployment floor: macOS 12.0 (VZGenericPlatformConfiguration + destructive stop).
 // - Strictly excludes VirtioFS/directory sharing, shared clipboard, USB, consoles,
 //   forwarded agents, host socket mounts, and com.apple.vm.networking.
+//
+// Attachment binding note:
+// - Apple's VZDiskImageStorageDeviceAttachment and VZLinuxBootLoader APIs accept
+//   file URLs rather than open file descriptors. To bind attached artifacts tightly
+//   against symlink redirection and substitution, the helper enforces full protected
+//   root-to-parent directory traversal (O_DIRECTORY | O_NOFOLLOW + F_GETPATH +
+//   ownership/mode checks), mandatory (size, dev, ino) incarnation pinning on EVERY
+//   artifact (kernel, initrd, rootfs, scratch, credential disk), retained parent and
+//   file descriptors across attachment/validation, and post-attach fstatat/F_GETPATH
+//   revalidation under root-owned or owner-private directories.
 
 private let helperVersion = "0.3.0"
 private let minMacOsVersion = "12.0"
@@ -34,12 +44,19 @@ private struct PreflightReport: Codable {
     let boot_implemented: Bool
 }
 
+private struct PinnedFileInput: Codable {
+    let path: String
+    let expected_size_bytes: UInt64
+    let expected_dev: UInt64
+    let expected_ino: UInt64
+}
+
 private struct AttachmentInput: Codable {
     let path: String
     let read_only: Bool
-    let expected_size_bytes: UInt64?
-    let expected_dev: UInt64?
-    let expected_ino: UInt64?
+    let expected_size_bytes: UInt64
+    let expected_dev: UInt64
+    let expected_ino: UInt64
 }
 
 private struct DeviceGraphConfigInput: Codable {
@@ -47,8 +64,8 @@ private struct DeviceGraphConfigInput: Codable {
     let architecture: String
     let cpu_count: Int
     let memory_bytes: UInt64
-    let kernel_path: String
-    let initrd_path: String
+    let kernel: PinnedFileInput
+    let initrd: PinnedFileInput
     let kernel_cmdline: String
     let rootfs: AttachmentInput
     let scratch: AttachmentInput?
@@ -91,6 +108,11 @@ private enum SysctlIntResult {
 private struct PinnedRegularFile {
     let url: URL
     let path: String
+    let parentPath: String
+    let leafName: String
+    let parentFd: Int32
+    let parentDev: UInt64
+    let parentIno: UInt64
     let fd: Int32
     let dev: UInt64
     let ino: UInt64
@@ -98,19 +120,43 @@ private struct PinnedRegularFile {
 
     func closeHandle() {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parentFd)
     }
 
     func verifyUnchangedAtPath(label: String) throws {
-        var st = stat()
-        let rc = path.withCString { lstat($0, &st) }
-        guard rc == 0 else {
-            throw HelperError.message("\(label) post-attach lstat failed (errno=\(errno))")
+        var parentSt = stat()
+        guard fstat(parentFd, &parentSt) == 0 else {
+            throw HelperError.message("\(label) post-attach parent fstat failed (errno=\(errno))")
         }
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
+        guard (parentSt.st_mode & S_IFMT) == S_IFDIR,
+              UInt64(bitPattern: Int64(parentSt.st_dev)) == parentDev,
+              UInt64(parentSt.st_ino) == parentIno else {
+            throw HelperError.message("\(label) retained parent directory identity changed")
+        }
+        let resolvedParent = try resolveDescriptorPath(parentFd, label: "\(label) parent")
+        guard resolvedParent == parentPath else {
+            throw HelperError.message("\(label) parent directory path drifted ('\(resolvedParent)' != '\(parentPath)')")
+        }
+
+        var leafSt = stat()
+        let rc = leafName.withCString { fstatat(parentFd, $0, &leafSt, AT_SYMLINK_NOFOLLOW) }
+        guard rc == 0 else {
+            throw HelperError.message("\(label) post-attach fstatat failed (errno=\(errno))")
+        }
+        guard (leafSt.st_mode & S_IFMT) == S_IFREG else {
             throw HelperError.message("\(label) ceased to be a regular non-symlink file")
         }
-        guard UInt64(bitPattern: Int64(st.st_dev)) == dev, UInt64(st.st_ino) == ino, UInt64(max(0, st.st_size)) == size else {
+        guard leafSt.st_nlink == 1 else {
+            throw HelperError.message("\(label) hard-link count changed around VZ attachment")
+        }
+        guard UInt64(bitPattern: Int64(leafSt.st_dev)) == dev,
+              UInt64(leafSt.st_ino) == ino,
+              UInt64(max(0, leafSt.st_size)) == size else {
             throw HelperError.message("\(label) file incarnation changed around VZ attachment")
+        }
+        let resolvedLeaf = try resolveDescriptorPath(fd, label: label)
+        guard resolvedLeaf == path else {
+            throw HelperError.message("\(label) descriptor path drifted ('\(resolvedLeaf)' != '\(path)')")
         }
     }
 }
@@ -151,6 +197,21 @@ private func readSysctlString(_ name: String) -> String? {
     }
     guard second == 0 else {
         return nil
+    }
+    let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    return String(decoding: utf8Bytes, as: UTF8.self)
+}
+
+private func resolveDescriptorPath(_ fd: Int32, label: String) throws -> String {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    let rc: Int32 = buffer.withUnsafeMutableBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else {
+            return -1
+        }
+        return fcntl(fd, F_GETPATH, base)
+    }
+    guard rc != -1 else {
+        throw HelperError.message("\(label) fcntl(F_GETPATH) failed (errno=\(errno))")
     }
     let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
     return String(decoding: utf8Bytes, as: UTF8.self)
@@ -200,7 +261,19 @@ private func probeEntitlementStatus(_ key: String) -> String {
     return "other"
 }
 
-private func verifyNoSymlinkAncestors(_ path: String, label: String) throws {
+private struct VerifiedParentDir {
+    let path: String
+    let leafName: String
+    let fd: Int32
+    let dev: UInt64
+    let ino: UInt64
+}
+
+/// Walks every directory component from `/` down to the parent of `path` using
+/// `open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `fstat` +
+/// `fcntl(F_GETPATH)` to ensure zero symlink ancestors and protected modes,
+/// returning a retained file descriptor for the parent directory.
+private func openProtectedParentDirectory(_ path: String, label: String) throws -> VerifiedParentDir {
     guard path.hasPrefix("/") else {
         throw HelperError.message("\(label) must be an absolute path")
     }
@@ -208,85 +281,217 @@ private func verifyNoSymlinkAncestors(_ path: String, label: String) throws {
     guard parts.count >= 2 else {
         throw HelperError.message("\(label) must name a file below /")
     }
-    var cursor = ""
-    // Check every directory component from root up to the parent directory.
-    for index in 1..<(parts.count - 1) {
-        let component = parts[index]
-        guard !component.isEmpty, component != ".", component != ".." else {
-            throw HelperError.message("\(label) contains non-canonical component '\(component)'")
-        }
-        cursor += "/\(component)"
-        var st = stat()
-        let rc = cursor.withCString { lstat($0, &st) }
-        guard rc == 0 else {
-            throw HelperError.message("\(label) ancestor '\(cursor)' lstat failed (errno=\(errno))")
-        }
-        guard (st.st_mode & S_IFMT) == S_IFDIR else {
-            throw HelperError.message("\(label) ancestor '\(cursor)' is not a real non-symlink directory")
-        }
-    }
-    let leaf = parts[parts.count - 1]
+    let leaf = String(parts[parts.count - 1])
     guard !leaf.isEmpty, leaf != ".", leaf != ".." else {
         throw HelperError.message("\(label) has invalid leaf filename")
     }
+
+    var cursor = "/"
+    var parentFd: Int32 = -1
+    var parentDev: UInt64 = 0
+    var parentIno: UInt64 = 0
+
+    let dirComponents: [String]
+    if parts.count == 2 {
+        dirComponents = ["/"]
+    } else {
+        var list = ["/"]
+        var built = ""
+        for index in 1..<(parts.count - 1) {
+            let component = parts[index]
+            guard !component.isEmpty, component != ".", component != ".." else {
+                throw HelperError.message("\(label) contains non-canonical component '\(component)'")
+            }
+            built += "/\(component)"
+            list.append(built)
+        }
+        dirComponents = list
+    }
+
+    for (idx, dirPath) in dirComponents.enumerated() {
+        let isParentDir = idx == dirComponents.count - 1
+        let fd = dirPath.withCString { open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else {
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' open(O_DIRECTORY|O_NOFOLLOW) failed (errno=\(errno))")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let saved = errno
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' fstat failed (errno=\(saved))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' is not a real directory")
+        }
+        let resolved: String
+        do {
+            resolved = try resolveDescriptorPath(fd, label: "\(label) ancestor '\(dirPath)'")
+        } catch {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw error
+        }
+        guard resolved == dirPath else {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' resolved through symlink/alias to '\(resolved)'")
+        }
+        let groupOrWorldWritable = (st.st_mode & 0o022) != 0
+        let isSticky = (st.st_mode & 0o1000) != 0
+        if isParentDir {
+            if groupOrWorldWritable {
+                _ = Darwin.close(fd)
+                if parentFd >= 0 { _ = Darwin.close(parentFd) }
+                throw HelperError.message("\(label) parent directory '\(dirPath)' must not be group/world-writable")
+            }
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            parentFd = fd
+            parentDev = UInt64(bitPattern: Int64(st.st_dev))
+            parentIno = UInt64(st.st_ino)
+            cursor = dirPath
+        } else {
+            if groupOrWorldWritable && !isSticky {
+                _ = Darwin.close(fd)
+                if parentFd >= 0 { _ = Darwin.close(parentFd) }
+                throw HelperError.message("\(label) ancestor '\(dirPath)' is group/world-writable without sticky bit")
+            }
+            _ = Darwin.close(fd)
+        }
+    }
+
+    return VerifiedParentDir(
+        path: cursor,
+        leafName: leaf,
+        fd: parentFd,
+        dev: parentDev,
+        ino: parentIno
+    )
 }
 
 private func pinRegularNonSymlinkFile(
     _ path: String,
     label: String,
-    expectedSize: UInt64? = nil,
-    expectedDev: UInt64? = nil,
-    expectedIno: UInt64? = nil,
+    expectedSize: UInt64?,
+    expectedDev: UInt64?,
+    expectedIno: UInt64?,
     strictUpperBoundBytes: UInt64? = nil
 ) throws -> PinnedRegularFile {
-    try verifyNoSymlinkAncestors(path, label: label)
+    let parent = try openProtectedParentDirectory(path, label: label)
     let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
     guard fd >= 0 else {
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) open(O_NOFOLLOW) failed (errno=\(errno))")
     }
     var st = stat()
     guard fstat(fd, &st) == 0 else {
         let saved = errno
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) fstat failed (errno=\(saved))")
     }
     guard (st.st_mode & S_IFMT) == S_IFREG else {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) must be a regular non-symlink file")
+    }
+    guard (st.st_mode & 0o022) == 0 else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) must not be group/world-writable")
     }
     guard st.st_nlink == 1 else {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) must have a single hard link")
     }
+
+    let actualDev = UInt64(bitPattern: Int64(st.st_dev))
+    let actualIno = UInt64(st.st_ino)
     let actualSize = UInt64(max(0, st.st_size))
+
+    // Bind leaf descriptor to the retained verified parent directory via fstatat + F_GETPATH.
+    var atSt = stat()
+    let atRc = parent.leafName.withCString { fstatat(parent.fd, $0, &atSt, AT_SYMLINK_NOFOLLOW) }
+    guard atRc == 0,
+          (atSt.st_mode & S_IFMT) == S_IFREG,
+          UInt64(bitPattern: Int64(atSt.st_dev)) == actualDev,
+          UInt64(atSt.st_ino) == actualIno else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) failed parent-relative fstatat binding")
+    }
+    do {
+        let resolved = try resolveDescriptorPath(fd, label: label)
+        guard resolved == path else {
+            _ = Darwin.close(fd)
+            _ = Darwin.close(parent.fd)
+            throw HelperError.message("\(label) canonical descriptor path '\(resolved)' does not match '\(path)'")
+        }
+    } catch {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw error
+    }
+
     guard actualSize > 0 else {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) must be non-empty")
     }
     if let limit = strictUpperBoundBytes, actualSize >= limit {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) size \(actualSize) meets or exceeds ceiling \(limit)")
     }
     if let expected = expectedSize, actualSize != expected {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) size \(actualSize) does not match expected \(expected)")
     }
-    let actualDev = UInt64(bitPattern: Int64(st.st_dev))
     if let dev = expectedDev, actualDev != dev {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) device identity mismatch")
     }
-    if let ino = expectedIno, UInt64(st.st_ino) != ino {
+    if let ino = expectedIno, actualIno != ino {
         _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
         throw HelperError.message("\(label) inode identity mismatch")
     }
     return PinnedRegularFile(
         url: URL(fileURLWithPath: path, isDirectory: false),
         path: path,
+        parentPath: parent.path,
+        leafName: parent.leafName,
+        parentFd: parent.fd,
+        parentDev: parent.dev,
+        parentIno: parent.ino,
         fd: fd,
         dev: actualDev,
-        ino: UInt64(st.st_ino),
+        ino: actualIno,
         size: actualSize
+    )
+}
+
+private func pinRequiredArtifact(
+    path: String,
+    label: String,
+    expectedSize: UInt64,
+    expectedDev: UInt64,
+    expectedIno: UInt64,
+    strictUpperBoundBytes: UInt64? = nil
+) throws -> PinnedRegularFile {
+    try pinRegularNonSymlinkFile(
+        path,
+        label: label,
+        expectedSize: expectedSize,
+        expectedDev: expectedDev,
+        expectedIno: expectedIno,
+        strictUpperBoundBytes: strictUpperBoundBytes
     )
 }
 
@@ -294,6 +499,9 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     let pinnedConfig = try pinRegularNonSymlinkFile(
         configPath,
         label: "config_file",
+        expectedSize: nil,
+        expectedDev: nil,
+        expectedIno: nil,
         strictUpperBoundBytes: maxConfigFileBytes
     )
     defer { pinnedConfig.closeHandle() }
@@ -349,12 +557,24 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         }
     }
 
-    let pinnedKernel = try pinRegularNonSymlinkFile(input.kernel_path, label: "kernel")
+    let pinnedKernel = try pinRequiredArtifact(
+        path: input.kernel.path,
+        label: "kernel",
+        expectedSize: input.kernel.expected_size_bytes,
+        expectedDev: input.kernel.expected_dev,
+        expectedIno: input.kernel.expected_ino
+    )
     pinnedFiles.append(pinnedKernel)
-    let pinnedInitrd = try pinRegularNonSymlinkFile(input.initrd_path, label: "initrd")
+    let pinnedInitrd = try pinRequiredArtifact(
+        path: input.initrd.path,
+        label: "initrd",
+        expectedSize: input.initrd.expected_size_bytes,
+        expectedDev: input.initrd.expected_dev,
+        expectedIno: input.initrd.expected_ino
+    )
     pinnedFiles.append(pinnedInitrd)
-    let pinnedRootfs = try pinRegularNonSymlinkFile(
-        input.rootfs.path,
+    let pinnedRootfs = try pinRequiredArtifact(
+        path: input.rootfs.path,
         label: "rootfs",
         expectedSize: input.rootfs.expected_size_bytes,
         expectedDev: input.rootfs.expected_dev,
@@ -379,8 +599,8 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
 
     if let scratch = input.scratch {
-        let pinnedScratch = try pinRegularNonSymlinkFile(
-            scratch.path,
+        let pinnedScratch = try pinRequiredArtifact(
+            path: scratch.path,
             label: "scratch",
             expectedSize: scratch.expected_size_bytes,
             expectedDev: scratch.expected_dev,
@@ -396,8 +616,8 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     }
 
     if let cred = input.credential_disk {
-        let pinnedCred = try pinRegularNonSymlinkFile(
-            cred.path,
+        let pinnedCred = try pinRequiredArtifact(
+            path: cred.path,
             label: "credential_disk",
             expectedSize: cred.expected_size_bytes,
             expectedDev: cred.expected_dev,
@@ -438,6 +658,7 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     try config.validate()
     try pinnedKernel.verifyUnchangedAtPath(label: "kernel")
     try pinnedInitrd.verifyUnchangedAtPath(label: "initrd")
+    try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
 
     return ValidationReport(
         schema_version: 1,

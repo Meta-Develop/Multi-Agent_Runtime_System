@@ -685,7 +685,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
-          helper_out="$RUNNER_TEMP/darwin-vm-helper"
+          helper_out="$(cd "$RUNNER_TEMP" && pwd -P)/darwin-vm-helper"
           bash scripts/build-darwin-vm-helper.sh \
             --arch "$(uname -m)" \
             --out-dir "$helper_out" \
