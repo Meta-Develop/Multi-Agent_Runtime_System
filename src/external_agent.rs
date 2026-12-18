@@ -151,6 +151,13 @@ const MAX_CREDENTIAL_REDACTION_PATTERN_BYTES: usize = 128 * 1024;
 const CREDENTIAL_REDACTION: &[u8] = b"[REDACTED]";
 const CODEX_MINIMUM_VERSION: (u64, u64, u64) = (0, 138, 0);
 const CODEX_DUPLEX_AUDITED_VERSIONS: &[(u64, u64, u64)] = &[(0, 144, 4), (0, 162, 0), (0, 169, 1)];
+const CODEX_DUPLEX_MIN_FORWARD_VERSION: (u64, u64, u64) = (0, 169, 1);
+
+fn is_supported_duplex_app_server_version(version: (u64, u64, u64)) -> bool {
+    CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version)
+        || (version.0 == CODEX_DUPLEX_MIN_FORWARD_VERSION.0
+            && version >= CODEX_DUPLEX_MIN_FORWARD_VERSION)
+}
 const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
 const OUTER_SYSTEMD_POLICY_ID: &str = "mars_external_codex_outer_systemd_v1";
 const INNER_CODEX_POLICY_ID: &str = "mars_external_codex_inner_v1";
@@ -10384,8 +10391,8 @@ fn run_external_agent_runtime_inner(
             &codex_auth,
             &mut lease,
         ) {
-            consultant_app_server = codex_version
-                .is_some_and(|version| CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version));
+            consultant_app_server =
+                codex_version.is_some_and(is_supported_duplex_app_server_version);
             if !consultant_app_server {
                 if let Err(error) = lease.defer_refresh(auth, launch_deadline) {
                     record_environment_failure(
@@ -12409,17 +12416,18 @@ fn validate_universal_pre_action_coverage(target: WritableLaunchTarget) -> Resul
 }
 
 fn validate_duplex_app_server_version(version: EnvironmentVersion) -> Result<()> {
-    if !CODEX_DUPLEX_AUDITED_VERSIONS
-        .iter()
-        .any(|&(major, minor, patch)| version == EnvironmentVersion::new(major, minor, patch))
-    {
+    let tuple = (version.major, version.minor, version.patch);
+    if !is_supported_duplex_app_server_version(tuple) {
         let audited = CODEX_DUPLEX_AUDITED_VERSIONS
             .iter()
             .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
             .collect::<Vec<_>>()
             .join(", ");
         bail!(
-            "Codex {version} does not match the audited writable app-server protocol versions: {audited}"
+            "Codex {version} does not match the audited writable app-server protocol versions ({audited}, or >= {}.{}.{} < 1.0.0)",
+            CODEX_DUPLEX_MIN_FORWARD_VERSION.0,
+            CODEX_DUPLEX_MIN_FORWARD_VERSION.1,
+            CODEX_DUPLEX_MIN_FORWARD_VERSION.2,
         );
     }
     Ok(())
