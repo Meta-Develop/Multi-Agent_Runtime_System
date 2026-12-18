@@ -3014,7 +3014,7 @@ fn recover_pending_operations_returning_preserved_with_claims(
     )
 }
 
-fn recover_pending_operations_skipping_run_retirement_with_claims(
+fn recover_pending_operations_skipping_removals_with_claims(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
@@ -3040,7 +3040,7 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
     registry: &mut ManagedWorktreeRegistry,
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
     held_claims: Option<&LockedClaimsSnapshot>,
-    skip_run_retirement: bool,
+    skip_removals: bool,
 ) -> Result<BTreeSet<String>> {
     let names = registry.operations.keys().cloned().collect::<Vec<_>>();
     for name in &names {
@@ -3104,12 +3104,7 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
         if operation.kind == ManagedWorktreeOperationKind::Create {
             continue;
         }
-        if skip_run_retirement
-            && matches!(
-                operation.removal_safety.as_ref(),
-                Some(ManagedRemovalSafety::RunRetirement { .. })
-            )
-        {
+        if skip_removals {
             continue;
         }
         if matches!(
@@ -4785,6 +4780,18 @@ fn recover_remove_operation(
                                 "pending GC removal '{}' refused because lane or retry owner holds an active durable path claim",
                                 operation.name
                             ));
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                return finish_with_neutral_claim_lock_verification(
+                                    err,
+                                    snapshot.verify(),
+                                );
+                            }
+                            return err;
+                        }
+                        if let Some(detail) =
+                            inspect_worktree_metadata_private_state(&binding.metadata_dir)?
+                        {
+                            let err = Err(anyhow::anyhow!("{detail}"));
                             if let Some(snapshot) = _recovery_claims_guard.take() {
                                 return finish_with_neutral_claim_lock_verification(
                                     err,
