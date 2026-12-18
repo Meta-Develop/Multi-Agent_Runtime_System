@@ -98,6 +98,9 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertIn('mounts: []', doc['lima_yaml'])
         self.assertIn('forwardAgent: false', doc['lima_yaml'])
         self.assertEqual(doc['persistent_fstypes'], ['btrfs', 'ext4', 'xfs'])
+        prereqs = '\n'.join(doc['remaining_prerequisites'])
+        self.assertIn('--vm mars-linux', prereqs)
+        self.assertNotIn('<guest-repo', prereqs)
 
     def test_managed_mode_unconditionally_refuses_apply(self):
         for env_key in ('MARS_MANAGED_EXECUTION', 'MARS_REQUIRE_ADMISSION_GATE'):
@@ -172,6 +175,15 @@ class MarsMacosSetupTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
             self.assertIn(cfg_name, err)
+
+        # When LIMA_HOME is unset, preflight must inspect actual host $HOME/.lima, not --home-dir
+        real_user_home = os.path.join(self.home_dir, 'real-user-home')
+        os.makedirs(os.path.join(real_user_home, '.lima', '_config'))
+        with open(os.path.join(real_user_home, '.lima', '_config', 'default.yaml'), 'w', encoding='utf-8') as stream:
+            stream.write('mounts: []\n')
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.verify_host_lima_config_isolation({'HOME': real_user_home})
+        self.assertIn('default.yaml', str(ctx.exception))
 
     @unittest.skipIf(os.name != 'posix', 'POSIX symlinks required')
     def test_new_vm_creation_refuses_stale_record_or_dangling_symlink(self):
@@ -436,6 +448,7 @@ class MarsMacosSetupTests(unittest.TestCase):
             MOD.ensure_nonroot_linger_and_user_session('mars-linux', 'alice', 501, linger_no_run)
         self.assertIn('Linger=yes', str(ctx.exception))
 
+    @unittest.skipIf(os.name != 'posix', 'POSIX symlinks and permissions required')
     def test_runtime_identity_sidecar_detects_reboot_and_replacement_without_state_file(self):
         # Exercise GUEST_RUNTIME_IDENTITY_SCRIPT logic directly with a patched boot_id
         real_home = os.path.realpath(self.home_dir)
@@ -521,12 +534,26 @@ class MarsMacosSetupTests(unittest.TestCase):
                 'coordinate': {'root_id': 'wrong', 'relative': 'foo'},
                 'retryability': 'not_retryable',
             }]}]},
+            {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'protected_paths': [{
+                'coordinate': {'root_id': 'runtime', 'relative': 'bad\x85name'},
+                'retryability': 'not_retryable',
+            }]}]},
+            {**valid_cfg, 'repository_state_root': state_root},
         ):
             with open(cfg_path, 'w', encoding='utf-8') as stream:
                 json.dump(mutated, stream)
             res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
                                  capture_output=True, text=True, check=False)
             self.assertNotEqual(res.returncode, 0, f'should refuse mutated config: {mutated}')
+
+        # Duplicate JSON keys must fail closed
+        dup_json = json.dumps(valid_cfg).replace('{', '{"version": 2, ', 1)
+        with open(cfg_path, 'w', encoding='utf-8') as stream:
+            stream.write(dup_json)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('duplicate JSON key', res.stderr)
 
         # Group-writable config must fail closed
         with open(cfg_path, 'w', encoding='utf-8') as stream:
@@ -549,9 +576,10 @@ class MarsMacosSetupTests(unittest.TestCase):
         src_dir = os.path.join(real_home, 'src-new')
         # Replace findmnt call with a fake ext4 result so this runs offline on macOS
         patched = MOD.GUEST_PERSISTENT_DIRS_SCRIPT.replace(
-            "subprocess.run(\n        ['/usr/bin/findmnt', '-n', '-o', 'FSTYPE,TARGET', '-T', probe_target],\n        capture_output=True, text=True, check=False, timeout=10,\n    )",
+            "subprocess.run(\n        ['/usr/bin/findmnt', '-n', '-o', 'FSTYPE,TARGET', '-T', real_base],\n        capture_output=True, text=True, check=False, timeout=10,\n    )",
             "type('R', (), {'returncode': 0, 'stdout': 'ext4 /\\n'})()",
         )
+        self.assertNotEqual(patched, MOD.GUEST_PERSISTENT_DIRS_SCRIPT)
         res = subprocess.run(
             [sys.executable, '-I', '-c', patched, '--create', alias, cfg_dir, src_dir],
             capture_output=True, text=True, check=False,

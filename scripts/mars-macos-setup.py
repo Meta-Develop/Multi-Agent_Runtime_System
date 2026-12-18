@@ -244,9 +244,9 @@ def validate_machine_id(machine_id, context_label):
     return machine_id
 
 
-def verify_host_lima_config_isolation(home_dir, env):
+def verify_host_lima_config_isolation(env):
     """Refuse before limactl start if host-wide Lima default/override YAML could inject mounts or SSH agent forwarding."""
-    lima_home = env.get('LIMA_HOME') or os.path.join(home_dir, '.lima')
+    lima_home = env.get('LIMA_HOME') or os.path.join(env.get('HOME') or os.path.expanduser('~'), '.lima')
     config_dir = os.path.join(lima_home, '_config')
     for name in ('override.yaml', 'default.yaml'):
         path = os.path.join(config_dir, name)
@@ -460,6 +460,42 @@ def check_all_disjoint(resolved_paths):
                     f'persistent directories overlap: {resolved_paths[i]} vs {resolved_paths[j]}')
 
 
+def physical_ancestors(path):
+    ids = set()
+    cur = path
+    while cur and not os.path.lexists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    while cur:
+        st = os.lstat(cur)
+        ids.add((st.st_dev, st.st_ino))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ids
+
+
+def check_physical_separation(paths):
+    existing = []
+    for p in paths:
+        if os.path.lexists(p):
+            st = os.lstat(p)
+            existing.append((p, (st.st_dev, st.st_ino)))
+    seen = {}
+    for p, fid in existing:
+        if fid in seen:
+            raise RuntimeError(f'persistent directories share physical identity: {p} vs {seen[fid]}')
+        seen[fid] = p
+    for p in paths:
+        anc = physical_ancestors(p)
+        for other_p, other_fid in existing:
+            if other_p != p and other_fid in anc:
+                raise RuntimeError(f'persistent directory physically nested under another: {p} under {other_p}')
+
+
 create_mode = sys.argv[1] == '--create'
 targets = sys.argv[2:]
 uid = os.geteuid()
@@ -477,6 +513,7 @@ for path in targets:
         raise RuntimeError(f'persistent path is aliased: {path} -> {resolved_before}')
     pre_checked.append((path, resolved_before, fstype_before, target_before))
 check_all_disjoint([item[1] for item in pre_checked])
+check_physical_separation([item[1] for item in pre_checked])
 
 results = []
 for path, resolved_before, fstype_before, target_before in pre_checked:
@@ -504,6 +541,7 @@ for path, resolved_before, fstype_before, target_before in pre_checked:
             'target': target_before,
         })
 check_all_disjoint([item['resolved'] for item in results])
+check_physical_separation([item['resolved'] for item in results])
 print(json.dumps(results))
 '''
 
@@ -513,6 +551,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 
 config_path, identity_path, state_root, runtime_root = sys.argv[1:5]
 state_file = os.path.join(state_root, 'machine-global-state-v1.json')
@@ -526,6 +565,16 @@ ALLOWED_RETRYABILITY = {'requires_declared_exception', 'not_retryable'}
 
 with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8') as stream:
     boot_id = stream.read().strip()
+
+
+def no_duplicate_keys(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            sys.stderr.write(f'duplicate JSON key refused: {k}\n')
+            sys.exit(2)
+        obj[k] = v
+    return obj
 
 
 def reject_symlink_ancestors(path):
@@ -579,7 +628,7 @@ def validate_protected_path(entry, enclosing_root_id):
     rel = coord.get('relative')
     if (not isinstance(rel, str) or not rel or len(rel.encode('utf-8')) > 4096 or
             rel.startswith('/') or rel.endswith('/') or
-            any(ord(ch) < 32 or ord(ch) == 127 for ch in rel)):
+            any(unicodedata.category(ch) == 'Cc' for ch in rel)):
         sys.stderr.write('protected path relative coordinate is invalid\n')
         sys.exit(2)
     parts = rel.split('/')
@@ -590,6 +639,7 @@ def validate_protected_path(entry, enclosing_root_id):
 
 reject_symlink_ancestors(runtime_root)
 state_real = os.path.realpath(state_root)
+state_stat = os.lstat(state_real)
 
 config_exists = os.path.lexists(config_path)
 state_exists = os.path.lexists(state_file)
@@ -612,7 +662,7 @@ if config_exists or state_exists:
         sys.stderr.write('existing machine-global config/state without regular runtime identity sidecar; use a fresh state/config/runtime set\n')
         sys.exit(2)
     with open(config_path, 'r', encoding='utf-8') as stream:
-        cfg = json.load(stream)
+        cfg = json.load(stream, object_pairs_hook=no_duplicate_keys)
     if (not isinstance(cfg, dict) or
             not REQUIRED_TOP_KEYS.issubset(cfg.keys()) or
             not set(cfg.keys()).issubset(ALLOWED_TOP_KEYS) or
@@ -622,12 +672,18 @@ if config_exists or state_exists:
             not (1 <= len(cfg['roots']) <= 128)):
         sys.stderr.write('existing machine-global.json failed schema or state_root validation\n')
         sys.exit(2)
+    physical_bindings = [(state_real, (state_stat.st_dev, state_stat.st_ino), 'state_root')]
     for opt_key in ('repository_state_root', 'supervisor_worktree_root'):
         opt_val = cfg.get(opt_key)
         if opt_val is not None:
-            check_safe_canonical_dir(opt_val, opt_key)
+            o_real, o_stat = check_safe_canonical_dir(opt_val, opt_key)
+            o_id = (o_stat.st_dev, o_stat.st_ino)
+            for prior_path, prior_id, prior_label in physical_bindings:
+                if not disjoint(o_real, prior_path) or o_id == prior_id:
+                    sys.stderr.write(f'{opt_key} overlaps {prior_label}\n')
+                    sys.exit(2)
+            physical_bindings.append((o_real, o_id, opt_key))
     seen_ids = set()
-    physical_paths = [state_real]
     runtime_entries = []
     for root in cfg['roots']:
         if (not isinstance(root, dict) or
@@ -647,11 +703,12 @@ if config_exists or state_exists:
         for p_entry in protected:
             validate_protected_path(p_entry, rid)
         r_real, r_stat = check_safe_canonical_dir(rpath, f'declared root {rid}')
-        for prior in physical_paths:
-            if not disjoint(r_real, prior):
-                sys.stderr.write(f'declared root {rid} overlaps another configured root\n')
+        r_id = (r_stat.st_dev, r_stat.st_ino)
+        for prior_path, prior_id, prior_label in physical_bindings:
+            if not disjoint(r_real, prior_path) or r_id == prior_id:
+                sys.stderr.write(f'declared root {rid} overlaps {prior_label}\n')
                 sys.exit(2)
-        physical_paths.append(r_real)
+        physical_bindings.append((r_real, r_id, f'declared root {rid}'))
         seen_ids.add(rid)
         if rid == 'runtime':
             runtime_entries.append((r_real, r_stat))
@@ -660,7 +717,7 @@ if config_exists or state_exists:
         sys.exit(2)
     rt_real, rt_stat = runtime_entries[0]
     with open(identity_path, 'r', encoding='utf-8') as stream:
-        recorded = json.load(stream)
+        recorded = json.load(stream, object_pairs_hook=no_duplicate_keys)
     if (recorded.get('canonical_path') != rt_real or
             recorded.get('boot_id') != boot_id or
             recorded.get('device') != rt_stat.st_dev or
@@ -1016,9 +1073,9 @@ def remaining_user_prerequisites(vm, guest_repo=None):
         )
     else:
         doctor_step = (
-            f'Verify live host readiness inside VM {vm!r} with '
-            'mars-macos-run.py --repo <guest-repo> --execute -- doctor --repo . --json '
-            '(substituting your guest-private repository path).'
+            f'Verify live host readiness inside VM {quoted_vm} by invoking mars-macos-run.py '
+            f'with --vm {quoted_vm}, --repo set to your guest-private repository path, '
+            'and --execute -- doctor --repo . --json.'
         )
     return [
         'Install a supported root-owned Codex CLI at /usr/bin/codex (or pin /etc/mars/trusted-codex) inside the Linux guest for automatic model selection.',
@@ -1127,7 +1184,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
             else:
                 require(not os.path.lexists(record_path),
                         f'Refusing VM creation: ownership record path already exists ({record_path})')
-                verify_host_lima_config_isolation(home_dir, env)
+                verify_host_lima_config_isolation(env)
                 write_exclusive_file(creating_marker, json.dumps({
                     'schema': 1,
                     'vm': vm,
