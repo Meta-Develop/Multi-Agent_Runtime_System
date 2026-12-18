@@ -671,7 +671,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         .candidate_set
         .iter()
         .find(|eval| eval.candidate == candidate_a)
-        .and_then(|eval| eval.posterior_quality_basis_points)
+        .and_then(|eval| eval.score.as_ref())
+        .map(|score| score.posterior_quality_basis_points)
         .context("baseline posterior quality")?;
     let worker_task = initial_worker.normalized_input.task.clone();
     let frozen_catalogs = initial_worker.normalized_input.catalogs.clone();
@@ -867,7 +868,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         .candidate_set
         .iter()
         .find(|eval| eval.candidate == candidate_a)
-        .and_then(|eval| eval.posterior_quality_basis_points)
+        .and_then(|eval| eval.score.as_ref())
+        .map(|score| score.posterior_quality_basis_points)
         .context("accepted posterior quality")?;
     assert!(
         accepted_posterior > baseline_posterior,
@@ -913,7 +915,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         .candidate_set
         .iter()
         .find(|eval| eval.candidate == candidate_a)
-        .and_then(|eval| eval.posterior_quality_basis_points)
+        .and_then(|eval| eval.score.as_ref())
+        .map(|score| score.posterior_quality_basis_points)
         .context("degraded posterior quality")?;
     assert!(
         degraded_posterior < baseline_posterior,
@@ -981,7 +984,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
             .candidate_set
             .iter()
             .find(|eval| eval.candidate == candidate_a)
-            .and_then(|eval| eval.posterior_quality_basis_points),
+            .and_then(|eval| eval.score.as_ref())
+            .map(|score| score.posterior_quality_basis_points),
         Some(degraded_posterior)
     );
     Ok(())
