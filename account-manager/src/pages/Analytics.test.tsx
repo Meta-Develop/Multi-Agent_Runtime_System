@@ -247,4 +247,106 @@ describe('Analytics page', () => {
     expect(screen.getByText('Runs (0)')).toBeInTheDocument()
     expect(screen.getByText('Independent Reviews (0)')).toBeInTheDocument()
   })
+
+  it('suppresses zero review counts when all observed runs lack operator evidence', async () => {
+    const runWithoutEvidence: SessionRun = {
+      run_id: 'no-ev-1',
+      kind: 'task',
+      attempt: 1,
+      state: 'exited',
+      terminal: true,
+      mars: {
+        available: true,
+        runtime: 'codex',
+        source_report_success: true,
+        operator_evidence: null,
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [runWithoutEvidence],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /Independent-review evidence is unavailable for all 1 observed run/i,
+        ),
+      ).toBeInTheDocument()
+    })
+    expect(
+      screen.queryByText(/Independent Reviews \(0\)/i),
+    ).not.toBeInTheDocument()
+  })
+
+  it('discloses incomplete review evidence coverage in mixed samples', async () => {
+    const runWithoutEvidence: SessionRun = {
+      run_id: 'no-ev-2',
+      kind: 'task',
+      attempt: 1,
+      state: 'exited',
+      terminal: true,
+      mars: {
+        available: true,
+        runtime: 'codex',
+        source_report_success: null,
+        operator_evidence: null,
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [sampleRun('with-ev-1', 'codex'), runWithoutEvidence],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('Independent Reviews (1)')).toBeInTheDocument()
+    })
+    expect(
+      screen.getByText(
+        /1 of 2 run\(s\) had no observable operator evidence; review totals reflect observed evidence only\./i,
+      ),
+    ).toBeInTheDocument()
+  })
 })
