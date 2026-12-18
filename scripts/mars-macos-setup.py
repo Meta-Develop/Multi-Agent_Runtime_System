@@ -371,7 +371,7 @@ if [ "$owner" != "$uid" ] || [ "$perm" != "700" ]; then
 fi
 export XDG_RUNTIME_DIR="$rt"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus"
-/usr/bin/systemd-run --user --scope --quiet -p Delegate=yes -- /bin/true
+/usr/bin/systemd-run --user --scope --expand-environment=no --quiet -p Delegate=yes -- /bin/true
 printf 'ok\\n'
 '''
 
@@ -486,12 +486,36 @@ if config_exists or state_exists:
         sys.exit(2)
     with open(config_path, 'r', encoding='utf-8') as stream:
         cfg = json.load(stream)
-    if (not isinstance(cfg, dict) or cfg.get('version') != 1 or
-            cfg.get('state_root') != state_real or not isinstance(cfg.get('roots'), list)):
+    max_grace = 31 * 24 * 60 * 60
+    if (not isinstance(cfg, dict) or
+            set(cfg.keys()) != {'version', 'state_root', 'roots'} or
+            type(cfg.get('version')) is not int or cfg.get('version') != 1 or
+            cfg.get('state_root') != state_real or
+            not isinstance(cfg.get('roots'), list) or
+            not (1 <= len(cfg['roots']) <= 128)):
         sys.stderr.write('existing machine-global.json failed schema or state_root validation\n')
         sys.exit(2)
-    runtime_entries = [r for r in cfg['roots'] if isinstance(r, dict) and r.get('id') == 'runtime']
-    if len(runtime_entries) != 1 or not isinstance(runtime_entries[0].get('path'), str):
+    seen_ids = set()
+    runtime_entries = []
+    for root in cfg['roots']:
+        if (not isinstance(root, dict) or
+                set(root.keys()) != {'id', 'path', 'protected_paths', 'quarantine_grace_seconds'}):
+            sys.stderr.write('existing machine-global.json root entry has invalid schema fields\n')
+            sys.exit(2)
+        rid = root.get('id')
+        rpath = root.get('path')
+        grace = root.get('quarantine_grace_seconds')
+        protected = root.get('protected_paths')
+        if (not isinstance(rid, str) or not rid or rid in seen_ids or
+                not isinstance(rpath, str) or not rpath.startswith('/') or
+                type(grace) is not int or not (1 <= grace <= max_grace) or
+                not isinstance(protected, list) or len(protected) > 4096):
+            sys.stderr.write('existing machine-global.json root entry failed field bounds validation\n')
+            sys.exit(2)
+        seen_ids.add(rid)
+        if rid == 'runtime':
+            runtime_entries.append(root)
+    if len(runtime_entries) != 1:
         sys.stderr.write('existing machine-global.json missing unique runtime root declaration\n')
         sys.exit(2)
     declared_rt = runtime_entries[0]['path']
@@ -615,8 +639,8 @@ def install_guest_apt_packages(vm, run):
         ' '.join(REQUIRED_APT_PACKAGES)
     )
     res = run(lima_shell_prefix(vm, '/') +
-              ['sudo', '-n', '/usr/bin/systemd-run', '--scope', f'--unit={unit}',
-               '--quiet', '--', '/bin/sh', '-c', apt_script],
+              ['sudo', '-n', '/usr/bin/systemd-run', '--scope', '--expand-environment=no',
+               f'--unit={unit}', '--quiet', '--', '/bin/sh', '-c', apt_script],
               capture=True, timeout=600)
     require(res.returncode == 0,
             'Guest apt-get installation failed: ' + (res.stderr or '').strip())
@@ -686,8 +710,8 @@ def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
             'set -eu; '
             'export XDG_RUNTIME_DIR="/run/user/$1"; '
             'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-            'exec /usr/bin/systemd-run --user --scope --unit="$2" --quiet -p Delegate=yes -- '
-            '/bin/sh -c "$3" mars-rustup-install "$4"'
+            'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+            '--quiet -p Delegate=yes -- /bin/sh -c "$3" mars-rustup-install "$4"'
         )
         res = run(lima_shell_prefix(vm, '/') +
                   ['/bin/sh', '-c', bootstrap_outer, 'mars-macos-setup',
@@ -704,8 +728,8 @@ def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
         'set -eu; '
         'export XDG_RUNTIME_DIR="/run/user/$1"; '
         'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-        'exec /usr/bin/systemd-run --user --scope --unit="$2" --quiet -p Delegate=yes -- '
-        '"$3" toolchain install "$4" --profile minimal'
+        'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+        '--quiet -p Delegate=yes -- "$3" toolchain install "$4" --profile minimal'
     )
     res = run(lima_shell_prefix(vm, '/') +
               ['/bin/sh', '-c', tc_script, 'mars-macos-setup',
@@ -803,8 +827,8 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'set -eu; '
         'export XDG_RUNTIME_DIR="/run/user/$1"; '
         'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-        'exec /usr/bin/systemd-run --user --scope --unit="$2" --quiet -p Delegate=yes '
-        '--working-directory="$3" -- '
+        'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+        '--quiet -p Delegate=yes --working-directory="$3" -- '
         '/usr/bin/env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION '
         '"$4" run "$5" cargo build --locked --release --bin mars'
     )
@@ -835,6 +859,7 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'rustup_bin': rustup_bin,
         'rustup_units': rustup_units,
         'build_unit': build_unit,
+        'checkout_dir': checkout_dir,
         'installed_revision': installed_rev,
     }
 
@@ -846,11 +871,11 @@ def list_lima_vms(run):
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def remaining_user_prerequisites(vm, guest_home):
+def remaining_user_prerequisites(vm, guest_repo='<guest-repo-path>'):
     return [
         'Install a supported root-owned Codex CLI at /usr/bin/codex (or pin /etc/mars/trusted-codex) inside the Linux guest for automatic model selection.',
         'Sign in to your provider inside the Linux guest with its supported login; never copy macOS credentials into the VM.',
-        f'Run `limactl shell --workdir / {vm} -- systemd-run --user --scope --quiet -p Delegate=yes -- /usr/local/bin/mars doctor --repo {guest_home}/mars-src/checkout --json` to verify live host readiness.',
+        f'Run `limactl shell --workdir / {vm} -- systemd-run --user --scope --expand-environment=no --quiet -p Delegate=yes -- /usr/local/bin/mars doctor --repo {guest_repo} --json` to verify live host readiness.',
         'Live physical-Mac qualification remains pending until a reviewed end-to-end run completes.',
     ]
 
@@ -900,7 +925,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                 'apt_packages': list(REQUIRED_APT_PACKAGES),
                 'persistent_fstypes': sorted(GUEST_LOCAL_PERSISTENT_FSTYPES),
                 'record_path': vm_record_path(home_dir, vm),
-                'remaining_prerequisites': remaining_user_prerequisites(vm, '$HOME'),
+                'remaining_prerequisites': remaining_user_prerequisites(vm),
             }, sort_keys=True), file=stdout)
             return 0
 
@@ -920,7 +945,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                 'record_exists': os.path.lexists(record_path),
                 'creating_marker_exists': os.path.lexists(vm_creating_path(home_dir, vm)),
                 'active_marker_exists': os.path.lexists(vm_active_path(home_dir, vm)),
-                'remaining_prerequisites': remaining_user_prerequisites(vm, '$HOME'),
+                'remaining_prerequisites': remaining_user_prerequisites(vm),
             }
             print(json.dumps(report, sort_keys=True), file=stdout)
             return 0
@@ -1055,7 +1080,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                 'machine_global_config': config_path,
                 'machine_global_status': rt_status,
                 'mars_install': mars_install_result,
-                'remaining_prerequisites': remaining_user_prerequisites(vm, guest_home),
+                'remaining_prerequisites': remaining_user_prerequisites(
+                    vm, mars_install_result.get('checkout_dir', '<guest-repo-path>')),
             }, sort_keys=True), file=stdout)
             return 0
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:

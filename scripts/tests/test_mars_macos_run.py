@@ -114,10 +114,48 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertEqual(doc['mode'], 'plan')
         self.assertEqual(doc['argv'][:6],
                          ['limactl', 'shell', '--workdir', '/home/user/repo', 'mars-linux', '--'])
-        self.assertIn('systemd-run --user --scope --unit="$unit"', doc['argv'][8])
+        self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"', doc['argv'][8])
         self.assertIn('unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT',
                       doc['argv'][8])
         self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
+
+    def test_doctor_uses_delegated_scope_with_expand_environment_no(self):
+        rc, out, err = self._run_cli([
+            '--vm', 'mars-linux',
+            '--repo', '/home/user/repo',
+            '--plan', '--',
+            'doctor', '--repo', '.', '--json',
+        ])
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc['scope_unit'].startswith('mars-macos-doctor-'))
+        self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"', doc['argv'][8])
+
+        dispatched = []
+
+        def fake_run(argv, capture=False, timeout=None, input_data=None):
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
+            if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                return FakeResult(0, '/usr/local/bin/mars\n')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            dispatched.append(argv)
+            return FakeResult(0, '')
+
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=fake_run, env={'MARS_MANAGED_EXECUTION': '1'})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"',
+                      dispatched[0][8])
 
     def test_rejects_macos_share_paths_and_transient_state_dir(self):
         for bad_repo in ('/Users/alice/repo', '/mnt/mac/repo', '/Volumes/Data/repo', '/home/u/../repo'):
@@ -232,6 +270,7 @@ class MarsMacosRunTests(unittest.TestCase):
 
     def test_heavy_execute_checks_mounts_separation_two_managers_and_active_marker(self):
         calls = []
+        identity_checks = []
 
         def fake_run(argv, capture=False, timeout=None, input_data=None):
             calls.append(argv)
@@ -251,6 +290,9 @@ class MarsMacosRunTests(unittest.TestCase):
                     {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'}
                     for p in paths
                 ]))
+            if '/usr/bin/python3' in argv and 'machine-global-runtime-identity.json' in argv[argv.index('-c') + 1]:
+                identity_checks.append(argv[argv.index('-c') + 2:])
+                return FakeResult(0, 'ok\n')
             if '/usr/bin/systemctl' in argv:
                 self.assertIn('--all', argv)
                 self.assertIn('--no-legend', argv)
@@ -273,11 +315,102 @@ class MarsMacosRunTests(unittest.TestCase):
             '--machine-global-runtime-root-id', 'runtime',
         ], runner=fake_run)
         self.assertEqual(rc, 0, err)
+        self.assertEqual(identity_checks, [['/home/user/cfg/mg.json', 'runtime']])
         self.assertFalse(os.path.exists(MOD.vm_active_path(self.lock_dir, 'mars-linux')))
         # Every limactl call used explicit --workdir
         for argv in calls:
             if argv[0] == 'limactl':
                 self.assertEqual(argv[1:3], ['shell', '--workdir'])
+
+    def test_heavy_execute_refuses_runtime_identity_mismatch_and_verifies_sidecar_locally(self):
+        dispatched = []
+
+        def failing_identity_run(argv, capture=False, timeout=None, input_data=None):
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
+            if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                return FakeResult(0, '/usr/local/bin/mars\n')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            if '/usr/bin/python3' in argv and 'findmnt' in argv[argv.index('-c') + 1]:
+                paths = argv[argv.index('-c') + 2:]
+                return FakeResult(0, json.dumps([
+                    {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'}
+                    for p in paths
+                ]))
+            if '/usr/bin/python3' in argv and 'machine-global-runtime-identity.json' in argv[argv.index('-c') + 1]:
+                return FakeResult(4, '', 'declared runtime root identity changed (reboot or replacement)\n')
+            dispatched.append(argv)
+            return FakeResult(0, '')
+
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--state-dir', '/home/user/state',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--',
+            'run', '--repo', '.', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/mg.json',
+            '--machine-global-runtime-root-id', 'runtime',
+        ], runner=failing_identity_run)
+        self.assertEqual(rc, 1)
+        self.assertIn('runtime identity verification failed', err)
+        self.assertEqual(dispatched, [])
+
+        # Exercise GUEST_RUNTIME_IDENTITY_VERIFY directly with patched boot_id
+        import subprocess
+        real_tmp = os.path.realpath(self.lock_dir)
+        cfg_dir = os.path.join(real_tmp, 'cfg')
+        rt_root = os.path.join(real_tmp, 'rt')
+        os.makedirs(cfg_dir, mode=0o700)
+        os.makedirs(rt_root, mode=0o700)
+        cfg_path = os.path.join(cfg_dir, 'machine-global.json')
+        id_path = os.path.join(cfg_dir, 'machine-global-runtime-identity.json')
+        fake_boot = os.path.join(real_tmp, 'boot_id')
+        with open(fake_boot, 'w', encoding='utf-8') as stream:
+            stream.write('boot-uuid-1\n')
+        rt_stat = os.lstat(rt_root)
+        with open(cfg_path, 'w', encoding='utf-8') as stream:
+            json.dump({'version': 1, 'state_root': os.path.join(real_tmp, 'state'),
+                       'roots': [{'id': 'runtime', 'path': rt_root,
+                                  'protected_paths': [], 'quarantine_grace_seconds': 300}]}, stream)
+        with open(id_path, 'w', encoding='utf-8') as stream:
+            json.dump({'version': 1, 'boot_id': 'boot-uuid-1', 'canonical_path': rt_root,
+                       'device': rt_stat.st_dev, 'inode': rt_stat.st_ino}, stream)
+
+        script = MOD.GUEST_RUNTIME_IDENTITY_VERIFY.replace('/proc/sys/kernel/random/boot_id', fake_boot)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), 'ok')
+
+        # Rebooted boot_id fails closed
+        with open(fake_boot, 'w', encoding='utf-8') as stream:
+            stream.write('boot-uuid-2\n')
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('identity changed', res.stderr)
+
+        # Replaced runtime root (keep old inode allocated via rename) fails closed
+        with open(fake_boot, 'w', encoding='utf-8') as stream:
+            stream.write('boot-uuid-1\n')
+        os.rename(rt_root, rt_root + '.old')
+        os.makedirs(rt_root, mode=0o700)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('identity changed', res.stderr)
+
+        # Missing sidecar fails closed
+        os.unlink(id_path)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('sidecar is missing', res.stderr)
 
     def test_rejects_overlay_and_symlink_alias_overlap_on_execute(self):
         def make_runner(mount_entries):
