@@ -2466,7 +2466,8 @@ fn prepare_assignment_execution_with_claim<'a>(
             }
         };
         match create_result {
-            Ok((_record, incarnation)) => {
+            Ok((_record, mut incarnation)) => {
+                incarnation.claim_owner_agent_id = Some(effective_assignment.id.clone());
                 outcome.created_worktree_incarnations.push(incarnation);
             }
             Err(error) => {
@@ -22275,6 +22276,7 @@ fn merge_isolated_worker_outcome_propagates_only_eligible_incarnations() {
         nonce: "nonce-ok".to_string(),
         created_branch_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
         branch_created_by_mars: true,
+        claim_owner_agent_id: Some("isolated-worker".to_string()),
     };
     let failed_binding = crate::worktree::ManagedWorktreeIncarnationBinding {
         name: "isolated-worker-failed".to_string(),
@@ -22282,6 +22284,7 @@ fn merge_isolated_worker_outcome_propagates_only_eligible_incarnations() {
         nonce: "nonce-fail".to_string(),
         created_branch_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
         branch_created_by_mars: true,
+        claim_owner_agent_id: Some("isolated-worker".to_string()),
     };
     let mut parent = AssignmentExecutionOutcome::default();
     let child_ok = AssignmentExecutionOutcome {
