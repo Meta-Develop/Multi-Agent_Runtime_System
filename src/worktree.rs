@@ -1360,6 +1360,7 @@ fn is_false(value: &bool) -> bool {
 struct ManagedTargetQuarantineRecord {
     lane_name: String,
     worktree_path: PathBuf,
+    worktree_identity: FileIdentity,
     target_path: PathBuf,
     quarantine_path: PathBuf,
     target_identity: FileIdentity,
@@ -5431,6 +5432,7 @@ impl WorktreeManager {
                                 ManagedTargetQuarantineRecord {
                                     lane_name: candidate.binding.name.clone(),
                                     worktree_path: candidate.binding.path.clone(),
+                                    worktree_identity: candidate.binding.path_identity.clone(),
                                     target_path: boundary_target.path.clone(),
                                     quarantine_path: target_quarantine_path.clone(),
                                     target_identity: boundary_target.identity.clone(),

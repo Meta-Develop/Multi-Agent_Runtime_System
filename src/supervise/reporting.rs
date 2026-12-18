@@ -328,6 +328,7 @@ pub(super) fn finalized_direct_worker_report(
     };
     let matched = matching_worker.is_some();
     let mut report = matching_worker.unwrap_or_else(|| WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,
@@ -1606,6 +1607,7 @@ pub(super) fn environment_blocked_child_report(
         .map(|worker| {
             let metadata = worker_assignment_metadata(assignment_metadata, assignment, worker);
             WorkerReport {
+                escalation_proposals: Vec::new(),
                 id: worker.id.clone(),
                 role: AgentRole::Worker,
                 assignment_kind: metadata.kind,
@@ -1641,6 +1643,7 @@ pub(super) fn environment_blocked_child_report(
         })
         .collect();
     OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: assignment.assigned_paths.clone(),
@@ -1696,6 +1699,7 @@ pub(super) fn missing_child_report(
         "return exactly one OrchestratorReviewReport JSON object matching the supplied output schema, with every accepted terminal WorkerReport embedded and at least one read-only AuditorReport covering every worker id"
     };
     OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: assignment.assigned_paths.clone(),
@@ -1752,6 +1756,7 @@ pub(super) fn missing_parent_auditor_report(
     error: anyhow::Error,
 ) -> AuditorReport {
     AuditorReport {
+        escalation_proposals: Vec::new(),
         id: expected_id.to_string(),
         role: AgentRole::Auditor,
         reviewed_worker_ids: Vec::new(),
@@ -2230,6 +2235,7 @@ pub(super) fn deterministic_fake_child_run(
         .filter_map(|report| report.decomposition_completion.clone())
         .collect();
     let report = OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: assignment.assigned_paths.clone(),
@@ -2281,6 +2287,7 @@ fn deterministic_fake_worker_report(
     semantic_intent_token: Option<u64>,
 ) -> WorkerReport {
     WorkerReport {
+        escalation_proposals: Vec::new(),
         id: id.to_string(),
         role: AgentRole::Worker,
         assignment_kind,
@@ -2392,6 +2399,7 @@ pub(super) fn deterministic_fake_auditor_run(
         });
     }
     let report = AuditorReport {
+        escalation_proposals: Vec::new(),
         id: expected_id.to_string(),
         role: AgentRole::Auditor,
         reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, child_report),

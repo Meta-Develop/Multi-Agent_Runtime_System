@@ -8843,6 +8843,8 @@ fn supervisor_collect_lifecycle_snapshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| RunArtifactFamily::Supervise.final_report_relative_path());
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id,
         role: AgentRole::Supervisor,

@@ -1863,6 +1863,7 @@ fn direct_worker_artifact_assignment() -> OrchestratorAssignment {
 
 fn direct_worker_artifact_report(assignment: &OrchestratorAssignment) -> WorkerReport {
     WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,
@@ -2386,6 +2387,7 @@ fn scheduler_materializes_and_binds_worker_codex_schema_for_direct_worker() {
     assignment.assigned_paths = vec![target.clone()];
     assignment.task = Some("exercise direct Worker Codex schema binding".to_string());
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,
@@ -6223,6 +6225,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
     };
 
     let child_report = |id: &str| OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: id.to_string(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: vec![PathBuf::from("README.md")],
@@ -6237,6 +6240,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
         findings: Vec::new(),
         field_guide_entries: Vec::new(),
         worker_reports: vec![WorkerReport {
+            escalation_proposals: Vec::new(),
             id: worker_id.to_string(),
             role: AgentRole::Worker,
             assignment_kind: AssignmentKind::Ordinary,
@@ -6275,6 +6279,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
         next_safe_action: "review".to_string(),
     };
     let auditor_report = AuditorReport {
+        escalation_proposals: Vec::new(),
         id: format!("{assignment_id}-review-auditor"),
         role: AgentRole::Auditor,
         reviewed_worker_ids: vec![worker_id.to_string()],

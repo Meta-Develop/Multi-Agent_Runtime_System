@@ -2043,6 +2043,18 @@ fn recover_pending_target_quarantines(
         let Some(record) = registry.target_quarantines.get(&lane_name).cloned() else {
             continue;
         };
+        // Reconcile stale target quarantine records if the owning worktree was
+        // already removed or replaced by a different worktree identity.
+        let worktree_still_bound = path_entry_exists(&record.worktree_path)?
+            && identity_for_path(&record.worktree_path)
+                .ok()
+                .as_ref()
+                .is_some_and(|id| id == &record.worktree_identity);
+        if !worktree_still_bound {
+            registry.target_quarantines.remove(&lane_name);
+            store.save(lock, registry)?;
+            continue;
+        }
         let source_still_bound = path_entry_exists(&record.target_path)?
             && identity_for_path(&record.target_path)
                 .ok()
@@ -2092,36 +2104,44 @@ fn recover_pending_target_quarantines(
         let lane_identity = identity_for_path(&record.worktree_path)?;
         #[cfg(target_os = "linux")]
         {
-            let root = SafeRoot::open_existing(&record.worktree_path)?;
-            for candidate_name in [quarantine_name, cleanup_name.as_os_str()] {
-                if !root.direct_child_exists(candidate_name)? {
-                    continue;
+            // Resolve payload coordinates, then DROP `SafeRoot` handles BEFORE
+            // running `target_liveness` so `/proc` never observes our own open
+            // inspection file descriptors as a live build.
+            let mut resolved_payload_paths = Vec::new();
+            {
+                let root = SafeRoot::open_existing(&record.worktree_path)?;
+                for candidate_name in [quarantine_name, cleanup_name.as_os_str()] {
+                    if !root.direct_child_exists(candidate_name)? {
+                        continue;
+                    }
+                    if let Some(payload_root) = crate::safe_state::quarantined_payload_root(
+                        &root,
+                        candidate_name,
+                        &record.target_identity,
+                    )? {
+                        resolved_payload_paths.push(payload_root.path().to_path_buf());
+                    }
                 }
-                if let Some(payload_root) = crate::safe_state::quarantined_payload_root(
-                    &root,
-                    candidate_name,
-                    &record.target_identity,
-                )? {
-                    let payload_path = payload_root.path().to_path_buf();
-                    let canonical_path = fs::canonicalize(&payload_path).with_context(|| {
-                        format!(
-                            "failed to resolve quarantined target payload {}",
-                            payload_path.display()
-                        )
-                    })?;
-                    let liveness_target = WorktreeGcTarget {
-                        path: payload_path,
-                        canonical_path,
-                        identity: record.target_identity.clone(),
-                        lane_canonical_path: lane_canonical_path.clone(),
-                        lane_identity: lane_identity.clone(),
-                    };
-                    match target_liveness(&liveness_target) {
-                        WorktreeTargetLiveness::Clear => {}
-                        WorktreeTargetLiveness::Live(_) | WorktreeTargetLiveness::Unknown(_) => {
-                            target_live_or_unknown = true;
-                            break;
-                        }
+            }
+            for payload_path in resolved_payload_paths {
+                let canonical_path = fs::canonicalize(&payload_path).with_context(|| {
+                    format!(
+                        "failed to resolve quarantined target payload {}",
+                        payload_path.display()
+                    )
+                })?;
+                let liveness_target = WorktreeGcTarget {
+                    path: payload_path,
+                    canonical_path,
+                    identity: record.target_identity.clone(),
+                    lane_canonical_path: lane_canonical_path.clone(),
+                    lane_identity: lane_identity.clone(),
+                };
+                match target_liveness(&liveness_target) {
+                    WorktreeTargetLiveness::Clear => {}
+                    WorktreeTargetLiveness::Live(_) | WorktreeTargetLiveness::Unknown(_) => {
+                        target_live_or_unknown = true;
+                        break;
                     }
                 }
             }
@@ -2631,6 +2651,19 @@ fn verify_created_branch_ownership_continuity(
                     "branch '{}' reflog contains a post-creation recreation (zero old OID) at entry {offset} before {action}; preserving it",
                     binding.branch
                 );
+            }
+            if offset > 0 {
+                if let Some((_, reflog_msg)) = line.split_once('\t') {
+                    let trimmed = reflog_msg.trim();
+                    if trimmed.starts_with("Branch: renamed")
+                        || trimmed.starts_with("Branch: copied")
+                    {
+                        bail!(
+                            "branch '{}' reflog contains copied/renamed branch transition at entry {offset} before {action}; preserving it",
+                            binding.branch
+                        );
+                    }
+                }
             }
             if old_oid != expected_prev {
                 bail!(
@@ -5742,11 +5775,18 @@ fn recover_remove_operation(
                     // preserve it unconditionally because we cannot distinguish a
                     // pre-commit crash from post-commit user recreation (including
                     // packed refs or reused inodes).
-                    verify_attempted_run_retirement_branch_absent(
+                    if let Err(err) = verify_attempted_run_retirement_branch_absent(
                         repo,
                         &binding.branch,
                         "managed run lane retirement",
-                    )?;
+                    ) {
+                        if defer_gc_preservation {
+                            return Ok(RemoveRecoveryOutcome::DeferredPreserved {
+                                detail: err.to_string(),
+                            });
+                        }
+                        return Err(err);
+                    }
                 } else {
                     let mut mark_delete_attempted = || -> Result<()> {
                         if let Some(ManagedRemovalSafety::RunRetirement {
@@ -5799,6 +5839,7 @@ fn recover_remove_operation(
     store.verify_authenticated_registry(lock, registry)?;
     registry.records.remove(&operation.name);
     registry.operations.remove(&operation.name);
+    registry.target_quarantines.remove(&operation.name);
     store.save(lock, registry)?;
     Ok(RemoveRecoveryOutcome::Completed)
 }
@@ -8174,6 +8215,25 @@ fn create_branch_with_unique_reflog<'repo>(
 ) -> Result<git2::Branch<'repo>> {
     validate_branch_name(branch_name)?;
     let reference_name = format!("refs/heads/{branch_name}");
+    // Reject parent/child reference namespace collisions across both loose and
+    // packed references before opening the raw ref transaction (libgit2's
+    // transaction lock/commit path skips `reference_path_available()`).
+    let child_prefix = format!("{reference_name}/");
+    for existing in repo.references().with_context(|| {
+        format!("failed to enumerate references before creating branch '{branch_name}'")
+    })? {
+        let existing = existing.with_context(|| {
+            format!("failed to read reference while checking namespace for '{branch_name}'")
+        })?;
+        if let Ok(existing_name) = existing.name() {
+            if existing_name == reference_name
+                || existing_name.starts_with(&child_prefix)
+                || reference_name.starts_with(&format!("{existing_name}/"))
+            {
+                bail!("branch '{branch_name}' conflicts with existing reference '{existing_name}'");
+            }
+        }
+    }
     let mut tx = repo
         .transaction()
         .with_context(|| format!("failed to start ref transaction for branch '{branch_name}'"))?;

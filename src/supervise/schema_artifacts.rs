@@ -5650,6 +5650,7 @@ mod selection_schema_tests {
             message: Some("representative failure".to_string()),
         };
         let worker_report = WorkerReport {
+            escalation_proposals: Vec::new(),
             id: "worker-schema".to_string(),
             role: AgentRole::Worker,
             assignment_kind: AssignmentKind::Ordinary,
@@ -5675,6 +5676,7 @@ mod selection_schema_tests {
             next_safe_action: "correct the environment".to_string(),
         };
         let auditor_report = AuditorReport {
+            escalation_proposals: Vec::new(),
             id: "auditor-schema".to_string(),
             role: AgentRole::Auditor,
             reviewed_worker_ids: vec![worker_report.id.clone()],

@@ -2520,6 +2520,7 @@ mod regression_tests {
             &field_guide,
         )?;
         let child_report = OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
