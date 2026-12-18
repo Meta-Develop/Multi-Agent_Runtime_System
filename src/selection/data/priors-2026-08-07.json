@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "dataset_id": "mars-runtime-model-effort-priors",
-  "revision": "2026-12-18.4",
+  "revision": "2026-12-18.5",
   "published_on": "2026-10-29",
   "objective_profiles": [
     {
@@ -347,16 +347,15 @@
       "model": "gemini-4-neon-high",
       "observed_on": "2026-12-18",
       "source_id": "dated-pricing-proxy-antigravity-gemini-4-neon-high-prior-2026-12-18",
-      "prior_scope": "provisional operator class-fit prior for Antigravity managed-worktree Worker, read-only Researcher, and xhigh no-evidence fallback for read-only Auditor, GateClassifier, and Supervisor selection",
+      "prior_scope": "provisional operator class-fit prior for Antigravity all-role admission (managed-worktree Worker, read-only Researcher, and xhigh no-evidence fallback for read-only Auditor, GateClassifier, ChildOrchestrator, and Supervisor)",
       "limitations": [
         "provisional operator proxy values scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
-        "outcome ledger remains authoritative for local cost and acceptance",
-        "delegating, conflict_resolution, git_publication, and unknown_judgment roles remain prohibited pending upstream agy subagent-disable flag"
+        "outcome ledger remains authoritative for local cost and acceptance"
       ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","conflict_resolution","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [],
       "long_context_eligible": true,
       "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
       "strong_gate_fallback_efforts": ["xhigh"],

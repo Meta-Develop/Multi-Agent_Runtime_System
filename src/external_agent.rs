@@ -5324,6 +5324,32 @@ impl ExternalAgentCommand {
                     )?;
                 (capabilities, true)
             }
+            AdapterId::Antigravity => {
+                if self.invocation != ExternalAgentInvocation::Antigravity {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed Antigravity parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed Antigravity parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .antigravity_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed Antigravity parent requires the immutable read-only --mode plan contract",
+                    )?;
+                return adapter
+                    .managed_parent_control_transport_with_post_turn_audit(capabilities)
+                    .map_err(anyhow::Error::msg);
+            }
             _ => bail!("managed parent lacks a verified account-bound native-off adapter contract"),
         };
         adapter
@@ -6491,6 +6517,51 @@ impl ExternalAgentRun {
             bail!("Vibe read-only final report differs from its held stream");
         }
         Ok(())
+    }
+
+    pub(crate) fn verify_antigravity_read_only_evidence(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<()> {
+        self.antigravity_research_paths(spec).map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_synthetic_capture(
+        cwd: PathBuf,
+        stdout_bytes: Vec<u8>,
+        last_message: Vec<u8>,
+    ) -> Self {
+        let stdout = CapturedOutput {
+            target_launch_attempted: true,
+            bytes: stdout_bytes,
+            ..Default::default()
+        };
+        Self {
+            command: vec!["agy".to_string()],
+            cwd,
+            timeout_seconds: 1,
+            exit_code: Some(0),
+            duration_ms: 1,
+            timed_out: false,
+            process_tree: Some(ProcessTreeEvidence::VerifiedEmpty(
+                ContainmentBackend::SystemdUserService,
+            )),
+            side_effects: Some(SideEffectConfinementEvidence::Verified(
+                SideEffectConfinementProfileKind::ExternalCodex,
+            )),
+            publishable: true,
+            program_trust: ExternalProgramTrust::ExplicitCustom,
+            codex_permissions: None,
+            stdout,
+            stderr: CapturedOutput::default(),
+            error: None,
+            output_last_message: Some(last_message),
+            grok_stream_usage_evidence: None,
+            grok_acp_parent_evidence: None,
+            cursor_managed_parent_evidence: None,
+            codex_parent_evidence: None,
+        }
     }
 
     pub(crate) fn output_last_message(&self) -> Option<&[u8]> {
