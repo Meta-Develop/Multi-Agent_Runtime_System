@@ -3625,7 +3625,13 @@ impl WorktreeManager {
             let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
             let registry_lock = registry_store.lock()?;
             let mut registry = registry_store.load(&registry_lock)?;
-            recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
+            recover_pending_operations_with_claims(
+                &repo,
+                &registry_store,
+                &registry_lock,
+                &mut registry,
+                claim_lock.as_ref(),
+            )?;
 
             if registry.operations.contains_key(&name) {
                 return Ok(RunLaneRetirementOutcome::preserved(

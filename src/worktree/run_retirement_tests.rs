@@ -607,7 +607,7 @@ fn run_retirement_recovers_across_interruption_windows_including_quarantine_and_
 ) -> Result<()> {
     // Window A: Crash after physical worktree rename to quarantine, BEFORE persisting WorktreeQuarantined,
     // combined with an active claim appearing before recovery -> must NOT orphan quarantine and must
-    // complete quarantine cleanup while failing closed on branch deletion if eligibility changed.
+    // complete quarantine cleanup cleanly.
     {
         let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
         let manager = WorktreeManager::new(&repo_path);
@@ -626,7 +626,10 @@ fn run_retirement_recovers_across_interruption_windows_including_quarantine_and_
             },
             head_oid,
         )?;
-        // Simulate physical move to quarantine before WorktreeQuarantined was persisted.
+        // Acquire an active claim on the lane, then simulate physical move to quarantine
+        // before WorktreeQuarantined was persisted.
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("crash-after-rename", ["README.md"])?;
         fs::rename(&binding.path, &wt_q)?;
         assert!(!binding.path.exists());
         assert!(wt_q.exists());
@@ -640,6 +643,7 @@ fn run_retirement_recovers_across_interruption_windows_including_quarantine_and_
         assert!(repo
             .find_reference(&format!("refs/heads/{}", record.branch))
             .is_err());
+        sync_store.release(claim.token)?;
     }
 
     // Window B: Crash after atomic branch deletion succeeded, BEFORE persisting BranchDeleted /
@@ -753,7 +757,9 @@ fn run_retirement_handles_prepared_empty_container_abort_and_container_backed_re
             },
             head_oid,
         )?;
-        // Interrupt right after preparing the empty quarantine container while source is still intact.
+        // Acquire the MARS removal worktree lock (as recovery does before quarantine)
+        // and interrupt right after preparing the empty quarantine container while source is intact.
+        ensure_removal_worktree_lock(&repo, &binding)?;
         let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
         crate::safe_state::interrupt_after_quarantine_container_prepare();
         assert!(quarantine_bound_directory(
@@ -766,7 +772,8 @@ fn run_retirement_handles_prepared_empty_container_abort_and_container_backed_re
         assert!(binding.path.exists());
         assert!(wt_q.exists());
 
-        // Add dirtiness before recovery -> must abort RemovePrepared and clean up empty container.
+        // Add dirtiness before recovery -> must abort RemovePrepared, clean up empty container,
+        // AND release the MARS removal Git worktree lock.
         fs::write(binding.path.join("dirty.txt"), "keep\n")?;
         let lock = store.lock()?;
         let mut registry = store.load(&lock)?;
@@ -778,9 +785,53 @@ fn run_retirement_handles_prepared_empty_container_abort_and_container_backed_re
             !wt_q.exists(),
             "prepared-but-empty quarantine container should be cleaned up on abort"
         );
+        let wt = repo.find_worktree("empty-container-abort")?;
+        assert_eq!(
+            wt.is_locked()?,
+            WorktreeLockStatus::Unlocked,
+            "MARS removal lock must be released when RemovePrepared aborts"
+        );
         assert!(repo
             .find_reference(&format!("refs/heads/{}", record.branch))
             .is_ok());
+    }
+
+    // Subcase C: Calling retire_run_lane when another lane has an intact RemovePrepared operation
+    // AND claims state exists must reuse the held claims lock without self-deadlocking.
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (_record_a, _inc_a) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "pending-lane-a".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let (_record_b, inc_b) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retiring-lane-b".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        // Initialize claims store so lock_run_retirement_claims acquires a real lock.
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("other-agent", ["README.md"])?;
+        let _ = prepare_run_retirement_operation(
+            &repo,
+            "pending-lane-a",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation: inc_b,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Retired);
+        sync_store.release(claim.token)?;
     }
 
     // Subcase B: Container-backed move completes before WorktreeQuarantined is persisted ->
