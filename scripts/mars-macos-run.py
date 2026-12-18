@@ -154,13 +154,14 @@ def is_plan_command(arguments):
 
 
 def is_strict_help_invocation(arguments):
-    """Recognize only exact 2- or 3-token help requests, never option-shaped literal goals."""
+    """Recognize exact subcommand help requests (1..3 non-flag tokens + --help/-h, or `<cmd> help ...`)."""
     if not arguments:
         return False
-    if len(arguments) == 2 and arguments[1] in ('--help', '-h'):
-        return True
-    if (len(arguments) == 3 and not arguments[1].startswith('-')
-            and arguments[2] in ('--help', '-h')):
+    if len(arguments) >= 2 and arguments[-1] in ('--help', '-h') and len(arguments) <= 4:
+        if all(not tok.startswith('-') for tok in arguments[:-1]):
+            return True
+    if (len(arguments) >= 2 and arguments[1] == 'help'
+            and all(not tok.startswith('-') for tok in arguments)):
         return True
     return False
 
@@ -324,7 +325,8 @@ def check_arguments(arguments, repo, state_dir):
         index += 1
     has_config = '--machine-global-config' in authority
     has_runtime_root_id = '--machine-global-runtime-root-id' in authority
-    if plan:
+    worktree_retention = arguments[:2] in (['worktree', 'gc'], ['worktree', 'lifecycle'])
+    if plan or worktree_retention:
         require(not has_runtime_root_id or has_config,
                 'Forward --machine-global-config when using --machine-global-runtime-root-id')
     elif requires_machine_global_flags(arguments):

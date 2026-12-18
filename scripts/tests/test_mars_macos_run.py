@@ -429,6 +429,17 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertIn('runtime identity verification failed', err)
         self.assertEqual(dispatched, [])
 
+        # Nested machine-global help forms and worktree gc/lifecycle with --machine-global-config succeed
+        for valid_cmd in (
+            ['machine-global', 'retention', 'quarantine', '--help'],
+            ['machine-global', 'retention', 'restore', '-h'],
+            ['machine-global', 'help', 'status'],
+            ['worktree', 'gc', '--repo', '.', '--machine-global-config', '/home/user/cfg/mg.json',
+             '--machine-global-worktree-root-id', 'wt', '--machine-global-correlation', 'c1'],
+        ):
+            rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + valid_cmd)
+            self.assertEqual(rc, 0, f'expected success for {valid_cmd}: {err}')
+
         # `machine-global claim` missing --config, missing --root-id, or using transient /run config must fail closed
         for bad_mg in (
             ['machine-global', 'claim', 'worker', '--root-id', 'runtime', '--path', 'foo'],
