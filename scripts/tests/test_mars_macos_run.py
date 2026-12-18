@@ -429,13 +429,20 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertIn('runtime identity verification failed', err)
         self.assertEqual(dispatched, [])
 
-        # `run help` and `resume help` treat `help` as positional plan/run-id, never as help
-        rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--', 'run', 'help'])
-        self.assertEqual(rc, 1)
-        self.assertIn('require explicit --machine-global-config', err)
-        rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--', 'resume', 'help'])
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(json.loads(out)['scope_unit'].startswith('mars-macos-run-'))
+        # `run help`, `supervise run help`, `supervise re-audit help a1`, and `resume`/`supervise resume help`
+        # treat `help` as positional plan/run-id, never as help
+        for pos_run in (
+            ['run', 'help'],
+            ['supervise', 'run', 'help'],
+            ['supervise', 're-audit', 'help', 'a1'],
+        ):
+            rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + pos_run)
+            self.assertEqual(rc, 1, f'expected machine-global refusal for {pos_run}')
+            self.assertIn('require explicit --machine-global-config', err)
+        for pos_resume in (['resume', 'help'], ['supervise', 'resume', 'help']):
+            rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + pos_resume)
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)['scope_unit'].startswith('mars-macos-run-'))
 
         # Nested machine-global help forms and worktree gc/lifecycle with --machine-global-config succeed
         for valid_cmd in (

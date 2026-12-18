@@ -161,16 +161,25 @@ SUBCOMMAND_PARENTS = frozenset((
 ))
 
 
+NESTED_SUBCOMMAND_PARENTS = frozenset((
+    ('machine-global', 'retention'),
+    ('inbox', 'workspace'),
+))
+
+
 def is_strict_help_invocation(arguments):
-    """Recognize exact subcommand help requests without misclassifying positional `help` on run/resume."""
+    """Recognize exact subcommand help requests without misclassifying positional `help` on leaf commands."""
     if not arguments:
         return False
     if len(arguments) >= 2 and arguments[-1] in ('--help', '-h') and len(arguments) <= 4:
         if all(not tok.startswith('-') for tok in arguments[:-1]):
             return True
-    if (len(arguments) >= 2 and arguments[0] in SUBCOMMAND_PARENTS
-            and 'help' in arguments[1:]
-            and all(not tok.startswith('-') for tok in arguments)):
+    if not all(not tok.startswith('-') for tok in arguments):
+        return False
+    if len(arguments) >= 2 and arguments[0] in SUBCOMMAND_PARENTS and arguments[1] == 'help':
+        return True
+    if (len(arguments) >= 3 and (arguments[0], arguments[1]) in NESTED_SUBCOMMAND_PARENTS
+            and arguments[2] == 'help'):
         return True
     return False
 
