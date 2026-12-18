@@ -4,6 +4,7 @@ import {
   isValidRepoPathInput,
   setupSessionProject,
   type RouteHandle,
+  type RouteKind,
   type SetupResult,
   type StorageReport,
   type WslReadinessResult,
@@ -27,6 +28,9 @@ function safePowerShellDistro(distribution: string) {
 }
 
 function hostSetupCommand(route: WslReadinessResult['route']) {
+  if (route.kind === 'lima') {
+    return `python3 scripts/mars-macos-setup.py --apply --vm ${route.instance}`
+  }
   if (
     route.kind === 'wsl' &&
     route.distribution &&
@@ -40,16 +44,19 @@ function hostSetupCommand(route: WslReadinessResult['route']) {
 export default function SessionsSetup({
   route,
   label,
+  routeKind = 'wsl',
   disabled,
   perform,
   onPrepared,
 }: {
   route: RouteHandle
   label: string
+  routeKind?: RouteKind
   disabled: boolean
   perform: (action: () => Promise<void>) => Promise<void>
   onPrepared: (result: SetupResult) => Promise<void>
 }) {
+  const isLima = routeKind === 'lima'
   const [repo, setRepo] = useState('')
   const [scope, setScope] = useState('')
   const [options, setOptions] = useState({
@@ -71,24 +78,34 @@ export default function SessionsSetup({
   }, [])
   const valid =
     isValidRepoPathInput(repo) &&
+    (!isLima || (repo.startsWith('/') && !repo.startsWith('//'))) &&
     /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(scope) &&
-    (!options.mars || options.mars.startsWith('/')) &&
+    (isLima || !options.mars || options.mars.startsWith('/')) &&
     (!options.validation_policy || options.validation_policy.startsWith('/')) &&
     (!options.apply_branch ||
       /^workbench\/[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(
         options.apply_branch,
       )) &&
-    (!options.inbox_project_root ||
+    (isLima ||
+      !options.inbox_project_root ||
       /^[A-Za-z]:[\\/]/.test(options.inbox_project_root))
   const selectedOptions = Object.fromEntries(
-    Object.entries(options).filter(([, value]) => value !== ''),
+    Object.entries(options).filter(
+      ([key, value]) =>
+        value !== '' &&
+        (!isLima || (key !== 'mars' && key !== 'inbox_project_root')),
+    ),
   )
   return (
     <section
       className="mt-4 border-t border-border-subtle pt-4"
-      aria-label="WSL project setup"
+      aria-label={isLima ? 'Lima project setup' : 'WSL project setup'}
     >
-      <h3 className="font-semibold">Set up an existing WSL project</h3>
+      <h3 className="font-semibold">
+        {isLima
+          ? 'Set up an existing Lima Linux VM project'
+          : 'Set up an existing WSL project'}
+      </h3>
       <p className="mt-2 text-sm">
         {label}. Preview checks your existing repository, installed MARS and
         Linux prerequisites. Confirming creates a private persistent Sessions
@@ -114,13 +131,15 @@ export default function SessionsSetup({
           })
         }}
       >
-        Check WSL readiness
+        {isLima ? 'Check Lima readiness' : 'Check WSL readiness'}
       </button>
       {readiness && (
         <WslReadiness
           readiness={readiness}
+          isLima={isLima}
           disabled={disabled}
           onUseMars={(mars) => {
+            if (isLima) return
             setOptions((current) => ({ ...current, mars }))
             setPreview(null)
             setPrepared(false)
@@ -143,12 +162,18 @@ export default function SessionsSetup({
         }}
       >
         <label className="mt-3 block text-sm">
-          Existing repository path (Linux or local Windows drive)
+          {isLima
+            ? 'Existing guest-private Linux repository path'
+            : 'Existing repository path (Linux or local Windows drive)'}
           <input
             className="field mt-1"
             value={repo}
             disabled={disabled}
-            placeholder="I:\projects\project or /mnt/i/projects/project"
+            placeholder={
+              isLima
+                ? '/home/<user>/repo'
+                : 'I:\\projects\\project or /mnt/i/projects/project'
+            }
             onChange={(event) => {
               setRepo(event.target.value)
               readinessGeneration.current += 1
@@ -182,11 +207,15 @@ export default function SessionsSetup({
         </p>
         {(
           [
-            [
-              'mars',
-              'Installed MARS executable (optional)',
-              '/nix/store/.../bin/mars',
-            ],
+            ...(isLima
+              ? []
+              : ([
+                  [
+                    'mars',
+                    'Installed MARS executable (optional)',
+                    '/nix/store/.../bin/mars',
+                  ],
+                ] as const)),
             [
               'validation_policy',
               'Trusted validation policy path (optional)',
@@ -197,11 +226,15 @@ export default function SessionsSetup({
               'Authorized apply target (optional)',
               'workbench/integration',
             ],
-            [
-              'inbox_project_root',
-              'Windows Inbox repository coordinate (optional)',
-              'C:\\Projects\\Project',
-            ],
+            ...(isLima
+              ? []
+              : ([
+                  [
+                    'inbox_project_root',
+                    'Windows Inbox repository coordinate (optional)',
+                    'C:\\Projects\\Project',
+                  ],
+                ] as const)),
           ] as const
         ).map(([key, name, placeholder]) => (
           <label key={key} className="mt-3 block text-sm">
@@ -274,16 +307,17 @@ export default function SessionsSetup({
                   {
                     repo: preview.repo,
                     github_repo: preview.github_repo,
-                    mars: preview.mars,
+                    ...(!isLima && { mars: preview.mars }),
                     ...(preview.validation_policy != null && {
                       validation_policy: preview.validation_policy,
                     }),
                     ...(preview.apply_branch != null && {
                       apply_branch: preview.apply_branch,
                     }),
-                    ...(preview.inbox_project_root != null && {
-                      inbox_project_root: preview.inbox_project_root,
-                    }),
+                    ...(!isLima &&
+                      preview.inbox_project_root != null && {
+                        inbox_project_root: preview.inbox_project_root,
+                      }),
                     confirm: preview.preview_id,
                   },
                   route,
@@ -309,10 +343,12 @@ export default function SessionsSetup({
 
 function WslReadiness({
   readiness,
+  isLima,
   disabled,
   onUseMars,
 }: {
   readiness: WslReadinessResult
+  isLima: boolean
   disabled: boolean
   onUseMars: (mars: string) => void
 }) {
@@ -323,8 +359,13 @@ function WslReadiness({
           candidate.compatible && candidate.physical_path === recommended,
       )
     : undefined
+  const limaRoute = isLima || readiness.route.kind === 'lima'
   const checks = [
-    ['systemd enabled in /etc/wsl.conf', readiness.wsl_conf_systemd],
+    ...(limaRoute
+      ? []
+      : ([
+          ['systemd enabled in /etc/wsl.conf', readiness.wsl_conf_systemd],
+        ] as const)),
     ['systemd user manager', readiness.systemd_user_manager],
     ['Linger', readiness.linger],
     ['Private runtime directory', readiness.runtime_dir_private],
@@ -337,7 +378,11 @@ function WslReadiness({
     ['Compatible installed MARS', recommended != null],
   ] as const
   return (
-    <div className="notice mt-3" role="region" aria-label="WSL readiness">
+    <div
+      className="notice mt-3"
+      role="region"
+      aria-label={limaRoute ? 'Lima readiness' : 'WSL readiness'}
+    >
       <section aria-label="Host prerequisites">
         <h4 className="font-semibold">Host prerequisites</h4>
         <p className="mt-1">
@@ -347,8 +392,8 @@ function WslReadiness({
         </p>
         <p className="mt-1 text-sm">
           Read-only check for Linux user {readiness.user} (uid {readiness.uid}).
-          No setup changes were made. Guest checks require a running
-          distribution.
+          No setup changes were made. Guest checks require a running{' '}
+          {limaRoute ? 'Lima VM' : 'distribution'}.
         </p>
         {readiness.running_state_guard && (
           <p className="mt-1 text-sm">{readiness.running_state_guard}</p>
@@ -394,7 +439,7 @@ function WslReadiness({
             .
           </p>
         )}
-        {recommended && (
+        {recommended && !limaRoute && (
           <button
             type="button"
             className="btn mt-2"
@@ -409,7 +454,8 @@ function WslReadiness({
         {readiness.machine_global_tmpfs_warning && (
           <p className="notice notice-warn mt-2 text-sm">
             The existing machine-global state root is on tmpfs (for example
-            under /run/user) and is lost when WSL restarts. Review the
+            under /run/user) and is lost when{' '}
+            {limaRoute ? 'the Lima VM' : 'WSL'} restarts. Review the
             machine-global configuration before relying on persistent sessions.
           </p>
         )}
@@ -420,9 +466,9 @@ function WslReadiness({
         )}
         {!readiness.ready && (
           <label className="mt-3 block text-sm">
-            One-shot host setup command (run in Windows PowerShell from the
-            portable Windows bundle folder containing the executable and
-            mars-wsl-setup.ps1, then check again)
+            {limaRoute
+              ? 'Host setup command (run in macOS Terminal from the MARS repository root, then check again)'
+              : 'One-shot host setup command (run in Windows PowerShell from the portable Windows bundle folder containing the executable and mars-wsl-setup.ps1, then check again)'}
             <input
               className="field mt-1 font-mono"
               readOnly
@@ -567,7 +613,11 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
         aria-label="Guest and host storage footprint"
       >
         <div>
-          <dt className="font-medium">Guest WSL root usage</dt>
+          <dt className="font-medium">
+            {readiness.route.kind === 'lima'
+              ? 'Guest Linux root usage'
+              : 'Guest WSL root usage'}
+          </dt>
           <dd>
             {observedBytes(budget?.used_bytes)} /{' '}
             {budget
@@ -575,41 +625,49 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
               : '5 GiB policy budget (usage unknown)'}
           </dd>
         </div>
-        <div>
-          <dt className="font-medium">Selected distribution VHD footprint</dt>
-          <dd>
-            {selectedFootprint?.status === 'complete'
-              ? 'Complete'
-              : 'Unknown / incomplete'}
-            {': '}
-            {selectedFootprint?.reason ??
-              'Not reported for the selected distribution.'}
-          </dd>
-        </div>
-        <div>
-          <dt className="font-medium">VHD file size</dt>
-          <dd>{observedBytes(selectedFootprint?.file_bytes)}</dd>
-        </div>
-        <div>
-          <dt className="font-medium">VHD allocated on-disk size</dt>
-          <dd>{observedBytes(selectedFootprint?.allocated_bytes)}</dd>
-        </div>
-        <div>
-          <dt className="font-medium">VHD sparse file</dt>
-          <dd>
-            {selectedFootprint?.sparse == null
-              ? 'Unknown'
-              : selectedFootprint.sparse
-                ? 'Yes'
-                : 'No'}
-          </dd>
-        </div>
+        {readiness.route.kind !== 'lima' && (
+          <>
+            <div>
+              <dt className="font-medium">
+                Selected distribution VHD footprint
+              </dt>
+              <dd>
+                {selectedFootprint?.status === 'complete'
+                  ? 'Complete'
+                  : 'Unknown / incomplete'}
+                {': '}
+                {selectedFootprint?.reason ??
+                  'Not reported for the selected distribution.'}
+              </dd>
+            </div>
+            <div>
+              <dt className="font-medium">VHD file size</dt>
+              <dd>{observedBytes(selectedFootprint?.file_bytes)}</dd>
+            </div>
+            <div>
+              <dt className="font-medium">VHD allocated on-disk size</dt>
+              <dd>{observedBytes(selectedFootprint?.allocated_bytes)}</dd>
+            </div>
+            <div>
+              <dt className="font-medium">VHD sparse file</dt>
+              <dd>
+                {selectedFootprint?.sparse == null
+                  ? 'Unknown'
+                  : selectedFootprint.sparse
+                    ? 'Yes'
+                    : 'No'}
+              </dd>
+            </div>
+          </>
+        )}
       </dl>
-      <p className="mt-1 text-sm">
-        Guest filesystem usage and the Windows VHD file and allocated sizes
-        measure different storage layers; freeing guest files may leave host
-        allocation unchanged. This check only observes these sizes.
-      </p>
+      {readiness.route.kind !== 'lima' && (
+        <p className="mt-1 text-sm">
+          Guest filesystem usage and the Windows VHD file and allocated sizes
+          measure different storage layers; freeing guest files may leave host
+          allocation unchanged. This check only observes these sizes.
+        </p>
+      )}
       <details className="mt-2 text-sm">
         <summary>Storage observations</summary>
         <dl>
