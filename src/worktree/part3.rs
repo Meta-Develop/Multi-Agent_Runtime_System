@@ -2996,25 +2996,39 @@ fn recover_pending_operations_without_creation_cleanliness_and_claims(
     Ok(())
 }
 
-fn recover_pending_operations_returning_preserved(
+fn recover_pending_operations_returning_preserved_with_claims(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
+    held_claims: Option<&LockedClaimsSnapshot>,
 ) -> Result<BTreeSet<String>> {
     recover_pending_operations_without_creation_cleanliness_inner(
-        repo, store, lock, registry, None, None, false,
+        repo,
+        store,
+        lock,
+        registry,
+        None,
+        held_claims,
+        false,
     )
 }
 
-fn recover_pending_operations_skipping_run_retirement(
+fn recover_pending_operations_skipping_run_retirement_with_claims(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
+    held_claims: Option<&LockedClaimsSnapshot>,
 ) -> Result<()> {
     let _ = recover_pending_operations_without_creation_cleanliness_inner(
-        repo, store, lock, registry, None, None, true,
+        repo,
+        store,
+        lock,
+        registry,
+        None,
+        held_claims,
+        true,
     )?;
     Ok(())
 }
@@ -3222,6 +3236,8 @@ enum RemoveRecoveryOutcome {
     },
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn recover_remove_operation_with_lease_using_target_liveness(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
@@ -3529,7 +3545,10 @@ fn recover_create_operation_in(
                     operation.name
                 );
             }
-            if final_path_exists {
+            // Validate reservation and clean up the MARS-owned branch BEFORE
+            // removing `final_path` or `staging_root`, so a branch-preservation
+            // rejection leaves the staging directory intact for a later retry.
+            let verified_reservation = if final_path_exists {
                 let reserved = root.bind_existing_direct_child_directory(&operation.name)?;
                 if reserved.identity() != prepared_identity || !reserved.is_empty()? {
                     bail!(
@@ -3537,6 +3556,12 @@ fn recover_create_operation_in(
                         operation.name
                     );
                 }
+                Some(reserved)
+            } else {
+                None
+            };
+            cleanup_create_branch_if_owned(repo, &operation)?;
+            if let Some(reserved) = verified_reservation {
                 record_pre_worktree_bypass(
                     &operation.name,
                     "delete_empty_pre_worktree_reservation_recovery",
@@ -3555,7 +3580,6 @@ fn recover_create_operation_in(
                 &staging_root_identity,
                 &operation.name,
             )?;
-            cleanup_create_branch_if_owned(repo, &operation)?;
             ctx.registry_mut()?.operations.remove(&operation.name);
             ctx.save_registry(store)?;
             return Ok(());
@@ -4738,6 +4762,37 @@ fn recover_remove_operation(
                 }
                 match operation.removal_safety.as_ref() {
                     Some(ManagedRemovalSafety::GarbageCollection { dirtiness, .. }) => {
+                        let retry_owner = binding
+                            .name
+                            .rsplit_once(".attempt-")
+                            .map(|(owner, _)| owner);
+                        let claim_matches = |claims: &[crate::sync::PathClaim]| {
+                            claims.iter().any(|claim| {
+                                claim.agent_id == binding.name
+                                    || retry_owner.is_some_and(|owner| claim.agent_id == owner)
+                            })
+                        };
+                        let claim_active = if let Some(snapshot) = held_claims {
+                            claim_matches(snapshot.claims())
+                        } else {
+                            let snapshot = try_lock_run_retirement_claims(repo)?;
+                            let active = claim_matches(snapshot.claims());
+                            _recovery_claims_guard = Some(snapshot);
+                            active
+                        };
+                        if claim_active {
+                            let err = Err(anyhow::anyhow!(
+                                "pending GC removal '{}' refused because lane or retry owner holds an active durable path claim",
+                                operation.name
+                            ));
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                return finish_with_neutral_claim_lock_verification(
+                                    err,
+                                    snapshot.verify(),
+                                );
+                            }
+                            return err;
+                        }
                         let current = gc_worktree_dirtiness(&verified.path)?;
                         let current_snapshot =
                             managed_gc_dirtiness_snapshot(&current).with_context(|| {
@@ -5291,6 +5346,15 @@ fn cleanup_create_branch_if_owned(
         .transpose()
         .context("create operation owned branch OID is malformed")?
         .context("create operation marked branch-owned without an owned OID")?;
+    let (Some(expected_stamp), Some(expected_line)) = (
+        operation.created_branch_ref_stamp.as_ref(),
+        operation.created_branch_reflog_first_line.as_deref(),
+    ) else {
+        // Without complete creation-time stamp + unique reflog proof (e.g.
+        // legacy operations or repos with reflogs disabled), preserve the
+        // branch while allowing safe recovery of the remaining creation state.
+        return Ok(());
+    };
     let branch = operation.branch.as_str();
     validate_branch_name(branch)?;
     let reference_name = format!("refs/heads/{branch}");
@@ -5307,22 +5371,18 @@ fn cleanup_create_branch_if_owned(
         ),
         Some(_) => {}
     }
-    if let Some(expected_stamp) = operation.created_branch_ref_stamp.as_ref() {
-        verify_retiring_branch_ref_stamp(
-            repo,
-            branch,
-            Some(expected_stamp),
-            "failed worktree creation cleanup",
-        )?;
-    }
-    if let Some(expected_line) = operation.created_branch_reflog_first_line.as_deref() {
-        let last_line = read_branch_reflog_lines_bounded(repo, branch)?
-            .and_then(|lines| lines.into_iter().last());
-        if last_line.as_deref() != Some(expected_line) {
-            bail!(
-                "branch '{branch}' reflog creation entry changed before failed worktree creation cleanup; preserving it"
-            );
-        }
+    verify_retiring_branch_ref_stamp(
+        repo,
+        branch,
+        Some(expected_stamp),
+        "failed worktree creation cleanup",
+    )?;
+    let last_line =
+        read_branch_reflog_lines_bounded(repo, branch)?.and_then(|lines| lines.into_iter().last());
+    if last_line.as_deref() != Some(expected_line) {
+        bail!(
+            "branch '{branch}' reflog creation entry changed before failed worktree creation cleanup; preserving it"
+        );
     }
     ensure_branch_not_checked_out_elsewhere(
         repo,

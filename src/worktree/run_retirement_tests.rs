@@ -2138,45 +2138,34 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
             .is_ok());
     }
 
-    // 16. Full GC MUST NOT remove a retry lane (`worker.attempt-2`) whose pending RunRetirement
-    //     was aborted because its base claim owner (`worker`) holds an active path claim,
-    //     AND failed-create `cleanup_create_branch_if_owned` MUST preserve a same-OID replaced branch!
+    // 16. Independent test: Aborted RunRetirement (NO active claim) on an otherwise GC-eligible
+    //     lane -> full GC MUST honor the preservation decision and keep the lane intact!
     {
         let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
         let manager = WorktreeManager::new(&repo_path);
         let (record, _incarnation) =
             manager.create_for_test_with_incarnation(WorktreeCreateOptions {
-                agent_id: "worker.attempt-2".to_string(),
+                agent_id: "aborted-retire-no-claim".to_string(),
                 branch: None,
                 base: None,
                 worktree_root: None,
             })?;
-        let sync_store = SyncStore::open(&repo_path)?;
-        let claim = sync_store.claim_paths("worker", ["README.md"])?;
-        let (store, binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+        let (_store, binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
             &repo,
-            "worker.attempt-2",
+            "aborted-retire-no-claim",
             RunRetirementBranchEligibility::ZeroCommit {
                 base_oid: head_oid.to_string(),
             },
             head_oid,
         )?;
-        {
-            let lock = store.lock()?;
-            let mut registry = store.load(&lock)?;
-            if let Some(ManagedRemovalSafety::RunRetirement {
-                claim_owner_agent_id,
-                ..
-            }) = registry
-                .operations
-                .get_mut("worker.attempt-2")
-                .and_then(|op| op.removal_safety.as_mut())
-            {
-                *claim_owner_agent_id = Some("worker".to_string());
-            }
-            store.save(&lock, &mut registry)?;
-        }
-        // Run full GC (dry_run = false, max_count = Some(0)) -> must preserve `worker.attempt-2`!
+        // Add a worktree-private ref so RunRetirement aborts & preserves (NO active claims exist).
+        let private_ref = binding
+            .metadata_dir
+            .join("refs")
+            .join("worktree")
+            .join("keep");
+        fs::create_dir_all(private_ref.parent().expect("parent"))?;
+        fs::write(&private_ref, format!("{head_oid}\n"))?;
         let _report = manager.gc(WorktreeGcOptions {
             worktree_root: None,
             dry_run: false,
@@ -2196,55 +2185,317 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
         })?;
         assert!(
             record.path.exists(),
-            "full GC must not remove a lane preserved by retirement recovery or active retry-owner claim"
+            "full GC must not remove a lane preserved by aborted RunRetirement"
+        );
+        assert!(private_ref.exists());
+    }
+
+    // 17. Independent test: Active retry-owner claim (`"worker"`) WITHOUT any pending retirement
+    //     -> full GC (`max_count = Some(0)`) MUST preserve `worker.attempt-2`!
+    {
+        let (_temp, repo_path, _repo, _head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "worker.attempt-2".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("worker", ["README.md"])?;
+        let _report = manager.gc(WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: false,
+            remove_targets: false,
+            targets_only: false,
+            retention: WorktreeRetentionPolicy {
+                max_age: None,
+                max_count: Some(0),
+                max_total_bytes: None,
+            },
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        })?;
+        assert!(
+            record.path.exists(),
+            "full GC must protect retry lane when base owner holds an active claim"
         );
         sync_store.release(claim.token)?;
+    }
 
-        // Also test failed-create `cleanup_create_branch_if_owned` rejecting a same-OID replaced branch.
-        let replaced_op = ManagedWorktreeOperation {
-            kind: ManagedWorktreeOperationKind::Create,
-            relative_paths: false,
-            phase: ManagedWorktreeOperationPhase::CreatePrepared,
-            name: binding.name.clone(),
-            root: binding.root.clone(),
-            root_identity: binding.root_identity.clone(),
-            path: binding.path.clone(),
-            prepared_path_identity: Some(binding.path_identity.clone()),
-            staging_root: None,
-            staging_root_identity: None,
-            staging_path: None,
-            staged_path_identity: None,
-            staged_metadata: None,
-            branch: binding.branch.clone(),
-            base_oid: head_oid.to_string(),
-            branch_preexisting_oid: None,
-            branch_ownership: ManagedBranchOwnership::CreatedByMars,
-            owned_branch_oid: Some(head_oid.to_string()),
-            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
-            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
-            binding: None,
-            delete_branch: false,
-            force: false,
-            expected_branch_oid: None,
-            gc_dirtiness_checksum: None,
-            removal_safety: None,
-            worktree_quarantine_path: None,
-            worktree_quarantine_identity: None,
-            metadata_quarantine_path: None,
-            metadata_quarantine_identity: None,
-        };
-        let ref_name = format!("refs/heads/{}", binding.branch);
-        repo.find_reference(&ref_name)?.delete()?;
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        repo.reference(&ref_name, head_oid, true, "user replaced branch")?;
-        let cleanup_err = cleanup_create_branch_if_owned(&repo, &replaced_op)
-            .expect_err("failed-create cleanup must preserve a same-OID replaced branch");
-        assert!(
-            format!("{cleanup_err:#}").contains("stamp changed")
-                || format!("{cleanup_err:#}").contains("reflog"),
-            "unexpected error: {cleanup_err:#}"
-        );
-        assert!(repo.find_reference(&ref_name).is_ok());
+    // 18. Independent test: Pending ordinary `GarbageCollection` `RemovePrepared` operation on
+    //     `worker.attempt-2` encountering a newly acquired active claim on `"worker"` ->
+    //     recovery fails closed and preserves `worker.attempt-2`!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "worker.attempt-2".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let binding = registry
+                .records
+                .get("worker.attempt-2")
+                .cloned()
+                .expect("binding");
+            let wt_q = deterministic_remove_quarantine_path(
+                &binding.root,
+                "worktree",
+                &binding.name,
+                &binding.path_identity,
+            );
+            let meta_q = deterministic_remove_quarantine_path(
+                &store.repository.common_dir.join("worktrees"),
+                "metadata",
+                &binding.name,
+                &binding.metadata_dir_identity,
+            );
+            registry.operations.insert(
+                binding.name.clone(),
+                ManagedWorktreeOperation {
+                    kind: ManagedWorktreeOperationKind::Remove,
+                    relative_paths: false,
+                    phase: ManagedWorktreeOperationPhase::RemovePrepared,
+                    name: binding.name.clone(),
+                    root: binding.root.clone(),
+                    root_identity: binding.root_identity.clone(),
+                    path: binding.path.clone(),
+                    prepared_path_identity: Some(binding.path_identity.clone()),
+                    staging_root: None,
+                    staging_root_identity: None,
+                    staging_path: None,
+                    staged_path_identity: None,
+                    staged_metadata: None,
+                    branch: binding.branch.clone(),
+                    base_oid: binding.base_oid.clone(),
+                    branch_preexisting_oid: None,
+                    branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                    owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                    created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                    created_branch_reflog_first_line: binding
+                        .created_branch_reflog_first_line
+                        .clone(),
+                    binding: Some(binding),
+                    delete_branch: false,
+                    force: true,
+                    expected_branch_oid: Some(head_oid.to_string()),
+                    gc_dirtiness_checksum: None,
+                    removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                        dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                        target: ManagedGcTargetSnapshot::Absent,
+                    }),
+                    worktree_quarantine_path: Some(wt_q),
+                    worktree_quarantine_identity: None,
+                    metadata_quarantine_path: Some(meta_q),
+                    metadata_quarantine_identity: None,
+                },
+            );
+            store.save(&lock, &mut registry)?;
+        }
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("worker", ["README.md"])?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+                .expect_err("pending GC recovery must refuse active retry-owner claim");
+            assert!(
+                format!("{err:#}").contains("active durable path claim"),
+                "unexpected error: {err:#}"
+            );
+        }
+        assert!(record.path.exists());
+        sync_store.release(claim.token)?;
+    }
+
+    // 19. End-to-end `CreatePrepared` recovery:
+    //     19a: Missing creation proof (`None`) -> preserves branch while cleanly recovering
+    //          reservation, staging root, and pending operation!
+    //     19b: Rejected creation proof (same-OID replaced branch) -> first recovery fails closed
+    //          AND leaves staging root intact; after removing the foreign branch, a second
+    //          recovery attempt succeeds cleanly!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        let worktree_root = default_worktree_root(&repo);
+        let root = SafeRoot::open_or_create_managed(&worktree_root)?;
+        let commit = repo.find_commit(head_oid)?;
+
+        // 19a: Missing proof preserves branch and cleans up remaining CreatePrepared state.
+        {
+            let name = "create-missing-proof".to_string();
+            let branch = "mars/create-missing-proof".to_string();
+            let reserved = root.reserve_direct_child_directory(&name)?;
+            let staging_name = root.random_direct_child_name("mars-stage")?;
+            let staging = root.reserve_direct_child_directory(&staging_name)?;
+            repo.branch(&branch, &commit, false)?;
+            {
+                let lock = store.lock()?;
+                let mut registry = store.load(&lock)?;
+                registry.operations.insert(
+                    name.clone(),
+                    ManagedWorktreeOperation {
+                        kind: ManagedWorktreeOperationKind::Create,
+                        relative_paths: false,
+                        phase: ManagedWorktreeOperationPhase::CreatePrepared,
+                        name: name.clone(),
+                        root: root.path().to_path_buf(),
+                        root_identity: root.identity().clone(),
+                        path: root.path().join(&name),
+                        prepared_path_identity: Some(reserved.identity().clone()),
+                        staging_root: Some(staging.path().to_path_buf()),
+                        staging_root_identity: Some(staging.identity().clone()),
+                        staging_path: Some(staging.path().join(&name)),
+                        staged_path_identity: None,
+                        staged_metadata: None,
+                        branch: branch.clone(),
+                        base_oid: head_oid.to_string(),
+                        branch_preexisting_oid: None,
+                        branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                        owned_branch_oid: Some(head_oid.to_string()),
+                        created_branch_ref_stamp: None,
+                        created_branch_reflog_first_line: None,
+                        binding: None,
+                        delete_branch: false,
+                        force: false,
+                        expected_branch_oid: None,
+                        gc_dirtiness_checksum: None,
+                        removal_safety: None,
+                        worktree_quarantine_path: None,
+                        worktree_quarantine_identity: None,
+                        metadata_quarantine_path: None,
+                        metadata_quarantine_identity: None,
+                    },
+                );
+                store.save(&lock, &mut registry)?;
+                recover_pending_operations_with_creation_cleanliness(
+                    &repo,
+                    &store,
+                    &lock,
+                    &mut registry,
+                    CreationCleanliness::TestOnly,
+                )?;
+                assert!(!registry.operations.contains_key(&name));
+            }
+            assert!(!reserved.path().exists());
+            assert!(!staging.path().exists());
+            assert!(
+                repo.find_reference(&format!("refs/heads/{branch}")).is_ok(),
+                "CreatePrepared without creation proof must preserve branch"
+            );
+        }
+
+        // 19b: Rejected proof (same-OID replacement) leaves staging root intact for retry.
+        {
+            let name = "create-rejected-proof".to_string();
+            let branch = "mars/create-rejected-proof".to_string();
+            let ref_name = format!("refs/heads/{branch}");
+            let reserved = root.reserve_direct_child_directory(&name)?;
+            let staging_name = root.random_direct_child_name("mars-stage")?;
+            let staging = root.reserve_direct_child_directory(&staging_name)?;
+            let token = "mars-branch-incarnation:1:test-rejected-proof";
+            let _b = create_branch_with_unique_reflog(&repo, &branch, &commit, Some(token))?;
+            let stamp = capture_loose_branch_ref_stamp(&repo, &branch)?;
+            let reflog_entry =
+                capture_branch_creation_reflog_entry_for_token(&repo, &branch, head_oid, token)?;
+            {
+                let lock = store.lock()?;
+                let mut registry = store.load(&lock)?;
+                registry.operations.insert(
+                    name.clone(),
+                    ManagedWorktreeOperation {
+                        kind: ManagedWorktreeOperationKind::Create,
+                        relative_paths: false,
+                        phase: ManagedWorktreeOperationPhase::CreatePrepared,
+                        name: name.clone(),
+                        root: root.path().to_path_buf(),
+                        root_identity: root.identity().clone(),
+                        path: root.path().join(&name),
+                        prepared_path_identity: Some(reserved.identity().clone()),
+                        staging_root: Some(staging.path().to_path_buf()),
+                        staging_root_identity: Some(staging.identity().clone()),
+                        staging_path: Some(staging.path().join(&name)),
+                        staged_path_identity: None,
+                        staged_metadata: None,
+                        branch: branch.clone(),
+                        base_oid: head_oid.to_string(),
+                        branch_preexisting_oid: None,
+                        branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                        owned_branch_oid: Some(head_oid.to_string()),
+                        created_branch_ref_stamp: stamp,
+                        created_branch_reflog_first_line: reflog_entry,
+                        binding: None,
+                        delete_branch: false,
+                        force: false,
+                        expected_branch_oid: None,
+                        gc_dirtiness_checksum: None,
+                        removal_safety: None,
+                        worktree_quarantine_path: None,
+                        worktree_quarantine_identity: None,
+                        metadata_quarantine_path: None,
+                        metadata_quarantine_identity: None,
+                    },
+                );
+                store.save(&lock, &mut registry)?;
+            }
+            // Replace the branch at the exact same OID.
+            repo.find_reference(&ref_name)?.delete()?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            repo.reference(&ref_name, head_oid, true, "user replaced branch")?;
+            {
+                let lock = store.lock()?;
+                let mut registry = store.load(&lock)?;
+                let err = recover_pending_operations_with_creation_cleanliness(
+                    &repo,
+                    &store,
+                    &lock,
+                    &mut registry,
+                    CreationCleanliness::TestOnly,
+                )
+                .expect_err("first recovery must reject replaced branch");
+                assert!(
+                    format!("{err:#}").contains("stamp changed")
+                        || format!("{err:#}").contains("reflog"),
+                    "unexpected error: {err:#}"
+                );
+                assert!(registry.operations.contains_key(&name));
+            }
+            assert!(
+                staging.path().exists(),
+                "staging root must remain intact so a second recovery attempt can succeed"
+            );
+            assert!(repo.find_reference(&ref_name).is_ok());
+
+            // Resolve the branch conflict (remove user branch) -> second recovery succeeds!
+            repo.find_reference(&ref_name)?.delete()?;
+            {
+                let lock = store.lock()?;
+                let mut registry = store.load(&lock)?;
+                recover_pending_operations_with_creation_cleanliness(
+                    &repo,
+                    &store,
+                    &lock,
+                    &mut registry,
+                    CreationCleanliness::TestOnly,
+                )?;
+                assert!(!registry.operations.contains_key(&name));
+            }
+            assert!(!reserved.path().exists());
+            assert!(!staging.path().exists());
+        }
+        let _ = repo_path;
     }
     Ok(())
 }
