@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  computeCostAndTokenSummary,
   computeDonutSegments,
+  computeModelSelectionShare,
   computeQuotaUtilizationSummary,
   computeRunAndReviewOutcomes,
   computeRuntimeSelectionShare,
@@ -26,11 +28,10 @@ function makeRun(id: string, overrides: Partial<SessionRun> = {}): SessionRun {
 }
 
 describe('analytics pure helpers', () => {
-  it('computes runtime selection share with honest unobserved grouping and model unavailability', () => {
+  it('computes runtime selection share with honest unobserved grouping', () => {
     const empty = computeRuntimeSelectionShare([])
     expect(empty.totalRuns).toBe(0)
     expect(empty.slices).toEqual([])
-    expect(empty.modelSelectionObservable).toBe(false)
 
     const summary = computeRuntimeSelectionShare([
       makeRun('r1', { mars: { available: true, runtime: 'codex' } }),
@@ -39,7 +40,6 @@ describe('analytics pure helpers', () => {
       makeRun('r4', { mars: { available: false, runtime: null } }),
     ])
     expect(summary.totalRuns).toBe(4)
-    expect(summary.modelSelectionObservable).toBe(false)
     expect(summary.slices).toEqual([
       { id: 'codex', label: 'codex', count: 2, percent: 50 },
       { id: 'claude-code', label: 'claude-code', count: 1, percent: 25 },
@@ -216,6 +216,133 @@ describe('analytics pure helpers', () => {
       'jst-sooner',
       'utc-later',
     ])
+  })
+
+  it('counts distinct (run, role, model) occurrences across process-observed roles without fabricating unobserved runs', () => {
+    const summary = computeModelSelectionShare([
+      makeRun('r1', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: ['gpt-5.4-mini', 'gpt-6.3-astra'],
+            roles: {
+              worker: {
+                models: ['gpt-6.3-astra', 'gpt-5.4-mini', 'gpt-6.3-astra'],
+                cost_usd: 0.3,
+                total_tokens: 900,
+              },
+              auditor: {
+                models: ['gpt-6.3-astra'],
+                cost_usd: 0.1,
+                total_tokens: 300,
+              },
+            },
+            total_cost_usd: 0.4,
+            total_tokens: 1200,
+            input_tokens: 900,
+            output_tokens: 300,
+            usage_complete: true,
+          },
+        },
+      }),
+      makeRun('r2', {
+        mars: { available: true, runtime: 'codex' },
+      }),
+    ])
+
+    // r1 has (worker, gpt-6.3-astra), (worker, gpt-5.4-mini), (auditor, gpt-6.3-astra) = 3 occurrences
+    expect(summary.totalRuns).toBe(2)
+    expect(summary.observedRuns).toBe(1)
+    expect(summary.unobservedRuns).toBe(1)
+    expect(summary.totalOccurrences).toBe(3)
+    expect(summary.slices).toEqual([
+      { id: 'gpt-6.3-astra', label: 'gpt-6.3-astra', count: 2, percent: 66.7 },
+      { id: 'gpt-5.4-mini', label: 'gpt-5.4-mini', count: 1, percent: 33.3 },
+    ])
+  })
+
+  it('tracks cost, token, and completeness coverage independently without reconstructing withheld aggregate cost', () => {
+    // Run with observed tokens + withheld aggregate cost + role cost present
+    const withheldCost = computeCostAndTokenSummary([
+      makeRun('withheld', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: ['gpt-6.3-astra'],
+            roles: {
+              worker: {
+                models: ['gpt-6.3-astra'],
+                cost_usd: 0.25,
+                total_tokens: 1000,
+              },
+            },
+            total_cost_usd: null,
+            total_tokens: 1000,
+            input_tokens: 700,
+            output_tokens: 300,
+            usage_complete: false,
+          },
+        },
+      }),
+      makeRun('unknown-comp', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: [],
+            roles: {},
+            total_cost_usd: null,
+            total_tokens: null,
+            input_tokens: null,
+            output_tokens: null,
+            usage_complete: null,
+          },
+        },
+      }),
+    ])
+
+    expect(withheldCost.observedCostRuns).toBe(0)
+    expect(withheldCost.unobservedCostRuns).toBe(2)
+    expect(withheldCost.totalCostUsd).toBeNull()
+    expect(withheldCost.observedTokenRuns).toBe(1)
+    expect(withheldCost.totalTokens).toBe(1000)
+    expect(withheldCost.completeUsageRuns).toBe(0)
+    expect(withheldCost.incompleteUsageRuns).toBe(1)
+    expect(withheldCost.unknownCompletenessRuns).toBe(1)
+    expect(withheldCost.roleBreakdown).toEqual([
+      {
+        role: 'worker',
+        observedCostRuns: 1,
+        totalCostUsd: 0.25,
+        observedTokenRuns: 1,
+        totalTokens: 1000,
+        models: ['gpt-6.3-astra'],
+      },
+    ])
+
+    // Genuine observed $0.00 cost stays numeric 0, distinct from null
+    const zeroCost = computeCostAndTokenSummary([
+      makeRun('zero', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: ['local-model'],
+            roles: {},
+            total_cost_usd: 0,
+            total_tokens: 50,
+            input_tokens: 30,
+            output_tokens: 20,
+            usage_complete: true,
+          },
+        },
+      }),
+    ])
+    expect(zeroCost.observedCostRuns).toBe(1)
+    expect(zeroCost.totalCostUsd).toBe(0)
+    expect(zeroCost.completeUsageRuns).toBe(1)
   })
 
   it('sorts quota utilization and preserves honest no-signal and failed outcomes', () => {

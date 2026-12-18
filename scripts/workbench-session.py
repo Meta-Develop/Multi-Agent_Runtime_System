@@ -14,6 +14,7 @@ import ssl
 from types import SimpleNamespace
 import json
 import copy
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -463,6 +464,95 @@ def operator_evidence(value):
     return {"version": 1, "progress": progress, "independent_review": rows,
             "truncated": truncated,
             **({"weekly_quota_warnings": list(dict.fromkeys(warnings))} if warnings else {})}
+
+
+TELEMETRY_ROLES = (
+    "supervisor",
+    "child_orchestrator",
+    "worker",
+    "gate_classifier",
+    "auditor",
+    "researcher",
+)
+MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+
+
+def _nonneg_float(value, label):
+    if value is None:
+        return None
+    require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+            "invalid_status", f"Invalid native {label}.")
+    return float(value)
+
+
+def _nonneg_int(value, label):
+    if value is None:
+        return None
+    require(type(value) is int and value >= 0,
+            "invalid_status", f"Invalid native {label}.")
+    return value
+
+
+def run_telemetry(final, runtime):
+    """Allowlist bounded model/cost/token telemetry from a finalized non-fake report."""
+    if not isinstance(final, dict) or runtime in (None, "fake"):
+        return None
+    roles = {}
+    all_models = set()
+    role_usage = final.get("role_usage")
+    if role_usage is not None:
+        require(isinstance(role_usage, dict), "invalid_status", "Invalid native role_usage.")
+        for role_name in TELEMETRY_ROLES:
+            if role_name not in role_usage:
+                continue
+            entry = role_usage[role_name]
+            require(isinstance(entry, dict), "invalid_status", "Invalid native role_usage entry.")
+            if entry.get("observation") != "process_observed":
+                continue
+            raw_models = entry.get("models", [])
+            require(isinstance(raw_models, list) and len(raw_models) <= 32
+                    and all(isinstance(slug, str) and MODEL_SLUG.fullmatch(slug) for slug in raw_models),
+                    "invalid_status", "Invalid native role model list.")
+            models = sorted(set(raw_models))
+            cost = _nonneg_float(entry.get("cost_usd"), "role cost_usd")
+            usage = entry.get("usage")
+            role_tokens = None
+            if usage is not None:
+                require(isinstance(usage, dict), "invalid_status", "Invalid native role usage.")
+                role_tokens = _nonneg_int(usage.get("total_tokens"), "role total_tokens")
+            if models or cost is not None or role_tokens is not None:
+                roles[role_name] = {
+                    "models": models,
+                    "cost_usd": cost,
+                    "total_tokens": role_tokens,
+                }
+                all_models.update(models)
+    require(len(all_models) <= 32, "invalid_status", "Too many distinct native models.")
+    models_union = sorted(all_models)
+    total_cost_usd = _nonneg_float(final.get("total_cost_usd"), "total_cost_usd")
+    total_usage = final.get("total_usage")
+    input_tokens = output_tokens = total_tokens = None
+    if total_usage is not None:
+        require(isinstance(total_usage, dict), "invalid_status", "Invalid native total_usage.")
+        input_tokens = _nonneg_int(total_usage.get("input_tokens"), "input_tokens")
+        output_tokens = _nonneg_int(total_usage.get("output_tokens"), "output_tokens")
+        total_tokens = _nonneg_int(total_usage.get("total_tokens"), "total_tokens")
+    usage_complete = final.get("usage_complete")
+    if usage_complete is not None:
+        require(type(usage_complete) is bool, "invalid_status", "Invalid native usage_complete.")
+    if (not roles and not models_union and total_cost_usd is None
+            and total_tokens is None and input_tokens is None
+            and output_tokens is None and usage_complete is None):
+        return None
+    return {
+        "models": models_union,
+        "roles": roles,
+        "total_cost_usd": total_cost_usd,
+        "total_tokens": total_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "usage_complete": usage_complete,
+    }
 
 
 def checkpoint_denial(value, native_id):
@@ -2561,6 +2651,7 @@ class Service:
                 row["qualified"] is False and row["outcome"] is None for row in evidence["independent_review"]),
                 "invalid_status", "Simulated review cannot supply independent review evidence.")
             success = final.get("success") if isinstance(final, dict) and runtime not in (None, "fake") else None
+            telemetry = run_telemetry(final, runtime)
             return {"available": True, "lifecycle": lifecycle,
                     "resume_gate_denial": denial,
                     "supported_next_action": (denial["next_safe_operation"] if denial else {
@@ -2570,7 +2661,8 @@ class Service:
                     "operator_evidence": evidence,
                     "final_report_exists": report.get("final_report_exists") is True,
                     "source_report_success": success if type(success) is bool else None,
-                    "runtime": runtime}
+                    "runtime": runtime,
+                    **({"telemetry": telemetry} if telemetry is not None else {})}
         except (ValueError, Refusal, RecursionError, TypeError, KeyError, AttributeError):
             return {"available": False, "error": "invalid_mars_status"}
 
