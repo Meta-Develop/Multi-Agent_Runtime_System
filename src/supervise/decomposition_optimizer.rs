@@ -107,14 +107,17 @@ fn is_writable_execution_assignment(assignment: &OrchestratorAssignment) -> bool
 }
 
 /// Single unified eligibility & grouping predicate for coalescing sibling
-/// execution assignments. Returns `None` when an assignment is ineligible.
+/// execution assignments. Returns `None` when an assignment is ineligible
+/// (including when it has scheduled descendants).
 fn coalesce_key(
     assignment: &OrchestratorAssignment,
     parent_assignment_id: Option<&str>,
+    scheduled_parents: &BTreeSet<&str>,
 ) -> Option<CoalesceKey> {
     if !is_writable_execution_assignment(assignment)
         || assignment.licensed_breakage.is_some()
         || !assignment.worker_assignments.is_empty()
+        || scheduled_parents.contains(assignment.id.as_str())
     {
         return None;
     }
@@ -131,11 +134,12 @@ fn can_coalesce(
     right: &OrchestratorAssignment,
     left_parent: Option<&str>,
     right_parent: Option<&str>,
+    scheduled_parents: &BTreeSet<&str>,
 ) -> bool {
     matches!(
         (
-            coalesce_key(left, left_parent),
-            coalesce_key(right, right_parent),
+            coalesce_key(left, left_parent, scheduled_parents),
+            coalesce_key(right, right_parent, scheduled_parents),
         ),
         (Some(lk), Some(rk)) if lk == rk
     )
@@ -282,6 +286,11 @@ pub(crate) fn analyze_plan_decomposition(
         })
         .collect();
 
+    let scheduled_parents: BTreeSet<&str> = ordered_entries
+        .iter()
+        .filter_map(|entry| entry.parent_assignment_id.as_deref())
+        .collect();
+
     let mut scopes_by_id: BTreeMap<&str, EffectiveWriteScope> = BTreeMap::new();
     for entry in &ordered_entries {
         let assignment = assignments_by_id[entry.assignment_id.as_str()];
@@ -371,6 +380,7 @@ pub(crate) fn analyze_plan_decomposition(
                 right_assignment,
                 left_entry.parent_assignment_id.as_deref(),
                 right_entry.parent_assignment_id.as_deref(),
+                &scheduled_parents,
             ) {
                 conflict_coalesce_pairs.push((left_id.to_string(), right_id.to_string()));
                 ConflictResolution::CoalesceAssignments
@@ -399,7 +409,11 @@ pub(crate) fn analyze_plan_decomposition(
     let mut sibling_groups: BTreeMap<CoalesceKey, Vec<&AssignmentScheduleEntry>> = BTreeMap::new();
     for entry in &ordered_entries {
         let assignment = assignments_by_id[entry.assignment_id.as_str()];
-        let Some(key) = coalesce_key(assignment, entry.parent_assignment_id.as_deref()) else {
+        let Some(key) = coalesce_key(
+            assignment,
+            entry.parent_assignment_id.as_deref(),
+            &scheduled_parents,
+        ) else {
             continue;
         };
         sibling_groups.entry(key).or_default().push(entry);
@@ -485,6 +499,387 @@ pub(crate) fn analyze_plan_decomposition(
         recommended_serial_edges,
         recommended_coalesce_groups,
     })
+}
+
+/// Materialized result of applying deterministic decomposition optimization
+/// (coalescing compatible over-fragmented or colliding sibling assignments).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OptimizedPlanDecomposition {
+    pub plan: SupervisorPlan,
+    pub schedule: Vec<AssignmentScheduleEntry>,
+    pub analysis: DecompositionAnalysis,
+    pub coalesced_groups: Vec<Vec<String>>,
+    pub original_assignment_count: usize,
+    pub optimized_assignment_count: usize,
+}
+
+fn validate_schedule_for_optimization(
+    plan: &SupervisorPlan,
+    schedule: Option<&[AssignmentScheduleEntry]>,
+) -> Result<Vec<AssignmentScheduleEntry>> {
+    let plan_ids: BTreeSet<&str> = plan.assignments.iter().map(|a| a.id.as_str()).collect();
+    if plan_ids.len() != plan.assignments.len() {
+        bail!("supervisor plan contains duplicate assignment IDs");
+    }
+    let mut entries = match schedule {
+        Some(entries) if !entries.is_empty() => entries.to_vec(),
+        _ => plan
+            .assignments
+            .iter()
+            .enumerate()
+            .map(|(flattened_index, assignment)| AssignmentScheduleEntry {
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+                flattened_index,
+            })
+            .collect(),
+    };
+    let mut seen_ids = BTreeSet::new();
+    for entry in &entries {
+        if !plan_ids.contains(entry.assignment_id.as_str()) {
+            bail!(
+                "schedule references unknown assignment '{}'",
+                entry.assignment_id
+            );
+        }
+        if !seen_ids.insert(entry.assignment_id.as_str()) {
+            bail!(
+                "schedule contains duplicate entry for assignment '{}'",
+                entry.assignment_id
+            );
+        }
+    }
+    if seen_ids.len() != plan_ids.len() {
+        bail!(
+            "schedule covers {} of {} plan assignments",
+            seen_ids.len(),
+            plan_ids.len()
+        );
+    }
+    entries.sort_by(|left, right| {
+        left.flattened_index
+            .cmp(&right.flattened_index)
+            .then_with(|| left.assignment_id.cmp(&right.assignment_id))
+    });
+    Ok(entries)
+}
+
+fn connected_coalesce_components(groups: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        for id in group {
+            let entry = adjacency.entry(id.clone()).or_default();
+            for other in group {
+                if other != id {
+                    entry.insert(other.clone());
+                }
+            }
+        }
+    }
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut components = Vec::new();
+    for node in adjacency.keys() {
+        if !visited.insert(node.clone()) {
+            continue;
+        }
+        let mut stack = vec![node.clone()];
+        let mut component = BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            component.insert(current.clone());
+            if let Some(neighbors) = adjacency.get(&current) {
+                for next in neighbors {
+                    if visited.insert(next.clone()) {
+                        stack.push(next.clone());
+                    }
+                }
+            }
+        }
+        if component.len() >= 2 {
+            components.push(component.into_iter().collect());
+        }
+    }
+    components
+}
+
+/// Apply deterministic sibling coalescing to a `SupervisorPlan` and schedule,
+/// preserving lineage integrity and invalidating stale per-assignment shape
+/// declarations on merged entries.
+pub(crate) fn optimize_plan_decomposition(
+    plan: &SupervisorPlan,
+    schedule: Option<&[AssignmentScheduleEntry]>,
+    policy: &DecompositionPolicy,
+) -> Result<OptimizedPlanDecomposition> {
+    let original_assignment_count = plan.assignments.len();
+    let ordered_schedule = validate_schedule_for_optimization(plan, schedule)?;
+    let initial_analysis = analyze_plan_decomposition(plan, Some(&ordered_schedule), policy)?;
+
+    let index_by_id: BTreeMap<&str, usize> = ordered_schedule
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| (entry.assignment_id.as_str(), idx))
+        .collect();
+    let parent_by_id: BTreeMap<&str, Option<&str>> = ordered_schedule
+        .iter()
+        .map(|entry| {
+            (
+                entry.assignment_id.as_str(),
+                entry.parent_assignment_id.as_deref(),
+            )
+        })
+        .collect();
+    let scheduled_parents: BTreeSet<&str> = ordered_schedule
+        .iter()
+        .filter_map(|entry| entry.parent_assignment_id.as_deref())
+        .collect();
+    let assignments_by_id: BTreeMap<&str, &OrchestratorAssignment> = plan
+        .assignments
+        .iter()
+        .map(|a| (a.id.as_str(), a))
+        .collect();
+
+    let raw_components =
+        connected_coalesce_components(&initial_analysis.recommended_coalesce_groups);
+    let mut coalesced_groups: Vec<Vec<String>> = Vec::new();
+    let mut merged_into_keeper: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut removed_ids: BTreeSet<String> = BTreeSet::new();
+
+    for mut component in raw_components {
+        component.sort_by_key(|id| index_by_id.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        // Fail-closed: verify every pair in the component satisfies can_coalesce.
+        let mut all_compatible = component.len() >= 2;
+        for i in 0..component.len() {
+            for j in (i + 1)..component.len() {
+                let left = assignments_by_id[component[i].as_str()];
+                let right = assignments_by_id[component[j].as_str()];
+                if !can_coalesce(
+                    left,
+                    right,
+                    parent_by_id[component[i].as_str()],
+                    parent_by_id[component[j].as_str()],
+                    &scheduled_parents,
+                ) {
+                    all_compatible = false;
+                }
+            }
+        }
+        if !all_compatible {
+            continue;
+        }
+        let keeper = component[0].clone();
+        for absorbed in component.iter().skip(1) {
+            removed_ids.insert(absorbed.clone());
+        }
+        coalesced_groups.push(component.clone());
+        merged_into_keeper.insert(keeper, component);
+    }
+
+    let mut optimized_assignments = Vec::new();
+    let mut optimized_schedule = Vec::new();
+
+    for entry in &ordered_schedule {
+        if removed_ids.contains(entry.assignment_id.as_str()) {
+            continue;
+        }
+        let mut assignment = assignments_by_id[entry.assignment_id.as_str()].clone();
+        if let Some(group_ids) = merged_into_keeper.get(&entry.assignment_id) {
+            let members: Vec<&OrchestratorAssignment> = group_ids
+                .iter()
+                .map(|id| assignments_by_id[id.as_str()])
+                .collect();
+
+            let mut paths = BTreeSet::new();
+            let mut modules = BTreeSet::new();
+            let mut symbols = BTreeSet::new();
+            let mut env_reqs = Vec::new();
+            let mut decision_refs = Vec::new();
+            let mut task_sections = Vec::new();
+            let mut note_sections = Vec::new();
+            let first_selection_source = members[0].selection_source;
+            let mut same_selection_source = true;
+
+            for member in &members {
+                for p in &member.assigned_paths {
+                    paths.insert(normalize_repo_relative_path(p)?);
+                }
+                for m in &member.semantic_modules {
+                    let trimmed = m.trim();
+                    if !trimmed.is_empty() {
+                        modules.insert(trimmed.to_string());
+                    }
+                }
+                for s in &member.semantic_symbols {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        symbols.insert(trimmed.to_string());
+                    }
+                }
+                for req in &member.environment_requirements {
+                    if !env_reqs.contains(req) {
+                        env_reqs.push(req.clone());
+                    }
+                }
+                for dref in &member.decision_refs {
+                    if !decision_refs.contains(dref) {
+                        decision_refs.push(dref.clone());
+                    }
+                }
+                if let Some(task) = member
+                    .task
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    task_sections.push(format!("[{}] {}", member.id, task));
+                }
+                if let Some(note) = member
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                {
+                    note_sections.push(note.to_string());
+                }
+                if member.selection_source != first_selection_source {
+                    same_selection_source = false;
+                }
+            }
+
+            // Invalidate stale assignment_shape since merged inputs changed.
+            assignment.assignment_shape = None;
+            assignment.selection_source = if same_selection_source {
+                first_selection_source
+            } else {
+                None
+            };
+            assignment.assigned_paths = paths.into_iter().collect();
+            assignment.semantic_modules = modules.into_iter().collect();
+            assignment.semantic_symbols = symbols.into_iter().collect();
+            assignment.environment_requirements = env_reqs;
+            assignment.decision_refs = decision_refs;
+            assignment.task = if task_sections.is_empty() {
+                None
+            } else {
+                Some(task_sections.join("\n\n"))
+            };
+            assignment.notes = if note_sections.is_empty() {
+                None
+            } else {
+                Some(note_sections.join("\n"))
+            };
+        }
+
+        let new_index = optimized_assignments.len();
+        optimized_assignments.push(assignment);
+        optimized_schedule.push(AssignmentScheduleEntry {
+            assignment_id: entry.assignment_id.clone(),
+            parent_assignment_id: entry.parent_assignment_id.clone(),
+            depth: entry.depth,
+            flattened_index: new_index,
+        });
+    }
+
+    let mut optimized_plan = plan.clone();
+    optimized_plan.assignments = optimized_assignments;
+    let optimized_assignment_count = optimized_plan.assignments.len();
+    let post_analysis =
+        analyze_plan_decomposition(&optimized_plan, Some(&optimized_schedule), policy)?;
+
+    Ok(OptimizedPlanDecomposition {
+        plan: optimized_plan,
+        schedule: optimized_schedule,
+        analysis: post_analysis,
+        coalesced_groups,
+        original_assignment_count,
+        optimized_assignment_count,
+    })
+}
+
+/// Adapt `DecompositionPolicy` from historical accept/reject counts using
+/// overflow-safe integer arithmetic and monotonic bounds.
+pub(crate) fn adapt_policy_for_outcome_history(
+    base: &DecompositionPolicy,
+    prior_rejections: u32,
+    prior_accepts: u32,
+) -> Result<DecompositionPolicy> {
+    base.validate()?;
+    let total = u128::from(prior_rejections) + u128::from(prior_accepts);
+    if total == 0 {
+        return Ok(base.clone());
+    }
+    let rejection_bp = (u128::from(prior_rejections) * u128::from(MAX_BASIS_POINTS)) / total;
+    let mut adapted = base.clone();
+    if rejection_bp >= 3_000 {
+        adapted.max_overhead_ratio_basis_points = base
+            .max_overhead_ratio_basis_points
+            .saturating_add(1_500)
+            .min(MAX_BASIS_POINTS);
+    } else if rejection_bp <= 1_000 && total >= 4 {
+        adapted.max_overhead_ratio_basis_points = if base.max_overhead_ratio_basis_points <= 2_000 {
+            base.max_overhead_ratio_basis_points
+        } else {
+            base.max_overhead_ratio_basis_points
+                .saturating_sub(1_000)
+                .max(2_000)
+        };
+    }
+    Ok(adapted)
+}
+
+fn is_path_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-')
+}
+
+fn contains_exact_path_token(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut search_from = 0;
+    while let Some(rel_idx) = text[search_from..].find(needle) {
+        let start = search_from + rel_idx;
+        let end = start + needle.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_path_token_char(c));
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_path_token_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + 1;
+        while search_from < text.len() && !text.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+    }
+    false
+}
+
+/// Narrow a repo-wide candidate path list to paths explicitly referenced in
+/// `goal_text` (boundary-checked). Falls back to `candidate_paths` unchanged
+/// when no explicit candidate paths appear in the goal text.
+pub(crate) fn narrow_goal_paths(goal_text: &str, candidate_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut matched = BTreeSet::new();
+    for candidate in candidate_paths {
+        let normalized = match normalize_repo_relative_path(candidate) {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        let as_str = normalized.to_string_lossy().replace('\\', "/");
+        if contains_exact_path_token(goal_text, &as_str) {
+            matched.insert(normalized);
+        }
+    }
+    if matched.is_empty() {
+        candidate_paths.to_vec()
+    } else {
+        matched.into_iter().collect()
+    }
 }
 
 #[cfg(test)]
@@ -779,5 +1174,139 @@ mod tests {
             ..Default::default()
         };
         assert!(analyze_plan_decomposition(&two_siblings, None, &invalid_policy).is_err());
+    }
+
+    #[test]
+    fn optimizes_over_fragmented_and_connected_component_siblings_and_invalidates_stale_shape() {
+        let mut a = execution_assignment("a", &["src/a.rs"], &["crate::a"], &["crate::a::f"]);
+        a.task = Some("implement a".to_string());
+        a.notes = Some("note-a".to_string());
+        a.selection_source = Some(AssignmentSelectionSource::Automatic);
+        let mut b = execution_assignment("b", &["src/a.rs", "src/b.rs"], &["crate::b"], &[]);
+        b.task = Some("implement b".to_string());
+        b.notes = Some("note-b".to_string());
+        b.selection_source = Some(AssignmentSelectionSource::Automatic);
+        let mut c = execution_assignment("c", &["src/b.rs", "src/c.rs"], &[], &["crate::c::g"]);
+        c.task = Some("implement c".to_string());
+        c.selection_source = Some(AssignmentSelectionSource::OperatorOverride);
+
+        let plan = plan_with(vec![a, b, c]);
+        let policy = DecompositionPolicy {
+            fixed_overhead_cost_microunits: 150_000,
+            estimated_marginal_path_cost_microunits: 100_000,
+            max_overhead_ratio_basis_points: 10_000,
+        };
+        let optimized = optimize_plan_decomposition(&plan, None, &policy).unwrap();
+        assert_eq!(optimized.original_assignment_count, 3);
+        assert_eq!(optimized.optimized_assignment_count, 1);
+        assert_eq!(
+            optimized.coalesced_groups,
+            vec![vec!["a".to_string(), "b".to_string(), "c".to_string()]]
+        );
+        let merged = &optimized.plan.assignments[0];
+        assert_eq!(merged.id, "a");
+        assert_eq!(merged.assignment_shape, None);
+        // Divergent selection_source across members clears to None.
+        assert_eq!(merged.selection_source, None);
+        assert_eq!(
+            merged.assigned_paths,
+            vec![
+                PathBuf::from("src/a.rs"),
+                PathBuf::from("src/b.rs"),
+                PathBuf::from("src/c.rs"),
+            ]
+        );
+        assert!(merged.task.as_deref().unwrap().contains("[a] implement a"));
+        assert!(merged.task.as_deref().unwrap().contains("[c] implement c"));
+        assert_eq!(merged.notes.as_deref(), Some("note-a\nnote-b"));
+        assert_eq!(optimized.schedule.len(), 1);
+        assert_eq!(optimized.schedule[0].flattened_index, 0);
+        assert!(optimized.analysis.conflicts.is_empty());
+        assert!(optimized.analysis.over_fragmented_groups.is_empty());
+    }
+
+    #[test]
+    fn excludes_scheduled_parents_from_coalescing_to_preserve_lineage() {
+        let p1 = execution_assignment("p1", &["src/shared.rs"], &[], &[]);
+        let p2 = execution_assignment("p2", &["src/shared.rs"], &[], &[]);
+        let child = execution_assignment("child", &["src/child.rs"], &[], &[]);
+        let plan = plan_with(vec![p1, p2, child]);
+        let schedule = vec![
+            AssignmentScheduleEntry {
+                assignment_id: "p1".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "p2".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 1,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "child".to_string(),
+                parent_assignment_id: Some("p1".to_string()),
+                depth: 2,
+                flattened_index: 2,
+            },
+        ];
+
+        let optimized =
+            optimize_plan_decomposition(&plan, Some(&schedule), &DecompositionPolicy::default())
+                .unwrap();
+        // p1 has scheduled child, so p1 and p2 must NOT coalesce (serialized instead).
+        assert_eq!(optimized.optimized_assignment_count, 3);
+        assert!(optimized.coalesced_groups.is_empty());
+        assert_eq!(
+            optimized.analysis.recommended_serial_edges,
+            vec![("p1".to_string(), "p2".to_string())]
+        );
+    }
+
+    #[test]
+    fn adapts_policy_monotonically_and_handles_u32_max_counts() {
+        let base = DecompositionPolicy {
+            max_overhead_ratio_basis_points: 6_000,
+            ..Default::default()
+        };
+        // Zero samples -> no-op
+        assert_eq!(adapt_policy_for_outcome_history(&base, 0, 0).unwrap(), base);
+        // High rejection (50%) -> relax by +1500 bp
+        let relaxed = adapt_policy_for_outcome_history(&base, 5, 5).unwrap();
+        assert_eq!(relaxed.max_overhead_ratio_basis_points, 7_500);
+        // High acceptance (0% rejection, >=4 samples) -> tighten by -1000 bp
+        let tightened = adapt_policy_for_outcome_history(&base, 0, 10).unwrap();
+        assert_eq!(tightened.max_overhead_ratio_basis_points, 5_000);
+        // Base already <= 2000 bp must NEVER increase on high acceptance
+        let low_base = DecompositionPolicy {
+            max_overhead_ratio_basis_points: 1_200,
+            ..Default::default()
+        };
+        let monotonic = adapt_policy_for_outcome_history(&low_base, 0, 20).unwrap();
+        assert_eq!(monotonic.max_overhead_ratio_basis_points, 1_200);
+        // u32::MAX counts must not overflow
+        let huge = adapt_policy_for_outcome_history(&base, u32::MAX, u32::MAX).unwrap();
+        assert_eq!(huge.max_overhead_ratio_basis_points, 7_500);
+    }
+
+    #[test]
+    fn narrows_goal_paths_with_exact_token_boundaries_and_safe_fallback() {
+        let candidates = vec![
+            PathBuf::from("src/foo.rs"),
+            PathBuf::from("src/foo.rs.bak"),
+            PathBuf::from("other/src/foo.rs"),
+            PathBuf::from("src/bar.rs"),
+        ];
+        let goal = "Update `src/foo.rs` and add tests; do not touch anything else.";
+        assert_eq!(
+            narrow_goal_paths(goal, &candidates),
+            vec![PathBuf::from("src/foo.rs")]
+        );
+        // When goal mentions no explicit candidate paths, return candidates unchanged
+        assert_eq!(
+            narrow_goal_paths("Refactor overall architecture cleanly.", &candidates),
+            candidates
+        );
     }
 }
