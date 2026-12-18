@@ -1449,7 +1449,7 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-12-18.4");
+    assert_eq!(priors.revision, "2026-12-18.5");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
     assert_eq!(priors.models.len(), 17);
@@ -4166,25 +4166,9 @@ fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_bo
 
     let agy = find_prior("antigravity", "gemini-4-neon-high");
     assert!(!agy.prohibited);
-    assert!(!agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::AcceptanceGate));
-    assert!(!agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::ReviewAuditor));
-    assert!(!agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::TerminalLeaf));
-    assert!(agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::Delegating));
-    assert!(agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::ConflictResolution));
-    assert!(agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::GitPublication));
-    assert!(agy
-        .prohibited_authority_roles
-        .contains(&AuthorityRole::UnknownJudgment));
+    assert!(
+        agy.prohibited_authority_roles.is_empty(),
+        "antigravity/gemini-4-neon-high must not hardcode prohibited authority roles: {:?}",
+        agy.prohibited_authority_roles
+    );
 }

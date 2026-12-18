@@ -1044,6 +1044,24 @@ impl RuntimeAdapterConfig {
         })
     }
 
+    pub(crate) fn antigravity_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_antigravity_read_only_descriptor()?;
+        antigravity::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!(
+                "Antigravity read-only launch contract refused: workspace must be an absolute path"
+            );
+        }
+        Ok(RuntimeCapabilities {
+            writable_workspace: WorkspaceWritability::Unsupported,
+            side_effect_confinement: SideEffectConfinement::Verified,
+            ..RuntimeCapabilities::ANTIGRAVITY
+        })
+    }
+
     /// Prove one exact fresh bare Claude managed-Worker invocation. This does
     /// not alter the static Claude capability row or admit primary writes.
     pub(crate) fn claude_managed_launch_contract(

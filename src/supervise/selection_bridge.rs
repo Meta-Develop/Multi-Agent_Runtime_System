@@ -3803,38 +3803,18 @@ fn append_vibe_catalog(
     Ok(())
 }
 
-/// Antigravity (`agy`) is exposed to managed-worktree terminal Workers,
-/// read-only Researcher, Auditor, and GateClassifier selection profiles, and
-/// Supervisor (`AcceptanceGate`) selection when a bound frozen executable and
-/// prior rows are present. Delegating coordinator roles (`ChildOrchestrator`,
-/// `Delegating`) and prohibited authorities (`ConflictResolution`,
-/// `GitPublication`, `UnknownJudgment`) remain excluded because live `agy`
-/// lacks preventive CLI subagent disablement.
+/// Antigravity (`agy`) is exposed across all roles (managed-worktree terminal
+/// Workers, read-only Researcher, Auditor, GateClassifier, captured-envelope
+/// ChildOrchestrator, and Supervisor) when a bound frozen executable and prior
+/// rows are present.
 fn append_antigravity_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
-    role: AgentRole,
+    _role: AgentRole,
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<()> {
-    let role_admitted = matches!(
-        role,
-        AgentRole::Worker
-            | AgentRole::Researcher
-            | AgentRole::Auditor
-            | AgentRole::GateClassifier
-            | AgentRole::Supervisor
-    );
-    let authority_admitted = !matches!(
-        task.authority_role,
-        AuthorityRole::Delegating
-            | AuthorityRole::ConflictResolution
-            | AuthorityRole::GitPublication
-            | AuthorityRole::UnknownJudgment
-    );
-    if !role_admitted
-        || !authority_admitted
-        || debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
+    if debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
         || catalogs
             .iter()
             .any(|catalog| catalog.runtime == "antigravity")

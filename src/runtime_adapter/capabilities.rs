@@ -63,6 +63,25 @@ impl AdapterId {
         Ok(self.managed_parent_control_protocol())
     }
 
+    /// Transport admission for adapters whose CLI lacks a preventive subagent-disable
+    /// flag (currently `AdapterId::Antigravity`), where read-only confinement
+    /// (`--mode plan`) and post-turn stream custody verification (`ReadOnly` mode)
+    /// audit tool usage instead of falsely claiming preventive disablement.
+    pub fn managed_parent_control_transport_with_post_turn_audit(
+        self,
+        capabilities: RuntimeCapabilities,
+    ) -> Result<crate::selection::routing_policy::ControlTransport, String> {
+        if self != Self::Antigravity {
+            return Err(
+                "post-turn delegation audit transport is only admitted for Antigravity".to_string(),
+            );
+        }
+        if let Some(reason) = capabilities.read_only_inner_contract_refusal() {
+            return Err(format!("managed parent confinement refused: {reason}"));
+        }
+        Ok(self.managed_parent_control_protocol())
+    }
+
     pub const ALL: [Self; 9] = [
         Self::Codex,
         Self::Fake,

@@ -709,6 +709,11 @@ fn bind_selected_runtime_launch(
             bail!("researcher requires a supported strict Linux read-only runtime");
         }
     }
+    let managed_control_parent = purpose.is_managed_parent()
+        && assignment.role == AgentRole::ChildOrchestrator
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+        && !assignment.worker_assignments.is_empty();
     let antigravity_read_only = launch_runtime == SupervisorRuntime::Antigravity
         && matches!(
             assignment.role,
@@ -724,9 +729,10 @@ fn bind_selected_runtime_launch(
     if launch_runtime == SupervisorRuntime::Antigravity
         && !antigravity_read_only
         && !antigravity_writable_worker
+        && !managed_control_parent
     {
         bail!(
-            "Antigravity is restricted to execution-phase non-delegating terminal Workers or read-only Researcher/Auditor/GateClassifier assignments; delegating and coordinator roles are refused"
+            "Antigravity is restricted to execution-phase non-delegating terminal Workers, read-only Researcher/Auditor/GateClassifier assignments, or managed captured-envelope ChildOrchestrator turns"
         );
     }
     let deepseek_read_only = launch_runtime == SupervisorRuntime::DeepSeek
@@ -826,11 +832,6 @@ fn bind_selected_runtime_launch(
         )
         && assignment.effective_role_category().is_read_only()
         && assignment.worker_assignments.is_empty();
-    let managed_control_parent = purpose.is_managed_parent()
-        && assignment.role == AgentRole::ChildOrchestrator
-        && assignment.phase == AssignmentPhase::Execution
-        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
-        && !assignment.worker_assignments.is_empty();
     if launch_runtime.is_adapter_subprocess()
         && !gemini_read_only
         && !deepseek_read_only
@@ -840,7 +841,9 @@ fn bind_selected_runtime_launch(
         && !(managed_control_parent
             && matches!(
                 launch_runtime,
-                SupervisorRuntime::ClaudeCode | SupervisorRuntime::Vibe
+                SupervisorRuntime::ClaudeCode
+                    | SupervisorRuntime::Vibe
+                    | SupervisorRuntime::Antigravity
             ))
         && !loaded_route
     {
@@ -6012,6 +6015,8 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 run.verify_claude_read_only_evidence(&prepared.command)?;
             } else if prepared.launch_runtime == SupervisorRuntime::Vibe {
                 run.verify_vibe_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::Antigravity {
+                run.verify_antigravity_read_only_evidence(&prepared.command)?;
             }
             let bytes = run
                 .output_last_message()
@@ -22329,7 +22334,7 @@ done
     }
 
     #[test]
-    fn bind_selected_runtime_launch_admits_antigravity_worker_and_read_only_roles_while_refusing_coordinators(
+    fn bind_selected_runtime_launch_admits_antigravity_worker_read_only_and_managed_parent(
     ) -> Result<()> {
         let (_temporary, repo) = super::super::tests::injected_repository();
         std::fs::write(repo.join("prompt.md"), "Inspect README.md.")?;
@@ -22539,7 +22544,94 @@ done
         )
         .is_err());
 
-        // Coordinator / delegating roles (Supervisor and ChildOrchestrator) remain refused.
+        // Ordinary (non-managed) coordinator/delegating turns remain refused,
+        // while managed captured-envelope ChildOrchestrator turns are admitted
+        // read-only with --mode plan.
+        let child_orch_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-child-orch",
+            "phase": "execution",
+            "role": "child_orchestrator",
+            "assigned_paths": ["README.md"],
+            "role_category": "delegating_coordinator",
+            "worker_assignments": [{
+                "id": "nested-w1",
+                "phase": "execution",
+                "role": "worker",
+                "assigned_paths": ["README.md"],
+                "role_category": "non_delegating_terminal_worker",
+                "worker_assignments": []
+            }]
+        }))?;
+        let bound = super::bind_selected_runtime_launch(
+            command().with_agent_lifecycle(
+                &repo,
+                "child_orchestrator",
+                options.run_id.as_str(),
+                "agy-child-orch",
+            ),
+            &child_orch_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::ManagedParentInitial,
+        )?;
+        assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+        assert_eq!(
+            bound
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+        // Verify transport admission for both initial and continuation turns.
+        assert_eq!(
+            bound
+                .command
+                .managed_parent_control_transport(SupervisorRuntime::Antigravity)?,
+            crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+        );
+        let continuation_cmd = bound.command.clone().with_captured_envelope_continuation();
+        assert_eq!(
+            continuation_cmd.managed_parent_control_transport(SupervisorRuntime::Antigravity)?,
+            crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+        );
+
+        // Verify post-turn read-only custody checks workspace match and rejects mismatched init cwd.
+        let envelope_text =
+            "{\"worker_requests\":[{\"request_id\":\"req-1\",\"worker_id\":\"nested-w1\"}]}";
+        let canonical_ws = std::fs::canonicalize(&bound.command.cwd)?;
+        let make_stream = |init_cwd: &Path| {
+            format!(
+                "{{\"event\":\"init\",\"conversation_id\":\"conv-1\",\"init\":{{\"model\":\"gemini-4-neon-high\",\"cwd\":{}}}}}\n\
+                 {{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-1\",\"status\":\"SUCCESS\",\"response\":{}}}}}\n",
+                serde_json::to_string(&init_cwd.to_string_lossy()).unwrap(),
+                serde_json::to_string(envelope_text).unwrap(),
+            )
+            .into_bytes()
+        };
+        let make_run = |stream: Vec<u8>| -> crate::external_agent::ExternalAgentRun {
+            crate::external_agent::ExternalAgentRun::from_synthetic_capture(
+                bound.command.cwd.clone(),
+                stream,
+                envelope_text.as_bytes().to_vec(),
+            )
+        };
+        assert!(make_run(make_stream(&canonical_ws))
+            .verify_antigravity_read_only_evidence(&bound.command)
+            .is_ok());
+        let other_dir = tempfile::tempdir()?;
+        assert!(
+            make_run(make_stream(other_dir.path()))
+                .verify_antigravity_read_only_evidence(&bound.command)
+                .is_err(),
+            "mismatched init cwd must be refused by Antigravity read-only custody"
+        );
+
         for coordinator_json in [
             json!({
                 "id": "agy-supervisor",
@@ -22550,7 +22642,7 @@ done
                 "worker_assignments": []
             }),
             json!({
-                "id": "agy-child-orch",
+                "id": "agy-child-orch-ordinary",
                 "phase": "execution",
                 "role": "child_orchestrator",
                 "assigned_paths": ["README.md"],

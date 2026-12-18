@@ -284,8 +284,7 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
 }
 
 #[test]
-fn antigravity_selects_worker_and_judgment_fallback_while_blocking_prohibited_authorities(
-) -> Result<()> {
+fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let (_temporary, repo) = crate::supervise::tests::injected_repository();
     let _binding = bind_multi_runtime_programs(&repo, &[SupervisorRuntime::Antigravity])?;
@@ -441,21 +440,23 @@ fn antigravity_selects_worker_and_judgment_fallback_while_blocking_prohibited_au
         );
     }
 
-    // 3. Prohibited authorities must fail closed even when Codex is completely absent.
-    for prohibited in [
+    // 3. Previously prohibited authorities now also admit Antigravity Neon xhigh
+    //    when stronger exact-evidence Codex candidates are absent.
+    for authority in [
         AuthorityRole::GitPublication,
         AuthorityRole::ConflictResolution,
         AuthorityRole::Delegating,
         AuthorityRole::UnknownJudgment,
     ] {
-        let decision = selection::select(&make_judgment_input(prohibited, false)?)?;
-        assert_eq!(
-            decision.status,
-            selection::DecisionStatus::FailClosed,
-            "antigravity must never be selected for {:?}",
-            prohibited
-        );
-        assert!(decision.choice.is_none());
+        let decision = selection::select(&make_judgment_input(authority, false)?)?;
+        let choice = decision
+            .choice
+            .as_ref()
+            .with_context(|| format!("expected antigravity selection for {authority:?}"))?;
+        assert_eq!(decision.status, selection::DecisionStatus::Selected);
+        assert_eq!(choice.candidate.runtime, "antigravity");
+        assert_eq!(choice.candidate.model, "gemini-4-neon-high");
+        assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
     }
 
     Ok(())
@@ -625,8 +626,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
     assert_eq!(catalogs.len(), 1);
     assert_eq!(catalogs[0].revision, "existing-fixture");
 
-    // Supervisor (AcceptanceGate) is admitted, while ChildOrchestrator (Delegating)
-    // remains excluded because live `agy` lacks preventive CLI subagent disablement.
+    // Both Supervisor (AcceptanceGate) and ChildOrchestrator (Delegating) are admitted.
     let mut supervisor_catalogs = Vec::new();
     let supervisor_task = task_profile_for_role(AgentRole::Supervisor);
     append_antigravity_catalog(
@@ -639,16 +639,17 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
     assert_eq!(supervisor_catalogs.len(), 1);
     assert_eq!(supervisor_catalogs[0].runtime, "antigravity");
 
-    let mut excluded_catalogs = Vec::new();
-    let excluded_task = task_profile_for_role(AgentRole::ChildOrchestrator);
+    let mut child_orch_catalogs = Vec::new();
+    let child_orch_task = task_profile_for_role(AgentRole::ChildOrchestrator);
     append_antigravity_catalog(
-        &mut excluded_catalogs,
+        &mut child_orch_catalogs,
         AgentRole::ChildOrchestrator,
         None,
-        &excluded_task,
+        &child_orch_task,
         &priors,
     )?;
-    assert!(excluded_catalogs.is_empty());
+    assert_eq!(child_orch_catalogs.len(), 1);
+    assert_eq!(child_orch_catalogs[0].runtime, "antigravity");
 
     // Debug override pinning codex must suppress antigravity operator-declared catalog.
     let override_codex = DebugOverride {
