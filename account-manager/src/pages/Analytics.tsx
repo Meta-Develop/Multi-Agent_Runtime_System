@@ -138,6 +138,8 @@ export default function Analytics() {
     computeRunAndReviewOutcomes(runs)
   const quotaSummary = computeQuotaUtilizationSummary(quota)
 
+  const hasObservedRuns = !runsLoading && runSource.kind !== 'unavailable'
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -154,10 +156,11 @@ export default function Analytics() {
           <span role="status">Loading session observations…</span>
         ) : runSource.kind === 'session-list' ? (
           <span>
-            Sample: <strong className="text-ink">{runs.length}</strong> run(s)
-            from <strong className="text-ink">{runSource.routeLabel}</strong>
+            Observed <strong className="text-ink">{runs.length}</strong>{' '}
+            {runs.length === 1 ? 'run' : 'runs'} on the first page from{' '}
+            <strong className="text-ink">{runSource.routeLabel}</strong>
             {runSource.hasMore
-              ? ' (showing latest 50; older runs are uncounted).'
+              ? '; additional runs beyond this page are excluded.'
               : '.'}
           </span>
         ) : runSource.kind === 'overview-single' ? (
@@ -190,12 +193,23 @@ export default function Analytics() {
                 wire; chart reflects observed runtimes only.
               </p>
             </div>
-            <span className="rounded bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
-              {runtimeShare.totalRuns} runs
-            </span>
+            {hasObservedRuns && (
+              <span className="rounded bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+                {runtimeShare.totalRuns} runs
+              </span>
+            )}
           </div>
 
-          {runtimeShare.totalRuns === 0 ? (
+          {runsLoading ? (
+            <p className="mt-6 text-sm text-ink-muted" role="status">
+              Loading runtime observations…
+            </p>
+          ) : !hasObservedRuns ? (
+            <p className="mt-6 text-sm text-ink-muted">
+              Runtime selection share is unavailable until a session route is
+              observed.
+            </p>
+          ) : runtimeShare.totalRuns === 0 ? (
             <p className="mt-6 text-sm text-ink-muted">
               No observed runs yet. Start a MARS run to populate runtime
               selection share.
@@ -271,55 +285,66 @@ export default function Analytics() {
             unqualified or procedural reviews.
           </p>
 
-          <div className="mt-4 space-y-4">
-            <div>
-              <p className="mb-1.5 text-xs font-medium text-ink">
-                Runs ({runOutcomes.totalRuns})
-              </p>
-              <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-                <MetricTile
-                  label="Confirmed succeeded"
-                  value={runOutcomes.confirmedSucceeded}
-                />
-                <MetricTile label="Failed" value={runOutcomes.failed} />
-                <MetricTile
-                  label="Exited (unconfirmed)"
-                  value={runOutcomes.exitedUnconfirmed}
-                />
-                <MetricTile label="Running" value={runOutcomes.running} />
-                <MetricTile
-                  label="Other (stopped/unknown)"
-                  value={runOutcomes.other}
-                />
-              </dl>
-            </div>
-
-            <div className="border-t border-border-subtle pt-4">
-              <p className="mb-1.5 text-xs font-medium text-ink">
-                Independent Reviews ({reviewOutcomes.totalReviews})
-              </p>
-              <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-                <MetricTile
-                  label="Qualified accept"
-                  value={reviewOutcomes.qualifiedAccept}
-                />
-                <MetricTile
-                  label="Qualified reject"
-                  value={reviewOutcomes.qualifiedReject}
-                />
-                <MetricTile
-                  label="Procedural / unqualified"
-                  value={reviewOutcomes.proceduralOrUnqualified}
-                />
-              </dl>
-              {reviewOutcomes.truncatedEvidenceRuns > 0 && (
-                <p className="mt-2 text-xs text-warn">
-                  {reviewOutcomes.truncatedEvidenceRuns} run(s) had truncated
-                  operator evidence; review totals may be incomplete.
+          {runsLoading ? (
+            <p className="mt-4 text-sm text-ink-muted" role="status">
+              Loading run and review outcomes…
+            </p>
+          ) : !hasObservedRuns ? (
+            <p className="mt-4 text-sm text-ink-muted">
+              Run and independent-review outcomes are unavailable until a
+              session route is observed.
+            </p>
+          ) : (
+            <div className="mt-4 space-y-4">
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-ink">
+                  Runs ({runOutcomes.totalRuns})
                 </p>
-              )}
+                <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                  <MetricTile
+                    label="Confirmed succeeded"
+                    value={runOutcomes.confirmedSucceeded}
+                  />
+                  <MetricTile label="Failed" value={runOutcomes.failed} />
+                  <MetricTile
+                    label="Exited (unconfirmed)"
+                    value={runOutcomes.exitedUnconfirmed}
+                  />
+                  <MetricTile label="Running" value={runOutcomes.running} />
+                  <MetricTile
+                    label="Other (stopped/unknown)"
+                    value={runOutcomes.other}
+                  />
+                </dl>
+              </div>
+
+              <div className="border-t border-border-subtle pt-4">
+                <p className="mb-1.5 text-xs font-medium text-ink">
+                  Independent Reviews ({reviewOutcomes.totalReviews})
+                </p>
+                <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                  <MetricTile
+                    label="Qualified accept"
+                    value={reviewOutcomes.qualifiedAccept}
+                  />
+                  <MetricTile
+                    label="Qualified reject"
+                    value={reviewOutcomes.qualifiedReject}
+                  />
+                  <MetricTile
+                    label="Procedural / unqualified"
+                    value={reviewOutcomes.proceduralOrUnqualified}
+                  />
+                </dl>
+                {reviewOutcomes.truncatedEvidenceRuns > 0 && (
+                  <p className="mt-2 text-xs text-warn">
+                    {reviewOutcomes.truncatedEvidenceRuns} run(s) had truncated
+                    operator evidence; review totals may be incomplete.
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </section>
       </div>
 
