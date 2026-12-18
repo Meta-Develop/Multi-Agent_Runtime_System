@@ -351,6 +351,15 @@ struct AccountUpdated {
 struct AccountUpdatedParams {
     auth_mode: Option<AccountAuthMode>,
     plan_type: Option<AccountPlanType>,
+    #[serde(default)]
+    reason: Option<AccountUpdateReason>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AccountUpdateReason {
+    WorkspaceRoutingReady,
+    Unknown,
 }
 
 // Enumerations from the generated AccountUpdatedNotification schemas of
@@ -382,6 +391,9 @@ enum AccountPlanType {
     SelfServeBusinessUsageBased,
     Business,
     Ent26,
+    HcConsumption,
+    Law,
+    Finserv,
     EnterpriseCbpAutomation,
     EnterpriseCbpUsageBased,
     Enterprise,
@@ -5154,11 +5166,23 @@ mod tests {
 
     #[test]
     fn codex_0169_account_updates_accept_sci_plan_types() {
-        for plan_type in ["sci", "sci_plus"] {
-            let notice = json!({
-                "method": "account/updated",
-                "params": {"authMode": "chatgpt", "planType": plan_type}
-            });
+        for (plan_type, reason) in [
+            ("sci", None),
+            ("sci_plus", Some("workspaceRoutingReady")),
+            ("hc_consumption", Some("workspaceRoutingReady")),
+            ("law", Some("unknown")),
+            ("finserv", Some("unknown")),
+        ] {
+            let notice = match reason {
+                Some(reason) => json!({
+                    "method": "account/updated",
+                    "params": {"authMode": "chatgpt", "planType": plan_type, "reason": reason}
+                }),
+                None => json!({
+                    "method": "account/updated",
+                    "params": {"authMode": "chatgpt", "planType": plan_type}
+                }),
+            };
             assert!(
                 valid_account_updated(&serde_json::to_vec(&notice).unwrap()),
                 "{plan_type}"
@@ -5170,13 +5194,13 @@ mod tests {
                 "{plan_type}"
             );
         }
-        let invented = json!({
-            "method": "account/updated",
-            "params": {"authMode": "chatgpt", "planType": "invented"}
-        });
-        assert!(!valid_account_updated(
-            &serde_json::to_vec(&invented).unwrap()
-        ));
+        for invalid in [
+            r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"invented"}}"#,
+            r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":"invented"}}"#,
+            r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":"unknown","reason":"workspaceRoutingReady"}}"#,
+        ] {
+            assert!(!valid_account_updated(invalid.as_bytes()), "{invalid}");
+        }
     }
 
     #[test]
