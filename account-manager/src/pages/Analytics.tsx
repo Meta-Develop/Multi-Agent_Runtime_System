@@ -319,28 +319,47 @@ export default function Analytics() {
               </div>
 
               <div className="border-t border-border-subtle pt-4">
-                <p className="mb-1.5 text-xs font-medium text-ink">
-                  Independent Reviews ({reviewOutcomes.totalReviews})
-                </p>
-                <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-                  <MetricTile
-                    label="Qualified accept"
-                    value={reviewOutcomes.qualifiedAccept}
-                  />
-                  <MetricTile
-                    label="Qualified reject"
-                    value={reviewOutcomes.qualifiedReject}
-                  />
-                  <MetricTile
-                    label="Procedural / unqualified"
-                    value={reviewOutcomes.proceduralOrUnqualified}
-                  />
-                </dl>
-                {reviewOutcomes.truncatedEvidenceRuns > 0 && (
-                  <p className="mt-2 text-xs text-warn">
-                    {reviewOutcomes.truncatedEvidenceRuns} run(s) had truncated
-                    operator evidence; review totals may be incomplete.
+                {runOutcomes.totalRuns > 0 &&
+                reviewOutcomes.observedEvidenceRuns === 0 ? (
+                  <p className="text-xs text-ink-muted">
+                    Independent-review evidence is unavailable for all{' '}
+                    {reviewOutcomes.unobservedEvidenceRuns} observed run(s).
                   </p>
+                ) : (
+                  <>
+                    <p className="mb-1.5 text-xs font-medium text-ink">
+                      Independent Reviews ({reviewOutcomes.totalReviews})
+                    </p>
+                    <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                      <MetricTile
+                        label="Qualified accept"
+                        value={reviewOutcomes.qualifiedAccept}
+                      />
+                      <MetricTile
+                        label="Qualified reject"
+                        value={reviewOutcomes.qualifiedReject}
+                      />
+                      <MetricTile
+                        label="Procedural / unqualified"
+                        value={reviewOutcomes.proceduralOrUnqualified}
+                      />
+                    </dl>
+                    {reviewOutcomes.unobservedEvidenceRuns > 0 && (
+                      <p className="mt-2 text-xs text-ink-muted">
+                        {reviewOutcomes.unobservedEvidenceRuns} of{' '}
+                        {runOutcomes.totalRuns} run(s) had no observable
+                        operator evidence; review totals reflect observed
+                        evidence only.
+                      </p>
+                    )}
+                    {reviewOutcomes.truncatedEvidenceRuns > 0 && (
+                      <p className="mt-2 text-xs text-warn">
+                        {reviewOutcomes.truncatedEvidenceRuns} run(s) had
+                        truncated operator evidence; review totals may be
+                        incomplete.
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             </div>

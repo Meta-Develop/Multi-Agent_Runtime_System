@@ -168,7 +168,45 @@ describe('analytics pure helpers', () => {
       qualifiedReject: 1,
       proceduralOrUnqualified: 3,
       truncatedEvidenceRuns: 1,
+      observedEvidenceRuns: 2,
+      unobservedEvidenceRuns: 3,
     })
+  })
+
+  it('orders equal-utilization quota resets by actual UTC instant across timezone offsets', () => {
+    const quota: ProviderQuotaList[] = [
+      {
+        providerId: 'codex',
+        planLabel: 'Plus',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'acc-1',
+            model: 'utc-later',
+            utilization: 0.5,
+            windowLabel: '5h',
+            resetsAt: '2026-12-18T02:00:00Z',
+            capturedAt: '2026-12-18T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'acc-2',
+            model: 'jst-sooner',
+            utilization: 0.5,
+            windowLabel: '5h',
+            resetsAt: '2026-12-18T10:00:00+09:00', // 01:00:00Z
+            capturedAt: '2026-12-18T00:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+    ]
+
+    const summary = computeQuotaUtilizationSummary(quota)
+    expect(summary.entries.map((entry) => entry.model)).toEqual([
+      'jst-sooner',
+      'utc-later',
+    ])
   })
 
   it('sorts quota utilization and preserves honest no-signal and failed outcomes', () => {

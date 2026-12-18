@@ -30,6 +30,8 @@ export interface ReviewOutcomeBreakdown {
   qualifiedReject: number
   proceduralOrUnqualified: number
   truncatedEvidenceRuns: number
+  observedEvidenceRuns: number
+  unobservedEvidenceRuns: number
 }
 
 export interface QuotaUtilizationEntry {
@@ -112,6 +114,8 @@ export function computeRunAndReviewOutcomes(runs: readonly SessionRun[]): {
   let qualifiedReject = 0
   let proceduralOrUnqualified = 0
   let truncatedEvidenceRuns = 0
+  let observedEvidenceRuns = 0
+  let unobservedEvidenceRuns = 0
 
   for (const run of runs) {
     // Mutually exclusive classification:
@@ -134,6 +138,7 @@ export function computeRunAndReviewOutcomes(runs: readonly SessionRun[]): {
 
     const evidence = run.mars?.operator_evidence
     if (evidence) {
+      observedEvidenceRuns += 1
       if (evidence.truncated) {
         truncatedEvidenceRuns += 1
       }
@@ -147,6 +152,8 @@ export function computeRunAndReviewOutcomes(runs: readonly SessionRun[]): {
           proceduralOrUnqualified += 1
         }
       }
+    } else {
+      unobservedEvidenceRuns += 1
     }
   }
 
@@ -165,6 +172,8 @@ export function computeRunAndReviewOutcomes(runs: readonly SessionRun[]): {
       qualifiedReject,
       proceduralOrUnqualified,
       truncatedEvidenceRuns,
+      observedEvidenceRuns,
+      unobservedEvidenceRuns,
     },
   }
 }
@@ -216,9 +225,18 @@ export function computeQuotaUtilizationSummary(
     })
   }
 
-  // Sort highest utilization first, then soonest known reset, then deterministic key.
+  // Sort highest utilization first, then soonest known reset (UTC epoch ms), then deterministic key.
   entries.sort((a, b) => {
     if (b.usedPercent !== a.usedPercent) return b.usedPercent - a.usedPercent
+    const aMs = a.resetsAt ? Date.parse(a.resetsAt) : Number.NaN
+    const bMs = b.resetsAt ? Date.parse(b.resetsAt) : Number.NaN
+    const aValid = Number.isFinite(aMs)
+    const bValid = Number.isFinite(bMs)
+    if (aValid && bValid && aMs !== bMs) {
+      return aMs - bMs
+    }
+    if (aValid && !bValid) return -1
+    if (!aValid && bValid) return 1
     if (a.resetsAt && b.resetsAt && a.resetsAt !== b.resetsAt) {
       return a.resetsAt.localeCompare(b.resetsAt)
     }
