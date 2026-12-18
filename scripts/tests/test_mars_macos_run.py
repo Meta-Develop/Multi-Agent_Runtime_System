@@ -469,6 +469,8 @@ class MarsMacosRunTests(unittest.TestCase):
         for release_cmd in (
             ['machine-global', 'release', 'worker', 'secret-release-tok-1', '--config', '/home/user/cfg/mg.json'],
             ['machine-global', 'release', 'worker', '--json', 'secret-release-tok-2', '--config', '/home/user/cfg/mg.json'],
+            ['machine-global', 'release', '-', 'secret-release-tok-3', '--config', '/home/user/cfg/mg.json'],
+            ['machine-global', 'release', '--config', '/home/user/cfg/mg.json', '--', '-worker', 'secret-release-tok-4'],
         ):
             rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + release_cmd)
             self.assertEqual(rc, 0, err)
