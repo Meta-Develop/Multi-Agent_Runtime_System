@@ -1551,7 +1551,15 @@ fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCa
                         .context("reasoning level must have a string effort")?;
                     if !matches!(
                         effort,
-                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                        "none"
+                            | "minimal"
+                            | "low"
+                            | "medium"
+                            | "high"
+                            | "xhigh"
+                            | "max"
+                            | "ultra"
+                            | "persistent"
                     ) || !efforts.insert(effort.to_string())
                     {
                         bail!("unsupported or duplicate advertised reasoning effort");
@@ -1657,6 +1665,16 @@ mod catalog_effort_tests {
                 .as_deref(),
             Some("low")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parser_accepts_persistent_effort_and_rejects_duplicates_or_unknown() -> Result<()> {
+        let catalog = parse_codex_runtime_model_catalog(br#"{"models":[{"slug":"catalog-model","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"persistent"}],"default_reasoning_level":"medium"}]}"#)?;
+        assert!(catalog.supports_effort("catalog-model", "persistent"));
+        assert!(catalog.supports_effort("catalog-model", "medium"));
+        assert!(parse_codex_runtime_model_catalog(br#"{"models":[{"slug":"catalog-model","supported_reasoning_levels":[{"effort":"persistent"},{"effort":"persistent"}],"default_reasoning_level":"persistent"}]}"#).is_err());
+        assert!(parse_codex_runtime_model_catalog(br#"{"models":[{"slug":"catalog-model","supported_reasoning_levels":[{"effort":"bogus"}],"default_reasoning_level":"bogus"}]}"#).is_err());
         Ok(())
     }
 
