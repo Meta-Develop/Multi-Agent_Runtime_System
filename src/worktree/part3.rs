@@ -2202,10 +2202,10 @@ fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnaps
         .context("failed to acquire non-blocking claims lock for run retirement recovery")
 }
 
-fn try_lock_gc_claims_if_present(repo: &Repository) -> Result<Option<LockedClaimsSnapshot>> {
+fn try_lock_gc_claims_or_absent_guard(repo: &Repository) -> Result<LockedClaimsSnapshot> {
     let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
     SyncStore::open_existing_without_init(repo_path)?
-        .try_lock_authenticated_snapshot_if_present()
+        .try_lock_authenticated_snapshot_or_absent_guard()
         .context("failed to acquire non-blocking claims lock for GC recovery")
 }
 
@@ -3169,11 +3169,7 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
         if skip_removals {
             continue;
         }
-        let is_gc_operation = matches!(
-            operation.removal_safety.as_ref(),
-            Some(ManagedRemovalSafety::GarbageCollection { .. })
-        );
-        match recover_remove_operation_with_lease_and_claims(
+        match recover_remove_operation_with_lease_and_claims_inner(
             repo,
             store,
             lock,
@@ -3182,17 +3178,13 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
             held_removal_lease,
             held_claims,
             &worktree_target_liveness,
-        ) {
-            Ok(RemoveRecoveryOutcome::Completed) => {}
-            Ok(RemoveRecoveryOutcome::AbortedPreserved { .. }) => {
+            isolate_gc_recovery_errors,
+        )? {
+            RemoveRecoveryOutcome::Completed => {}
+            RemoveRecoveryOutcome::AbortedPreserved { .. }
+            | RemoveRecoveryOutcome::DeferredPreserved { .. } => {
                 preserved.insert(name);
             }
-            Err(_) if isolate_gc_recovery_errors && is_gc_operation => {
-                // Keep the pending GC operation intact for the affected lane
-                // without aborting GC for unrelated eligible lanes.
-                preserved.insert(name);
-            }
-            Err(error) => return Err(error),
         }
     }
     store.verify_authenticated_registry(lock, registry)?;
@@ -3301,6 +3293,13 @@ enum RemoveRecoveryOutcome {
         reason: RunLanePreservationReason,
         detail: String,
     },
+    /// Pending GC removal deferred due to an expected preservation condition
+    /// (nested repository/submodule or private Git metadata), keeping the
+    /// pending operation intact while letting unrelated GC lanes proceed.
+    DeferredPreserved {
+        #[allow(dead_code)]
+        detail: String,
+    },
 }
 
 #[cfg(test)]
@@ -3338,6 +3337,31 @@ fn recover_remove_operation_with_lease_and_claims(
     held_claims: Option<&LockedClaimsSnapshot>,
     target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
 ) -> Result<RemoveRecoveryOutcome> {
+    recover_remove_operation_with_lease_and_claims_inner(
+        repo,
+        store,
+        lock,
+        registry,
+        operation,
+        held_removal_lease,
+        held_claims,
+        target_liveness,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_remove_operation_with_lease_and_claims_inner(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    operation: ManagedWorktreeOperation,
+    held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
+    held_claims: Option<&LockedClaimsSnapshot>,
+    target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
+    defer_gc_preservation: bool,
+) -> Result<RemoveRecoveryOutcome> {
     let name = operation.name.clone();
     let _lease = if let Some(lease) =
         held_removal_lease.filter(|lease| lease.name.as_str() == name.as_str())
@@ -3363,6 +3387,7 @@ fn recover_remove_operation_with_lease_and_claims(
         operation,
         held_claims,
         target_liveness,
+        defer_gc_preservation,
     )
 }
 
@@ -4382,6 +4407,7 @@ fn abort_prepared_run_retirement(
     Ok(RemoveRecoveryOutcome::AbortedPreserved { reason, detail })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_remove_operation(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
@@ -4390,6 +4416,7 @@ fn recover_remove_operation(
     mut operation: ManagedWorktreeOperation,
     held_claims: Option<&LockedClaimsSnapshot>,
     target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
+    defer_gc_preservation: bool,
 ) -> Result<RemoveRecoveryOutcome> {
     let binding = operation.binding.clone().with_context(|| {
         format!(
@@ -4848,12 +4875,11 @@ fn recover_remove_operation(
                         };
                         let claim_active = if let Some(snapshot) = held_claims {
                             claim_matches(snapshot.claims())
-                        } else if let Some(snapshot) = try_lock_gc_claims_if_present(repo)? {
+                        } else {
+                            let snapshot = try_lock_gc_claims_or_absent_guard(repo)?;
                             let active = claim_matches(snapshot.claims());
                             _recovery_claims_guard = Some(snapshot);
                             active
-                        } else {
-                            false
                         };
                         if claim_active {
                             let err = Err(anyhow::anyhow!(
@@ -4868,18 +4894,29 @@ fn recover_remove_operation(
                             }
                             return err;
                         }
-                        if let Some(detail) = inspect_nested_repositories_and_submodules(
+                        let nested_preservation = match inspect_nested_repositories_and_submodules(
                             &verified.path,
                             &binding.metadata_dir,
-                        )? {
-                            let err = Err(anyhow::anyhow!("{detail}"));
+                        ) {
+                            Ok(Some(detail)) => Some(detail),
+                            Ok(None) => None,
+                            Err(error) => Some(format!(
+                                "failed to inspect nested repositories/submodules before GC quarantine: {error}"
+                            )),
+                        };
+                        if let Some(detail) = nested_preservation {
+                            let outcome = if defer_gc_preservation {
+                                Ok(RemoveRecoveryOutcome::DeferredPreserved { detail })
+                            } else {
+                                Err(anyhow::anyhow!("{detail}"))
+                            };
                             if let Some(snapshot) = _recovery_claims_guard.take() {
                                 return finish_with_neutral_claim_lock_verification(
-                                    err,
+                                    outcome,
                                     snapshot.verify(),
                                 );
                             }
-                            return err;
+                            return outcome;
                         }
                         let current = gc_worktree_dirtiness(&verified.path)?;
                         let current_snapshot =

@@ -4009,6 +4009,13 @@ impl WorktreeManager {
                 RemoveRecoveryOutcome::AbortedPreserved { reason, detail } => {
                     Ok(RunLaneRetirementOutcome::preserved(name, reason, detail))
                 }
+                RemoveRecoveryOutcome::DeferredPreserved { detail } => {
+                    Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::PendingOperationPresent,
+                        detail,
+                    ))
+                }
             }
         })();
         finish_with_neutral_claim_lock_verification(result, claim_lock.verify())
@@ -4536,31 +4543,18 @@ impl WorktreeManager {
         let worktree_root = resolve_worktree_root(&repo, options.worktree_root.clone())?;
         let allowed_untracked_paths =
             normalize_gc_allowed_untracked_paths(&options.allowed_untracked_paths)?;
-        // For destructive GC, acquire the authenticated claims lock BEFORE the
-        // registry lock (canonical lock order: claims lock -> registry lock)
-        // and hold it across candidate inspection, recovery, and quarantine.
-        // For dry-run preview, stay read-only without initializing missing
-        // durable claims state.
-        let claim_lock = if options.dry_run {
-            None
-        } else {
-            Some(lock_run_retirement_claims(&repo)?)
-        };
+        // Use read-only claims query during slow candidate discovery (git status,
+        // size measurement, retention) so GC never holds the repository-wide
+        // claims lock across long scans and cannot cause unrelated 5s claim
+        // heartbeat/release timeouts. The destructive boundary (`RemovePrepared`
+        // -> `WorktreeQuarantined`) acquires a short-lived non-blocking claims
+        // serialization lock and revalidates active claims before quarantine.
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+        let active_claims: BTreeSet<String> = SyncStore::query_snapshot(repo_path)?
+            .into_iter()
+            .map(|claim| claim.agent_id)
+            .collect();
         let result = (|| -> Result<WorktreeGcReport> {
-            let active_claims: BTreeSet<String> = match claim_lock.as_ref() {
-                Some(lock) => lock
-                    .claims()
-                    .iter()
-                    .map(|claim| claim.agent_id.clone())
-                    .collect(),
-                None => {
-                    let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
-                    SyncStore::query_snapshot(repo_path)?
-                        .into_iter()
-                        .map(|claim| claim.agent_id)
-                        .collect()
-                }
-            };
             let exclude_agent_id = options
                 .exclude_agent_id
                 .as_deref()
@@ -4611,7 +4605,7 @@ impl WorktreeManager {
                     &registry_store,
                     &registry_lock,
                     &mut registry,
-                    claim_lock.as_ref(),
+                    None,
                 )?;
                 BTreeSet::new()
             } else {
@@ -4620,7 +4614,7 @@ impl WorktreeManager {
                     &registry_store,
                     &registry_lock,
                     &mut registry,
-                    claim_lock.as_ref(),
+                    None,
                 )?
             };
             validate_retry_supersession_authorities(
@@ -4636,9 +4630,32 @@ impl WorktreeManager {
             let mut candidates = Vec::new();
             let bindings = registry.records.values().cloned().collect::<Vec<_>>();
             for binding in bindings {
-                if registry.operations.contains_key(&binding.name)
-                    || preserved_by_retirement.contains(&binding.name)
-                {
+                if preserved_by_retirement.contains(&binding.name) {
+                    report.considered_count = report
+                        .considered_count
+                        .checked_add(1)
+                        .context("worktree GC considered count overflowed")?;
+                    report.protected_count = report
+                        .protected_count
+                        .checked_add(1)
+                        .context("worktree GC protected count overflowed")?;
+                    report.entries.push(WorktreeGcEntry {
+                        name: binding.name,
+                        branch: Some(binding.branch),
+                        path: binding.path,
+                        status: WorktreeGcStatus::Protected,
+                        reason: WorktreeGcReason::Dirty,
+                        target_path: None,
+                        target_liveness: None,
+                        apparent_worktree_bytes: None,
+                        apparent_target_bytes: None,
+                        untracked_paths: Vec::new(),
+                        gate_denial: None,
+                        retention_operation_id: None,
+                    });
+                    continue;
+                }
+                if registry.operations.contains_key(&binding.name) {
                     continue;
                 }
                 if candidate_agent_ids
@@ -5083,7 +5100,7 @@ impl WorktreeManager {
                         WorktreeGcRemovalChecks {
                             allowed_untracked_paths: &allowed_untracked_paths,
                             target_liveness: &target_liveness,
-                            held_claims: claim_lock.as_ref(),
+                            held_claims: None,
                         },
                     )?;
                     let removed_untracked_paths = match removal {
@@ -5327,11 +5344,7 @@ impl WorktreeManager {
             }
             Ok(report)
         })();
-        if let Some(lock) = claim_lock {
-            finish_with_neutral_claim_lock_verification(result, lock.verify())
-        } else {
-            result
-        }
+        result
     }
 
     /// Resolves one execution-facing worktree through the durable MARS

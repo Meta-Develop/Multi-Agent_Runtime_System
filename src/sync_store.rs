@@ -934,6 +934,18 @@ impl RepositoryStateRoot {
         Ok(bound)
     }
 
+    pub(crate) fn try_lock_nonblocking_create(&self) -> Result<RepositoryStateLock> {
+        self.verify_context()?;
+        let lock = KernelStateLock::try_acquire_exclusive_direct(&self.root, self.lock_file)?;
+        let bound = RepositoryStateLock {
+            root_identity: self.root.identity().clone(),
+            state_file: self.state_file,
+            _lock: BoundStateLock::from_lock(&self.root, lock)?,
+        };
+        self.verify_lock(&bound)?;
+        Ok(bound)
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn read(
@@ -3068,20 +3080,20 @@ impl SyncStore {
     /// recovery paths that already hold the managed-worktree registry lock,
     /// preventing lock-order inversion with callers that lock claims before
     /// the registry.
-    pub(crate) fn try_lock_authenticated_snapshot(&self) -> Result<LockedClaimsSnapshot> {
-        match self.try_lock_authenticated_snapshot_if_present()? {
-            Some(snapshot) => Ok(snapshot),
-            None => bail!("durable claims lock is missing during run-retirement recovery"),
-        }
-    }
-
-    /// Non-blocking claims lock variant that returns `Ok(None)` when durable
-    /// claims state has never been initialized (no lock file exists), allowing
-    /// pre-upgrade pending GC recovery to proceed without blocking unrelated
-    /// worktree operations while still enforcing claims whenever state exists.
-    pub(crate) fn try_lock_authenticated_snapshot_if_present(
+    /// Non-blocking claims lock for GC recovery and destructive boundaries.
+    ///
+    /// - If `claims.lock` exists, acquires it non-blockingly and reads the
+    ///   authenticated claims snapshot.
+    /// - If `claims.lock` is missing while authenticated (`claims/`) or legacy
+    ///   (`claims.json`) claims state exists on disk, fails closed.
+    /// - If no claims state exists at all, creates and holds `claims.lock`
+    ///   non-blockingly (`LOCK_EX | LOCK_NB`), re-verifies under the held lock
+    ///   that no claims state appeared concurrently (reading it if authenticated
+    ///   state did appear), and returns the held `LockedClaimsSnapshot` so no
+    ///   concurrent first writer can acquire a claim before quarantine.
+    pub(crate) fn try_lock_authenticated_snapshot_or_absent_guard(
         &self,
-    ) -> Result<Option<LockedClaimsSnapshot>> {
+    ) -> Result<LockedClaimsSnapshot> {
         let lock = match self.state.lock_existing() {
             Ok(lock) => lock,
             Err(ExistingClaimRevalidationError::LockBusy) => {
@@ -3090,7 +3102,68 @@ impl SyncStore {
                 );
             }
             Err(ExistingClaimRevalidationError::LockMissing) => {
-                return Ok(None);
+                let auth_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?;
+                let legacy_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(self.state.state_file)?;
+                if auth_exists || legacy_exists {
+                    bail!(
+                        "claims state exists while claims.lock is missing; refusing unsafe recovery"
+                    );
+                }
+                self.state.try_lock_nonblocking_create()?
+            }
+            Err(ExistingClaimRevalidationError::StateUnavailable { source }) => {
+                return Err(source)
+                    .context("failed to acquire non-blocking claims lock during recovery");
+            }
+            Err(other) => {
+                bail!("failed to acquire non-blocking claims lock during recovery: {other:?}");
+            }
+        };
+        let claims = finish_with_lock_verification(
+            (|| {
+                let auth_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?;
+                let legacy_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(self.state.state_file)?;
+                if auth_exists {
+                    let store = self.open_authenticated_store(&lock)?;
+                    let coordinator = coordinator_from_authenticated(&store.current().value)?;
+                    coordinator.snapshot().map_err(Into::into)
+                } else if legacy_exists {
+                    bail!(
+                        "legacy claims state appeared before claims initialization; refusing unsafe recovery"
+                    );
+                } else {
+                    Ok(Vec::new())
+                }
+            })(),
+            self.state.verify(&lock),
+        )?;
+        Ok(LockedClaimsSnapshot {
+            state: self.state.clone(),
+            lock,
+            claims,
+        })
+    }
+
+    pub(crate) fn try_lock_authenticated_snapshot(&self) -> Result<LockedClaimsSnapshot> {
+        let lock = match self.state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockBusy) => {
+                bail!("durable claims lock is busy; deferring run-retirement recovery to avoid lock-order inversion");
+            }
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                bail!("durable claims lock is missing during run-retirement recovery");
             }
             Err(ExistingClaimRevalidationError::StateUnavailable { source }) => {
                 return Err(source)
@@ -3108,11 +3181,11 @@ impl SyncStore {
             })(),
             self.state.verify(&lock),
         )?;
-        Ok(Some(LockedClaimsSnapshot {
+        Ok(LockedClaimsSnapshot {
             state: self.state.clone(),
             lock,
             claims,
-        }))
+        })
     }
 
     fn with_locked_update<T>(
