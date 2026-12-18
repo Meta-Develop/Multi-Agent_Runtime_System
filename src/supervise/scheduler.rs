@@ -1959,7 +1959,7 @@ where
                     .position(|a| a.id == *prereq_id)
                     .and_then(|idx| indexed_outcomes.get(idx))
                     .and_then(|slot| slot.as_ref())
-                    .is_some_and(|outcome| !outcome.assignment_failed)
+                    .is_some_and(assignment_outcome_succeeded)
             });
         if !revision_prereqs_met {
             continue;

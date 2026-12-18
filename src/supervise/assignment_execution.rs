@@ -7514,6 +7514,23 @@ fn decide_child_attempt(
             gate_terminal: true,
         });
     }
+    // Capture escalation proposals emitted on this child attempt BEFORE any
+    // structural or validation-repair retry can discard `attempt_report`.
+    outcome
+        .escalation_proposals
+        .extend(attempt_report.escalation_proposals.iter().cloned());
+    outcome.escalation_proposals.extend(
+        attempt_report
+            .worker_reports
+            .iter()
+            .flat_map(|w| w.escalation_proposals.iter().cloned()),
+    );
+    outcome.escalation_proposals.extend(
+        attempt_report
+            .audit_reports
+            .iter()
+            .flat_map(|a| a.escalation_proposals.iter().cloned()),
+    );
     let weekly_exhaustion = external_run
         .observed_weekly_allowance_exhaustion()
         .is_some();

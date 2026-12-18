@@ -4032,10 +4032,7 @@ fn escalation_proposal_schema_value() -> serde_json::Value {
         "properties": {
             "proposal_id": {"type": "string", "minLength": 1},
             "origin_assignment_id": {"type": "string", "minLength": 1},
-            "origin_role": {
-                "type": "string",
-                "enum": ["supervisor", "child_orchestrator", "worker", "researcher", "auditor"]
-            },
+            "origin_role": agent_role_schema_value(),
             "kind": {
                 "type": "string",
                 "enum": [
@@ -4070,7 +4067,7 @@ fn escalation_disposition_state_schema_value() -> serde_json::Value {
                 "required": ["status", "replan_round", "spawned_assignment_ids"],
                 "properties": {
                     "status": {"type": "string", "const": "approved_replan"},
-                    "replan_round": {"type": "integer", "minimum": 1},
+                    "replan_round": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "spawned_assignment_ids": {
                         "type": "array",
                         "minItems": 1,
@@ -4136,7 +4133,7 @@ fn plan_revision_schema_value() -> serde_json::Value {
             "rationale"
         ],
         "properties": {
-            "revision": {"type": "integer", "minimum": 1},
+            "revision": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
             "trigger_proposal_ids": {
                 "type": "array",
                 "minItems": 1,
