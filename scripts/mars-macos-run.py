@@ -760,7 +760,8 @@ def create_marker_exclusive(path, payload):
 
 
 def needs_delegated_scope(arguments):
-    return is_run_command(arguments) or (bool(arguments) and arguments[0] == 'doctor')
+    return (bool(arguments) and arguments not in (['--version'], ['--help'])
+            and not is_strict_help_invocation(arguments))
 
 
 def launch_command(vm, repo, mars, arguments, state_dir=None, scope_unit=None):

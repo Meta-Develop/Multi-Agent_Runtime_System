@@ -180,14 +180,18 @@ class MarsMacosRunTests(unittest.TestCase):
             self.assertEqual(rc, 1, f'expected refusal for {bad_cmd}')
             self.assertIn('require explicit --machine-global-config', err)
 
-        # Effectful inbox commands and both resume forms get a delegated scope without requiring machine-global flags
+        # All non-help commands (including inbox, consult, review, merge, and resume) get a delegated scope
         for scoped_cmd in (
             ['resume', 'run-1', '--repo', '.'],
             ['supervise', 'resume', 'run-1', '--repo', '.'],
             ['inbox', 'run', '--repo', '.'],
             ['inbox', 'watch', '--repo', '.'],
+            ['inbox', 'intake', '--repo', '.'],
             ['inbox', 'workspace', 'run', '--config', '/home/user/ws.json'],
             ['inbox', 'workspace', 'watch', '--config', '/home/user/ws.json'],
+            ['consult', 'ask', '--repo', '.', 'check design'],
+            ['review', 'pr', '--repo', '.', '--reviewer-program', '/usr/bin/true'],
+            ['merge', 'arbitrate', '--repo', '.'],
         ):
             rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + scoped_cmd)
             self.assertEqual(rc, 0, f'failed for {scoped_cmd}: {err}')
