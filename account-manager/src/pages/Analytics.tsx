@@ -1,0 +1,429 @@
+import { useContext, useEffect, useState } from 'react'
+import { OverviewContext } from '@/App'
+import PageHeader from '@/components/PageHeader'
+import {
+  computeDonutSegments,
+  computeQuotaUtilizationSummary,
+  computeRunAndReviewOutcomes,
+  computeRuntimeSelectionShare,
+} from '@/lib/analytics'
+import {
+  discoverSessionRoutes,
+  sessionRequest,
+  type SessionRun,
+} from '@/lib/sessions'
+import { listQuota } from '@/lib/tauri'
+import type { ProviderQuotaList } from '@/types'
+
+const DONUT_COLORS = [
+  'text-accent',
+  'text-ok',
+  'text-warn',
+  'text-ink-muted',
+  'text-danger',
+] as const
+
+const BAR_COLORS = [
+  'bg-accent',
+  'bg-ok',
+  'bg-warn',
+  'bg-ink-muted',
+  'bg-danger',
+] as const
+
+type RunSource =
+  | { kind: 'session-list'; routeLabel: string; hasMore: boolean }
+  | { kind: 'overview-single'; routeLabel: string }
+  | { kind: 'unavailable'; reason: string }
+
+export default function Analytics() {
+  const { session: overviewSession } = useContext(OverviewContext)
+  const [runs, setRuns] = useState<SessionRun[]>([])
+  const [runSource, setRunSource] = useState<RunSource>({
+    kind: 'unavailable',
+    reason: 'Loading session observations…',
+  })
+  const [runsLoading, setRunsLoading] = useState(true)
+  const [quota, setQuota] = useState<ProviderQuotaList[]>([])
+  const [quotaLoading, setQuotaLoading] = useState(true)
+  const [quotaError, setQuotaError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    setRunsLoading(true)
+    setQuotaLoading(true)
+    setQuotaError(null)
+
+    Promise.resolve()
+      .then(listQuota)
+      .then((items) => {
+        if (!cancelled) setQuota(items)
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setQuotaError(
+            err instanceof Error ? err.message : 'Failed to load quota data.',
+          )
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setQuotaLoading(false)
+      })
+
+    Promise.resolve()
+      .then(discoverSessionRoutes)
+      .then(async (discovery) => {
+        if (cancelled) return
+        const selected = discovery.selected
+        if (selected) {
+          const routeMeta = discovery.routes.find(
+            (r) => r.route.handle === selected.handle,
+          )
+          const response = await sessionRequest(
+            { command: 'list', limit: 50 },
+            selected,
+          )
+          if (cancelled) return
+          setRuns(response.runs)
+          setRunSource({
+            kind: 'session-list',
+            routeLabel: routeMeta?.label ?? selected.handle,
+            hasMore: Boolean(response.next_after),
+          })
+          return
+        }
+        if (overviewSession) {
+          setRuns([overviewSession.run])
+          setRunSource({
+            kind: 'overview-single',
+            routeLabel: overviewSession.route,
+          })
+          return
+        }
+        setRuns([])
+        setRunSource({
+          kind: 'unavailable',
+          reason:
+            'No active session route is selected. Open Sessions to connect a local or remote MARS route.',
+        })
+      })
+      .catch(() => {
+        if (cancelled) return
+        if (overviewSession) {
+          setRuns([overviewSession.run])
+          setRunSource({
+            kind: 'overview-single',
+            routeLabel: overviewSession.route,
+          })
+        } else {
+          setRuns([])
+          setRunSource({
+            kind: 'unavailable',
+            reason: 'Session route discovery is unavailable in this window.',
+          })
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRunsLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [overviewSession])
+
+  const runtimeShare = computeRuntimeSelectionShare(runs)
+  const donutSegments = computeDonutSegments(runtimeShare.slices, 40)
+  const { runs: runOutcomes, reviews: reviewOutcomes } =
+    computeRunAndReviewOutcomes(runs)
+  const quotaSummary = computeQuotaUtilizationSummary(quota)
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Analytics"
+        description="Observed runtime selection share, run and independent-review outcomes, and contract quota pressure with reset timing."
+      />
+
+      {/* Observation source & sample-size disclosure */}
+      <section
+        aria-label="Observation scope"
+        className="rounded-lg border border-border-subtle bg-surface-raised px-4 py-3 text-xs text-ink-muted"
+      >
+        {runsLoading ? (
+          <span role="status">Loading session observations…</span>
+        ) : runSource.kind === 'session-list' ? (
+          <span>
+            Sample: <strong className="text-ink">{runs.length}</strong> run(s)
+            from <strong className="text-ink">{runSource.routeLabel}</strong>
+            {runSource.hasMore
+              ? ' (showing latest 50; older runs are uncounted).'
+              : '.'}
+          </span>
+        ) : runSource.kind === 'overview-single' ? (
+          <span>
+            Single in-window observation from{' '}
+            <strong className="text-ink">{runSource.routeLabel}</strong> (not a
+            full run history).
+          </span>
+        ) : (
+          <span>{runSource.reason}</span>
+        )}
+      </section>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        {/* Runtime Selection Share Donut */}
+        <section
+          aria-labelledby="analytics-runtime-heading"
+          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2
+                id="analytics-runtime-heading"
+                className="text-sm font-semibold text-ink"
+              >
+                Runtime Selection Share
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                Per-run concrete model slugs are not yet emitted on the session
+                wire; chart reflects observed runtimes only.
+              </p>
+            </div>
+            <span className="rounded bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+              {runtimeShare.totalRuns} runs
+            </span>
+          </div>
+
+          {runtimeShare.totalRuns === 0 ? (
+            <p className="mt-6 text-sm text-ink-muted">
+              No observed runs yet. Start a MARS run to populate runtime
+              selection share.
+            </p>
+          ) : (
+            <div className="mt-5 flex flex-col items-center gap-6 sm:flex-row">
+              <svg
+                role="img"
+                aria-label="Runtime selection share donut chart"
+                viewBox="0 0 100 100"
+                className="h-36 w-36 shrink-0 -rotate-90"
+              >
+                <circle
+                  cx="50"
+                  cy="50"
+                  r="40"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="14"
+                  className="text-surface"
+                />
+                {donutSegments.map((seg, idx) => (
+                  <circle
+                    key={seg.id}
+                    cx="50"
+                    cy="50"
+                    r="40"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="14"
+                    strokeDasharray={seg.dashArray}
+                    strokeDashoffset={seg.dashOffset}
+                    className={DONUT_COLORS[idx % DONUT_COLORS.length]}
+                  />
+                ))}
+              </svg>
+              <ul className="w-full space-y-2 text-sm">
+                {runtimeShare.slices.map((slice, idx) => (
+                  <li
+                    key={slice.id}
+                    className="flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-2 text-ink">
+                      <span
+                        aria-hidden="true"
+                        className={`inline-block h-2.5 w-2.5 rounded-full ${BAR_COLORS[idx % BAR_COLORS.length]}`}
+                      />
+                      {slice.label}
+                    </span>
+                    <span className="font-mono text-xs text-ink-muted">
+                      {slice.count} ({slice.percent}%)
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+
+        {/* Run & Independent Review Outcomes */}
+        <section
+          aria-labelledby="analytics-outcomes-heading"
+          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+        >
+          <h2
+            id="analytics-outcomes-heading"
+            className="text-sm font-semibold text-ink"
+          >
+            Run &amp; Independent Review Outcomes
+          </h2>
+          <p className="mt-0.5 text-xs text-ink-muted">
+            Confirmed report success is separated from unconfirmed exits and
+            unqualified or procedural reviews.
+          </p>
+
+          <div className="mt-4 space-y-4">
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-ink">
+                Runs ({runOutcomes.totalRuns})
+              </p>
+              <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                <MetricTile
+                  label="Confirmed succeeded"
+                  value={runOutcomes.confirmedSucceeded}
+                />
+                <MetricTile label="Failed" value={runOutcomes.failed} />
+                <MetricTile
+                  label="Exited (unconfirmed)"
+                  value={runOutcomes.exitedUnconfirmed}
+                />
+                <MetricTile label="Running" value={runOutcomes.running} />
+                <MetricTile
+                  label="Other (stopped/unknown)"
+                  value={runOutcomes.other}
+                />
+              </dl>
+            </div>
+
+            <div className="border-t border-border-subtle pt-4">
+              <p className="mb-1.5 text-xs font-medium text-ink">
+                Independent Reviews ({reviewOutcomes.totalReviews})
+              </p>
+              <dl className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
+                <MetricTile
+                  label="Qualified accept"
+                  value={reviewOutcomes.qualifiedAccept}
+                />
+                <MetricTile
+                  label="Qualified reject"
+                  value={reviewOutcomes.qualifiedReject}
+                />
+                <MetricTile
+                  label="Procedural / unqualified"
+                  value={reviewOutcomes.proceduralOrUnqualified}
+                />
+              </dl>
+              {reviewOutcomes.truncatedEvidenceRuns > 0 && (
+                <p className="mt-2 text-xs text-warn">
+                  {reviewOutcomes.truncatedEvidenceRuns} run(s) had truncated
+                  operator evidence; review totals may be incomplete.
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Contract Quota Utilization & Reset Timing */}
+      <section
+        aria-labelledby="analytics-quota-heading"
+        className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <h2
+              id="analytics-quota-heading"
+              className="text-sm font-semibold text-ink"
+            >
+              Contract Quota Utilization &amp; Reset Timing
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Sorted by highest consumption and soonest reset window. Pools
+              closer to reset carry lower scarcity in MARS routing.
+            </p>
+          </div>
+        </div>
+
+        {quotaLoading ? (
+          <p className="mt-4 text-sm text-ink-muted" role="status">
+            Loading quota snapshots…
+          </p>
+        ) : quotaError ? (
+          <p className="mt-4 text-sm text-danger" role="alert">
+            {quotaError}
+          </p>
+        ) : (
+          <div className="mt-4 space-y-4">
+            {quotaSummary.entries.length === 0 ? (
+              <p className="text-sm text-ink-muted">
+                No numeric quota snapshots observed yet.
+              </p>
+            ) : (
+              <ul className="space-y-3">
+                {quotaSummary.entries.map((entry) => (
+                  <li key={entry.key} className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-ink">
+                        {entry.providerId}
+                        {entry.planLabel ? ` · ${entry.planLabel}` : ''}
+                        {entry.model ? ` · ${entry.model}` : ''}
+                        {entry.windowLabel ? ` (${entry.windowLabel})` : ''}
+                      </span>
+                      <span className="font-mono text-ink-muted">
+                        {entry.usedPercent}% used · {entry.remainingPercent}%
+                        left
+                        {entry.resetsAt
+                          ? ` · resets ${entry.resetsAt}`
+                          : ' · reset unknown'}
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={`${entry.providerId} quota utilization`}
+                      aria-valuenow={entry.usedPercent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-2 w-full overflow-hidden rounded-full bg-surface"
+                    >
+                      <div
+                        className={
+                          entry.usedPercent >= 85
+                            ? 'h-full bg-danger'
+                            : entry.usedPercent >= 60
+                              ? 'h-full bg-warn'
+                              : 'h-full bg-accent'
+                        }
+                        style={{ width: `${entry.usedPercent}%` }}
+                      />
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {quotaSummary.issues.length > 0 && (
+              <ul className="space-y-1.5 border-t border-border-subtle pt-3 text-xs text-ink-muted">
+                {quotaSummary.issues.map((issue) => (
+                  <li key={`${issue.providerId}-${issue.kind}`}>
+                    <strong className="text-ink">{issue.providerId}</strong> (
+                    {issue.kind}): {issue.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function MetricTile({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="rounded-md border border-border-subtle bg-surface px-3 py-2">
+      <dt className="text-ink-muted">{label}</dt>
+      <dd className="mt-0.5 font-mono text-base font-semibold text-ink">
+        {value}
+      </dd>
+    </div>
+  )
+}
