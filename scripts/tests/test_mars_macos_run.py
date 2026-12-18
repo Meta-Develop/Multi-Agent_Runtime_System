@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import importlib.util
 import io
 import json
@@ -80,12 +81,15 @@ class MarsMacosRunTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_cli(self, argv, runner=None, env=None):
+    def _run_cli(self, argv, runner=None, env=None, lock_manager=None):
         out = io.StringIO()
         err = io.StringIO()
+        if lock_manager is None and fcntl is None:
+            lock_manager = lambda *_a, **_kw: nullcontext()
         rc = MOD.main(
             argv,
             run=runner,
+            lock_manager=lock_manager,
             env={} if env is None else env,
             stdout=out,
             stderr=err,
@@ -144,6 +148,12 @@ class MarsMacosRunTests(unittest.TestCase):
                 return FakeResult(0, CLEAN_VERSION)
             if argv[-2:] == ['/usr/local/bin/mars', '--help']:
                 return FakeResult(0, ROOT_HELP)
+            if '/usr/bin/python3' in argv and 'findmnt' in argv[argv.index('-c') + 1]:
+                paths = argv[argv.index('-c') + 2:]
+                return FakeResult(0, json.dumps([
+                    {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'}
+                    for p in paths
+                ]))
             dispatched.append(argv)
             return FakeResult(0, '')
 
@@ -156,6 +166,35 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
         self.assertIn('systemd-run --user --scope --expand-environment=no --unit="$unit"',
                       dispatched[0][8])
+
+    def test_executable_run_and_reaudit_require_machine_global_and_delegated_scope(self):
+        # run --literal-goal without machine-global options must fail closed so runtime identity cannot be skipped
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo', '--plan', '--',
+            'run', '--literal-goal', 'ship it',
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn('require explicit --machine-global-config', err)
+
+        # supervise re-audit without machine-global options must also fail closed
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo', '--plan', '--',
+            'supervise', 're-audit', 'run-1', 'a1', '--runtime', 'fake',
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn('require explicit --machine-global-config', err)
+
+        # supervise re-audit WITH machine-global options gets delegated scope
+        rc, out, err = self._run_cli([
+            '--repo', '/home/user/repo', '--plan', '--',
+            'supervise', 're-audit', 'run-1', 'a1', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/mg.json',
+            '--machine-global-runtime-root-id', 'runtime',
+        ])
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
+        self.assertIn('--expand-environment=no', doc['argv'][8])
 
     def test_rejects_macos_share_paths_and_transient_state_dir(self):
         for bad_repo in ('/Users/alice/repo', '/mnt/mac/repo', '/Volumes/Data/repo', '/home/u/../repo'):
@@ -180,7 +219,6 @@ class MarsMacosRunTests(unittest.TestCase):
             ['doctor', '--repo', '.', '--json'],
             ['status', 'run-01', '--repo', '.', '--json'],
             ['status', '--help'],
-            ['machine-global', 'status', '--config', '/home/user/cfg/mg.json', '--json'],
             ['machine-global', 'status', '--help'],
             ['worktree', 'list', '--repo', '.', '--json'],
             ['sync', 'status', '--repo', '.', '--json'],
@@ -199,6 +237,7 @@ class MarsMacosRunTests(unittest.TestCase):
             ['status', '--repo', '.', '--json'],  # missing positional run_id
             ['status', 'run-01', 'extra-pos', '--repo', '.'],  # extra positional
             ['machine-global', 'status', '--json'],  # missing required --config
+            ['machine-global', 'status', '--config', '/home/user/cfg/mg.json', '--json'],  # acquires lock file
             ['machine-global', 'status', '--config', '/Users/alice/mg.json'],
             ['doctor', '--repo', '.', '--unknown-flag'],
             ['doctor', '--repo', '.', '--repo', '.'],
@@ -208,9 +247,13 @@ class MarsMacosRunTests(unittest.TestCase):
     def test_managed_mode_execute_refuses_non_low_load_and_semantic_map(self):
         env = {'MARS_MANAGED_EXECUTION': '1'}
         for cmd in (
-            ['run', '--repo', '.', '--runtime', 'fake'],
+            ['run', '--repo', '.', '--runtime', 'fake',
+             '--machine-global-config', '/home/user/cfg/mg.json',
+             '--machine-global-runtime-root-id', 'runtime'],
             ['repo', 'map', '--semantic', '--repo', '.'],
-            ['resume', 'run-1'],
+            ['resume', 'run-1',
+             '--machine-global-config', '/home/user/cfg/mg.json',
+             '--machine-global-runtime-root-id', 'runtime'],
             ['status', '--repo', '.'],
             ['status', 'run-1', 'run-2'],
         ):
@@ -436,9 +479,12 @@ class MarsMacosRunTests(unittest.TestCase):
             '--state-dir', '/home/user/state',
             '--lock-dir', self.lock_dir,
             '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/mg.json',
+            '--machine-global-runtime-root-id', 'runtime',
         ], runner=make_runner([
             {'input': '/home/user/repo', 'resolved': '/home/user/repo', 'fstype': 'ext4', 'target': '/'},
             {'input': '/home/user/state', 'resolved': '/home/user/state', 'fstype': 'overlay', 'target': '/home/user/state'},
+            {'input': '/home/user/cfg/mg.json', 'resolved': '/home/user/cfg/mg.json', 'fstype': 'ext4', 'target': '/'},
         ]))
         self.assertEqual(rc, 1)
         self.assertIn('ext4/xfs/btrfs', err)
@@ -449,9 +495,12 @@ class MarsMacosRunTests(unittest.TestCase):
             '--state-dir', '/home/user/state-link',
             '--lock-dir', self.lock_dir,
             '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/mg.json',
+            '--machine-global-runtime-root-id', 'runtime',
         ], runner=make_runner([
             {'input': '/home/user/repo', 'resolved': '/home/user/repo', 'fstype': 'ext4', 'target': '/'},
             {'input': '/home/user/state-link', 'resolved': '/home/user/repo/nested', 'fstype': 'ext4', 'target': '/'},
+            {'input': '/home/user/cfg/mg.json', 'resolved': '/home/user/cfg/mg.json', 'fstype': 'ext4', 'target': '/'},
         ]))
         self.assertEqual(rc, 1)
         self.assertIn('overlaps', err)
@@ -474,6 +523,8 @@ class MarsMacosRunTests(unittest.TestCase):
                 return FakeResult(0, json.dumps([
                     {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'} for p in paths
                 ]))
+            if '/usr/bin/python3' in argv and 'machine-global-runtime-identity.json' in argv[argv.index('-c') + 1]:
+                return FakeResult(0, 'ok\n')
             if '/usr/bin/systemctl' in argv and '--user' not in argv:
                 return FakeResult(0, 'mars-process-99-1.service loaded active running\n')
             return FakeResult(0, '')
@@ -482,19 +533,27 @@ class MarsMacosRunTests(unittest.TestCase):
             '--repo', '/home/user/repo',
             '--lock-dir', self.lock_dir,
             '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/mg.json',
+            '--machine-global-runtime-root-id', 'runtime',
         ], runner=leftover_run)
         self.assertEqual(rc, 1)
         self.assertIn('Leftover MARS units detected in guest system systemd manager', err)
 
-        # Pre-existing .active marker blocks readmission
+        # Pre-existing .active marker blocks readmission for BOTH run and doctor
         MOD.create_marker_exclusive(MOD.vm_active_path(self.lock_dir, 'mars-linux'), {'unit': 'old'})
-        rc, _out, err = self._run_cli([
-            '--repo', '/home/user/repo',
-            '--lock-dir', self.lock_dir,
-            '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
-        ], runner=lambda *a, **kw: FakeResult(0, ''))
-        self.assertEqual(rc, 1)
-        self.assertIn('unresolved active execution marker', err)
+        for cmd in (
+            ['run', '--repo', '.', '--runtime', 'fake',
+             '--machine-global-config', '/home/user/cfg/mg.json',
+             '--machine-global-runtime-root-id', 'runtime'],
+            ['doctor', '--repo', '.', '--json'],
+        ):
+            rc, _out, err = self._run_cli([
+                '--repo', '/home/user/repo',
+                '--lock-dir', self.lock_dir,
+                '--execute', '--',
+            ] + cmd, runner=lambda *a, **kw: FakeResult(0, ''))
+            self.assertEqual(rc, 1, f'expected .active marker refusal for {cmd}')
+            self.assertIn('unresolved active execution marker', err)
 
     def test_version_parity_mismatch_refused_unless_diagnostic_override(self):
         def mismatch_run(argv, capture=False, timeout=None, input_data=None):
@@ -510,6 +569,11 @@ class MarsMacosRunTests(unittest.TestCase):
                 return FakeResult(0, CLEAN_VERSION)
             if argv[-2:] == ['/usr/local/bin/mars', '--help']:
                 return FakeResult(0, ROOT_HELP)
+            if '/usr/bin/python3' in argv and 'findmnt' in argv[argv.index('-c') + 1]:
+                paths = argv[argv.index('-c') + 2:]
+                return FakeResult(0, json.dumps([
+                    {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'} for p in paths
+                ]))
             return FakeResult(0, '')
 
         rc, _out, err = self._run_cli([
@@ -548,9 +612,19 @@ class MarsMacosRunTests(unittest.TestCase):
             '--repo', '/home/user/repo',
             '--lock-dir', self.lock_dir,
             '--execute', '--', 'doctor', '--repo', '.', '--json',
-        ], runner=lambda *a, **kw: FakeResult(0, '00000000000000000000000000000000\n'))
+        ], runner=lambda *a, **kw: FakeResult(0, '11111111111111111111111111111111\n'))
         self.assertEqual(rc, 1)
         self.assertIn('machine-id', err)
+
+        # All-zero machine-id must be rejected even if record and live match
+        self._write_record(created_by='mars-macos-setup', machine_id='0' * 32)
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=lambda *a, **kw: FakeResult(0, '0' * 32 + '\n'))
+        self.assertEqual(rc, 1)
+        self.assertIn('invalid machine_id', err)
 
     def test_real_command_helper_handles_text_input_without_stdin_conflict(self):
         res = MOD.command([sys.executable, '-c', 'import sys; sys.stdout.write(sys.stdin.read())'],

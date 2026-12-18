@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import importlib.util
 import io
 import json
@@ -55,13 +56,16 @@ class MarsMacosSetupTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_cli(self, argv, runner=None, which=None, env=None):
+    def _run_cli(self, argv, runner=None, which=None, env=None, lock_manager=None):
         out = io.StringIO()
         err = io.StringIO()
+        if lock_manager is None and MOD.fcntl is None:
+            lock_manager = lambda *_a, **_kw: nullcontext()
         rc = MOD.main(
             argv,
             run=runner,
             which=which or (lambda name: f'/opt/homebrew/bin/{name}'),
+            lock_manager=lock_manager,
             env={} if env is None else env,
             stdout=out,
             stderr=err,
@@ -123,18 +127,53 @@ class MarsMacosSetupTests(unittest.TestCase):
                                     lambda *a, **kw: FakeResult(0, '99999999999999999999999999999999\n'))
         self.assertIn('machine-id', str(ctx.exception))
 
-        # 3. Symlink record rejected
-        rec = MOD.vm_record_path(self.home_dir, 'mars-linux')
-        os.unlink(rec)
-        real_target = os.path.join(self.home_dir, 'real-rec')
-        with open(real_target, 'w', encoding='utf-8') as stream:
-            stream.write(f'created_by=mars-macos-setup\nprovider=lima\nname=mars-linux\nmachine_id={mid}\n')
-        os.symlink(real_target, rec)
+        # 3. All-zero machine-id rejected even when record and live match
+        os.unlink(MOD.vm_record_path(self.home_dir, 'mars-linux'))
+        self._write_record(machine_id='0' * 32)
         with self.assertRaises(MOD.Refusal) as ctx:
             MOD.verify_vm_ownership(self.home_dir, 'mars-linux',
-                                    lambda *a, **kw: FakeResult(0, mid + '\n'))
-        self.assertIn('regular non-symlink', str(ctx.exception))
+                                    lambda *a, **kw: FakeResult(0, '0' * 32 + '\n'))
+        self.assertIn('non-zero lowercase hex', str(ctx.exception))
 
+        # 4. Symlink record rejected
+        if os.name == 'posix':
+            rec = MOD.vm_record_path(self.home_dir, 'mars-linux')
+            os.unlink(rec)
+            real_target = os.path.join(self.home_dir, 'real-rec')
+            with open(real_target, 'w', encoding='utf-8') as stream:
+                stream.write(f'created_by=mars-macos-setup\nprovider=lima\nname=mars-linux\nmachine_id={mid}\n')
+            os.symlink(real_target, rec)
+            with self.assertRaises(MOD.Refusal) as ctx:
+                MOD.verify_vm_ownership(self.home_dir, 'mars-linux',
+                                        lambda *a, **kw: FakeResult(0, mid + '\n'))
+            self.assertIn('regular non-symlink', str(ctx.exception))
+
+    def test_host_lima_default_or_override_yaml_refused_before_vm_start(self):
+        for cfg_name in ('override.yaml', 'default.yaml'):
+            lima_home = os.path.join(self.home_dir, f'lima-{cfg_name}')
+            cfg_dir = os.path.join(lima_home, '_config')
+            os.makedirs(cfg_dir)
+            with open(os.path.join(cfg_dir, cfg_name), 'w', encoding='utf-8') as stream:
+                stream.write('mounts:\n  - location: "~"\n')
+
+            def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+                if argv[:3] == ['git', '-C', '/repo'] and argv[3] == 'rev-parse':
+                    return FakeResult(0, EXPECTED_REV + '\n')
+                if argv[:3] == ['git', '-C', '/repo'] and argv[3] == 'show':
+                    return FakeResult(0, VALID_TOOLCHAIN_TOML)
+                if argv == ['limactl', 'list', '-q']:
+                    return FakeResult(0, '')
+                raise AssertionError(f'limactl start must not run when {cfg_name} exists: {argv}')
+
+            rc, _out, err = self._run_cli(
+                ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--mars-source', '/repo', '--apply'],
+                runner=fake_run,
+                env={'LIMA_HOME': lima_home},
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn(cfg_name, err)
+
+    @unittest.skipIf(os.name != 'posix', 'POSIX symlinks required')
     def test_new_vm_creation_refuses_stale_record_or_dangling_symlink(self):
         rec = MOD.vm_record_path(self.home_dir, 'mars-linux')
         os.symlink('/nonexistent/dangling-target', rec)
@@ -159,14 +198,16 @@ class MarsMacosSetupTests(unittest.TestCase):
         # Create a real temporary git repo with committed 1.94.1 and dirty working tree 1.0.0
         repo_dir = os.path.join(self.home_dir, 'git-repo')
         os.makedirs(repo_dir)
-        subprocess.run(['git', 'init', '-q', repo_dir], check=True)
-        subprocess.run(['git', '-C', repo_dir, 'config', 'user.name', 'Test'], check=True)
-        subprocess.run(['git', '-C', repo_dir, 'config', 'user.email', 'test@example.com'], check=True)
+        git_env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+        git_base = ['git', '-C', repo_dir, '-c', 'commit.gpgsign=false', '-c', f'core.hooksPath={os.devnull}']
+        subprocess.run(['git', 'init', '-q', repo_dir], check=True, env=git_env)
+        subprocess.run(git_base + ['config', 'user.name', 'Test'], check=True, env=git_env)
+        subprocess.run(git_base + ['config', 'user.email', 'test@example.com'], check=True, env=git_env)
         tc_file = os.path.join(repo_dir, 'rust-toolchain.toml')
         with open(tc_file, 'w', encoding='utf-8') as stream:
             stream.write(VALID_TOOLCHAIN_TOML)
-        subprocess.run(['git', '-C', repo_dir, 'add', 'rust-toolchain.toml'], check=True)
-        subprocess.run(['git', '-C', repo_dir, 'commit', '-q', '-m', 'init'], check=True)
+        subprocess.run(git_base + ['add', 'rust-toolchain.toml'], check=True, env=git_env)
+        subprocess.run(git_base + ['commit', '-q', '-m', 'init'], check=True, env=git_env)
         # Mutate working tree without committing
         with open(tc_file, 'w', encoding='utf-8') as stream:
             stream.write('[toolchain]\nchannel = "nightly-dirty"\n')
@@ -455,14 +496,31 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('symlink component refused', res.stderr)
 
-        # Existing config with invalid quarantine_grace_seconds (0 or > 31d) or unknown keys fails closed
+        # Existing config with invalid schema/bounds/protected_paths/metadata fails closed,
+        # while optional repository_state_root=null is accepted (matching Rust).
         with open(cfg_path, 'r', encoding='utf-8') as stream:
             valid_cfg = json.load(stream)
+        valid_with_null_opt = {**valid_cfg, 'repository_state_root': None, 'supervisor_worktree_root': None}
+        with open(cfg_path, 'w', encoding='utf-8') as stream:
+            json.dump(valid_with_null_opt, stream)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
         for mutated in (
             {**valid_cfg, 'extra_key': True},
             {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'quarantine_grace_seconds': 0}]},
             {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'quarantine_grace_seconds': 31 * 24 * 60 * 60 + 1}]},
             {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'path': os.path.join(real_home, 'other-rt')}]},
+            {**valid_cfg, 'roots': [valid_cfg['roots'][0], {
+                'id': 'a' * 129, 'path': os.path.join(real_home, 'extra'),
+                'protected_paths': [], 'quarantine_grace_seconds': 300,
+            }]},
+            {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'protected_paths': [None]}]},
+            {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'protected_paths': [{
+                'coordinate': {'root_id': 'wrong', 'relative': 'foo'},
+                'retryability': 'not_retryable',
+            }]}]},
         ):
             with open(cfg_path, 'w', encoding='utf-8') as stream:
                 json.dump(mutated, stream)
@@ -470,21 +528,59 @@ class MarsMacosSetupTests(unittest.TestCase):
                                  capture_output=True, text=True, check=False)
             self.assertNotEqual(res.returncode, 0, f'should refuse mutated config: {mutated}')
 
+        # Group-writable config must fail closed
+        with open(cfg_path, 'w', encoding='utf-8') as stream:
+            json.dump(valid_cfg, stream)
+        os.chmod(cfg_path, 0o620)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('metadata/size/ownership', res.stderr)
+
+    @unittest.skipIf(os.name != 'posix', 'POSIX symlinks and permissions required')
+    def test_persistent_dirs_script_refuses_symlink_alias_before_mutating_mode(self):
+        real_home = os.path.realpath(self.home_dir)
+        unrelated = os.path.join(real_home, 'unrelated')
+        os.makedirs(unrelated, mode=0o755)
+        os.chmod(unrelated, 0o755)
+        alias = os.path.join(real_home, 'alias-state')
+        os.symlink(unrelated, alias)
+        cfg_dir = os.path.join(real_home, 'cfg-new')
+        src_dir = os.path.join(real_home, 'src-new')
+        # Replace findmnt call with a fake ext4 result so this runs offline on macOS
+        patched = MOD.GUEST_PERSISTENT_DIRS_SCRIPT.replace(
+            "subprocess.run(\n        ['/usr/bin/findmnt', '-n', '-o', 'FSTYPE,TARGET', '-T', probe_target],\n        capture_output=True, text=True, check=False, timeout=10,\n    )",
+            "type('R', (), {'returncode': 0, 'stdout': 'ext4 /\\n'})()",
+        )
+        res = subprocess.run(
+            [sys.executable, '-I', '-c', patched, '--create', alias, cfg_dir, src_dir],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('symlink component refused', res.stderr)
+        # Unrelated directory permissions and non-existent targets must remain untouched
+        self.assertEqual(os.stat(unrelated).st_mode & 0o777, 0o755)
+        self.assertFalse(os.path.exists(cfg_dir))
+        self.assertFalse(os.path.exists(src_dir))
+
     def test_real_command_helper_handles_binary_input_without_stdin_conflict(self):
         res = MOD.command([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())'],
                           capture=True, input_bytes=b'\x00binary-bundle\xff')
         self.assertEqual(res.returncode, 0)
         self.assertEqual(res.stdout, b'\x00binary-bundle\xff')
 
+    @unittest.skipIf(os.name != 'posix', 'POSIX /bin/sh required')
     def test_rustup_bootstrap_shell_passes_channel_not_uid(self):
-        # Verify real /bin/sh outer+inner expansion receives channel "1.94.1", never uid "501"
+        # Exercise the production RUSTUP_BOOTSTRAP_OUTER script directly, replacing only systemd-run
         inner_probe = 'printf "%s" "$1"'
-        outer = (
-            'set -eu; '
-            '/bin/sh -c "$3" mars-rustup-install "$4"'
+        outer_with_shim = MOD.RUSTUP_BOOTSTRAP_OUTER.replace(
+            'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+            '--quiet -p Delegate=yes -- ',
+            'exec ',
         )
+        self.assertNotEqual(outer_with_shim, MOD.RUSTUP_BOOTSTRAP_OUTER)
         res = subprocess.run(
-            ['/bin/sh', '-c', outer, 'mars-macos-setup', '501', 'unit.scope', inner_probe, '1.94.1'],
+            ['/bin/sh', '-c', outer_with_shim, 'mars-macos-setup', '501', 'unit.scope', inner_probe, '1.94.1'],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)

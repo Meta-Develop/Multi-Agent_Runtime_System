@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -33,6 +34,7 @@ FORBIDDEN_MACOS_SHARE_PREFIXES = ('/Users', '/mnt/mac', '/Volumes')
 TRANSIENT_ROOT_SEGMENTS = frozenset(('run', 'tmp', 'dev', 'proc', 'sys'))
 VM_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
 HEX40_RE = re.compile(r'[0-9a-f]{40}')
+MACHINE_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 TOOLCHAIN_CHANNEL_RE = re.compile(r'^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$')
 MEMORY_RE = re.compile(r'^[1-9][0-9]*GiB$')
 DISK_RE = re.compile(r'^[1-9][0-9]*GiB$')
@@ -236,6 +238,23 @@ def parse_vm_record(record_path):
     return fields
 
 
+def validate_machine_id(machine_id, context_label):
+    require(bool(MACHINE_ID_RE.fullmatch(machine_id)) and machine_id != '0' * 32,
+            f'{context_label} must be 32 non-zero lowercase hex characters')
+    return machine_id
+
+
+def verify_host_lima_config_isolation(home_dir, env):
+    """Refuse before limactl start if host-wide Lima default/override YAML could inject mounts or SSH agent forwarding."""
+    lima_home = env.get('LIMA_HOME') or os.path.join(home_dir, '.lima')
+    config_dir = os.path.join(lima_home, '_config')
+    for name in ('override.yaml', 'default.yaml'):
+        path = os.path.join(config_dir, name)
+        require(not os.path.lexists(path),
+                f'Host-wide Lima config {path} can merge mounts or SSH agent forwarding into the VM; '
+                'remove it or use an isolated LIMA_HOME before running --apply')
+
+
 def verify_vm_ownership(home_dir, vm, run):
     """Verify existing VM matches our exact provenance record and live /etc/machine-id."""
     record_path = vm_record_path(home_dir, vm)
@@ -247,10 +266,12 @@ def verify_vm_ownership(home_dir, vm, run):
             f'Refusing to touch VM {vm!r}: ownership record provider is not lima')
     require(fields.get('name') == vm,
             f'Refusing to touch VM {vm!r}: ownership record name mismatch')
-    recorded_id = fields.get('machine_id', '')
-    require(clean_text(recorded_id) and len(recorded_id) >= 16,
-            f'VM ownership record has invalid machine_id for {vm!r}')
-    live_id = probe_output(run, lima_shell_prefix(vm, '/') + ['/bin/cat', '/etc/machine-id']).strip()
+    recorded_id = validate_machine_id(fields.get('machine_id', ''),
+                                      f'VM ownership record machine_id for {vm!r}')
+    live_id = validate_machine_id(
+        probe_output(run, lima_shell_prefix(vm, '/') + ['/bin/cat', '/etc/machine-id']).strip(),
+        f'VM {vm!r} live /etc/machine-id',
+    )
     require(live_id == recorded_id,
             f'VM {vm!r} live /etc/machine-id does not match recorded ownership file')
     return fields
@@ -414,15 +435,61 @@ def probe_mount(path):
         raise RuntimeError(f'unsupported persistent fstype {fstype!r} for {resolved}')
     return resolved, fstype, target
 
+def reject_symlink_ancestors(path):
+    cur = path
+    while cur and cur != '/':
+        if os.path.lexists(cur) and os.path.islink(cur):
+            raise RuntimeError(f'symlink component refused in persistent path: {cur}')
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def disjoint(a, b):
+    a = a.rstrip('/') or '/'
+    b = b.rstrip('/') or '/'
+    return not (a == b or a.startswith(b + '/') or b.startswith(a + '/'))
+
+
+def check_all_disjoint(resolved_paths):
+    for i in range(len(resolved_paths)):
+        for j in range(i + 1, len(resolved_paths)):
+            if not disjoint(resolved_paths[i], resolved_paths[j]):
+                raise RuntimeError(
+                    f'persistent directories overlap: {resolved_paths[i]} vs {resolved_paths[j]}')
+
+
 create_mode = sys.argv[1] == '--create'
 targets = sys.argv[2:]
-results = []
+uid = os.geteuid()
+pre_checked = []
 for path in targets:
+    reject_symlink_ancestors(path)
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if not os.path.isdir(path) or os.path.islink(path):
+            raise RuntimeError(f'persistent path is not a regular directory: {path}')
+        if st.st_uid != uid:
+            raise RuntimeError(f'persistent directory is not owned by current user: {path}')
     resolved_before, fstype_before, target_before = probe_mount(path)
+    if resolved_before != os.path.normpath(path):
+        raise RuntimeError(f'persistent path is aliased: {path} -> {resolved_before}')
+    pre_checked.append((path, resolved_before, fstype_before, target_before))
+check_all_disjoint([item[1] for item in pre_checked])
+
+results = []
+for path, resolved_before, fstype_before, target_before in pre_checked:
     if create_mode:
         os.makedirs(path, mode=0o700, exist_ok=True)
+        reject_symlink_ancestors(path)
+        st = os.lstat(path)
+        if not os.path.isdir(path) or os.path.islink(path) or st.st_uid != uid:
+            raise RuntimeError(f'persistent directory ownership/type check failed after creation: {path}')
         os.chmod(path, 0o700)
         resolved_after, fstype_after, target_after = probe_mount(path)
+        if resolved_after != os.path.normpath(path):
+            raise RuntimeError(f'persistent path aliased after creation: {path} -> {resolved_after}')
         results.append({
             'input': path,
             'resolved': resolved_after,
@@ -436,17 +503,26 @@ for path in targets:
             'fstype': fstype_before,
             'target': target_before,
         })
+check_all_disjoint([item['resolved'] for item in results])
 print(json.dumps(results))
 '''
 
 GUEST_RUNTIME_IDENTITY_SCRIPT = r'''
 import json
 import os
+import re
 import stat
 import sys
 
 config_path, identity_path, state_root, runtime_root = sys.argv[1:5]
 state_file = os.path.join(state_root, 'machine-global-state-v1.json')
+uid = os.geteuid()
+CONFIG_MAX_BYTES = 1024 * 1024
+MAX_GRACE = 31 * 24 * 60 * 60
+ROOT_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+ALLOWED_TOP_KEYS = {'version', 'state_root', 'roots', 'repository_state_root', 'supervisor_worktree_root'}
+REQUIRED_TOP_KEYS = {'version', 'state_root', 'roots'}
+ALLOWED_RETRYABILITY = {'requires_declared_exception', 'not_retryable'}
 
 with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8') as stream:
     boot_id = stream.read().strip()
@@ -470,6 +546,48 @@ def disjoint(a, b):
     return not (a == b or a.startswith(b + '/') or b.startswith(a + '/'))
 
 
+def check_safe_canonical_dir(path, label):
+    if not isinstance(path, str) or not path.startswith('/'):
+        sys.stderr.write(f'{label} must be an absolute path string\n')
+        sys.exit(2)
+    reject_symlink_ancestors(path)
+    if not os.path.isdir(path) or os.path.islink(path):
+        sys.stderr.write(f'{label} is missing or not a directory\n')
+        sys.exit(3)
+    real = os.path.realpath(path)
+    st = os.lstat(real)
+    if real != path or st.st_uid != uid or (st.st_mode & 0o022) != 0:
+        sys.stderr.write(f'{label} failed canonical/owner-private check\n')
+        sys.exit(2)
+    return real, st
+
+
+def validate_protected_path(entry, enclosing_root_id):
+    if not isinstance(entry, dict) or set(entry.keys()) != {'coordinate', 'retryability'}:
+        sys.stderr.write('protected path entry has invalid schema\n')
+        sys.exit(2)
+    if entry.get('retryability') not in ALLOWED_RETRYABILITY:
+        sys.stderr.write('protected path retryability is invalid\n')
+        sys.exit(2)
+    coord = entry.get('coordinate')
+    if not isinstance(coord, dict) or set(coord.keys()) != {'root_id', 'relative'}:
+        sys.stderr.write('protected path coordinate has invalid schema\n')
+        sys.exit(2)
+    if coord.get('root_id') != enclosing_root_id:
+        sys.stderr.write('protected path root_id does not match enclosing root\n')
+        sys.exit(2)
+    rel = coord.get('relative')
+    if (not isinstance(rel, str) or not rel or len(rel.encode('utf-8')) > 4096 or
+            rel.startswith('/') or rel.endswith('/') or
+            any(ord(ch) < 32 or ord(ch) == 127 for ch in rel)):
+        sys.stderr.write('protected path relative coordinate is invalid\n')
+        sys.exit(2)
+    parts = rel.split('/')
+    if len(parts) > 256 or any(p in ('', '.', '..') for p in parts):
+        sys.stderr.write('protected path relative coordinate has invalid components\n')
+        sys.exit(2)
+
+
 reject_symlink_ancestors(runtime_root)
 state_real = os.path.realpath(state_root)
 
@@ -478,24 +596,38 @@ state_exists = os.path.lexists(state_file)
 identity_exists = os.path.lexists(identity_path)
 
 if config_exists or state_exists:
-    if not config_exists or not stat.S_ISREG(os.lstat(config_path).st_mode):
+    if not config_exists:
         sys.stderr.write('existing machine-global state without regular config file\n')
+        sys.exit(2)
+    reject_symlink_ancestors(config_path)
+    cfg_st = os.lstat(config_path)
+    if (not stat.S_ISREG(cfg_st.st_mode) or
+            cfg_st.st_size > CONFIG_MAX_BYTES or
+            cfg_st.st_uid != uid or
+            cfg_st.st_nlink != 1 or
+            (cfg_st.st_mode & 0o022) != 0):
+        sys.stderr.write('existing machine-global config failed metadata/size/ownership check\n')
         sys.exit(2)
     if not identity_exists or not stat.S_ISREG(os.lstat(identity_path).st_mode):
         sys.stderr.write('existing machine-global config/state without regular runtime identity sidecar; use a fresh state/config/runtime set\n')
         sys.exit(2)
     with open(config_path, 'r', encoding='utf-8') as stream:
         cfg = json.load(stream)
-    max_grace = 31 * 24 * 60 * 60
     if (not isinstance(cfg, dict) or
-            set(cfg.keys()) != {'version', 'state_root', 'roots'} or
+            not REQUIRED_TOP_KEYS.issubset(cfg.keys()) or
+            not set(cfg.keys()).issubset(ALLOWED_TOP_KEYS) or
             type(cfg.get('version')) is not int or cfg.get('version') != 1 or
             cfg.get('state_root') != state_real or
             not isinstance(cfg.get('roots'), list) or
             not (1 <= len(cfg['roots']) <= 128)):
         sys.stderr.write('existing machine-global.json failed schema or state_root validation\n')
         sys.exit(2)
+    for opt_key in ('repository_state_root', 'supervisor_worktree_root'):
+        opt_val = cfg.get(opt_key)
+        if opt_val is not None:
+            check_safe_canonical_dir(opt_val, opt_key)
     seen_ids = set()
+    physical_paths = [state_real]
     runtime_entries = []
     for root in cfg['roots']:
         if (not isinstance(root, dict) or
@@ -506,30 +638,30 @@ if config_exists or state_exists:
         rpath = root.get('path')
         grace = root.get('quarantine_grace_seconds')
         protected = root.get('protected_paths')
-        if (not isinstance(rid, str) or not rid or rid in seen_ids or
-                not isinstance(rpath, str) or not rpath.startswith('/') or
-                type(grace) is not int or not (1 <= grace <= max_grace) or
+        if (not isinstance(rid, str) or not ROOT_ID_RE.fullmatch(rid) or
+                rid in ('.', '..') or rid in seen_ids or
+                type(grace) is not int or not (1 <= grace <= MAX_GRACE) or
                 not isinstance(protected, list) or len(protected) > 4096):
             sys.stderr.write('existing machine-global.json root entry failed field bounds validation\n')
             sys.exit(2)
+        for p_entry in protected:
+            validate_protected_path(p_entry, rid)
+        r_real, r_stat = check_safe_canonical_dir(rpath, f'declared root {rid}')
+        for prior in physical_paths:
+            if not disjoint(r_real, prior):
+                sys.stderr.write(f'declared root {rid} overlaps another configured root\n')
+                sys.exit(2)
+        physical_paths.append(r_real)
         seen_ids.add(rid)
         if rid == 'runtime':
-            runtime_entries.append(root)
+            runtime_entries.append((r_real, r_stat))
     if len(runtime_entries) != 1:
         sys.stderr.write('existing machine-global.json missing unique runtime root declaration\n')
         sys.exit(2)
-    declared_rt = runtime_entries[0]['path']
-    reject_symlink_ancestors(declared_rt)
+    rt_real, rt_stat = runtime_entries[0]
     with open(identity_path, 'r', encoding='utf-8') as stream:
         recorded = json.load(stream)
-    if not os.path.isdir(declared_rt) or os.path.islink(declared_rt):
-        sys.stderr.write('declared runtime root is missing or replaced; satisfy Release the runtime and use a fresh config/state/runtime set\n')
-        sys.exit(3)
-    rt_real = os.path.realpath(declared_rt)
-    rt_stat = os.lstat(rt_real)
-    if (declared_rt != rt_real or
-            not disjoint(rt_real, state_real) or
-            recorded.get('canonical_path') != rt_real or
+    if (recorded.get('canonical_path') != rt_real or
             recorded.get('boot_id') != boot_id or
             recorded.get('device') != rt_stat.st_dev or
             recorded.get('inode') != rt_stat.st_ino):
@@ -665,10 +797,12 @@ def verify_and_create_persistent_dirs(vm, state_root, config_dir, mars_src, runt
     r_state = resolved[state_root]
     r_cfg = resolved[config_dir]
     r_src = resolved[mars_src]
+    check_separation(r_state, r_cfg, 'Resolved state_root overlaps resolved config_dir')
     check_separation(r_state, r_src, 'Resolved state_root overlaps resolved mars_src')
     check_separation(r_state, runtime_root, 'Resolved state_root overlaps runtime_root')
-    check_separation(r_src, runtime_root, 'Resolved mars_src overlaps runtime_root')
     check_separation(r_cfg, r_src, 'Resolved config_dir overlaps resolved mars_src')
+    check_separation(r_cfg, runtime_root, 'Resolved config_dir overlaps runtime_root')
+    check_separation(r_src, runtime_root, 'Resolved mars_src overlaps runtime_root')
     return entries
 
 
@@ -699,6 +833,14 @@ RUSTUP_BOOTSTRAP_INNER = (
     '| sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$1"'
 )
 
+RUSTUP_BOOTSTRAP_OUTER = (
+    'set -eu; '
+    'export XDG_RUNTIME_DIR="/run/user/$1"; '
+    'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
+    'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
+    '--quiet -p Delegate=yes -- /bin/sh -c "$3" mars-rustup-install "$4"'
+)
+
 
 def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
     rustup_bin = resolve_guest_rustup(vm, guest_home, run)
@@ -706,15 +848,8 @@ def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
     if rustup_bin is None:
         unit = make_scope_unit('rustup')
         rustup_units.append(unit)
-        bootstrap_outer = (
-            'set -eu; '
-            'export XDG_RUNTIME_DIR="/run/user/$1"; '
-            'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
-            'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
-            '--quiet -p Delegate=yes -- /bin/sh -c "$3" mars-rustup-install "$4"'
-        )
         res = run(lima_shell_prefix(vm, '/') +
-                  ['/bin/sh', '-c', bootstrap_outer, 'mars-macos-setup',
+                  ['/bin/sh', '-c', RUSTUP_BOOTSTRAP_OUTER, 'mars-macos-setup',
                    str(guest_uid), unit, RUSTUP_BOOTSTRAP_INNER, channel],
                   capture=True, timeout=600)
         require(res.returncode == 0,
@@ -871,11 +1006,24 @@ def list_lima_vms(run):
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def remaining_user_prerequisites(vm, guest_repo='<guest-repo-path>'):
+def remaining_user_prerequisites(vm, guest_repo=None):
+    quoted_vm = shlex.quote(vm)
+    if guest_repo:
+        doctor_step = (
+            f'Run `limactl shell --workdir / {quoted_vm} -- systemd-run --user --scope '
+            f'--expand-environment=no --quiet -p Delegate=yes -- /usr/local/bin/mars doctor '
+            f'--repo {shlex.quote(guest_repo)} --json` to verify live host readiness.'
+        )
+    else:
+        doctor_step = (
+            f'Verify live host readiness inside VM {vm!r} with '
+            'mars-macos-run.py --repo <guest-repo> --execute -- doctor --repo . --json '
+            '(substituting your guest-private repository path).'
+        )
     return [
         'Install a supported root-owned Codex CLI at /usr/bin/codex (or pin /etc/mars/trusted-codex) inside the Linux guest for automatic model selection.',
         'Sign in to your provider inside the Linux guest with its supported login; never copy macOS credentials into the VM.',
-        f'Run `limactl shell --workdir / {vm} -- systemd-run --user --scope --expand-environment=no --quiet -p Delegate=yes -- /usr/local/bin/mars doctor --repo {guest_repo} --json` to verify live host readiness.',
+        doctor_step,
         'Live physical-Mac qualification remains pending until a reviewed end-to-end run completes.',
     ]
 
@@ -979,6 +1127,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
             else:
                 require(not os.path.lexists(record_path),
                         f'Refusing VM creation: ownership record path already exists ({record_path})')
+                verify_host_lima_config_isolation(home_dir, env)
                 write_exclusive_file(creating_marker, json.dumps({
                     'schema': 1,
                     'vm': vm,
@@ -1000,10 +1149,11 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                         os.unlink(yaml_path)
                     except OSError:
                         pass
-                machine_id = probe_output(
-                    run, lima_shell_prefix(vm, '/') + ['/bin/cat', '/etc/machine-id']).strip()
-                require(clean_text(machine_id) and len(machine_id) >= 16,
-                        'Guest /etc/machine-id is missing or invalid')
+                machine_id = validate_machine_id(
+                    probe_output(
+                        run, lima_shell_prefix(vm, '/') + ['/bin/cat', '/etc/machine-id']).strip(),
+                    'Guest /etc/machine-id',
+                )
                 list_out = probe_output(run, ['limactl', 'list', vm])
                 created_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
                 record_body = (
@@ -1081,7 +1231,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                 'machine_global_status': rt_status,
                 'mars_install': mars_install_result,
                 'remaining_prerequisites': remaining_user_prerequisites(
-                    vm, mars_install_result.get('checkout_dir', '<guest-repo-path>')),
+                    vm, mars_install_result.get('checkout_dir')),
             }, sort_keys=True), file=stdout)
             return 0
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
