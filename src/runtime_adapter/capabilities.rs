@@ -544,15 +544,16 @@ impl RuntimeCapabilities {
         session_resume: SessionResume::Unsupported,
     };
 
-    /// Static Antigravity (`agy`) row. Enforces immutable `--mode plan --sandbox`
-    /// read-only launch posture and refuses both primary and managed-worktree
-    /// writable admission until full confinement qualification is proven.
+    /// Static Antigravity (`agy`) row. Side effects stay unverified until a
+    /// launch proves the exact immutable Antigravity contract; primary-worktree
+    /// admission remains refused and static managed-worktree admission stays
+    /// closed until per-launch contract verification succeeds.
     pub const ANTIGRAVITY: Self = Self {
         blocking_pre_action_callback: BlockingPreActionCallback::None,
-        writable_workspace: WorkspaceWritability::Unsupported,
+        writable_workspace: WorkspaceWritability::Partial,
         side_effect_confinement: SideEffectConfinement::Unverified,
         model_catalog: ModelCatalogSource::OperatorDeclared,
-        usage_reporting: UsageReporting::None,
+        usage_reporting: UsageReporting::PerTurn,
         session_resume: SessionResume::Supported,
     };
 
@@ -1088,7 +1089,7 @@ mod tests {
             RuntimeId::Antigravity
         );
         let caps = AdapterId::Antigravity.capabilities();
-        assert_eq!(caps.writable_workspace, WorkspaceWritability::Unsupported);
+        assert_eq!(caps.writable_workspace, WorkspaceWritability::Partial);
         assert_eq!(
             caps.side_effect_confinement,
             SideEffectConfinement::Unverified
@@ -1097,6 +1098,7 @@ mod tests {
             caps.blocking_pre_action_callback,
             BlockingPreActionCallback::None
         );
+        assert_eq!(caps.usage_reporting, UsageReporting::PerTurn);
         assert!(AdapterId::Antigravity
             .writable_launch_refusal(WritableLaunchTarget::PrimaryWorktree)
             .is_some());

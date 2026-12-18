@@ -1,8 +1,12 @@
 //! Pure parser and custody checks for Antigravity (`agy --output-format stream-json`).
 //!
 //! Enforces strict stream ordering (`init` first, `step_update` in the middle,
-//! unique `result` last), conversation-id binding, model consistency, and a
-//! fail-closed read-only tool allowlist with zero write exceptions.
+//! unique `result` last), conversation-id binding, model consistency, terminal
+//! usage validation, and mode-specific fail-closed tool allowlists:
+//! - [`AntigravityStreamMode::ReadOnly`]: strict 5-tool read-only allowlist
+//!   with zero write exceptions.
+//! - [`AntigravityStreamMode::WritableWorktree`]: read-only tools plus bounded
+//!   workspace edit/command tools with normalized mutation-path recording.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +20,7 @@ const MAX_STREAM_LINES: usize = 100_000;
 /// Maximum length of a conversation identifier.
 const MAX_CONVERSATION_ID_LEN: usize = 128;
 
-/// Tools explicitly permitted during read-only Antigravity Researcher runs.
+/// Tools explicitly permitted during read-only Antigravity runs.
 const READ_ONLY_ALLOWED_TOOLS: [&str; 5] = [
     "read_file",
     "view_file",
@@ -25,8 +29,62 @@ const READ_ONLY_ALLOWED_TOOLS: [&str; 5] = [
     "grep_search",
 ];
 
+/// Additional workspace edit/command tools permitted only during confined
+/// managed-child-worktree Antigravity Worker runs.
+const WRITABLE_WORKTREE_EXTRA_TOOLS: [&str; 8] = [
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "sed_file",
+    "run_command",
+    "command_status",
+    "send_command_input",
+];
+
 /// Tools that prove a direct file read when `state == "DONE"` with no error.
 const FILE_READ_TOOLS: [&str; 2] = ["read_file", "view_file"];
+
+/// Tools that directly mutate a file path in `WritableWorktree` mode.
+const FILE_WRITE_TOOLS: [&str; 5] = [
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "sed_file",
+];
+
+/// Execution custody mode enforced while parsing an Antigravity `stream-json` capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AntigravityStreamMode {
+    ReadOnly,
+    WritableWorktree,
+}
+
+/// Validated token usage counters emitted on a terminal Antigravity `result` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AntigravityStreamUsage {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) total_tokens: u64,
+}
+
+/// Validate a plain Antigravity model identifier before it reaches argv.
+pub(crate) fn validate_model(model: Option<&str>) -> Result<&str> {
+    let model = model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .context("Antigravity launch requires a non-empty model identifier")?;
+    if model.len() > 128
+        || model.starts_with('-')
+        || !model.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
+    {
+        bail!("Antigravity model identifier is invalid: {model:?}");
+    }
+    Ok(model)
+}
 
 /// Parsed parent-held evidence from an Antigravity `stream-json` stdout capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +96,8 @@ pub(crate) struct ParsedAntigravityStream {
     pub(crate) completed: bool,
     pub(crate) final_text: Option<String>,
     pub(crate) successful_reads: Vec<PathBuf>,
+    pub(crate) mutated_paths: Vec<PathBuf>,
+    pub(crate) usage: Option<AntigravityStreamUsage>,
 }
 
 fn validate_conversation_id(id: &str) -> Result<()> {
@@ -116,29 +176,94 @@ pub(crate) fn verify_contained_source_path(path: &Path, cwd: &Path) -> Result<Pa
 }
 
 fn extract_read_path(tool_info: &Value) -> Result<PathBuf> {
+    extract_tool_target_path(tool_info, &["Path", "AbsolutePath", "path"], "read")
+}
+
+fn extract_write_path(tool_info: &Value) -> Result<PathBuf> {
+    extract_tool_target_path(
+        tool_info,
+        &["Path", "TargetFile", "AbsolutePath", "path"],
+        "write",
+    )
+}
+
+fn extract_tool_target_path(tool_info: &Value, keys: &[&str], kind: &str) -> Result<PathBuf> {
     let params = tool_info
         .get("parameters")
         .and_then(Value::as_object)
-        .context("Antigravity read tool call is missing parameters object")?;
-    let candidates: Vec<&str> = ["Path", "AbsolutePath", "path"]
-        .into_iter()
-        .filter_map(|key| params.get(key).and_then(Value::as_str))
+        .with_context(|| format!("Antigravity {kind} tool call is missing parameters object"))?;
+    let candidates: Vec<&str> = keys
+        .iter()
+        .filter_map(|key| params.get(*key).and_then(Value::as_str))
         .filter(|value| !value.trim().is_empty())
         .collect();
     if candidates.is_empty() {
-        bail!("Antigravity read tool call has no target path");
+        bail!("Antigravity {kind} tool call has no target path");
     }
     let first = candidates[0];
     if candidates.iter().any(|candidate| *candidate != first) {
-        bail!("Antigravity read tool call has conflicting target paths");
+        bail!("Antigravity {kind} tool call has conflicting target paths");
     }
     Ok(PathBuf::from(first))
 }
 
-/// Parse an Antigravity `--output-format stream-json` NDJSON capture fail-closed.
+fn parse_result_usage(
+    result: &serde_json::Map<String, Value>,
+) -> Result<Option<AntigravityStreamUsage>> {
+    let Some(raw_usage) = result.get("usage") else {
+        return Ok(None);
+    };
+    if raw_usage.is_null() {
+        return Ok(None);
+    }
+    let usage = raw_usage
+        .as_object()
+        .context("Antigravity result.usage must be an object")?;
+    let input_tokens = usage
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .context("Antigravity result.usage is missing integer input_tokens")?;
+    let output_tokens = usage
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .context("Antigravity result.usage is missing integer output_tokens")?;
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .context("Antigravity result.usage is missing integer total_tokens")?;
+    if input_tokens.checked_add(output_tokens) != Some(total_tokens) {
+        bail!(
+            "Antigravity result.usage token accounting mismatch: input_tokens({input_tokens}) + output_tokens({output_tokens}) != total_tokens({total_tokens})"
+        );
+    }
+    Ok(Some(AntigravityStreamUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    }))
+}
+
+fn tool_allowed_in_mode(tool_name: &str, mode: AntigravityStreamMode) -> bool {
+    READ_ONLY_ALLOWED_TOOLS.contains(&tool_name)
+        || (mode == AntigravityStreamMode::WritableWorktree
+            && WRITABLE_WORKTREE_EXTRA_TOOLS.contains(&tool_name))
+}
+
+/// Parse an Antigravity `--output-format stream-json` NDJSON capture fail-closed
+/// under strict read-only custody.
 pub(crate) fn parse_event_stream(
     bytes: &[u8],
     requested_model: Option<&str>,
+) -> Result<ParsedAntigravityStream> {
+    parse_event_stream_with_mode(bytes, requested_model, AntigravityStreamMode::ReadOnly)
+}
+
+/// Parse an Antigravity `--output-format stream-json` NDJSON capture fail-closed
+/// under the requested custody mode.
+pub(crate) fn parse_event_stream_with_mode(
+    bytes: &[u8],
+    requested_model: Option<&str>,
+    mode: AntigravityStreamMode,
 ) -> Result<ParsedAntigravityStream> {
     if bytes.len() > MAX_STREAM_BYTES {
         bail!("Antigravity stream exceeds {MAX_STREAM_BYTES} bytes");
@@ -154,6 +279,8 @@ pub(crate) fn parse_event_stream(
     let mut completed = false;
     let mut final_text = None;
     let mut successful_reads = Vec::new();
+    let mut mutated_paths = Vec::new();
+    let mut usage = None;
     let mut line_count = 0usize;
 
     for raw_line in text.lines() {
@@ -260,10 +387,12 @@ pub(crate) fn parse_event_stream(
                                 );
                             }
                         }
-                        if !READ_ONLY_ALLOWED_TOOLS.contains(&tool_name) {
-                            bail!(
-                                "Antigravity read-only research refused disallowed tool '{tool_name}'"
-                            );
+                        if !tool_allowed_in_mode(tool_name, mode) {
+                            let mode_label = match mode {
+                                AntigravityStreamMode::ReadOnly => "read-only research",
+                                AntigravityStreamMode::WritableWorktree => "writable worktree",
+                            };
+                            bail!("Antigravity {mode_label} refused disallowed tool '{tool_name}'");
                         }
                         let state = update
                             .get("state")
@@ -284,6 +413,22 @@ pub(crate) fn parse_event_stream(
                                 let path = extract_read_path(tool_info)?;
                                 let normalized = normalized_source_path(&path, &cwd)?;
                                 successful_reads.push(normalized);
+                            }
+                        } else if mode == AntigravityStreamMode::WritableWorktree
+                            && FILE_WRITE_TOOLS.contains(&tool_name)
+                        {
+                            if let Some(tool_info) = update.get("tool_info") {
+                                if tool_info.get("parameters").is_some() || state == "DONE" {
+                                    let path = extract_write_path(tool_info)?;
+                                    let normalized = normalized_source_path(&path, &cwd)?;
+                                    if !mutated_paths.contains(&normalized) {
+                                        mutated_paths.push(normalized);
+                                    }
+                                }
+                            } else if state == "DONE" {
+                                bail!(
+                                    "Antigravity completed write tool '{tool_name}' is missing tool_info"
+                                );
                             }
                         }
                     }
@@ -316,6 +461,7 @@ pub(crate) fn parse_event_stream(
                     .get("response")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                usage = parse_result_usage(result)?;
                 result_seen = true;
             }
             other => {
@@ -339,12 +485,24 @@ pub(crate) fn parse_event_stream(
         completed,
         final_text,
         successful_reads,
+        mutated_paths,
+        usage,
     })
 }
 
-/// Extract the terminal response text from a valid, completed Antigravity stream.
+/// Extract the terminal response text from a valid, completed read-only Antigravity stream.
 pub(crate) fn capture_report_text(bytes: &[u8], requested_model: Option<&str>) -> Result<Vec<u8>> {
-    let parsed = parse_event_stream(bytes, requested_model)?;
+    capture_report_text_with_mode(bytes, requested_model, AntigravityStreamMode::ReadOnly)
+}
+
+/// Extract the terminal response text from a valid, completed Antigravity stream
+/// under the requested custody mode.
+pub(crate) fn capture_report_text_with_mode(
+    bytes: &[u8],
+    requested_model: Option<&str>,
+    mode: AntigravityStreamMode,
+) -> Result<Vec<u8>> {
+    let parsed = parse_event_stream_with_mode(bytes, requested_model, mode)?;
     if parsed.model_contradicted {
         bail!(
             "Antigravity stream model '{}' contradicted requested model",
@@ -584,6 +742,148 @@ mod tests {
         assert!(verify_contained_source_path(&inside, &repo).is_ok());
         assert!(verify_contained_source_path(&link, &repo).is_err());
         assert!(verify_contained_source_path(Path::new("../outside.txt"), &repo).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writable_mode_records_mutations_and_usage_while_blocking_unknown_tools() -> Result<()> {
+        let cwd = Path::new("/work/repo");
+        let write_line = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-w1",
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "replace_file_content",
+                "tool_info": {
+                    "name": "replace_file_content",
+                    "parameters": { "TargetFile": "/work/repo/src/lib.rs" },
+                    "output": "updated"
+                }
+            }
+        })
+        .to_string();
+        let cmd_line = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-w1",
+                "step_index": 3,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "run_command",
+                "tool_info": {
+                    "name": "run_command",
+                    "parameters": { "CommandLine": "cargo test" },
+                    "output": "ok"
+                }
+            }
+        })
+        .to_string();
+        let result_with_usage = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-w1",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}",
+                "usage": {
+                    "input_tokens": 16026,
+                    "output_tokens": 1762,
+                    "thinking_tokens": 1182,
+                    "cache_read_tokens": 18506,
+                    "total_tokens": 17788
+                }
+            }
+        })
+        .to_string();
+        let stream = [
+            init_line("conv-w1", "gemini-4-carbon-medium", cwd),
+            write_line,
+            cmd_line,
+            result_with_usage,
+        ]
+        .join("\n");
+
+        // ReadOnly mode still refuses write tools.
+        assert!(parse_event_stream(stream.as_bytes(), Some("gemini-4-carbon-medium")).is_err());
+
+        // WritableWorktree mode admits workspace edits & commands and captures usage.
+        let parsed = parse_event_stream_with_mode(
+            stream.as_bytes(),
+            Some("gemini-4-carbon-medium"),
+            AntigravityStreamMode::WritableWorktree,
+        )?;
+        assert_eq!(
+            parsed.mutated_paths,
+            vec![PathBuf::from("/work/repo/src/lib.rs")]
+        );
+        assert_eq!(
+            parsed.usage,
+            Some(AntigravityStreamUsage {
+                input_tokens: 16026,
+                output_tokens: 1762,
+                total_tokens: 17788,
+            })
+        );
+
+        // Browser/network/MCP tools remain refused even in WritableWorktree mode.
+        let disallowed = json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-w1",
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "search_web",
+                "tool_info": { "name": "search_web", "parameters": { "query": "x" } }
+            }
+        })
+        .to_string();
+        let bad_stream = [
+            init_line("conv-w1", "gemini-4-carbon-medium", cwd),
+            disallowed,
+            result_line("conv-w1", "SUCCESS", "ok"),
+        ]
+        .join("\n");
+        assert!(parse_event_stream_with_mode(
+            bad_stream.as_bytes(),
+            None,
+            AntigravityStreamMode::WritableWorktree,
+        )
+        .is_err());
+
+        // Malformed usage fails closed.
+        let bad_usage_result = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-w1",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 99 }
+            }
+        })
+        .to_string();
+        let bad_usage_stream = [
+            init_line("conv-w1", "gemini-4-carbon-medium", cwd),
+            bad_usage_result,
+        ]
+        .join("\n");
+        assert!(parse_event_stream_with_mode(
+            bad_usage_stream.as_bytes(),
+            None,
+            AntigravityStreamMode::WritableWorktree,
+        )
+        .is_err());
+
+        // validate_model accepts plain ids and rejects flags/whitespace/empty.
+        assert_eq!(
+            validate_model(Some("gemini-4-neon-high"))?,
+            "gemini-4-neon-high"
+        );
+        assert!(validate_model(None).is_err());
+        assert!(validate_model(Some("")).is_err());
+        assert!(validate_model(Some("--evil")).is_err());
+        assert!(validate_model(Some("bad model")).is_err());
         Ok(())
     }
 }

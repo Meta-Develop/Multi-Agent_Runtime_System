@@ -19539,6 +19539,86 @@ fn rp714_gemini_bootstrap_preserves_typed_attribution_refusal() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn antigravity_runtime_adapter_argv_and_writable_confinement_enforce_access_modes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let prompt = repo.join("prompt.md");
+    std::fs::write(&prompt, "Apply bounded edit.")?;
+
+    let ro_config = RuntimeAdapterConfig::defaults(RuntimeId::Antigravity);
+    let rw_config = ro_config.clone().with_antigravity_writable_template();
+
+    let make_cmd = |access: WorkspaceAccess, config: RuntimeAdapterConfig| {
+        ExternalAgentCommand::codex(
+            "/usr/local/bin/agy",
+            &repo,
+            &prompt,
+            repo.join("events.jsonl"),
+            repo.join("report.json"),
+            Duration::from_secs(30),
+        )
+        .with_workspace_access(access)
+        .with_runtime_adapter(RuntimeId::Antigravity, config)
+        .with_model_selection(Some("gemini-4-carbon-medium".to_string()), None)
+    };
+
+    // Valid read-only + --mode plan
+    let ro_argv = runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadOnly, ro_config.clone()))?;
+    assert!(ro_argv.iter().any(|arg| arg == "plan"));
+    assert!(ro_argv.iter().any(|arg| arg == "--sandbox"));
+
+    // Valid read-write + --mode accept-edits
+    let rw_argv = runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadWrite, rw_config.clone()))?;
+    assert!(rw_argv.iter().any(|arg| arg == "accept-edits"));
+    assert!(rw_argv.iter().any(|arg| arg == "--sandbox"));
+
+    // Mismatched combinations must fail closed
+    assert!(runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadOnly, rw_config.clone())).is_err());
+    assert!(runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadWrite, ro_config)).is_err());
+
+    // Writable selection & capability elevation require ManagedChildWorktree + Worker lifecycle
+    let unproved = make_cmd(WorkspaceAccess::ReadWrite, rw_config)
+        .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+        .with_agent_lifecycle(&repo, "worker", "run-agy-writable", "agy-worker");
+    assert!(unproved
+        .selected_writable_capabilities(RuntimeId::Antigravity, Some("agy-worker"))
+        .is_err());
+    let selected =
+        unproved.with_writable_runtime_selection("agy-worker", RuntimeId::Antigravity, true)?;
+    let selected_caps =
+        selected.selected_writable_capabilities(RuntimeId::Antigravity, Some("agy-worker"))?;
+    assert!(selected_caps.admits_worktree_writable());
+    assert!(!selected_caps.admits_writable_release());
+
+    // Without MARS-owned WorktreeWritableConfinementProof, verified_writable_capabilities refuses.
+    assert!(selected
+        .verified_writable_capabilities(RuntimeId::Antigravity)
+        .is_err());
+
+    // PrimaryWorktree target is refused even with selection evidence.
+    let primary_target = selected
+        .clone()
+        .with_writable_launch_target(WritableLaunchTarget::PrimaryWorktree);
+    assert!(primary_target
+        .selected_writable_capabilities(RuntimeId::Antigravity, Some("agy-worker"))
+        .is_err());
+
+    // Non-worker lifecycle role is refused by with_writable_runtime_selection.
+    let auditor_lifecycle = make_cmd(
+        WorkspaceAccess::ReadWrite,
+        RuntimeAdapterConfig::defaults(RuntimeId::Antigravity).with_antigravity_writable_template(),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_agent_lifecycle(&repo, "auditor", "run-agy-auditor", "agy-auditor");
+    assert!(auditor_lifecycle
+        .with_writable_runtime_selection("agy-auditor", RuntimeId::Antigravity, true)
+        .is_err());
+
+    Ok(())
+}
+
 #[cfg(not(unix))]
 #[test]
 fn unsupported_private_storage_fails_closed() -> Result<()> {
