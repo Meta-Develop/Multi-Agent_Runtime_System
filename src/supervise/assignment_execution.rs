@@ -1732,6 +1732,7 @@ fn stopped_isolated_worker_batch_report(
         return Err(error);
     }
     Ok(OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: assignment.role,
         assigned_paths: assignment.assigned_paths.clone(),
@@ -13219,6 +13220,7 @@ mod decomposition_tests {
         });
         let assignment_for_runner = assignment.clone();
         let child_report_for_runner = Mutex::new(OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -13864,6 +13866,7 @@ mod decomposition_tests {
             checkpoint: None,
         });
         let child_report_for_runner = Mutex::new(OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -14238,6 +14241,7 @@ mod decomposition_tests {
             checkpoint: None,
         });
         let child_report_for_runner = Mutex::new(OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -14974,6 +14978,7 @@ mod decomposition_tests {
                 discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
             })?;
             let mut child_report = OrchestratorReviewReport {
+                escalation_proposals: Vec::new(),
                 id: assignment.id.clone(),
                 role: assignment.role,
                 assigned_paths: assignment.assigned_paths.clone(),
@@ -15235,6 +15240,7 @@ mod decomposition_tests {
         .expect("release attempt-2 invocation scratches before parent auditor");
 
         let mut child_report = OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: assignment.role,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -15812,6 +15818,7 @@ mod decomposition_tests {
         let final_report_relative = PathBuf::from("reports").join("phase-child.json");
         let final_report_path = dirs.reports.join("phase-child.json");
         child_report.audit_reports.push(AuditorReport {
+            escalation_proposals: Vec::new(),
             id: review_lens_auditor_id(&assignment, 0),
             role: AgentRole::Auditor,
             reviewed_worker_ids: Vec::new(),

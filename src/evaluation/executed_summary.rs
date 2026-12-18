@@ -1119,6 +1119,7 @@ mod tests {
             .resolved_model = Some(worker_model.to_string());
         let run_id = RunId::new("fixture-run-v2").expect("run id");
         let mut child = OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: "child-a".to_string(),
             role: AgentRole::ChildOrchestrator,
             status: ReviewStatus::Succeeded,
@@ -1139,6 +1140,7 @@ mod tests {
             field_guide_entries: Vec::new(),
             worker_reports: Vec::new(),
             audit_reports: vec![crate::supervise::AuditorReport {
+                escalation_proposals: Vec::new(),
                 id: "child-a-review-auditor".to_string(),
                 role: AgentRole::Auditor,
                 reviewed_worker_ids: Vec::new(),
@@ -1215,6 +1217,8 @@ mod tests {
             .as_ref()
             .and_then(|execution| execution.usage.total_usage);
         SupervisorFinalReport {
+            escalation_records: Vec::new(),
+            plan_revisions: Vec::new(),
             version: 1,
             run_id,
             role: AgentRole::Supervisor,

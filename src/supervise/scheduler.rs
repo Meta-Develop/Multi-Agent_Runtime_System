@@ -3740,6 +3740,26 @@ fn build_supervisor_final_report(
         .flat_map(|report| report.generated_follow_up_tasks.iter().cloned())
         .collect::<Vec<_>>();
     let generated_follow_up_task_count = generated_follow_up_tasks.len();
+    let escalation_records =
+        super::escalation::collect_escalation_records_from_orchestrator_reports(
+            &collected.orchestrator_reports,
+            None,
+        );
+    let unresolved_escalations = super::escalation::unresolved_escalation_ids(&escalation_records);
+    let mut success = success;
+    let mut publishable = publishable;
+    if !unresolved_escalations.is_empty() {
+        success = false;
+        publishable = false;
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "run-scoped closure invariant failed: unresolved escalation proposal(s) remain open ({})",
+                unresolved_escalations.join(", ")
+            ),
+            paths: Vec::new(),
+        });
+    }
     let role_usage = complete_role_usage_reports(role_usage);
     let mut role_economics_profile =
         execution_role_economics_profile(plan, runtime, runtime_model_catalog);
@@ -3958,6 +3978,8 @@ fn build_supervisor_final_report(
         bloated_file_flags,
         decomposition_candidates,
         generated_follow_up_tasks,
+        escalation_records,
+        plan_revisions: Vec::new(),
         assignment_traceability,
         coverage_gaps: coverage_gaps.clone(),
         breaker_trip: supervisor_breaker_trip,
@@ -4261,6 +4283,7 @@ pub(super) fn retire_finalized_run_lanes_with_checkpoint(
         || !final_report.accepted
         || final_report.rejected
         || !final_report.generated_follow_up_tasks.is_empty()
+        || super::escalation::has_unresolved_escalations(&final_report.escalation_records)
         || incarnations.is_empty()
     {
         return;
@@ -4293,14 +4316,20 @@ pub(super) fn retire_finalized_run_lanes_with_checkpoint(
                 false
             }
         };
-        if let Some(cp) = checkpoint.as_deref_mut() {
-            if let Err(record_err) = cp.record_run_lane_retirement_disposition(incarnation, settled)
-            {
-                tracing::warn!(
-                    lane = %incarnation.name,
-                    error = %record_err,
-                    "failed to record run lane retirement disposition in supervise checkpoint"
-                );
+        // Only persist terminal (`settled == true`) dispositions in the
+        // checkpoint journal so repeated resumes of transiently deferred lanes
+        // never exhaust the fixed 4,096-record checkpoint journal capacity.
+        if settled {
+            if let Some(cp) = checkpoint.as_deref_mut() {
+                if let Err(record_err) =
+                    cp.record_run_lane_retirement_disposition(incarnation, true)
+                {
+                    tracing::warn!(
+                        lane = %incarnation.name,
+                        error = %record_err,
+                        "failed to record run lane retirement disposition in supervise checkpoint"
+                    );
+                }
             }
         }
     }
@@ -9236,6 +9265,7 @@ mod selection_policy_tests {
 
     fn accepted_review_report(assignment_id: &str) -> OrchestratorReviewReport {
         OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment_id.to_string(),
             role: AgentRole::Worker,
             assigned_paths: Vec::new(),

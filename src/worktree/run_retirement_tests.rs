@@ -3565,6 +3565,7 @@ fn target_only_gc_recovers_interrupted_target_quarantine_and_dry_run_preserves_i
     let quarantined_id =
         quarantine_bound_directory(&record.path, &target_dir, &target_q, &target_id)?;
     let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    let worktree_identity = identity_for_path(&record.path)?;
     {
         let lock = store.lock()?;
         let mut registry = store.load(&lock)?;
@@ -3573,6 +3574,7 @@ fn target_only_gc_recovers_interrupted_target_quarantine_and_dry_run_preserves_i
             ManagedTargetQuarantineRecord {
                 lane_name: record.name.clone(),
                 worktree_path: record.path.clone(),
+                worktree_identity,
                 target_path: target_dir.clone(),
                 quarantine_path: target_q.clone(),
                 target_identity: quarantined_id,
