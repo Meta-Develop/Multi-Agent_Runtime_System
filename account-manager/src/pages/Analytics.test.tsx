@@ -484,4 +484,57 @@ describe('Analytics page', () => {
       screen.getByText(/Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i),
     ).toBeInTheDocument()
   })
+
+  it('renders completeness-only telemetry instead of hiding known incomplete usage', async () => {
+    const completenessOnly: SessionRun = {
+      ...sampleRun('comp-only-1', 'codex'),
+      mars: {
+        ...sampleRun('comp-only-1', 'codex').mars,
+        lifecycle: 'finalized',
+        final_report_exists: true,
+        telemetry: {
+          models: [],
+          roles: {},
+          total_cost_usd: null,
+          total_tokens: null,
+          input_tokens: null,
+          output_tokens: null,
+          usage_complete: false,
+        },
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [completenessOnly],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getAllByText('Unavailable')).toHaveLength(2)
+    expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
+  })
 })

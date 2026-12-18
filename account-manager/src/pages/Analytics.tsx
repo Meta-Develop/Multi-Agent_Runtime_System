@@ -510,7 +510,9 @@ export default function Analytics() {
             </p>
           ) : costSummary.observedCostRuns === 0 &&
             costSummary.observedTokenRuns === 0 &&
-            costSummary.roleBreakdown.length === 0 ? (
+            costSummary.roleBreakdown.length === 0 &&
+            costSummary.completeUsageRuns === 0 &&
+            costSummary.incompleteUsageRuns === 0 ? (
             <p className="mt-4 text-sm text-ink-muted">
               Cost and token telemetry are unavailable for the observed runs.
             </p>

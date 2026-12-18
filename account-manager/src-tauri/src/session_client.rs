@@ -1108,7 +1108,7 @@ mod operator_tests {
             template["result"].as_object_mut().unwrap().remove(key);
         }
         let valid_telemetry = json!({
-            "models": ["gpt-5.4-mini", "gpt-6.3-astra"],
+            "models": ["gpt-6.3-astra"],
             "roles": {
                 "worker": {
                     "models": ["gpt-6.3-astra"],
@@ -1173,37 +1173,58 @@ mod operator_tests {
             json!({"available": true, "lifecycle": "active", "final_report_exists": false, "runtime": "codex", "telemetry": valid_telemetry}),
             json!({"available": true, "lifecycle": "finalized", "final_report_exists": false, "runtime": "codex", "telemetry": valid_telemetry}),
         ] {
-            assert!(
-                decode(
-                    &serde_json::to_vec(&base_envelope(ineligible)).unwrap(),
-                    Some(0),
-                    &request,
-                )
-                .is_err()
-            );
+            assert!(decode(
+                &serde_json::to_vec(&base_envelope(ineligible)).unwrap(),
+                Some(0),
+                &request,
+            )
+            .is_err());
         }
 
-        // Reject negative cost, malformed model slug, and unknown role
+        // Reject negative cost, malformed model slug, unknown role, >32 union models, and top-level/role mismatch
+        let worker_17: Vec<String> = (0..17).map(|i| format!("model-w-{i}")).collect();
+        let auditor_17: Vec<String> = (0..17).map(|i| format!("model-a-{i}")).collect();
         for bad_tel in [
             json!({"models": [], "roles": {}, "total_cost_usd": -0.01, "total_tokens": null, "input_tokens": null, "output_tokens": null, "usage_complete": null}),
             json!({"models": ["bad model\n"], "roles": {}, "total_cost_usd": null, "total_tokens": null, "input_tokens": null, "output_tokens": null, "usage_complete": null}),
             json!({"models": [], "roles": {"unknown_role": {"models": [], "cost_usd": null, "total_tokens": null}}, "total_cost_usd": null, "total_tokens": null, "input_tokens": null, "output_tokens": null, "usage_complete": null}),
+            json!({
+                "models": [],
+                "roles": {
+                    "worker": {"models": worker_17, "cost_usd": null, "total_tokens": null},
+                    "auditor": {"models": auditor_17, "cost_usd": null, "total_tokens": null}
+                },
+                "total_cost_usd": null,
+                "total_tokens": null,
+                "input_tokens": null,
+                "output_tokens": null,
+                "usage_complete": null
+            }),
+            json!({
+                "models": ["gpt-5.4-mini"],
+                "roles": {
+                    "worker": {"models": ["gpt-6.3-astra"], "cost_usd": null, "total_tokens": null}
+                },
+                "total_cost_usd": null,
+                "total_tokens": null,
+                "input_tokens": null,
+                "output_tokens": null,
+                "usage_complete": null
+            }),
         ] {
-            assert!(
-                decode(
-                    &serde_json::to_vec(&base_envelope(json!({
-                        "available": true,
-                        "lifecycle": "finalized",
-                        "final_report_exists": true,
-                        "runtime": "codex",
-                        "telemetry": bad_tel
-                    })))
-                    .unwrap(),
-                    Some(0),
-                    &request,
-                )
-                .is_err()
-            );
+            assert!(decode(
+                &serde_json::to_vec(&base_envelope(json!({
+                    "available": true,
+                    "lifecycle": "finalized",
+                    "final_report_exists": true,
+                    "runtime": "codex",
+                    "telemetry": bad_tel
+                })))
+                .unwrap(),
+                Some(0),
+                &request,
+            )
+            .is_err());
         }
     }
 
