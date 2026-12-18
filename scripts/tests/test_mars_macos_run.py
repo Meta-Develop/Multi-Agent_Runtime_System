@@ -429,6 +429,18 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertIn('runtime identity verification failed', err)
         self.assertEqual(dispatched, [])
 
+        # `machine-global claim --config ... --root-id runtime` must also verify runtime identity before dispatch
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--',
+            'machine-global', 'claim', '--config', '/home/user/cfg/mg.json',
+            '--root-id', 'runtime', '--path', 'foo',
+        ], runner=failing_identity_run)
+        self.assertEqual(rc, 1)
+        self.assertIn('runtime identity verification failed', err)
+        self.assertEqual(dispatched, [])
+
         # Exercise GUEST_RUNTIME_IDENTITY_VERIFY directly with patched boot_id
         import subprocess
         real_tmp = os.path.realpath(self.lock_dir)
