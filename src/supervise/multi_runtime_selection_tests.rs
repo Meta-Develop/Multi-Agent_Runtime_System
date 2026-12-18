@@ -859,7 +859,7 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         SupervisorRuntime::Codex,
         &catalog,
         &[AgentRole::Worker],
-        1,
+        0,
         BudgetSignal::Continue,
         &[],
     )?;
@@ -906,7 +906,7 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         SupervisorRuntime::Codex,
         &catalog,
         &[AgentRole::Worker],
-        2,
+        0,
         BudgetSignal::Continue,
         &[],
     )?;
@@ -966,7 +966,7 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         SupervisorRuntime::Codex,
         &catalog,
         &[AgentRole::Worker],
-        2,
+        0,
         BudgetSignal::Continue,
         &[],
     )?;
@@ -1015,16 +1015,16 @@ fn antigravity_parent_auditor_review_lens_selection_and_bind_follow_frozen_execu
         "Antigravity uses frozen-executable local-auth review without CAM account binding"
     );
 
-    let lens: crate::supervise::ReviewLensConfig = serde_json::from_value(serde_json::json!({
-        "id": "agy-auditor-lens",
-        "kind": "adversarial_reviewer",
-        "required": true,
-        "backend": {
-            "kind": "model",
-            "model": "gemini-4-neon-high",
-            "reasoning_effort": "xhigh"
-        }
-    }))?;
+    let lens = crate::review::ReviewLensConfig {
+        id: "agy-auditor-lens".to_string(),
+        backend: crate::review::ReviewLensBackendConfig::Model {
+            backend_id: "antigravity".to_string(),
+            model: "gemini-4-neon-high".to_string(),
+            model_provider: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        },
+        information_scope: crate::review::ReviewInformationScope::DiffOnly,
+    };
     let auditor_launch_catalog =
         super::super::assignment_execution::runtime_model_catalog_for_launch(
             &codex_catalog()?,

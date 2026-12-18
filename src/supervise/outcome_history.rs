@@ -1963,6 +1963,13 @@ mod tests {
                 checkpoint: None,
             });
             let mut plan: SupervisorPlan = serde_json::from_value(json!({}))?;
+            plan.model_pricing.insert(
+                "unrelated-model".to_string(),
+                ModelPricing {
+                    input_usd_per_million_tokens: 1.0,
+                    output_usd_per_million_tokens: 1.0,
+                },
+            );
             if with_dated_pricing {
                 plan.model_pricing.insert(
                     "gemini-4-carbon-medium".to_string(),
