@@ -5643,6 +5643,254 @@ fn finalize_does_not_coerce_environment_none_to_zero() {
     );
 }
 
+#[test]
+fn persist_retires_finalized_zero_commit_run_lane_after_finalize_and_checkpoint() {
+    let (_temp, repo) = test_repository();
+    let manager = WorktreeManager::new(&repo);
+    let (record, incarnation) = manager
+        .create_for_test_with_incarnation(crate::worktree::WorktreeCreateOptions {
+            agent_id: "finalized-zero-commit-lane".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })
+        .expect("create managed run lane");
+    let run_id = RunId::new("post-finalize-retire-ok").expect("valid run id");
+    let mut writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        run_id.clone(),
+        "scheduler-retire-ok-test",
+    )
+    .expect("reserve artifacts");
+    write_supervisor_final_schema(
+        &mut writer,
+        Path::new("schemas/supervisor-final-report.schema.json"),
+    )
+    .expect("write schema");
+    let _field_guide_store =
+        FieldGuideStore::open(&repo, FieldGuideLimits::default()).expect("init field guide store");
+    let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+    let plan = test_plan(Vec::new());
+    let mut report = build_supervisor_final_report(test_report_construction(&plan, run_id.clone()));
+    report.success = true;
+    report.accepted = true;
+    report.rejected = false;
+    report
+        .role_economics_profile
+        .as_mut()
+        .expect("role economics")
+        .resolved_objective_profile = Some(
+        crate::objective_profile::default_resolved_objective_profile()
+            .expect("default objective profile"),
+    );
+
+    let persisted = persist_supervisor_final_report_with_post_retirement(
+        report,
+        &mut journal,
+        writer,
+        None,
+        Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
+        || Ok(()),
+        Some((&repo, std::slice::from_ref(&incarnation))),
+    )
+    .expect("persist and retire zero-commit lane");
+
+    assert_eq!(persisted.run_id, run_id);
+    assert!(
+        !record.path.exists(),
+        "finalized zero-commit lane worktree should be retired"
+    );
+    let git_repo = crate::git_repository::open(&repo).expect("open git repo");
+    assert!(
+        git_repo
+            .find_reference(&format!("refs/heads/{}", record.branch))
+            .is_err(),
+        "finalized zero-commit CreatedByMars branch should be retired"
+    );
+}
+
+#[test]
+fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
+    // Case A: artifact_writer.finalize fails (active unclosed scratch without quiescence).
+    {
+        let (_temp, repo) = test_repository();
+        let manager = WorktreeManager::new(&repo);
+        let (record, incarnation) = manager
+            .create_for_test_with_incarnation(crate::worktree::WorktreeCreateOptions {
+                agent_id: "artifact-fail-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })
+            .expect("create managed run lane");
+        let run_id = RunId::new("post-finalize-artifact-err").expect("valid run id");
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "scheduler-retire-artifact-fail-test",
+        )
+        .expect("reserve artifacts");
+        write_supervisor_final_schema(
+            &mut writer,
+            Path::new("schemas/supervisor-final-report.schema.json"),
+        )
+        .expect("write schema");
+        let _field_guide_store = FieldGuideStore::open(&repo, FieldGuideLimits::default())
+            .expect("init field guide store");
+        let _unclosed = crate::supervise::reporting::create_named_invocation_scratches(
+            &mut writer,
+            Path::new("incoming-assignment-0001-attempt-01"),
+            Path::new("capture-assignment-0001-attempt-01"),
+        )
+        .expect("reserve unclosed scratches");
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let plan = test_plan(Vec::new());
+        let mut report =
+            build_supervisor_final_report(test_report_construction(&plan, run_id.clone()));
+        report.success = true;
+        report.accepted = true;
+        report.rejected = false;
+        report
+            .role_economics_profile
+            .as_mut()
+            .expect("role economics")
+            .resolved_objective_profile = Some(
+            crate::objective_profile::default_resolved_objective_profile()
+                .expect("default objective profile"),
+        );
+
+        let err = persist_supervisor_final_report_with_post_retirement(
+            report,
+            &mut journal,
+            writer,
+            None,
+            None,
+            || Ok(()),
+            Some((&repo, std::slice::from_ref(&incarnation))),
+        )
+        .expect_err("artifact finalize failure must fail persist");
+        assert!(!err.to_string().is_empty());
+        assert!(
+            record.path.exists(),
+            "lane worktree must be preserved when artifact finalize fails"
+        );
+        let git_repo = crate::git_repository::open(&repo).expect("open git repo");
+        assert!(
+            git_repo
+                .find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok(),
+            "lane branch must be preserved when artifact finalize fails"
+        );
+    }
+
+    // Case B: checkpoint.finalized fails independently (unclosed checkpoint writer).
+    {
+        let (_temp, repo) = test_repository();
+        let manager = WorktreeManager::new(&repo);
+        let (record, incarnation) = manager
+            .create_for_test_with_incarnation(crate::worktree::WorktreeCreateOptions {
+                agent_id: "checkpoint-fail-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })
+            .expect("create managed run lane");
+        let run_id = RunId::new("post-finalize-checkpoint-err").expect("valid run id");
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "scheduler-retire-checkpoint-fail-test",
+        )
+        .expect("reserve artifacts");
+        write_supervisor_final_schema(
+            &mut writer,
+            Path::new("schemas/supervisor-final-report.schema.json"),
+        )
+        .expect("write schema");
+        let _field_guide_store = FieldGuideStore::open(&repo, FieldGuideLimits::default())
+            .expect("init field guide store");
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let plan = test_plan(Vec::new());
+        let mut report =
+            build_supervisor_final_report(test_report_construction(&plan, run_id.clone()));
+        report.success = true;
+        report.accepted = true;
+        report.rejected = false;
+        report
+            .role_economics_profile
+            .as_mut()
+            .expect("role economics")
+            .resolved_objective_profile = Some(
+            crate::objective_profile::default_resolved_objective_profile()
+                .expect("default objective profile"),
+        );
+        let consultant = SupervisorConsultantPlan::default();
+        let assignment_metadata = AssignmentMetadata::new();
+        let plan_metadata = SupervisorPlanMetadata::default();
+        let budget_ledger =
+            RunBudgetLedger::new(RunBudgetLimits::default()).expect("checkpoint budget ledger");
+        report.run_budget = Some(
+            budget_ledger
+                .report()
+                .expect("checkpoint final report budget"),
+        );
+        let mut checkpoint = SupervisorCheckpointWriter::create(
+            &repo,
+            SupervisorCheckpointPreparation::new(
+                &run_id,
+                &current_head_oid(&repo).expect("checkpoint primary base"),
+                normalized_supervisor_plan_sha256(
+                    &plan,
+                    &consultant,
+                    &assignment_metadata,
+                    &plan_metadata,
+                )
+                .expect("checkpoint normalized plan binding"),
+                1,
+                &plan,
+                writer
+                    .resume_binding()
+                    .expect("checkpoint artifact binding"),
+                budget_ledger.report().expect("checkpoint initial budget"),
+            ),
+        )
+        .expect("create supervise checkpoint");
+        checkpoint
+            .scheduler_closed(
+                writer.resume_binding().expect("scheduler close binding"),
+                budget_ledger.report().expect("scheduler close budget"),
+            )
+            .expect("close checkpoint scheduler");
+        super::super::checkpoint::install_checkpoint_failure(run_id.as_str(), "artifact_finalized");
+
+        let err = persist_supervisor_final_report_with_post_retirement(
+            report,
+            &mut journal,
+            writer,
+            Some(&mut checkpoint),
+            Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
+            || Ok(()),
+            Some((&repo, std::slice::from_ref(&incarnation))),
+        )
+        .expect_err("checkpoint.finalized failure must fail persist");
+        assert!(!err.to_string().is_empty());
+        assert!(
+            record.path.exists(),
+            "lane worktree must be preserved when checkpoint finalization fails"
+        );
+        let git_repo = crate::git_repository::open(&repo).expect("open git repo");
+        assert!(
+            git_repo
+                .find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok(),
+            "lane branch must be preserved when checkpoint finalization fails"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[path = "authored_check_tests.rs"]
 mod authored_check_tests;

@@ -2439,7 +2439,7 @@ fn prepare_assignment_execution_with_claim<'a>(
         let create_result = match worktree_creation {
             SupervisorWorktreeCreation::Bound(cleanliness)
             | SupervisorWorktreeCreation::BoundSourceHead(cleanliness, _) => manager
-                .create_with_repository_cleanliness(create_options, cleanliness)
+                .create_with_repository_cleanliness_and_incarnation(create_options, cleanliness)
                 .with_context(|| {
                     format!(
                         "failed to create capability-bound child worktree '{}'",
@@ -2453,21 +2453,26 @@ fn prepare_assignment_execution_with_claim<'a>(
                 bail!("primary-worktree execution does not create a managed child worktree")
             }
             SupervisorWorktreeCreation::NonpublishableSimulation => {
-                manager.create_for_nonpublishable_simulation(create_options)
+                manager.create_for_nonpublishable_simulation_with_incarnation(create_options)
             }
             #[cfg(test)]
             SupervisorWorktreeCreation::TestOnly | SupervisorWorktreeCreation::VerifiedTestOnly => {
-                manager.create_for_test(create_options)
+                manager.create_for_test_with_incarnation(create_options)
             }
         };
-        if let Err(error) = create_result {
-            record_isolated_assignment_failure(
-                outcome,
-                &effective_assignment,
-                "worktree creation",
-                &error,
-            );
-            return Ok(AssignmentExecutionDisposition::Complete);
+        match create_result {
+            Ok((_record, incarnation)) => {
+                outcome.created_worktree_incarnations.push(incarnation);
+            }
+            Err(error) => {
+                record_isolated_assignment_failure(
+                    outcome,
+                    &effective_assignment,
+                    "worktree creation",
+                    &error,
+                );
+                return Ok(AssignmentExecutionDisposition::Complete);
+            }
         }
     }
     let worktree_write_lease = if matches!(

@@ -276,6 +276,91 @@ pub struct WorktreeRecord {
     pub branch: String,
 }
 
+/// Authoritative creation-time binding proving which incarnation of a managed
+/// worktree was created by the owning run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedWorktreeIncarnationBinding {
+    pub name: String,
+    pub generation: u64,
+    pub nonce: String,
+    pub created_branch_oid: String,
+    pub branch_created_by_mars: bool,
+}
+
+/// Authenticated branch-deletion eligibility persisted inside a
+/// `ManagedRemovalSafety::RunRetirement` operation so crash recovery can
+/// revalidate the exact same guarantee before deleting the branch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunRetirementBranchEligibility {
+    ZeroCommit { base_oid: String },
+    MergedInto { integration_ref: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLaneRetirementRequest {
+    pub incarnation: ManagedWorktreeIncarnationBinding,
+    pub integration_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLaneRetirementStatus {
+    Retired,
+    Preserved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLanePreservationReason {
+    MissingIncarnationProof,
+    IncarnationMismatch,
+    NotRegistered,
+    BranchNotOwnedByMars,
+    ActiveLease,
+    ActiveClaim,
+    DirtyWorktree,
+    TargetLiveOrUnknown,
+    UniqueUnmergedCommits,
+    IntegrationRefInvalidOrNotAncestor,
+    BranchTipMoved,
+    PendingOperationPresent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLaneRetirementOutcome {
+    pub name: String,
+    pub status: RunLaneRetirementStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RunLanePreservationReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl RunLaneRetirementOutcome {
+    fn retired(name: String) -> Self {
+        Self {
+            name,
+            status: RunLaneRetirementStatus::Retired,
+            reason: None,
+            detail: None,
+        }
+    }
+
+    pub(crate) fn preserved(
+        name: String,
+        reason: RunLanePreservationReason,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            name,
+            status: RunLaneRetirementStatus::Preserved,
+            reason: Some(reason),
+            detail: Some(detail.into()),
+        }
+    }
+}
+
 /// Observable state for the explicit primary-worktree branch guard.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WorktreeGuardReport {
@@ -1368,6 +1453,10 @@ enum ManagedRemovalSafety {
     GarbageCollection {
         dirtiness: ManagedGcDirtinessSnapshot,
         target: ManagedGcTargetSnapshot,
+    },
+    RunRetirement {
+        target: ManagedGcTargetSnapshot,
+        eligibility: RunRetirementBranchEligibility,
     },
 }
 
@@ -2732,6 +2821,22 @@ impl WorktreeManager {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn create_with_repository_cleanliness_and_incarnation(
+        &self,
+        options: WorktreeCreateOptions,
+        cleanliness: &RepositoryCleanlinessCapability,
+    ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
+        cleanliness.require_clean_for_manager(self)?;
+        let (record, incarnation) = self.create_disabled_legacy_with_incarnation(
+            options,
+            CreationCleanliness::Bound(cleanliness),
+            WorktreeCreationPolicy::Standard,
+        )?;
+        cleanliness.require_clean_for_manager(self)?;
+        Ok((record, incarnation))
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn create_with_repository_cleanliness_and_retention(
         &self,
         options: WorktreeCreateOptions,
@@ -2813,11 +2918,23 @@ impl WorktreeManager {
     /// This reuses the internal durable worktree machinery without claiming a
     /// verified repository-cleanliness capability. Callers must bind it to a
     /// runtime that cannot launch an external process or publish acceptance.
+    #[allow(dead_code)]
     pub(crate) fn create_for_nonpublishable_simulation(
         &self,
         options: WorktreeCreateOptions,
     ) -> Result<WorktreeRecord> {
         self.create_disabled_legacy(
+            options,
+            CreationCleanliness::NonpublishableSimulation,
+            WorktreeCreationPolicy::Standard,
+        )
+    }
+
+    pub(crate) fn create_for_nonpublishable_simulation_with_incarnation(
+        &self,
+        options: WorktreeCreateOptions,
+    ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
+        self.create_disabled_legacy_with_incarnation(
             options,
             CreationCleanliness::NonpublishableSimulation,
             WorktreeCreationPolicy::Standard,
@@ -2830,6 +2947,18 @@ impl WorktreeManager {
     #[cfg(test)]
     pub(crate) fn create_for_test(&self, options: WorktreeCreateOptions) -> Result<WorktreeRecord> {
         self.create_for_test_with_retention(options, WorktreeRetentionPolicy::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_for_test_with_incarnation(
+        &self,
+        options: WorktreeCreateOptions,
+    ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
+        self.create_disabled_legacy_with_incarnation(
+            options,
+            CreationCleanliness::TestOnly,
+            WorktreeCreationPolicy::Standard,
+        )
     }
 
     #[cfg(test)]
@@ -2902,6 +3031,17 @@ impl WorktreeManager {
         cleanliness: CreationCleanliness<'_>,
         creation_policy: WorktreeCreationPolicy,
     ) -> Result<WorktreeRecord> {
+        self.create_disabled_legacy_with_incarnation(options, cleanliness, creation_policy)
+            .map(|(record, _)| record)
+    }
+
+    #[allow(dead_code)]
+    fn create_disabled_legacy_with_incarnation(
+        &self,
+        options: WorktreeCreateOptions,
+        cleanliness: CreationCleanliness<'_>,
+        creation_policy: WorktreeCreationPolicy,
+    ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
         #[cfg(test)]
         let _create_gap_hook_guard = CreateCheckoutGapHookGuard;
         let repo = self.open_repository()?;
@@ -3426,16 +3566,263 @@ impl WorktreeManager {
         })?;
 
         let record = WorktreeRecord {
-            name,
+            name: name.clone(),
             path: binding.path.clone(),
             branch: branch_name,
+        };
+        let incarnation_binding = ManagedWorktreeIncarnationBinding {
+            name,
+            generation: prepared_incarnation.generation,
+            nonce: prepared_incarnation.nonce,
+            created_branch_oid: binding.created_branch_oid.clone(),
+            branch_created_by_mars: binding.branch_created_by_mars,
         };
         // Publication and record cloning are done. Release the process-global
         // registry flock before the cleanliness scan so it does not queue behind
         // bounded-status checks. The production caller revalidates afterward.
         drop(registry_lock);
         cleanliness.require_clean_for_repository(&registry_store.repository)?;
-        Ok(record)
+        Ok((record, incarnation_binding))
+    }
+
+    /// Safely retires a finalized, clean, inactive, MARS-owned (`CreatedByMars`)
+    /// run lane and its temporary branch after verifying creation-time
+    /// incarnation ownership, active-claim absence, strict cleanliness, and
+    /// branch eligibility (`ZeroCommit` or `MergedInto`).
+    pub fn retire_run_lane(
+        &self,
+        request: RunLaneRetirementRequest,
+    ) -> Result<RunLaneRetirementOutcome> {
+        self.retire_run_lane_with_target_liveness(request, &worktree_target_liveness)
+    }
+
+    fn retire_run_lane_with_target_liveness(
+        &self,
+        request: RunLaneRetirementRequest,
+        target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
+    ) -> Result<RunLaneRetirementOutcome> {
+        let name = normalize_agent_id(&request.incarnation.name)?;
+        if request.incarnation.nonce.trim().is_empty() || request.incarnation.generation == 0 {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::MissingIncarnationProof,
+                "run retirement requires a valid creation-time incarnation binding",
+            ));
+        }
+        if !request.incarnation.branch_created_by_mars {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::BranchNotOwnedByMars,
+                "creation-time binding indicates branch was not created by MARS",
+            ));
+        }
+
+        let repo = self.open_repository()?;
+        // Linearize active-claim verification before acquiring the registry
+        // lock to match the canonical lock order (claims lock -> registry lock).
+        let claim_lock = lock_run_retirement_claims(&repo)?;
+        let result = (|| -> Result<RunLaneRetirementOutcome> {
+            let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
+            let registry_lock = registry_store.lock()?;
+            let mut registry = registry_store.load(&registry_lock)?;
+            recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
+
+            if registry.operations.contains_key(&name) {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::PendingOperationPresent,
+                    "lane has a pending managed worktree operation",
+                ));
+            }
+            let Some(binding) = registry.records.get(&name).cloned() else {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::NotRegistered,
+                    "managed worktree lane is not registered",
+                ));
+            };
+            if !binding.branch_created_by_mars {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::BranchNotOwnedByMars,
+                    "managed worktree branch predates MARS or has unknown ownership",
+                ));
+            }
+            let current_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
+            let incarnation_matches = current_incarnation.active
+                && current_incarnation.generation == request.incarnation.generation
+                && current_incarnation.nonce == request.incarnation.nonce
+                && binding.created_branch_oid == request.incarnation.created_branch_oid;
+            if !incarnation_matches {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::IncarnationMismatch,
+                    "current authenticated worktree incarnation does not match creation-time run binding",
+                ));
+            }
+
+            let removal_lease =
+                match registry_store.try_acquire_worktree_removal_lease(&registry_lock, &name) {
+                    Ok(lease) => lease,
+                    Err(error) if is_active_lease_error(&error) => {
+                        return Ok(RunLaneRetirementOutcome::preserved(
+                            name,
+                            RunLanePreservationReason::ActiveLease,
+                            error.to_string(),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+            if removal_lease.incarnation_generation != request.incarnation.generation
+                || removal_lease.incarnation_nonce != request.incarnation.nonce
+            {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::IncarnationMismatch,
+                    "acquired removal lease incarnation does not match creation-time run binding",
+                ));
+            }
+
+            if let Some(snapshot) = claim_lock.as_ref() {
+                if snapshot.claims().iter().any(|claim| claim.agent_id == name) {
+                    return Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::ActiveClaim,
+                        "managed worktree lane has an active durable path claim",
+                    ));
+                }
+            }
+
+            let verified =
+                verify_managed_worktree_binding(&repo, &registry_store.repository, &binding, true)?;
+            match gc_worktree_dirtiness(&verified.path)? {
+                WorktreeGcDirtiness::Clean => {}
+                WorktreeGcDirtiness::TrackedDirty(_) | WorktreeGcDirtiness::UntrackedOnly(_) => {
+                    return Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::DirtyWorktree,
+                        "managed worktree has tracked or untracked changes",
+                    ));
+                }
+            }
+
+            let current_target = gc_target_if_present(&verified.path)?;
+            if let Some(target) = current_target.as_ref() {
+                match target_liveness(target) {
+                    #[cfg(target_os = "linux")]
+                    WorktreeTargetLiveness::Clear => {}
+                    #[cfg(target_os = "linux")]
+                    WorktreeTargetLiveness::Live(_) => {
+                        return Ok(RunLaneRetirementOutcome::preserved(
+                            name,
+                            RunLanePreservationReason::TargetLiveOrUnknown,
+                            "managed worktree target directory is live",
+                        ));
+                    }
+                    WorktreeTargetLiveness::Unknown(_) => {
+                        return Ok(RunLaneRetirementOutcome::preserved(
+                            name,
+                            RunLanePreservationReason::TargetLiveOrUnknown,
+                            "managed worktree target liveness is unknown",
+                        ));
+                    }
+                }
+            }
+            let target_snapshot = match current_target.as_ref() {
+                Some(target) => ManagedGcTargetSnapshot::Present {
+                    identity: target.identity.clone(),
+                },
+                None => ManagedGcTargetSnapshot::Absent,
+            };
+
+            let (expected_branch_oid, eligibility) =
+                match evaluate_run_retirement_branch_eligibility(
+                    &repo,
+                    &binding,
+                    request.integration_ref.as_deref(),
+                )? {
+                    RunRetirementEligibilityCheck::Eligible {
+                        branch_oid,
+                        eligibility,
+                    } => (branch_oid, eligibility),
+                    RunRetirementEligibilityCheck::Ineligible { reason, detail } => {
+                        return Ok(RunLaneRetirementOutcome::preserved(name, reason, detail));
+                    }
+                };
+
+            let worktree_quarantine_path = deterministic_remove_quarantine_path(
+                &binding.root,
+                "worktree",
+                &binding.name,
+                &binding.path_identity,
+            );
+            let metadata_root = registry_store.repository.common_dir.join("worktrees");
+            let metadata_quarantine_path = deterministic_remove_quarantine_path(
+                &metadata_root,
+                "metadata",
+                &binding.name,
+                &binding.metadata_dir_identity,
+            );
+
+            let operation = ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::RemovePrepared,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                binding: Some(binding.clone()),
+                delete_branch: true,
+                force: true,
+                expected_branch_oid: Some(expected_branch_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::RunRetirement {
+                    target: target_snapshot,
+                    eligibility,
+                }),
+                worktree_quarantine_path: Some(worktree_quarantine_path),
+                worktree_quarantine_identity: None,
+                metadata_quarantine_path: Some(metadata_quarantine_path),
+                metadata_quarantine_identity: None,
+            };
+            registry
+                .operations
+                .insert(binding.name.clone(), operation.clone());
+            registry_store.save(&registry_lock, &mut registry)?;
+            let outcome = recover_remove_operation_with_lease_and_claims(
+                &repo,
+                &registry_store,
+                &registry_lock,
+                &mut registry,
+                operation,
+                Some(&removal_lease),
+                claim_lock.as_ref(),
+                target_liveness,
+            )?;
+            match outcome {
+                RemoveRecoveryOutcome::Completed => Ok(RunLaneRetirementOutcome::retired(name)),
+                RemoveRecoveryOutcome::AbortedPreserved { reason, detail } => {
+                    Ok(RunLaneRetirementOutcome::preserved(name, reason, detail))
+                }
+            }
+        })();
+        if let Some(snapshot) = claim_lock {
+            finish_with_neutral_claim_lock_verification(result, snapshot.verify())
+        } else {
+            result
+        }
     }
 
     /// Removes a managed worktree after taking its cooperative exclusive
@@ -5257,5 +5644,7 @@ include!("worktree/part2.rs");
 include!("worktree/part3.rs");
 include!("worktree/part4.rs");
 
+#[cfg(test)]
+mod run_retirement_tests;
 #[cfg(test)]
 mod tests;

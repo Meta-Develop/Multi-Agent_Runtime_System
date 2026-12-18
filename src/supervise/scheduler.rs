@@ -1775,6 +1775,7 @@ struct CollectedAssignmentOutcomes {
     acquired_claim_tokens: Vec<ClaimToken>,
     acquired_semantic_tokens: Vec<crate::semantic_coord::SemanticIntentToken>,
     quarantined_authority: QuarantinedAssignmentAuthority,
+    created_worktree_incarnations: Vec<ManagedWorktreeIncarnationBinding>,
     concurrently_released_claims: Vec<PathClaim>,
     concurrent_release_errors: Vec<String>,
     concurrently_released_semantic_intents: Vec<SemanticIntent>,
@@ -1812,6 +1813,11 @@ fn collect_indexed_assignment_outcomes(
             .semantic_tokens
             .append(&mut outcome.quarantined_authority.semantic_tokens);
         collected.external_containment_failed |= outcome.authority_requires_quarantine();
+        if !outcome.assignment_failed && !outcome.authority_requires_quarantine() {
+            collected
+                .created_worktree_incarnations
+                .extend(outcome.created_worktree_incarnations);
+        }
         collected.command_records.extend(outcome.command_records);
         collected.usage_samples.extend(outcome.usage_samples);
         collected.usage_incomplete |= outcome.usage_incomplete;
@@ -4227,12 +4233,61 @@ fn require_live_supervisor_final_profile_and_scores(report: &SupervisorFinalRepo
 }
 
 fn persist_supervisor_final_report(
+    final_report: SupervisorFinalReport,
+    orchestration_journal: &mut Option<OrchestrationEventJournal>,
+    artifact_writer: ArtifactRunWriter,
+    checkpoint_writer: Option<&mut SupervisorCheckpointWriter>,
+    invocation_scratch_quiescence: Option<crate::artifacts::ArtifactScratchQuiescence>,
+    release_after_terminal_record: impl FnOnce() -> Result<()>,
+) -> Result<SupervisorFinalReport> {
+    persist_supervisor_final_report_with_post_retirement(
+        final_report,
+        orchestration_journal,
+        artifact_writer,
+        checkpoint_writer,
+        invocation_scratch_quiescence,
+        release_after_terminal_record,
+        None,
+    )
+}
+
+fn retire_finalized_run_lanes(
+    repo: &Path,
+    final_report: &SupervisorFinalReport,
+    incarnations: &[ManagedWorktreeIncarnationBinding],
+) {
+    if !final_report.success
+        || !final_report.accepted
+        || final_report.rejected
+        || !final_report.generated_follow_up_tasks.is_empty()
+        || incarnations.is_empty()
+    {
+        return;
+    }
+    let manager = WorktreeManager::new(repo);
+    for incarnation in incarnations {
+        let request = RunLaneRetirementRequest {
+            incarnation: incarnation.clone(),
+            integration_ref: None,
+        };
+        if let Err(error) = manager.retire_run_lane(request) {
+            tracing::warn!(
+                lane = %incarnation.name,
+                error = %error,
+                "post-finalization run lane retirement preserved lane after error"
+            );
+        }
+    }
+}
+
+fn persist_supervisor_final_report_with_post_retirement(
     mut final_report: SupervisorFinalReport,
     orchestration_journal: &mut Option<OrchestrationEventJournal>,
     mut artifact_writer: ArtifactRunWriter,
     checkpoint_writer: Option<&mut SupervisorCheckpointWriter>,
     invocation_scratch_quiescence: Option<crate::artifacts::ArtifactScratchQuiescence>,
     release_after_terminal_record: impl FnOnce() -> Result<()>,
+    post_retirement: Option<(&Path, &[ManagedWorktreeIncarnationBinding])>,
 ) -> Result<SupervisorFinalReport> {
     if let Some(quiescence) = invocation_scratch_quiescence {
         // Incoming/capture trees are identity-bound reservations counted by the
@@ -4332,6 +4387,9 @@ fn persist_supervisor_final_report(
     )?;
     if let Some(checkpoint) = checkpoint_writer {
         checkpoint.finalized(&final_report, &report_bytes)?;
+    }
+    if let Some((repo, incarnations)) = post_retirement {
+        retire_finalized_run_lanes(repo, &final_report, incarnations);
     }
     Ok(final_report)
 }
@@ -9014,6 +9072,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     coverage_gaps.extend(runtime_coverage_gaps);
     let sandbox_denials = aggregate_sandbox_denials(&collected.command_records);
     let external_containment_failed = collected.external_containment_failed;
+    let created_worktree_incarnations =
+        std::mem::take(&mut collected.created_worktree_incarnations);
     let mut final_report = build_supervisor_final_report(SupervisorFinalReportConstruction {
         plan: &plan,
         runtime_model_catalog: Some(&runtime_model_catalog),
@@ -9102,7 +9162,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             return Err(error).context("failed to write normalized supervisor final report");
         }
     };
-    persist_supervisor_final_report(
+    persist_supervisor_final_report_with_post_retirement(
         final_report,
         &mut orchestration_journal,
         artifact_writer,
@@ -9118,6 +9178,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             }
             Ok(())
         },
+        Some((&repo, &created_worktree_incarnations)),
     )
 }
 
