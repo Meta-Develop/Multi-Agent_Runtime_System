@@ -2172,7 +2172,10 @@ pub(super) fn frozen_review_account_binding(
                 .map(|binding| binding.to_selected_binding()),
             SupervisorRuntime::Cursor => authority::cursor_run_account_binding(run)
                 .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
+            SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::Fake => None,
         };
     binding
         .map(Some)
