@@ -1449,10 +1449,10 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-12-18.5");
+    assert_eq!(priors.revision, "2026-12-19.1");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 17);
+    assert_eq!(priors.models.len(), 20);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
@@ -1874,9 +1874,76 @@ fn codex_policy_fails_closed_when_no_preferred_sol_is_usable() -> anyhow::Result
     assert_forbidden(&input, "gpt-5.6-sol", true);
     assert_eq!(
         runtime_model_policy::missing_model_guidance(&input),
-        "; required codex model is absent or unavailable in the observed catalog; accepted models in preference order: 'gpt-6.2-sol' (codex-cli >= 0.169.1), 'gpt-6.1-sol' (codex-cli >= 0.162.0); install codex-cli >= 0.162.0 at the trusted path, validate the selected account, and rerun catalog preflight; no other model fallback is permitted"
+        "; required codex model is absent or unavailable in the observed catalog; accepted models in preference order: 'gpt-6.3-astra' (codex-cli >= 0.177.0), 'gpt-6.2-sol' (codex-cli >= 0.169.1), 'gpt-6.1-sol' (codex-cli >= 0.162.0); install codex-cli >= 0.162.0 at the trusted path, validate the selected account, and rerun catalog preflight; no other model fallback is permitted"
     );
     assert!(select(&input)?.choice.is_none());
+    Ok(())
+}
+
+#[test]
+fn codex_policy_prefers_gpt_6_3_astra_low_on_bounded_tasks_over_sol_xhigh() -> anyhow::Result<()> {
+    let astra_efforts = &[
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+    ];
+    let sol_efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[
+        ("gpt-6.3-astra", astra_efforts, true),
+        ("gpt-6.2-sol", sol_efforts, true),
+    ];
+    let mut input =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    input.catalogs[0].revision = "codex-0.177.0".into();
+    runtime_model_policy::constrain(&mut input);
+    assert_forbidden(&input, "gpt-6.3-astra", false);
+    assert_forbidden(&input, "gpt-6.2-sol", true);
+    let choice = select(&input)?.choice.expect("gpt-6.3-astra choice");
+    assert_eq!(choice.candidate.model, "gpt-6.3-astra");
+    assert_eq!(choice.candidate.effort, ReasoningEffort::Low);
+
+    // Below 0.177.0, the CLI version gate falls back to gpt-6.2-sol even if astra is listed.
+    let mut older_cli =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    older_cli.catalogs[0].revision = "codex-0.176.9".into();
+    runtime_model_policy::constrain(&mut older_cli);
+    assert_forbidden(&older_cli, "gpt-6.3-astra", true);
+    assert_forbidden(&older_cli, "gpt-6.2-sol", false);
+    let fallback = select(&older_cli)?.choice.expect("gpt-6.2-sol fallback");
+    assert_eq!(fallback.candidate.model, "gpt-6.2-sol");
+
+    // Production `account-observe-sha256:...;client_version=0.176.9` format enforces the same
+    // version gate and fails closed when only gpt-6.3-astra is offered.
+    let astra_only: &[(&str, &[ReasoningEffort], bool)] = &[("gpt-6.3-astra", astra_efforts, true)];
+    let mut prod_older = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        astra_only,
+    );
+    prod_older.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.176.9".into();
+    runtime_model_policy::constrain(&mut prod_older);
+    assert_forbidden(&prod_older, "gpt-6.3-astra", true);
+    assert!(select(&prod_older)?.choice.is_none());
+
+    let mut prod_current = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        astra_only,
+    );
+    prod_current.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.179.0".into();
+    runtime_model_policy::constrain(&mut prod_current);
+    assert_forbidden(&prod_current, "gpt-6.3-astra", false);
+    assert_eq!(
+        select(&prod_current)?
+            .choice
+            .expect("astra")
+            .candidate
+            .model,
+        "gpt-6.3-astra"
+    );
     Ok(())
 }
 

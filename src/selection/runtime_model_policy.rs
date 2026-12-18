@@ -41,11 +41,56 @@ fn policy() -> &'static RuntimeModelPolicy {
     })
 }
 
+fn parse_version_tuple(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([major, minor, patch])
+}
+
+fn catalog_cli_version(catalog: &selection::RuntimeCatalog) -> Option<[u32; 3]> {
+    let prefix = format!("{}-", catalog.runtime);
+    if let Some(version) = catalog
+        .revision
+        .strip_prefix(&prefix)
+        .and_then(parse_version_tuple)
+    {
+        return Some(version);
+    }
+    for segment in catalog.revision.split(';') {
+        if let Some(raw) = segment.strip_prefix("client_version=") {
+            let core = raw.split(['-', '+']).next().unwrap_or(raw);
+            if let Some(version) = parse_version_tuple(core) {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+fn entry_satisfies_cli_version(entry: &RequiredModel, observed_version: Option<[u32; 3]>) -> bool {
+    match (
+        observed_version,
+        parse_version_tuple(&entry.minimum_cli_version),
+    ) {
+        (Some(observed), Some(minimum)) => observed >= minimum,
+        _ => true,
+    }
+}
+
 fn usable_required<'a>(
     catalog: &selection::RuntimeCatalog,
     list: &'a [RequiredModel],
 ) -> Option<&'a RequiredModel> {
+    let observed_version = catalog_cli_version(catalog);
     list.iter().find(|entry| {
+        if !entry_satisfies_cli_version(entry, observed_version) {
+            return false;
+        }
         catalog.models.iter().any(|model| {
             model.model == entry.model
                 && model.available
@@ -60,11 +105,15 @@ pub(crate) fn constrain(input: &mut selection::SelectionInput) {
         let Some(list) = policy().required_models.get(&catalog.runtime) else {
             continue;
         };
+        let observed_version = catalog_cli_version(catalog);
         let permitted = usable_required(catalog, list).map(|required| required.model.as_str());
         for model in &catalog.models {
             let allowed = match permitted {
                 Some(required) => model.model == required,
-                None => list.iter().any(|entry| entry.model == model.model),
+                None => list.iter().any(|entry| {
+                    entry.model == model.model
+                        && entry_satisfies_cli_version(entry, observed_version)
+                }),
             };
             if !allowed {
                 for effort in &model.supported_efforts {

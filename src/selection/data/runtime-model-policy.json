@@ -1,8 +1,9 @@
 {
-  "effective_date": "2026-11-18",
-  "source": "standing owner decision: Codex roles differ only by reasoning effort; owner request 2026-11-18: use gpt-6.2-sol when the observed catalog offers it, else gpt-6.1-sol",
+  "effective_date": "2026-12-19",
+  "source": "standing owner decision: Codex roles differ by reasoning effort; owner request 2026-12-19: prefer gpt-6.3-astra when the observed catalog offers it, else gpt-6.2-sol, else gpt-6.1-sol",
   "required_models": {
     "codex": [
+      {"model": "gpt-6.3-astra", "minimum_cli_version": "0.177.0"},
       {"model": "gpt-6.2-sol", "minimum_cli_version": "0.169.1"},
       {"model": "gpt-6.1-sol", "minimum_cli_version": "0.162.0"}
     ]

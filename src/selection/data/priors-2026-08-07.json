@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "dataset_id": "mars-runtime-model-effort-priors",
-  "revision": "2026-12-18.5",
+  "revision": "2026-12-19.1",
   "published_on": "2026-10-29",
   "objective_profiles": [
     {
@@ -159,6 +159,33 @@
       "strength_rank": 25,
       "class_fit": [
         {"task_class":"localized_code_change","effort":"high","quality_basis_points":8600,"sample_size":3,"execution_cost_microunits":105000,"review_cost_microunits":30000,"rework_cost_microunits":15000,"rereview_cost_microunits":5000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "codex",
+      "model": "gpt-6.3-astra",
+      "observed_on": "2026-12-19",
+      "source_id": "owner-policy-gpt-6-3-astra-preferred-codex-roles-2026-12-19",
+      "prior_scope": "standing owner-policy baseline for every Codex role when the observed catalog offers gpt-6.3-astra (codex-cli >= 0.177.0); low effort provides strong cost-performance on tightly bounded tasks, scaling up through medium/high/xhigh for complex work",
+      "limitations": ["provisional operator priors anchored to public benchmark and API cost ratios (sample_size=10 for localized code, 1 for review gate), not measured local accepted-task evidence", "outcome ledger remains authoritative for local cost and acceptance"],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
+      "strong_gate_fallback_efforts": ["medium", "high", "xhigh"],
+      "strength_rank": 140,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":9300,"sample_size":10,"execution_cost_microunits":32000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":60000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9800,"sample_size":10,"execution_cost_microunits":95000,"review_cost_microunits":12000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
+        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9900,"sample_size":10,"execution_cost_microunits":135000,"review_cost_microunits":10000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000},
+        {"task_class":"review_gate","effort":"low","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":35000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"medium","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":65000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9800,"sample_size":1,"execution_cost_microunits":105000,"review_cost_microunits":12000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9900,"sample_size":1,"execution_cost_microunits":145000,"review_cost_microunits":10000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -393,6 +420,55 @@
         {"task_class":"localized_code_change","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":62000,"review_cost_microunits":22000,"rework_cost_microunits":9000,"rereview_cost_microunits":4000},
         {"task_class":"review_gate","effort":"medium","quality_basis_points":8600,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":25000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
         {"task_class":"review_gate","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":62000,"review_cost_microunits":22000,"rework_cost_microunits":9000,"rereview_cost_microunits":4000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "deepseek",
+      "model": "deepseek-chat",
+      "observed_on": "2026-12-19",
+      "source_id": "dated-pricing-proxy-deepseek-chat-prior-2026-12-19",
+      "prior_scope": "low-cost API-anchored provisional prior for DeepSeek bounded terminal Worker and Researcher tasks",
+      "limitations": [
+        "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 30,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8400,"sample_size":1,"execution_cost_microunits":12000,"review_cost_microunits":22000,"rework_cost_microunits":12000,"rereview_cost_microunits":5000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8700,"sample_size":1,"execution_cost_microunits":18000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":4000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "deepseek",
+      "model": "deepseek-reasoner",
+      "observed_on": "2026-12-19",
+      "source_id": "dated-pricing-proxy-deepseek-reasoner-prior-2026-12-19",
+      "prior_scope": "cost-effective API-anchored provisional prior for DeepSeek reasoning tasks across bounded Worker and review roles",
+      "limitations": [
+        "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "high", "maximum_context": "large", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": ["high"],
+      "strength_rank": 55,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8900,"sample_size":1,"execution_cost_microunits":26000,"review_cost_microunits":18000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":42000,"review_cost_microunits":16000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":45000,"review_cost_microunits":16000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []

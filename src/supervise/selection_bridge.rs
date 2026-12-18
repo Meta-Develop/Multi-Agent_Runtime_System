@@ -6724,7 +6724,10 @@ pub(super) mod tests {
             priors
                 .models
                 .iter()
-                .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+                .filter(|prior| {
+                    prior.runtime == runtime_name(SupervisorRuntime::Codex)
+                        && prior.model != "gpt-6.3-astra"
+                })
                 .map(|prior| prior.model.clone()),
         )?);
         let advertised = AdvertisedCatalogSet::empty();
