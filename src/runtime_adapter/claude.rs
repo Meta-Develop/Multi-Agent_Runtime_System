@@ -640,7 +640,9 @@ impl ClaudeBrokerBinding {
         self.requested_model = valid.to_string();
         Ok(self)
     }
+}
 
+impl ClaudeBrokerBinding {
     pub(crate) fn requested_model(&self) -> &str {
         &self.requested_model
     }

@@ -459,6 +459,15 @@ impl RuntimeId {
     pub const fn is_adapter_subprocess(self) -> bool {
         !matches!(self, Self::Codex | Self::Fake)
     }
+
+    /// Runtimes that support verified read-only `source_inputs` Researcher launches
+    /// under MARS outer confinement (with Codex additionally verifying its inner sandbox).
+    pub const fn supports_researcher_source_inputs(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::ClaudeCode | Self::Vibe | Self::Antigravity
+        )
+    }
 }
 
 /// CLI selection wins over an assignment selection; absent both, Codex remains the default.

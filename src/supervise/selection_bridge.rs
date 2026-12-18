@@ -1358,7 +1358,7 @@ fn initialize_supervisor_selection_with_task_binding(
             }
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
-                enforce_codex_only_researcher_selection(&mut input);
+                enforce_source_input_capable_researcher_selection(&mut input);
             }
             selection_preflight::apply_frozen_quota(
                 &mut input,
@@ -1890,7 +1890,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .map(|runtime_catalog| runtime_catalog.runtime.clone())
             .collect();
         input.catalogs = constructed;
-        let researcher_requires_codex = role == AgentRole::Researcher
+        let researcher_requires_source_inputs = role == AgentRole::Researcher
             && assignment_id.map_or_else(
                 || state.assignment_shapes.has_any_researcher_source_inputs(),
                 |id| {
@@ -1899,8 +1899,8 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
                         .assignment_has_researcher_source_inputs(id)
                 },
             );
-        if researcher_requires_codex {
-            enforce_codex_only_researcher_selection(&mut input);
+        if researcher_requires_source_inputs {
+            enforce_source_input_capable_researcher_selection(&mut input);
         }
         input.constraints.allow_debug_override = false;
         input.debug_override = None;
@@ -3865,22 +3865,25 @@ fn append_antigravity_catalog(
     Ok(())
 }
 
-/// Researcher assignments with declared `source_inputs` are restricted to Codex
-/// by `preclaim.rs` and `researcher_inputs.rs`. Strip non-Codex catalogs (such
-/// as DeepSeek and Antigravity) across initial selection, account-backed
-/// selection, and reselection so automatic routing stays consistent with launch
-/// enforcement.
-fn enforce_codex_only_researcher_selection(input: &mut SelectionInput) {
+/// Researcher assignments with declared `source_inputs` require a runtime that
+/// supports verified read-only snapshot confinement (`supports_researcher_source_inputs`:
+/// Codex, Claude Code, Vibe, Antigravity). Strip runtimes without verified
+/// source-input confinement (such as DeepSeek) across initial selection,
+/// account-backed selection, and reselection so automatic routing stays
+/// consistent with launch enforcement.
+fn enforce_source_input_capable_researcher_selection(input: &mut SelectionInput) {
+    let supports = |runtime: &str| {
+        runtime_from_name(runtime)
+            .is_ok_and(SupervisorRuntime::supports_researcher_source_inputs)
+    };
     input
         .catalogs
-        .retain(|catalog| catalog.runtime == runtime_name(SupervisorRuntime::Codex));
-    input
-        .pools
-        .retain(|pool| pool.runtime == runtime_name(SupervisorRuntime::Codex));
+        .retain(|catalog| supports(&catalog.runtime));
+    input.pools.retain(|pool| supports(&pool.runtime));
     input
         .constraints
         .allowed_runtimes
-        .retain(|runtime| runtime == runtime_name(SupervisorRuntime::Codex));
+        .retain(|runtime| supports(runtime));
 }
 
 fn vibe_lane_absence_for_ledger(

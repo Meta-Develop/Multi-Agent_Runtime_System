@@ -544,12 +544,23 @@ fn researcher_with_declared_source_inputs_enforces_codex_only_over_antigravity_a
             .runtime,
         "codex"
     );
-    assert!(researcher
-        .candidate_set
-        .iter()
-        .all(|c| c.candidate.runtime == "codex"));
+    assert!(
+        researcher
+            .candidate_set
+            .iter()
+            .all(|c| c.candidate.runtime != "deepseek"),
+        "source_inputs Researcher must exclude runtimes without verified snapshot confinement"
+    );
+    assert!(
+        researcher
+            .candidate_set
+            .iter()
+            .any(|c| c.candidate.runtime == "antigravity"),
+        "source_inputs Researcher must retain source-input-capable non-Codex runtimes"
+    );
 
-    // Reselection for the same source_inputs Researcher must also remain Codex-only.
+    // Reselection for the same source_inputs Researcher must apply the same
+    // source-input-capable runtime filter (excluding DeepSeek, retaining Codex/Antigravity).
     let mut state = resolution
         .automatic_state
         .context("automatic selection state")?;
@@ -578,10 +589,20 @@ fn researcher_with_declared_source_inputs_enforces_codex_only_over_antigravity_a
             .runtime,
         "codex"
     );
-    assert!(reselected_researcher
-        .candidate_set
-        .iter()
-        .all(|c| c.candidate.runtime == "codex"));
+    assert!(
+        reselected_researcher
+            .candidate_set
+            .iter()
+            .all(|c| c.candidate.runtime != "deepseek"),
+        "reselected source_inputs Researcher must exclude DeepSeek"
+    );
+    assert!(
+        reselected_researcher
+            .candidate_set
+            .iter()
+            .any(|c| c.candidate.runtime == "antigravity"),
+        "reselected source_inputs Researcher must retain Antigravity"
+    );
     Ok(())
 }
 
