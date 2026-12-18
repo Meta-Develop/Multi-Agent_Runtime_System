@@ -5950,6 +5950,63 @@ impl ExternalAgentRun {
         self.exit_code == Some(0) && !self.timed_out && self.error.is_none() && !self.publishable
     }
 
+    pub(crate) fn antigravity_research_paths(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<Vec<PathBuf>> {
+        if spec.invocation != ExternalAgentInvocation::Antigravity
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Antigravity researcher requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Antigravity researcher requires an Antigravity adapter binding")?;
+        adapter.validate_immutable_antigravity_descriptor()?;
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream(
+            self.stdout_bytes(),
+            spec.model.as_deref(),
+        )?;
+        let canonical_spec_cwd = std::fs::canonicalize(&spec.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity spec cwd {}",
+                spec.cwd.display()
+            )
+        })?;
+        let canonical_init_cwd = std::fs::canonicalize(&parsed.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity init cwd {}",
+                parsed.cwd.display()
+            )
+        })?;
+        if !parsed.completed
+            || parsed.model_contradicted
+            || canonical_init_cwd != canonical_spec_cwd
+            || parsed.final_text.as_deref().map(str::as_bytes) != self.output_last_message()
+        {
+            bail!("Antigravity completed report or workspace differs from its held stream");
+        }
+        parsed
+            .successful_reads
+            .iter()
+            .map(|path| {
+                crate::runtime_adapter::antigravity::verify_contained_source_path(
+                    path,
+                    &canonical_spec_cwd,
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn output_last_message(&self) -> Option<&[u8]> {
         self.output_last_message.as_deref()
     }
@@ -13048,6 +13105,17 @@ fn runtime_adapter_captured_output_with_claude_evidence(
         }
         return Ok(RuntimeAdapterCapturedOutput::Captured(
             vibe::capture_report_text(stdout)?,
+        ));
+    }
+    if spec.invocation == ExternalAgentInvocation::Antigravity {
+        if !target_completed_successfully {
+            return Ok(RuntimeAdapterCapturedOutput::Unavailable);
+        }
+        return Ok(RuntimeAdapterCapturedOutput::Captured(
+            crate::runtime_adapter::antigravity::capture_report_text(
+                stdout,
+                spec.model.as_deref(),
+            )?,
         ));
     }
     if spec.invocation == ExternalAgentInvocation::Grok {

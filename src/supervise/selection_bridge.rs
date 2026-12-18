@@ -3715,10 +3715,10 @@ fn append_vibe_worker_catalog(
     Ok(())
 }
 
-/// Antigravity (`agy`) has no writable workspace support and does not yet have
-/// parent-held per-path read custody, so it is exposed exclusively to the
-/// read-only Researcher selection profile when explicitly requested via
-/// `debug_override` with a bound frozen executable and prior rows.
+/// Antigravity (`agy`) has no writable workspace support and is exposed
+/// exclusively to the read-only Researcher selection profile when a bound
+/// frozen executable and prior rows are present (verified via parent-held
+/// `stream-json` read-only custody at acceptance).
 fn append_antigravity_research_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
@@ -3727,7 +3727,7 @@ fn append_antigravity_research_catalog(
     priors: &selection::PriorDataset,
 ) -> Result<()> {
     if role != AgentRole::Researcher
-        || !debug_override.is_some_and(|request| request.candidate.runtime == "antigravity")
+        || debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
         || task.authority_role != AuthorityRole::TerminalLeaf
         || task.task_class != JUDGMENT_SELECTION_TASK_CLASS
         || catalogs

@@ -5,6 +5,7 @@
 //! protocols can be added behind this boundary without making the supervisor's
 //! runtime selection a vendor enum again.
 
+pub(crate) mod antigravity;
 mod capabilities;
 pub(crate) mod claude;
 pub mod cursor;
@@ -841,7 +842,7 @@ impl RuntimeAdapterConfig {
             "plan".into(),
             "--sandbox".into(),
             "--output-format".into(),
-            "text".into(),
+            "stream-json".into(),
             "--no-server".into(),
             "--model".into(),
             "{model}".into(),
@@ -3253,7 +3254,7 @@ mod tests {
                 "plan",
                 "--sandbox",
                 "--output-format",
-                "text",
+                "stream-json",
                 "--no-server",
                 "--model",
                 "gemini-4-neon-medium",
