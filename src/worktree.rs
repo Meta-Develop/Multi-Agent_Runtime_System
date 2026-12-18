@@ -3722,303 +3722,301 @@ impl WorktreeManager {
         }
 
         let repo = self.open_repository()?;
-        // Always establish and retain the durable claims serialization lock
-        // before acquiring the registry lock (even when no claim existed yet),
-        // matching the canonical lock order (claims lock -> registry lock).
-        let claim_lock = lock_run_retirement_claims(&repo)?;
-        let result = (|| -> Result<RunLaneRetirementOutcome> {
-            let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
-            let registry_lock = registry_store.lock()?;
-            let mut registry = registry_store.load(&registry_lock)?;
-            let matching_pending_retirement = registry.operations.get(&name).is_some_and(|op| {
-                matches!(
-                    op.removal_safety.as_ref(),
-                    Some(ManagedRemovalSafety::RunRetirement { .. })
-                ) && op.owned_branch_oid.as_deref()
-                    == Some(request.incarnation.created_branch_oid.as_str())
-            }) && registry_store
-                .active_incarnation(&registry_lock, &name)
-                .is_ok_and(|inc| {
-                    inc.active
-                        && inc.generation == request.incarnation.generation
-                        && inc.nonce == request.incarnation.nonce
-                });
-            recover_pending_operations_with_claims(
-                &repo,
-                &registry_store,
-                &registry_lock,
-                &mut registry,
-                Some(&claim_lock),
-            )?;
+        // Use read-only claims query during slow preflight checks so we never
+        // hold `claims.lock` across 60s status/scan operations. The destructive
+        // quarantine boundary acquires a short-lived non-blocking claims
+        // serialization lock right before physical quarantine.
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+        let preflight_claims = SyncStore::query_snapshot(repo_path)?;
+        let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
+        let registry_lock = registry_store.lock()?;
+        let mut registry = registry_store.load(&registry_lock)?;
+        let matching_pending_retirement = registry.operations.get(&name).is_some_and(|op| {
+            matches!(
+                op.removal_safety.as_ref(),
+                Some(ManagedRemovalSafety::RunRetirement { .. })
+            ) && op.owned_branch_oid.as_deref()
+                == Some(request.incarnation.created_branch_oid.as_str())
+        }) && registry_store
+            .active_incarnation(&registry_lock, &name)
+            .is_ok_and(|inc| {
+                inc.active
+                    && inc.generation == request.incarnation.generation
+                    && inc.nonce == request.incarnation.nonce
+            });
+        recover_pending_operations_with_claims(
+            &repo,
+            &registry_store,
+            &registry_lock,
+            &mut registry,
+            None,
+        )?;
 
-            if matching_pending_retirement
-                && !registry.operations.contains_key(&name)
-                && !registry.records.contains_key(&name)
-            {
-                return Ok(RunLaneRetirementOutcome::retired(name));
-            }
-            if registry.operations.contains_key(&name) {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::PendingOperationPresent,
-                    "lane has a pending managed worktree operation",
-                ));
-            }
-            let Some(binding) = registry.records.get(&name).cloned() else {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::NotRegistered,
-                    "managed worktree lane is not registered",
-                ));
-            };
-            if !binding.branch_created_by_mars {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::BranchNotOwnedByMars,
-                    "managed worktree branch predates MARS or has unknown ownership",
-                ));
-            }
-            let current_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
-            let incarnation_matches = current_incarnation.active
-                && current_incarnation.generation == request.incarnation.generation
-                && current_incarnation.nonce == request.incarnation.nonce
-                && binding.created_branch_oid == request.incarnation.created_branch_oid;
-            if !incarnation_matches {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::IncarnationMismatch,
-                    "current authenticated worktree incarnation does not match creation-time run binding",
-                ));
-            }
+        if matching_pending_retirement
+            && !registry.operations.contains_key(&name)
+            && !registry.records.contains_key(&name)
+        {
+            return Ok(RunLaneRetirementOutcome::retired(name));
+        }
+        if registry.operations.contains_key(&name) {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::PendingOperationPresent,
+                "lane has a pending managed worktree operation",
+            ));
+        }
+        let Some(binding) = registry.records.get(&name).cloned() else {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::NotRegistered,
+                "managed worktree lane is not registered",
+            ));
+        };
+        if !binding.branch_created_by_mars {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::BranchNotOwnedByMars,
+                "managed worktree branch predates MARS or has unknown ownership",
+            ));
+        }
+        let current_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
+        let incarnation_matches = current_incarnation.active
+            && current_incarnation.generation == request.incarnation.generation
+            && current_incarnation.nonce == request.incarnation.nonce
+            && binding.created_branch_oid == request.incarnation.created_branch_oid;
+        if !incarnation_matches {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::IncarnationMismatch,
+                "current authenticated worktree incarnation does not match creation-time run binding",
+            ));
+        }
 
-            let removal_lease =
-                match registry_store.try_acquire_worktree_removal_lease(&registry_lock, &name) {
-                    Ok(lease) => lease,
-                    Err(error) if is_active_lease_error(&error) => {
-                        return Ok(RunLaneRetirementOutcome::preserved(
-                            name,
-                            RunLanePreservationReason::ActiveLease,
-                            error.to_string(),
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                };
-            if removal_lease.incarnation_generation != request.incarnation.generation
-                || removal_lease.incarnation_nonce != request.incarnation.nonce
-            {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::IncarnationMismatch,
-                    "acquired removal lease incarnation does not match creation-time run binding",
-                ));
-            }
-
-            let claim_owner_agent_id = request
-                .incarnation
-                .claim_owner_agent_id
-                .as_deref()
-                .map(normalize_agent_id)
-                .transpose()?;
-            if claim_lock.claims().iter().any(|claim| {
-                claim.agent_id == name
-                    || claim_owner_agent_id
-                        .as_deref()
-                        .is_some_and(|owner| claim.agent_id == owner)
-            }) {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::ActiveClaim,
-                    "managed worktree lane or its claim owner has an active durable path claim",
-                ));
-            }
-
-            let verified =
-                verify_managed_worktree_binding(&repo, &registry_store.repository, &binding, true)?;
-            if let Some(foreign_reason) = inspect_foreign_worktree_lock(&repo, &binding)? {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::ForeignWorktreeLock,
-                    foreign_reason,
-                ));
-            }
-            if let Err(checkout_error) = ensure_branch_not_checked_out_elsewhere(
-                &repo,
-                &binding.branch,
-                Some(&binding.name),
-                "managed run lane retirement",
-            ) {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::BranchCheckedOutElsewhere,
-                    checkout_error.to_string(),
-                ));
-            }
-            match gc_worktree_dirtiness(&verified.path)? {
-                WorktreeGcDirtiness::Clean => {}
-                WorktreeGcDirtiness::TrackedDirty(_) | WorktreeGcDirtiness::UntrackedOnly(_) => {
+        let removal_lease =
+            match registry_store.try_acquire_worktree_removal_lease(&registry_lock, &name) {
+                Ok(lease) => lease,
+                Err(error) if is_active_lease_error(&error) => {
                     return Ok(RunLaneRetirementOutcome::preserved(
                         name,
-                        RunLanePreservationReason::DirtyWorktree,
-                        "managed worktree has tracked or untracked changes",
+                        RunLanePreservationReason::ActiveLease,
+                        error.to_string(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+        if removal_lease.incarnation_generation != request.incarnation.generation
+            || removal_lease.incarnation_nonce != request.incarnation.nonce
+        {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::IncarnationMismatch,
+                "acquired removal lease incarnation does not match creation-time run binding",
+            ));
+        }
+
+        let claim_owner_agent_id = request
+            .incarnation
+            .claim_owner_agent_id
+            .as_deref()
+            .map(normalize_agent_id)
+            .transpose()?;
+        if preflight_claims.iter().any(|claim| {
+            claim.agent_id == name
+                || claim_owner_agent_id
+                    .as_deref()
+                    .is_some_and(|owner| claim.agent_id == owner)
+        }) {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::ActiveClaim,
+                "managed worktree lane or its claim owner has an active durable path claim",
+            ));
+        }
+
+        let verified =
+            verify_managed_worktree_binding(&repo, &registry_store.repository, &binding, true)?;
+        if let Some(foreign_reason) = inspect_foreign_worktree_lock(&repo, &binding)? {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::ForeignWorktreeLock,
+                foreign_reason,
+            ));
+        }
+        if let Err(checkout_error) = ensure_branch_not_checked_out_elsewhere(
+            &repo,
+            &binding.branch,
+            Some(&binding.name),
+            "managed run lane retirement",
+        ) {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::BranchCheckedOutElsewhere,
+                checkout_error.to_string(),
+            ));
+        }
+        match gc_worktree_dirtiness(&verified.path)? {
+            WorktreeGcDirtiness::Clean => {}
+            WorktreeGcDirtiness::TrackedDirty(_) | WorktreeGcDirtiness::UntrackedOnly(_) => {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::DirtyWorktree,
+                    "managed worktree has tracked or untracked changes",
+                ));
+            }
+        }
+        if let Some(submodule_detail) =
+            inspect_nested_repositories_and_submodules(&verified.path, &binding.metadata_dir)?
+        {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::PopulatedSubmodule,
+                submodule_detail,
+            ));
+        }
+
+        let current_target = gc_target_if_present(&verified.path)?;
+        if let Some(target) = current_target.as_ref() {
+            match target_liveness(target) {
+                #[cfg(target_os = "linux")]
+                WorktreeTargetLiveness::Clear => {}
+                #[cfg(target_os = "linux")]
+                WorktreeTargetLiveness::Live(_) => {
+                    return Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::TargetLiveOrUnknown,
+                        "managed worktree target directory is live",
+                    ));
+                }
+                WorktreeTargetLiveness::Unknown(_) => {
+                    return Ok(RunLaneRetirementOutcome::preserved(
+                        name,
+                        RunLanePreservationReason::TargetLiveOrUnknown,
+                        "managed worktree target liveness is unknown",
                     ));
                 }
             }
-            if let Some(submodule_detail) =
-                inspect_nested_repositories_and_submodules(&verified.path, &binding.metadata_dir)?
-            {
-                return Ok(RunLaneRetirementOutcome::preserved(
+        }
+        let target_snapshot = match current_target.as_ref() {
+            Some(target) => ManagedGcTargetSnapshot::Present {
+                identity: target.identity.clone(),
+            },
+            None => ManagedGcTargetSnapshot::Absent,
+        };
+
+        let (expected_branch_oid, eligibility) = match evaluate_run_retirement_branch_eligibility(
+            &repo,
+            &binding,
+            request.integration_ref.as_deref(),
+        )? {
+            RunRetirementEligibilityCheck::Eligible {
+                branch_oid,
+                eligibility,
+            } => (branch_oid, eligibility),
+            RunRetirementEligibilityCheck::Ineligible { reason, detail } => {
+                return Ok(RunLaneRetirementOutcome::preserved(name, reason, detail));
+            }
+        };
+
+        let worktree_quarantine_path = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let metadata_root = registry_store.repository.common_dir.join("worktrees");
+        let metadata_quarantine_path = deterministic_remove_quarantine_path(
+            &metadata_root,
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+
+        if let Err(ownership_error) = verify_created_branch_ownership_continuity(
+            &repo,
+            &binding,
+            expected_branch_oid,
+            "managed run lane retirement",
+        ) {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::BranchNotOwnedByMars,
+                ownership_error.to_string(),
+            ));
+        }
+        let Some(retiring_branch_ref_stamp) =
+            capture_loose_branch_ref_stamp(&repo, &binding.branch)?
+        else {
+            return Ok(RunLaneRetirementOutcome::preserved(
+                name,
+                RunLanePreservationReason::BranchNotOwnedByMars,
+                "managed branch loose ref is absent (e.g. packed) so branch continuity cannot be proved; preserving lane",
+            ));
+        };
+        let operation = ManagedWorktreeOperation {
+            kind: ManagedWorktreeOperationKind::Remove,
+            relative_paths: false,
+            phase: ManagedWorktreeOperationPhase::RemovePrepared,
+            name: binding.name.clone(),
+            root: binding.root.clone(),
+            root_identity: binding.root_identity.clone(),
+            path: binding.path.clone(),
+            prepared_path_identity: Some(binding.path_identity.clone()),
+            staging_root: None,
+            staging_root_identity: None,
+            staging_path: None,
+            staged_path_identity: None,
+            staged_metadata: None,
+            branch: binding.branch.clone(),
+            base_oid: binding.base_oid.clone(),
+            branch_preexisting_oid: None,
+            branch_ownership: ManagedBranchOwnership::CreatedByMars,
+            owned_branch_oid: Some(binding.created_branch_oid.clone()),
+            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+            binding: Some(binding.clone()),
+            delete_branch: true,
+            force: true,
+            expected_branch_oid: Some(expected_branch_oid.to_string()),
+            gc_dirtiness_checksum: None,
+            removal_safety: Some(ManagedRemovalSafety::RunRetirement {
+                target: target_snapshot,
+                eligibility,
+                claim_owner_agent_id,
+                retiring_branch_ref_stamp: Some(retiring_branch_ref_stamp),
+                branch_delete_attempted: false,
+            }),
+            worktree_quarantine_path: Some(worktree_quarantine_path),
+            worktree_quarantine_identity: None,
+            metadata_quarantine_path: Some(metadata_quarantine_path),
+            metadata_quarantine_identity: None,
+        };
+        registry
+            .operations
+            .insert(binding.name.clone(), operation.clone());
+        registry_store.save(&registry_lock, &mut registry)?;
+        let outcome = recover_remove_operation_with_lease_and_claims(
+            &repo,
+            &registry_store,
+            &registry_lock,
+            &mut registry,
+            operation,
+            Some(&removal_lease),
+            None,
+            target_liveness,
+        )?;
+        match outcome {
+            RemoveRecoveryOutcome::Completed => Ok(RunLaneRetirementOutcome::retired(name)),
+            RemoveRecoveryOutcome::AbortedPreserved { reason, detail } => {
+                Ok(RunLaneRetirementOutcome::preserved(name, reason, detail))
+            }
+            RemoveRecoveryOutcome::DeferredPreserved { detail } => {
+                Ok(RunLaneRetirementOutcome::preserved(
                     name,
-                    RunLanePreservationReason::PopulatedSubmodule,
-                    submodule_detail,
-                ));
+                    RunLanePreservationReason::PendingOperationPresent,
+                    detail,
+                ))
             }
-
-            let current_target = gc_target_if_present(&verified.path)?;
-            if let Some(target) = current_target.as_ref() {
-                match target_liveness(target) {
-                    #[cfg(target_os = "linux")]
-                    WorktreeTargetLiveness::Clear => {}
-                    #[cfg(target_os = "linux")]
-                    WorktreeTargetLiveness::Live(_) => {
-                        return Ok(RunLaneRetirementOutcome::preserved(
-                            name,
-                            RunLanePreservationReason::TargetLiveOrUnknown,
-                            "managed worktree target directory is live",
-                        ));
-                    }
-                    WorktreeTargetLiveness::Unknown(_) => {
-                        return Ok(RunLaneRetirementOutcome::preserved(
-                            name,
-                            RunLanePreservationReason::TargetLiveOrUnknown,
-                            "managed worktree target liveness is unknown",
-                        ));
-                    }
-                }
-            }
-            let target_snapshot = match current_target.as_ref() {
-                Some(target) => ManagedGcTargetSnapshot::Present {
-                    identity: target.identity.clone(),
-                },
-                None => ManagedGcTargetSnapshot::Absent,
-            };
-
-            let (expected_branch_oid, eligibility) =
-                match evaluate_run_retirement_branch_eligibility(
-                    &repo,
-                    &binding,
-                    request.integration_ref.as_deref(),
-                )? {
-                    RunRetirementEligibilityCheck::Eligible {
-                        branch_oid,
-                        eligibility,
-                    } => (branch_oid, eligibility),
-                    RunRetirementEligibilityCheck::Ineligible { reason, detail } => {
-                        return Ok(RunLaneRetirementOutcome::preserved(name, reason, detail));
-                    }
-                };
-
-            let worktree_quarantine_path = deterministic_remove_quarantine_path(
-                &binding.root,
-                "worktree",
-                &binding.name,
-                &binding.path_identity,
-            );
-            let metadata_root = registry_store.repository.common_dir.join("worktrees");
-            let metadata_quarantine_path = deterministic_remove_quarantine_path(
-                &metadata_root,
-                "metadata",
-                &binding.name,
-                &binding.metadata_dir_identity,
-            );
-
-            if let Err(ownership_error) = verify_created_branch_ownership_continuity(
-                &repo,
-                &binding,
-                expected_branch_oid,
-                "managed run lane retirement",
-            ) {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::BranchNotOwnedByMars,
-                    ownership_error.to_string(),
-                ));
-            }
-            let Some(retiring_branch_ref_stamp) =
-                capture_loose_branch_ref_stamp(&repo, &binding.branch)?
-            else {
-                return Ok(RunLaneRetirementOutcome::preserved(
-                    name,
-                    RunLanePreservationReason::BranchNotOwnedByMars,
-                    "managed branch loose ref is absent (e.g. packed) so branch continuity cannot be proved; preserving lane",
-                ));
-            };
-            let operation = ManagedWorktreeOperation {
-                kind: ManagedWorktreeOperationKind::Remove,
-                relative_paths: false,
-                phase: ManagedWorktreeOperationPhase::RemovePrepared,
-                name: binding.name.clone(),
-                root: binding.root.clone(),
-                root_identity: binding.root_identity.clone(),
-                path: binding.path.clone(),
-                prepared_path_identity: Some(binding.path_identity.clone()),
-                staging_root: None,
-                staging_root_identity: None,
-                staging_path: None,
-                staged_path_identity: None,
-                staged_metadata: None,
-                branch: binding.branch.clone(),
-                base_oid: binding.base_oid.clone(),
-                branch_preexisting_oid: None,
-                branch_ownership: ManagedBranchOwnership::CreatedByMars,
-                owned_branch_oid: Some(binding.created_branch_oid.clone()),
-                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
-                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
-                binding: Some(binding.clone()),
-                delete_branch: true,
-                force: true,
-                expected_branch_oid: Some(expected_branch_oid.to_string()),
-                gc_dirtiness_checksum: None,
-                removal_safety: Some(ManagedRemovalSafety::RunRetirement {
-                    target: target_snapshot,
-                    eligibility,
-                    claim_owner_agent_id,
-                    retiring_branch_ref_stamp: Some(retiring_branch_ref_stamp),
-                    branch_delete_attempted: false,
-                }),
-                worktree_quarantine_path: Some(worktree_quarantine_path),
-                worktree_quarantine_identity: None,
-                metadata_quarantine_path: Some(metadata_quarantine_path),
-                metadata_quarantine_identity: None,
-            };
-            registry
-                .operations
-                .insert(binding.name.clone(), operation.clone());
-            registry_store.save(&registry_lock, &mut registry)?;
-            let outcome = recover_remove_operation_with_lease_and_claims(
-                &repo,
-                &registry_store,
-                &registry_lock,
-                &mut registry,
-                operation,
-                Some(&removal_lease),
-                Some(&claim_lock),
-                target_liveness,
-            )?;
-            match outcome {
-                RemoveRecoveryOutcome::Completed => Ok(RunLaneRetirementOutcome::retired(name)),
-                RemoveRecoveryOutcome::AbortedPreserved { reason, detail } => {
-                    Ok(RunLaneRetirementOutcome::preserved(name, reason, detail))
-                }
-                RemoveRecoveryOutcome::DeferredPreserved { detail } => {
-                    Ok(RunLaneRetirementOutcome::preserved(
-                        name,
-                        RunLanePreservationReason::PendingOperationPresent,
-                        detail,
-                    ))
-                }
-            }
-        })();
-        finish_with_neutral_claim_lock_verification(result, claim_lock.verify())
+        }
     }
 
     /// Removes a managed worktree after taking its cooperative exclusive
@@ -5244,10 +5242,23 @@ impl WorktreeManager {
                                     continue;
                                 }
                             }
+                            if inspect_subtree_for_nested_repositories(&boundary_target.path)?
+                                .is_some()
+                            {
+                                add_gc_candidate_protection(
+                                    &mut report,
+                                    &candidate,
+                                    WorktreeGcReason::Dirty,
+                                    Some(boundary_target.path.clone()),
+                                    None,
+                                    candidate.untracked_paths.clone(),
+                                )?;
+                                continue;
+                            }
                             // Acquire a short-lived non-blocking claims guard right before
-                            // destructive target deletion (after slow dirtiness checks) so
-                            // a claim acquired on this lane or its retry owner after discovery
-                            // cannot have its build directory deleted.
+                            // quarantining the target directory (after slow dirtiness and
+                            // nested-repo scans), then release `claims.lock` BEFORE recursive
+                            // deletion so unrelated claim heartbeats cannot time out.
                             let target_claim_guard = try_lock_gc_claims_or_absent_guard(&repo)?;
                             let target_retry_owner = candidate
                                 .binding
@@ -5272,23 +5283,39 @@ impl WorktreeManager {
                                 )?;
                                 continue;
                             }
-                            let target_removal = (|| -> Result<bool> {
+                            let target_quarantine_path = deterministic_remove_quarantine_path(
+                                &candidate.binding.path,
+                                "target",
+                                "target",
+                                &boundary_target.identity,
+                            );
+                            let quarantine_step = (|| -> Result<Option<FileIdentity>> {
                                 if !worktree_gc_target_identity_is_current(&boundary_target) {
-                                    return Ok(false);
+                                    return Ok(None);
                                 }
-                                Ok(!matches!(
-                                    remove_worktree_target_dir(
-                                        &candidate.binding.path,
-                                        &boundary_target,
-                                    )?,
-                                    WorktreeTargetRemovalOutcome::IdentityChanged
-                                ))
+                                match quarantine_bound_directory(
+                                    &candidate.binding.path,
+                                    &boundary_target.path,
+                                    &target_quarantine_path,
+                                    &boundary_target.identity,
+                                ) {
+                                    Ok(identity) => Ok(Some(identity)),
+                                    Err(_)
+                                        if identity_for_path(&boundary_target.path)
+                                            .ok()
+                                            .as_ref()
+                                            .is_none_or(|id| id != &boundary_target.identity) =>
+                                    {
+                                        Ok(None)
+                                    }
+                                    Err(error) => Err(error),
+                                }
                             })();
-                            let target_removed = finish_with_neutral_claim_lock_verification(
-                                target_removal,
+                            let quarantined_identity = finish_with_neutral_claim_lock_verification(
+                                quarantine_step,
                                 target_claim_guard.verify(),
                             )?;
-                            if !target_removed {
+                            let Some(quarantined_identity) = quarantined_identity else {
                                 add_gc_candidate_protection(
                                     &mut report,
                                     &candidate,
@@ -5298,7 +5325,13 @@ impl WorktreeManager {
                                     candidate.untracked_paths.clone(),
                                 )?;
                                 continue;
-                            }
+                            };
+                            // Recursive deletion runs AFTER `claims.lock` is released.
+                            remove_quarantined_bound_directory(
+                                &candidate.binding.path,
+                                &target_quarantine_path,
+                                &quarantined_identity,
+                            )?;
                             report.target_removed_count = report
                                 .target_removed_count
                                 .checked_add(1)

@@ -3156,6 +3156,8 @@ impl SyncStore {
         })
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn try_lock_authenticated_snapshot(&self) -> Result<LockedClaimsSnapshot> {
         let lock = match self.state.lock_existing() {
             Ok(lock) => lock,
