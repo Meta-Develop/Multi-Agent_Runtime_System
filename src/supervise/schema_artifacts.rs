@@ -494,7 +494,7 @@ pub(super) fn write_worktree_writable_admission_schema(
     write_schema(writer, relative, worktree_writable_admission_schema_value())
 }
 
-const REACHABLE_SUPERVISOR_RUNTIMES: [SupervisorRuntime; 8] = [
+const REACHABLE_SUPERVISOR_RUNTIMES: [SupervisorRuntime; 9] = [
     SupervisorRuntime::Codex,
     SupervisorRuntime::Fake,
     SupervisorRuntime::Grok,
@@ -503,6 +503,7 @@ const REACHABLE_SUPERVISOR_RUNTIMES: [SupervisorRuntime; 8] = [
     SupervisorRuntime::GeminiCli,
     SupervisorRuntime::DeepSeek,
     SupervisorRuntime::Vibe,
+    SupervisorRuntime::Antigravity,
 ];
 
 fn supervisor_runtime_schema_value() -> serde_json::Value {
