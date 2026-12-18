@@ -4274,7 +4274,7 @@ fn retire_finalized_run_lanes(
             tracing::warn!(
                 lane = %incarnation.name,
                 error = %error,
-                "post-finalization run lane retirement preserved lane after error"
+                "post-finalization run lane retirement failed; partial cleanup or pending durable recovery may remain"
             );
         }
     }
