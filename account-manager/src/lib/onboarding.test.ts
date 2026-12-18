@@ -1,0 +1,107 @@
+import { describe, expect, it } from 'vitest'
+import {
+  CLI_LOGIN_DISCLOSURE,
+  HOST_SETUP_GUIDES,
+  MANUAL_INSTALL_DISCLOSURE,
+  detectHostPlatform,
+  macosGuestCliCommand,
+  providerOnboardingGuide,
+  supportsGuiOAuth,
+} from '@/lib/onboarding'
+
+describe('onboarding helpers', () => {
+  it('detects macOS, Windows, and Linux platforms with safe Linux fallback', () => {
+    expect(
+      detectHostPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)', 'MacIntel'),
+    ).toBe('macos')
+    expect(
+      detectHostPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32'),
+    ).toBe('windows')
+    expect(detectHostPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64')).toBe(
+      'linux',
+    )
+    expect(detectHostPlatform('', '')).toBe('linux')
+  })
+
+  it('publishes exact, verified setup commands and operational disclosures per OS', () => {
+    const mac = HOST_SETUP_GUIDES.macos
+    expect(mac.steps.map((s) => s.command)).toEqual([
+      'brew install lima',
+      'python3 scripts/mars-macos-setup.py --plan',
+      null,
+      'python3 scripts/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
+      'limactl shell --workdir / mars-linux -- codex login',
+    ])
+    expect(mac.steps[1]?.detail).toMatch(/--apply/)
+    expect(mac.steps[1]?.detail).toMatch(
+      /--check` reports VM and provisioning state only, not runtime readiness/i,
+    )
+    expect(mac.steps[2]?.detail).toMatch(
+      /Prepare or clone your repository inside a guest-private Linux path/i,
+    )
+    expect(mac.steps[2]?.detail).toMatch(
+      /verifies or installs a compatible guest MARS binary automatically during `--apply`/i,
+    )
+
+    const win = HOST_SETUP_GUIDES.windows
+    expect(win.steps.map((s) => s.command)).toEqual([
+      String.raw`.\scripts\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
+      null,
+      'wsl -d Ubuntu -- mars doctor --repo <linux-repo>',
+    ])
+    expect(win.steps[0]?.detail).toMatch(/existing WSL2 Ubuntu distribution/i)
+    expect(win.steps[0]?.detail).toMatch(/may restart the distro/i)
+    expect(win.steps[0]?.detail).toMatch(/does not install MARS itself/i)
+    expect(win.steps[1]?.detail).toMatch(/compatible Linux `mars` binary/i)
+    expect(win.steps[2]?.detail).toMatch(/Native Windows host diagnostics are separate/i)
+
+    const linux = HOST_SETUP_GUIDES.linux
+    expect(linux.steps.map((s) => s.command)).toEqual([
+      'cargo build --release --locked',
+      './target/release/mars doctor --repo .',
+    ])
+    expect(linux.steps[1]?.detail).toMatch(/systemd-run --user/)
+    expect(MANUAL_INSTALL_DISCLOSURE).toMatch(/does not silently run privileged/i)
+    expect(CLI_LOGIN_DISCLOSURE).toMatch(/does not automatically create/i)
+  })
+
+  it('returns known provider guides and null for unknown IDs', () => {
+    expect(providerOnboardingGuide('codex-cli')).toEqual({
+      providerId: 'codex-cli',
+      cliInstallCommand: 'npm install -g @openai/codex',
+      cliLoginCommand: 'codex login',
+      note: null,
+    })
+    expect(providerOnboardingGuide('claude-code')?.cliLoginCommand).toBe(
+      'claude auth login',
+    )
+    expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe('gemini')
+    expect(providerOnboardingGuide('unknown-provider')).toBeNull()
+    expect(macosGuestCliCommand('codex login')).toBe(
+      'limactl shell --workdir / mars-linux -- codex login',
+    )
+  })
+
+  it('gates GUI OAuth strictly on both add-account capability and oauth authKind', () => {
+    expect(
+      supportsGuiOAuth({
+        capabilities: ['add-account', 'launch-tool'],
+        authKinds: ['oauth'],
+      }),
+    ).toBe(true)
+    // add-account without oauth
+    expect(
+      supportsGuiOAuth({
+        capabilities: ['add-account'],
+        authKinds: ['api-key'],
+      }),
+    ).toBe(false)
+    // oauth without add-account
+    expect(
+      supportsGuiOAuth({
+        capabilities: ['launch-tool'],
+        authKinds: ['oauth'],
+      }),
+    ).toBe(false)
+  })
+})
