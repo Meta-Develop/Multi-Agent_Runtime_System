@@ -480,7 +480,10 @@ const fn external_sandbox_requirement(
         | ExternalAgentInvocation::ClaudeConsultant
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
-        | ExternalAgentInvocation::Vibe => EnvironmentSandboxCapability::VerifiedExternalCodex,
+        | ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity => {
+            EnvironmentSandboxCapability::VerifiedExternalCodex
+        }
     };
     EnvironmentRequirement::sandbox(capability)
 }
@@ -7337,7 +7340,8 @@ fn external_side_effect_profile_with_claude_relay(
         | ExternalAgentInvocation::ClaudeCode
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
-        | ExternalAgentInvocation::Vibe => {
+        | ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity => {
             let mut profile = ExternalProviderProfile::for_command(spec, claude)?;
             let state = external_control_state_binding(&spec.cwd)?;
             if protected_controls.worker_memory_max_bytes.is_some()
@@ -8589,7 +8593,8 @@ fn command_argv_with_controls_and_service_tier_input(
         | ExternalAgentInvocation::ClaudeCode
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
-        | ExternalAgentInvocation::Vibe => runtime_adapter_argv(spec),
+        | ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity => runtime_adapter_argv(spec),
     }
 }
 
@@ -8631,9 +8636,13 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             ExternalAgentInvocation::GeminiCli => RuntimeId::GeminiCli,
             ExternalAgentInvocation::DeepSeek => RuntimeId::DeepSeek,
             ExternalAgentInvocation::Vibe => RuntimeId::Vibe,
+            ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
             _ => RuntimeId::Codex,
         })
     });
+    if spec.invocation == ExternalAgentInvocation::Antigravity {
+        config.validate_immutable_antigravity_descriptor()?;
+    }
     // Vibe renders its private export directory through the immutable
     // {vibe_output_dir} placeholder: the renderer derives it from the staged
     // output leaf, so the context carries the staged leaf itself.
