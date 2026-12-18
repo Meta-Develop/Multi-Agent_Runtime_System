@@ -515,6 +515,7 @@ fn collect_child_report_from_source(
                 if (runtime == SupervisorRuntime::GeminiCli
                     && external_command.uses_gemini_bridge())
                     || runtime == SupervisorRuntime::DeepSeek
+                    || runtime == SupervisorRuntime::Antigravity
                 {
                     read_researcher_native_report(external_run.output_last_message(), report_path)
                 } else {
@@ -731,6 +732,8 @@ fn collect_child_report_from_source(
                 }
                 Ok(())
             })()
+        } else if runtime == SupervisorRuntime::Antigravity {
+            verify_antigravity_research_evidence(external_command, &report)
         } else {
             Err(anyhow!(
                 "researcher command evidence requires a trusted read-only Codex launch"
@@ -3865,3 +3868,149 @@ pub(super) fn mark_auditor_primary_integrity_violation(
 #[cfg(test)]
 #[path = "tests/review_lens_evidence.rs"]
 mod review_lens_evidence_tests;
+
+fn verify_antigravity_research_evidence(
+    external_command: &ExternalAgentCommand,
+    report: &OrchestratorReviewReport,
+) -> Result<()> {
+    if external_command.workspace_access != WorkspaceAccess::ReadOnly {
+        bail!("Antigravity read-only research requires WorkspaceAccess::ReadOnly");
+    }
+    if external_command.invocation != crate::external_agent::ExternalAgentInvocation::Antigravity {
+        bail!("Antigravity read-only research requires ExternalAgentInvocation::Antigravity");
+    }
+    let adapter = external_command
+        .runtime_adapter
+        .as_ref()
+        .context("Antigravity read-only research requires an Antigravity adapter binding")?;
+    let expected = crate::runtime_adapter::RuntimeAdapterConfig::defaults(RuntimeId::Antigravity);
+    if adapter.argument_template != expected.argument_template {
+        bail!(
+            "Antigravity read-only research requires the immutable read-only plan/sandbox template"
+        );
+    }
+    if !report.commands_run.is_empty() || !report.validation_results.is_empty() {
+        bail!("Antigravity read-only research cannot attest shell or check commands");
+    }
+    if report.status == ReviewStatus::Succeeded {
+        bail!(
+            "Antigravity read-only research cannot be accepted as succeeded without parent-held per-path inspection custody"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod antigravity_research_acceptance_tests {
+    use super::*;
+
+    fn sample_antigravity_command(access: WorkspaceAccess) -> ExternalAgentCommand {
+        ExternalAgentCommand::codex(
+            "/usr/local/bin/agy",
+            ".",
+            "prompt.md",
+            "events.jsonl",
+            "report.json",
+            Duration::from_secs(30),
+        )
+        .with_workspace_access(access)
+        .with_runtime_adapter(
+            RuntimeId::Antigravity,
+            crate::runtime_adapter::RuntimeAdapterConfig::defaults(RuntimeId::Antigravity),
+        )
+    }
+
+    fn sample_research_report(
+        status: &str,
+        accepted: bool,
+        rejected: bool,
+    ) -> OrchestratorReviewReport {
+        serde_json::from_value(json!({
+            "id": "agy-researcher",
+            "role": "researcher",
+            "status": status,
+            "summary": "Inspected README.md.",
+            "accepted": accepted,
+            "rejected": rejected,
+            "findings": [],
+            "commands_run": [],
+            "validation_results": [],
+            "remaining_risk": "none",
+            "next_safe_action": "none",
+            "files_changed": []
+        }))
+        .expect("sample research report")
+    }
+
+    #[test]
+    fn antigravity_read_only_research_evidence_accepts_clean_and_rejects_violations() -> Result<()>
+    {
+        let command = sample_antigravity_command(WorkspaceAccess::ReadOnly);
+
+        // Succeeded reports must fail closed without parent-held per-path inspection custody.
+        let succeeded_report = sample_research_report("succeeded", true, false);
+        let succeeded_err = verify_antigravity_research_evidence(&command, &succeeded_report)
+            .expect_err("succeeded Antigravity research must fail closed without custody");
+        assert!(succeeded_err
+            .to_string()
+            .contains("parent-held per-path inspection custody"));
+
+        // Clean Failed native ResearcherReport passes shape + read-only evidence verification.
+        let native_failed_json = serde_json::to_vec(&json!({
+            "id": "agy-researcher",
+            "role": "researcher",
+            "assigned_paths": ["README.md"],
+            "semantic_symbols": [],
+            "semantic_modules": [],
+            "commands_run": [],
+            "environment_failures": [],
+            "files_changed": [],
+            "validation_results": [],
+            "findings": [],
+            "field_guide_entries": [],
+            "worker_reports": [],
+            "audit_reports": [],
+            "decomposition_completions": [],
+            "accepted": false,
+            "rejected": true,
+            "status": "failed",
+            "remaining_risk": "none",
+            "next_safe_action": "none",
+            "read_only": true,
+            "no_further_delegation": true
+        }))?;
+        let parsed =
+            read_researcher_native_report(Some(&native_failed_json), Path::new("report.json"))?;
+        verify_antigravity_research_evidence(&command, &parsed.report)?;
+
+        // Reject ReadWrite workspace access.
+        let failed_report = sample_research_report("failed", false, true);
+        let rw_command = sample_antigravity_command(WorkspaceAccess::ReadWrite);
+        assert!(verify_antigravity_research_evidence(&rw_command, &failed_report).is_err());
+
+        // Reject shell command attestations.
+        let mut with_cmd = sample_research_report("failed", false, true);
+        with_cmd.commands_run.push(serde_json::from_value(json!({
+            "command": ["ls"],
+            "cwd": ".",
+            "exit_code": 0,
+            "status": "succeeded",
+            "timeout_seconds": 10,
+            "duration_ms": 1,
+            "timed_out": false
+        }))?);
+        assert!(verify_antigravity_research_evidence(&command, &with_cmd).is_err());
+
+        // Reject mutated adapter template.
+        let mut mutated = sample_antigravity_command(WorkspaceAccess::ReadOnly);
+        mutated
+            .runtime_adapter
+            .as_mut()
+            .expect("adapter")
+            .argument_template
+            .push("--mode".to_string());
+        assert!(verify_antigravity_research_evidence(&mutated, &failed_report).is_err());
+
+        Ok(())
+    }
+}

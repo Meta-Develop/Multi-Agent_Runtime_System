@@ -1257,6 +1257,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         &input.priors,
                     )?
                 };
+                let rebuilt_count = input.catalogs.len();
                 append_vibe_worker_catalog(
                     &mut input.catalogs,
                     role,
@@ -1271,6 +1272,44 @@ fn initialize_supervisor_selection_with_task_binding(
                     &input.task,
                     &input.priors,
                 )?;
+                append_antigravity_research_catalog(
+                    &mut input.catalogs,
+                    role,
+                    input.debug_override.as_ref(),
+                    &input.task,
+                    &input.priors,
+                )?;
+                if input.catalogs.len() != rebuilt_count {
+                    if let Some(primary_pool) = input
+                        .pools
+                        .iter()
+                        .find(|pool| pool.runtime == runtime_name(runtime))
+                        .cloned()
+                    {
+                        for pool in pools_for_constructed_catalogs(
+                            &input.catalogs[rebuilt_count..],
+                            runtime_name(runtime),
+                            primary_pool,
+                        ) {
+                            if !input
+                                .pools
+                                .iter()
+                                .any(|existing| existing.runtime == pool.runtime)
+                            {
+                                input.pools.push(pool);
+                            }
+                        }
+                    }
+                    input.constraints.allowed_runtimes = input
+                        .catalogs
+                        .iter()
+                        .map(|runtime_catalog| runtime_catalog.runtime.clone())
+                        .collect();
+                }
+            }
+            if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
+            {
+                enforce_codex_only_researcher_selection(&mut input);
             }
             selection_preflight::apply_frozen_quota(
                 &mut input,
@@ -1775,6 +1814,13 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         };
         let constructed_count = constructed.len();
         append_vibe_worker_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        append_antigravity_research_catalog(
+            &mut constructed,
+            role,
+            None,
+            &input.task,
+            &input.priors,
+        )?;
         if constructed.len() != constructed_count {
             let primary_pool = input
                 .pools
@@ -1801,6 +1847,18 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .map(|runtime_catalog| runtime_catalog.runtime.clone())
             .collect();
         input.catalogs = constructed;
+        let researcher_requires_codex = role == AgentRole::Researcher
+            && assignment_id.map_or_else(
+                || state.assignment_shapes.has_any_researcher_source_inputs(),
+                |id| {
+                    state
+                        .assignment_shapes
+                        .assignment_has_researcher_source_inputs(id)
+                },
+            );
+        if researcher_requires_codex {
+            enforce_codex_only_researcher_selection(&mut input);
+        }
         input.constraints.allow_debug_override = false;
         input.debug_override = None;
         input.signals.retry_count = retry_count;
@@ -3147,6 +3205,13 @@ fn selection_input_for_role_with_assessment(
             &task,
             &priors,
         )?;
+        append_antigravity_research_catalog(
+            &mut catalogs,
+            role,
+            debug_override.as_ref(),
+            &task,
+            &priors,
+        )?;
     }
     let profile = priors
         .objective_profiles
@@ -3262,6 +3327,13 @@ fn selection_input_for_role_with_assessment_and_accounts(
     let mut input = combined.context("account catalog set is empty")?;
     let account_catalog_count = input.catalogs.len();
     append_deepseek_research_catalog(&mut input.catalogs, args.role, &input.task, &input.priors)?;
+    append_antigravity_research_catalog(
+        &mut input.catalogs,
+        args.role,
+        args.debug_override.as_ref(),
+        &input.task,
+        &input.priors,
+    )?;
     append_deepseek_worker_catalog(
         &mut input.catalogs,
         args.role,
@@ -3641,6 +3713,69 @@ fn append_vibe_worker_catalog(
         catalogs.push(catalog);
     }
     Ok(())
+}
+
+/// Antigravity (`agy`) has no writable workspace support and does not yet have
+/// parent-held per-path read custody, so it is exposed exclusively to the
+/// read-only Researcher selection profile when explicitly requested via
+/// `debug_override` with a bound frozen executable and prior rows.
+fn append_antigravity_research_catalog(
+    catalogs: &mut Vec<RuntimeCatalog>,
+    role: AgentRole,
+    debug_override: Option<&DebugOverride>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<()> {
+    if role != AgentRole::Researcher
+        || !debug_override.is_some_and(|request| request.candidate.runtime == "antigravity")
+        || task.authority_role != AuthorityRole::TerminalLeaf
+        || task.task_class != JUDGMENT_SELECTION_TASK_CLASS
+        || catalogs
+            .iter()
+            .any(|catalog| catalog.runtime == "antigravity")
+    {
+        return Ok(());
+    }
+    let Some(program) =
+        super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity)
+    else {
+        return Ok(());
+    };
+    super::runtime_executables::validate_executable(&program)?;
+    let mut catalog = runtime_catalog_from_priors(
+        "antigravity",
+        &RuntimeModelCatalog::OperatorDeclared,
+        task,
+        priors,
+    )?;
+    if !catalog.models.is_empty() {
+        let binding = serde_json::to_vec(&program)?;
+        catalog.revision = format!(
+            "{};frozen-executable-sha256:{}",
+            catalog.revision,
+            crate::artifacts::state_auth::sha256_hex(&binding)
+        );
+        catalogs.push(catalog);
+    }
+    Ok(())
+}
+
+/// Researcher assignments with declared `source_inputs` are restricted to Codex
+/// by `preclaim.rs` and `researcher_inputs.rs`. Strip non-Codex catalogs (such
+/// as DeepSeek and Antigravity) across initial selection, account-backed
+/// selection, and reselection so automatic routing stays consistent with launch
+/// enforcement.
+fn enforce_codex_only_researcher_selection(input: &mut SelectionInput) {
+    input
+        .catalogs
+        .retain(|catalog| catalog.runtime == runtime_name(SupervisorRuntime::Codex));
+    input
+        .pools
+        .retain(|pool| pool.runtime == runtime_name(SupervisorRuntime::Codex));
+    input
+        .constraints
+        .allowed_runtimes
+        .retain(|runtime| runtime == runtime_name(SupervisorRuntime::Codex));
 }
 
 fn vibe_lane_absence_for_ledger(
@@ -5508,6 +5643,11 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     include!("vibe_selection_tests.rs");
     #[cfg(target_os = "linux")]
+    mod multi_runtime_selection_tests {
+        use super::*;
+        include!("multi_runtime_selection_tests.rs");
+    }
+    #[cfg(target_os = "linux")]
     mod normal_intake {
         include!("normal_intake_tests.rs");
     }
@@ -5727,9 +5867,11 @@ pub(super) mod tests {
             for (program, prior) in [(false, true), (true, false)] {
                 let _binding = bind_program(&repo, program)?;
                 let _prior = if prior {
-                    Some(bind_prior(&repo)?)
+                    bind_prior(&repo)?
                 } else {
-                    None
+                    super::super::super::prior_input::bind_test_priors_without_runtime(
+                        &repo, "vibe",
+                    )?
                 };
                 for accounts in [
                     vec![],

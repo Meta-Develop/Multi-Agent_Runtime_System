@@ -7,6 +7,7 @@ use crate::selection::AssignmentShapeIdentity;
 pub(in crate::supervise) struct AssignmentSelectionShapes {
     entries: BTreeMap<String, (AgentRole, Option<ValidatedAssignmentShape>)>,
     nested_worker_parents: BTreeSet<String>,
+    researcher_source_input_assignments: BTreeSet<String>,
     schedule: Vec<AssignmentScheduleEntry>,
 }
 
@@ -58,8 +59,36 @@ impl AssignmentSelectionShapes {
         Ok(Self {
             entries,
             nested_worker_parents,
+            researcher_source_input_assignments: BTreeSet::new(),
             schedule: schedule.to_vec(),
         })
+    }
+
+    pub(in crate::supervise) fn with_researcher_source_inputs(
+        mut self,
+        source_inputs: &BTreeMap<
+            String,
+            Vec<crate::external_agent::researcher_inputs::ResearcherSourceInput>,
+        >,
+    ) -> Self {
+        self.researcher_source_input_assignments = source_inputs
+            .iter()
+            .filter(|(_, inputs)| !inputs.is_empty())
+            .map(|(assignment_id, _)| assignment_id.clone())
+            .collect();
+        self
+    }
+
+    pub(in crate::supervise) fn has_any_researcher_source_inputs(&self) -> bool {
+        !self.researcher_source_input_assignments.is_empty()
+    }
+
+    pub(in crate::supervise) fn assignment_has_researcher_source_inputs(
+        &self,
+        assignment_id: &str,
+    ) -> bool {
+        self.researcher_source_input_assignments
+            .contains(assignment_id)
     }
 
     fn projected_shape(

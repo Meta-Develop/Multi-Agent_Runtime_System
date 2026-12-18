@@ -694,10 +694,22 @@ fn bind_selected_runtime_launch(
         validate_researcher_assignment(assignment)?;
         if !matches!(
             launch_runtime,
-            SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli | SupervisorRuntime::DeepSeek
+            SupervisorRuntime::Codex
+                | SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::DeepSeek
+                | SupervisorRuntime::Antigravity
         ) {
             bail!("researcher requires a supported strict Linux read-only runtime");
         }
+    }
+    let antigravity_read_only = launch_runtime == SupervisorRuntime::Antigravity
+        && assignment.role == AgentRole::Researcher
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    if launch_runtime == SupervisorRuntime::Antigravity && !antigravity_read_only {
+        bail!(
+            "Antigravity is restricted to read-only Researcher assignments; writable, delegating, and judgment-authority roles are refused"
+        );
     }
     let deepseek_read_only = launch_runtime == SupervisorRuntime::DeepSeek
         && assignment.role == AgentRole::Researcher
@@ -790,6 +802,7 @@ fn bind_selected_runtime_launch(
     if launch_runtime.is_adapter_subprocess()
         && !gemini_read_only
         && !deepseek_read_only
+        && !antigravity_read_only
         && !loaded_route
     {
         authorize_bounded_leaf_runtime_role(assignment.role).with_context(|| {
@@ -824,6 +837,7 @@ fn bind_selected_runtime_launch(
     admit_assignment_role_category(assignment, launch_runtime, &resolution)?;
     if gemini_read_only
         || deepseek_read_only
+        || antigravity_read_only
         || (managed_control_parent && launch_runtime != SupervisorRuntime::Fake)
     {
         command = command.with_workspace_access(WorkspaceAccess::ReadOnly);
@@ -22227,6 +22241,110 @@ done
             SupervisorRuntime::Grok,
         );
         assert!(unpinned.cam_authority_socket_pin().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bind_selected_runtime_launch_restricts_antigravity_to_read_only_researcher() -> Result<()> {
+        let (_temporary, repo) = super::super::tests::injected_repository();
+        std::fs::write(repo.join("prompt.md"), "Inspect README.md.")?;
+        let command = || {
+            ExternalAgentCommand::codex(
+                Path::new("/usr/local/bin/agy"),
+                &repo,
+                repo.join("prompt.md"),
+                repo.join("events.jsonl"),
+                repo.join("report.json"),
+                Duration::from_secs(30),
+            )
+            .with_workspace_access(WorkspaceAccess::ReadWrite)
+        };
+        let mut plan = worker_plan("gemini-4-carbon-medium");
+        plan.role_models.insert(
+            AgentRole::Researcher,
+            RoleModelSelection {
+                model: Some("gemini-4-carbon-medium".to_string()),
+                reasoning_effort: Some("medium".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        let options = launch_fixture_options(SupervisorRuntime::Codex);
+        let catalog = RuntimeModelCatalog::OperatorDeclared;
+
+        let worker_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-worker",
+            "phase": "execution",
+            "role": "worker",
+            "assigned_paths": ["README.md"],
+            "role_category": "non_delegating_terminal_worker",
+            "worker_assignments": []
+        }))?;
+        let worker_err = match super::bind_selected_runtime_launch(
+            command(),
+            &worker_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        ) {
+            Err(err) => err,
+            Ok(_) => bail!("Antigravity must be refused for writable Worker"),
+        };
+        assert!(
+            worker_err
+                .to_string()
+                .contains("Antigravity is restricted to read-only Researcher assignments"),
+            "unexpected error: {worker_err:#}"
+        );
+
+        let auditor_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-auditor",
+            "phase": "execution",
+            "role": "auditor",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_review_auditor",
+            "worker_assignments": []
+        }))?;
+        assert!(super::bind_selected_runtime_launch(
+            command(),
+            &auditor_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )
+        .is_err());
+
+        let researcher_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-researcher",
+            "phase": "execution",
+            "role": "researcher",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_researcher",
+            "worker_assignments": []
+        }))?;
+        let bound = super::bind_selected_runtime_launch(
+            command(),
+            &researcher_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )?;
+        assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+        assert_eq!(
+            bound.command.model.as_deref(),
+            Some("gemini-4-carbon-medium")
+        );
         Ok(())
     }
 }
