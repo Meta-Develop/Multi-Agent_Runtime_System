@@ -1311,6 +1311,16 @@ struct ManagedRepositoryBinding {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct BranchRefStamp {
+    identity: FileIdentity,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ManagedWorktreeBinding {
     name: String,
     #[serde(with = "persisted_path")]
@@ -1331,6 +1341,10 @@ struct ManagedWorktreeBinding {
     branch_created_by_mars: bool,
     base_oid: String,
     created_branch_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_branch_ref_stamp: Option<BranchRefStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_branch_reflog_first_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at_unix_nanos: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1468,11 +1482,15 @@ enum ManagedRemovalSafety {
         eligibility: RunRetirementBranchEligibility,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claim_owner_agent_id: Option<String>,
-        /// Filesystem identity of the loose `<commondir>/refs/heads/<branch>`
-        /// file captured at `RemovePrepared` so post-deletion crash recovery
-        /// cannot delete a user-recreated branch with the same name and OID.
+        /// Filesystem stamp (identity + mtime/ctime) of the loose
+        /// `<commondir>/refs/heads/<branch>` file captured at `RemovePrepared`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        retiring_branch_file_identity: Option<FileIdentity>,
+        retiring_branch_ref_stamp: Option<BranchRefStamp>,
+        /// Durably persisted immediately before the atomic branch deletion
+        /// commit so post-crash recovery never deletes a branch that still
+        /// exists (avoiding deletion of a user-recreated loose or packed ref).
+        #[serde(default, skip_serializing_if = "is_false")]
+        branch_delete_attempted: bool,
     },
 }
 
@@ -3846,8 +3864,27 @@ impl WorktreeManager {
                 &binding.metadata_dir_identity,
             );
 
-            let retiring_branch_file_identity =
-                capture_loose_branch_file_identity(&repo, &binding.branch)?;
+            if let Err(ownership_error) = verify_created_branch_ownership_continuity(
+                &repo,
+                &binding,
+                expected_branch_oid,
+                "managed run lane retirement",
+            ) {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::BranchNotOwnedByMars,
+                    ownership_error.to_string(),
+                ));
+            }
+            let Some(retiring_branch_ref_stamp) =
+                capture_loose_branch_ref_stamp(&repo, &binding.branch)?
+            else {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::BranchNotOwnedByMars,
+                    "managed branch loose ref is absent (e.g. packed) so branch continuity cannot be proved; preserving lane",
+                ));
+            };
             let operation = ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Remove,
                 relative_paths: false,
@@ -3876,7 +3913,8 @@ impl WorktreeManager {
                     target: target_snapshot,
                     eligibility,
                     claim_owner_agent_id,
-                    retiring_branch_file_identity,
+                    retiring_branch_ref_stamp: Some(retiring_branch_ref_stamp),
+                    branch_delete_attempted: false,
                 }),
                 worktree_quarantine_path: Some(worktree_quarantine_path),
                 worktree_quarantine_identity: None,

@@ -72,7 +72,7 @@ fn prepare_run_retirement_operation(
         &binding.name,
         &binding.metadata_dir_identity,
     );
-    let retiring_branch_file_identity = capture_loose_branch_file_identity(repo, &binding.branch)?;
+    let retiring_branch_ref_stamp = capture_loose_branch_ref_stamp(repo, &binding.branch)?;
     let operation = ManagedWorktreeOperation {
         kind: ManagedWorktreeOperationKind::Remove,
         relative_paths: false,
@@ -101,7 +101,8 @@ fn prepare_run_retirement_operation(
             target: ManagedGcTargetSnapshot::Absent,
             eligibility,
             claim_owner_agent_id: None,
-            retiring_branch_file_identity,
+            retiring_branch_ref_stamp,
+            branch_delete_attempted: false,
         }),
         worktree_quarantine_path: Some(worktree_quarantine.clone()),
         worktree_quarantine_identity: None,
@@ -273,7 +274,8 @@ fn run_retirement_preserves_preexisting_and_unknown_branch_ownership() -> Result
                 base_oid: binding.base_oid.clone(),
             },
             claim_owner_agent_id: None,
-            retiring_branch_file_identity: None,
+            retiring_branch_ref_stamp: None,
+            branch_delete_attempted: false,
         }),
         worktree_quarantine_path: None,
         worktree_quarantine_identity: None,
@@ -424,6 +426,30 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
     let head_commit = repo.find_commit(head_oid)?;
     repo.branch("precious-target", &head_commit, false)?;
 
+    let dummy_id = FileIdentity { device: 1, file: 1 };
+    let make_binding = |branch: &str| -> Result<ManagedWorktreeBinding> {
+        Ok(ManagedWorktreeBinding {
+            name: branch.to_string(),
+            root: PathBuf::from("/unused"),
+            root_identity: dummy_id.clone(),
+            path: PathBuf::from("/unused/wt"),
+            path_identity: dummy_id.clone(),
+            metadata_dir: PathBuf::from("/unused/.git/worktrees/wt"),
+            metadata_dir_identity: dummy_id.clone(),
+            worktree_git_file_identity: dummy_id.clone(),
+            metadata_gitdir_file_identity: dummy_id.clone(),
+            metadata_head_file_identity: dummy_id.clone(),
+            branch: branch.to_string(),
+            branch_created_by_mars: true,
+            base_oid: head_oid.to_string(),
+            created_branch_oid: head_oid.to_string(),
+            created_branch_ref_stamp: capture_loose_branch_ref_stamp(&repo, branch)?,
+            created_branch_reflog_first_line: capture_branch_reflog_first_line(&repo, branch)?,
+            created_at_unix_nanos: None,
+            creation_lock_pending: false,
+        })
+    };
+
     // Case 1: Symbolic ref substitution on retiring_ref pointing to precious-target at exact same OID.
     repo.reference_symbolic(
         "refs/heads/retiring-sym",
@@ -431,9 +457,10 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
         true,
         "substitute retiring with symref",
     )?;
+    let sym_binding = make_binding("retiring-sym")?;
     let err1 = compare_and_delete_run_retirement_branch(
         &repo,
-        "retiring-sym",
+        &sym_binding,
         head_oid,
         &RunRetirementBranchEligibility::ZeroCommit {
             base_oid: head_oid.to_string(),
@@ -441,6 +468,7 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
         None,
         false,
         "test symref retiring",
+        &mut || Ok(()),
     )
     .expect_err("symbolic retiring_ref must be rejected even at matching OID");
     assert!(err1.to_string().contains("not a direct reference"));
@@ -455,9 +483,10 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
         true,
         "substitute integration with symref",
     )?;
+    let direct_binding = make_binding("retiring-direct")?;
     let err2 = compare_and_delete_run_retirement_branch(
         &repo,
-        "retiring-direct",
+        &direct_binding,
         head_oid,
         &RunRetirementBranchEligibility::MergedInto {
             integration_ref: "refs/heads/integration-sym".to_string(),
@@ -465,6 +494,7 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
         None,
         false,
         "test symref integration",
+        &mut || Ok(()),
     )
     .expect_err("symbolic integration_ref must be rejected even at matching OID");
     assert!(err2.to_string().contains("not a direct reference"));
@@ -899,17 +929,40 @@ fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> R
     repo.branch("checked-out-retiring", &head_commit, false)?;
     repo.set_head("refs/heads/checked-out-retiring")?;
 
-    let branch_id = capture_loose_branch_file_identity(&repo, "checked-out-retiring")?;
+    let branch_stamp = capture_loose_branch_ref_stamp(&repo, "checked-out-retiring")?;
+    let branch_reflog_first_line = capture_branch_reflog_first_line(&repo, "checked-out-retiring")?;
+    let dummy_identity = FileIdentity { device: 1, file: 1 };
+    let test_binding = ManagedWorktreeBinding {
+        name: "checked-out-retiring".to_string(),
+        root: PathBuf::from("/unused"),
+        root_identity: dummy_identity.clone(),
+        path: PathBuf::from("/unused/checked-out-retiring"),
+        path_identity: dummy_identity.clone(),
+        metadata_dir: PathBuf::from("/unused/.git/worktrees/checked-out-retiring"),
+        metadata_dir_identity: dummy_identity.clone(),
+        worktree_git_file_identity: dummy_identity.clone(),
+        metadata_gitdir_file_identity: dummy_identity.clone(),
+        metadata_head_file_identity: dummy_identity,
+        branch: "checked-out-retiring".to_string(),
+        branch_created_by_mars: true,
+        base_oid: head_oid.to_string(),
+        created_branch_oid: head_oid.to_string(),
+        created_branch_ref_stamp: branch_stamp.clone(),
+        created_branch_reflog_first_line: branch_reflog_first_line,
+        created_at_unix_nanos: None,
+        creation_lock_pending: false,
+    };
     let err = compare_and_delete_run_retirement_branch(
         &repo,
-        "checked-out-retiring",
+        &test_binding,
         head_oid,
         &RunRetirementBranchEligibility::ZeroCommit {
             base_oid: head_oid.to_string(),
         },
-        branch_id.as_ref(),
+        branch_stamp.as_ref(),
         false,
         "test checked-out primary branch",
+        &mut || Ok(()),
     )
     .expect_err("checked-out branch in primary worktree must not be deleted");
     assert!(err.to_string().contains("currently checked out"));
@@ -927,14 +980,15 @@ fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> R
     repo.set_head("refs/heads/alias-chain")?;
     let err_chain = compare_and_delete_run_retirement_branch(
         &repo,
-        "checked-out-retiring",
+        &test_binding,
         head_oid,
         &RunRetirementBranchEligibility::ZeroCommit {
             base_oid: head_oid.to_string(),
         },
-        branch_id.as_ref(),
+        branch_stamp.as_ref(),
         false,
         "test symref chain primary branch",
+        &mut || Ok(()),
     )
     .expect_err("symbolic chain resolving to retiring branch must be blocked");
     assert!(err_chain.to_string().contains("currently checked out"));
@@ -1464,8 +1518,12 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
         assert!(private_ref.exists());
     }
 
-    // 8. Post-deletion crash + user recreates same branch name at the EXACT SAME OID ->
-    //    recovery detects changed loose-ref FileIdentity and preserves the user-recreated branch!
+    // 8. Post-attempt crash (`branch_delete_attempted == true`):
+    //    8a: User recreates the branch as a loose ref at the EXACT SAME OID (no inode-holder hack)
+    //        -> recovery MUST preserve it unconditionally!
+    //    8b: User recreates the branch AND packs refs (`packed-refs`, no loose ref) at the SAME OID
+    //        -> recovery MUST preserve it unconditionally!
+    //    8c: Branch is absent after crash -> recovery completes idempotently!
     {
         let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
         let manager = WorktreeManager::new(&repo_path);
@@ -1494,28 +1552,161 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
                 .get_mut("recreated-user-branch")
                 .expect("op");
             op.phase = ManagedWorktreeOperationPhase::MetadataDeleted;
+            if let Some(ManagedRemovalSafety::RunRetirement {
+                branch_delete_attempted,
+                ..
+            }) = op.removal_safety.as_mut()
+            {
+                *branch_delete_attempted = true;
+            }
             store.save(&lock, &mut registry)?;
         }
-        // Simulate: retirement deleted branch, crashed before BranchDeleted, then user recreated
-        // the exact same branch name at the exact same OID (creating a new inode).
+        // 8a: Delete and recreate as loose ref at exact same OID (no inode holder needed).
         let ref_name = format!("refs/heads/{}", record.branch);
         repo.find_reference(&ref_name)?.delete()?;
-        // Allocate a dummy file so the filesystem cannot immediately reuse the unlinked inode.
-        let _inode_holder = repo.commondir().join("refs/heads/.inode-holder-test");
-        fs::write(&_inode_holder, b"hold")?;
-        repo.reference(&ref_name, head_oid, true, "user recreated branch")?;
+        repo.reference(&ref_name, head_oid, true, "user recreated loose branch")?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+                .expect_err("loose recreated user branch after delete attempt must be preserved");
+            assert!(
+                format!("{err:#}").contains("already attempted deletion"),
+                "unexpected error: {err:#}"
+            );
+            assert!(repo.find_reference(&ref_name).is_ok());
+        }
+
+        // 8b: Pack the recreated branch into packed-refs and remove the loose ref file ->
+        //     recovery STILL preserves it (no `(None, false)` loophole).
+        let packed_refs = repo.commondir().join("packed-refs");
+        fs::write(
+            &packed_refs,
+            format!("# pack-refs with: peeled fully-peeled sorted\n{head_oid} {ref_name}\n"),
+        )?;
+        let loose_path = loose_local_branch_ref_path(&repo, &record.branch);
+        if loose_path.exists() {
+            fs::remove_file(&loose_path)?;
+        }
+        assert!(repo.find_reference(&ref_name).is_ok());
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+                .expect_err("packed recreated user branch after delete attempt must be preserved");
+            assert!(
+                format!("{err:#}").contains("already attempted deletion"),
+                "unexpected error: {err:#}"
+            );
+            assert!(repo.find_reference(&ref_name).is_ok());
+        }
+
+        // 8c: Once the branch is actually absent, recovery completes idempotently.
+        repo.find_reference(&ref_name)?.delete()?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+            assert!(!registry.operations.contains_key("recreated-user-branch"));
+            assert!(!registry.records.contains_key("recreated-user-branch"));
+        }
+    }
+
+    // 9. Branch deleted and recreated at the ORIGINAL OID BEFORE retirement begins ->
+    //    retire_run_lane detects broken creation-time branch continuity and preserves the lane!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "pre-retire-recreated-branch".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let ref_name = format!("refs/heads/{}", record.branch);
+        repo.find_reference(&ref_name)?.delete()?;
+        // Sleep 2ms so mtime/ctime nanoseconds advance even if the filesystem reuses the inode.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        repo.reference(
+            &ref_name,
+            head_oid,
+            true,
+            "user replaced branch before retirement",
+        )?;
+
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::BranchNotOwnedByMars)
+        );
+        assert!(record.path.exists());
+        assert!(repo.find_reference(&ref_name).is_ok());
+    }
+
+    // 10. Crash after WorktreeQuarantined, followed by creation of a worktree-private ref
+    //     `refs/worktree/keep` under metadata_dir -> recovery fails closed BEFORE metadata
+    //     quarantine/deletion and preserves `refs/worktree/keep`!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "post-wt-quarantine-private-ref".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let (store, binding, wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "post-wt-quarantine-private-ref",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        // Simulate WorktreeQuarantined persisted after worktree was moved to quarantine.
+        fs::rename(&binding.path, &wt_q)?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let op = registry
+                .operations
+                .get_mut("post-wt-quarantine-private-ref")
+                .expect("op");
+            op.phase = ManagedWorktreeOperationPhase::WorktreeQuarantined;
+            op.worktree_quarantine_identity = Some(binding.path_identity.clone());
+            store.save(&lock, &mut registry)?;
+        }
+        // Now create a worktree-private ref under metadata_dir after WorktreeQuarantined.
+        let private_ref = binding
+            .metadata_dir
+            .join("refs")
+            .join("worktree")
+            .join("keep");
+        fs::create_dir_all(private_ref.parent().expect("parent"))?;
+        fs::write(&private_ref, format!("{head_oid}\n"))?;
 
         let lock = store.lock()?;
         let mut registry = store.load(&lock)?;
         let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
-            .expect_err("recreated user branch at same OID must fail closed and be preserved");
+            .expect_err("private ref added after WorktreeQuarantined must fail closed");
         assert!(
-            format!("{err:#}").contains("loose ref file identity changed"),
+            format!("{err:#}").contains("worktree-private Git references"),
             "unexpected error: {err:#}"
         );
         assert!(
-            repo.find_reference(&ref_name).is_ok(),
-            "user-recreated branch must be preserved"
+            private_ref.exists(),
+            "worktree-private ref must be preserved and not deleted"
+        );
+        assert!(
+            repo.find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok(),
+            "branch must remain preserved when metadata quarantine fails closed"
         );
     }
     Ok(())
