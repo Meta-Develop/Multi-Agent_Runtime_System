@@ -448,7 +448,8 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
             base_oid: head_oid.to_string(),
             created_branch_oid: head_oid.to_string(),
             created_branch_ref_stamp: capture_loose_branch_ref_stamp(&repo, branch)?,
-            created_branch_reflog_first_line: capture_branch_reflog_first_line(&repo, branch)?,
+            created_branch_reflog_first_line: read_branch_reflog_lines_bounded(&repo, branch)?
+                .and_then(|lines| lines.into_iter().last()),
             created_at_unix_nanos: None,
             creation_lock_pending: false,
         })
@@ -930,17 +931,22 @@ fn run_retirement_handles_prepared_empty_container_abort_and_container_backed_re
 fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> Result<()> {
     let (_temp, _repo_path, repo, head_oid) = init_test_repo()?;
     let head_commit = repo.find_commit(head_oid)?;
-    repo.branch("checked-out-retiring", &head_commit, false)?;
+    let unique_token = "mars-branch-incarnation:1:test-checked-out-nonce";
+    let _branch = create_branch_with_unique_reflog(
+        &repo,
+        "checked-out-retiring",
+        &head_commit,
+        Some(unique_token),
+    )?;
     repo.set_head("refs/heads/checked-out-retiring")?;
 
     let branch_stamp = capture_loose_branch_ref_stamp(&repo, "checked-out-retiring")?;
-    let branch_reflog_first_line = Some(write_mars_branch_creation_reflog(
+    let branch_reflog_first_line = capture_branch_creation_reflog_entry_for_token(
         &repo,
         "checked-out-retiring",
         head_oid,
-        1,
-        "test-checked-out-nonce",
-    )?);
+        unique_token,
+    )?;
     let dummy_identity = FileIdentity { device: 1, file: 1 };
     let test_binding = ManagedWorktreeBinding {
         name: "checked-out-retiring".to_string(),
@@ -1736,12 +1742,13 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
             })?;
         let lane_oid = commit_in_worktree(&record.path, "work.txt", "data\n", "lane commit")?;
         repo.reference("refs/heads/trunk-merged", lane_oid, true, "merge lane")?;
-        // Simulate libgit2 leaving the old reflog behind while a user recreated the branch
-        // via `0000... -> lane_oid` (appending a reset entry that breaks the chain).
+        // Simulate an intermediate deletion (`lane_oid -> 0000...`) followed by recreation
+        // (`0000... -> lane_oid`): adjacent OIDs match `0000...`, so continuity MUST reject
+        // zero-valued intermediate entries!
         let reflog_path = loose_local_branch_reflog_path(&repo, &record.branch);
         let existing_log = fs::read_to_string(&reflog_path)?;
         let tampered_log = format!(
-            "{existing_log}0000000000000000000000000000000000000000 {lane_oid} User <user@example.com> 1700000000 +0000\tbranch: recreated\n"
+            "{existing_log}{lane_oid} 0000000000000000000000000000000000000000 User <user@example.com> 1700000000 +0000\tbranch: deleted\n0000000000000000000000000000000000000000 {lane_oid} User <user@example.com> 1700000001 +0000\tbranch: recreated\n"
         );
         fs::write(&reflog_path, tampered_log)?;
 
@@ -1781,25 +1788,34 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
             },
             head_oid,
         )?;
-        // Quarantine worktree normally, then quarantine metadata via container-backed move.
+        // Quarantine worktree normally, then FORCE container-backed metadata quarantine
+        // so the real metadata lives under `<meta_q>/payload/`.
         fs::rename(&binding.path, &wt_q)?;
         let metadata_root_path = store.repository.common_dir.join("worktrees");
         let meta_root = SafeRoot::open_existing(&metadata_root_path)?;
         let meta_q_name = meta_q.file_name().expect("meta_q name");
-        let _quarantined = quarantine_bound_directory(
-            &metadata_root_path,
-            &binding.metadata_dir,
-            &meta_q,
-            &binding.metadata_dir_identity,
-        )?;
+        {
+            let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+            let _quarantined = quarantine_bound_directory(
+                &metadata_root_path,
+                &binding.metadata_dir,
+                &meta_q,
+                &binding.metadata_dir_identity,
+            )?;
+        }
         assert!(!binding.metadata_dir.exists());
-        // Add a worktree-private ref inside `payload/refs/worktree/keep`.
+        // Verify container fallback actually placed the metadata under `payload/`.
         let payload_root = crate::safe_state::quarantined_payload_root(
             &meta_root,
             meta_q_name,
             &binding.metadata_dir_identity,
         )?
         .expect("container payload root");
+        assert_eq!(
+            payload_root.path().file_name(),
+            Some(OsStr::new("payload")),
+            "test must exercise container-backed payload/ layout"
+        );
         let private_ref = payload_root
             .path()
             .join("refs")
@@ -1829,7 +1845,8 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
             );
             assert!(private_ref.exists());
         }
-        // Also verify WorktreeDeleted phase inspects container-backed payload before deletion!
+        // Also verify WorktreeDeleted phase inspects BOTH container-backed quarantine AND
+        // deterministic cleanup-coordinate recovery before deletion!
         {
             let lock = store.lock()?;
             let mut registry = store.load(&lock)?;
@@ -1851,6 +1868,28 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
                 "unexpected error: {err:#}"
             );
             assert!(private_ref.exists());
+        }
+        // Move the container quarantine to its deterministic cleanup coordinate (simulating
+        // crash during `remove_quarantined_bound_directory`) -> recovery STILL inspects it!
+        let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+            meta_q_name,
+            &binding.metadata_dir_identity,
+        )?;
+        let cleanup_path = metadata_root_path.join(&cleanup_name);
+        fs::rename(&meta_q, &cleanup_path)?;
+        assert!(!meta_q.exists());
+        assert!(cleanup_path.exists());
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let err = recover_pending_operations(&repo, &store, &lock, &mut registry).expect_err(
+                "WorktreeDeleted cleanup-path metadata with private ref must fail closed",
+            );
+            assert!(
+                format!("{err:#}").contains("worktree-private Git references"),
+                "unexpected error: {err:#}"
+            );
+            assert!(cleanup_path.join("payload/refs/worktree/keep").exists());
             assert!(repo
                 .find_reference(&format!("refs/heads/{}", record.branch))
                 .is_ok());
@@ -1987,30 +2026,102 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
         );
     }
 
-    // 15. Legacy binding lacking creation-time ownership proof (`created_branch_ref_stamp: None`)
-    //     is preserved by `retire_run_lane` AND legacy `CreateObserved` recovers cleanly!
+    // 15. Real serialized legacy `CreateObserved` operation (deserializing with
+    //     `created_branch_ref_stamp: None`, `created_branch_reflog_first_line: None`)
+    //     recovers cleanly into `registry.records`, AND `retire_run_lane` preserves it!
     {
-        let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
         let manager = WorktreeManager::new(&repo_path);
         let (record, incarnation) =
             manager.create_for_test_with_incarnation(WorktreeCreateOptions {
-                agent_id: "legacy-binding-lane".to_string(),
+                agent_id: "legacy-create-observed".to_string(),
                 branch: None,
                 base: None,
                 worktree_root: None,
             })?;
-        // Strip creation-time proof fields to simulate a pre-upgrade registry record.
         let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        // Re-lock the worktree as if CreateObserved was interrupted before finalization,
+        // serialize the binding & operation WITHOUT the new proof fields, and deserialize back.
+        let wt = repo.find_worktree("legacy-create-observed")?;
+        wt.lock(Some("mars-creating"))?;
         {
             let lock = store.lock()?;
             let mut registry = store.load(&lock)?;
-            let b = registry
+            let mut binding = registry
                 .records
-                .get_mut("legacy-binding-lane")
+                .remove("legacy-create-observed")
                 .expect("binding");
-            b.created_branch_ref_stamp = None;
-            b.created_branch_reflog_first_line = None;
+            binding.created_branch_ref_stamp = None;
+            binding.created_branch_reflog_first_line = None;
+            binding.creation_lock_pending = true;
+            // Round-trip through JSON with the new fields omitted to match a pre-upgrade file.
+            let mut binding_json = serde_json::to_value(&binding)?;
+            binding_json
+                .as_object_mut()
+                .expect("obj")
+                .remove("created_branch_ref_stamp");
+            binding_json
+                .as_object_mut()
+                .expect("obj")
+                .remove("created_branch_reflog_first_line");
+            let legacy_binding: ManagedWorktreeBinding = serde_json::from_value(binding_json)?;
+            let op = ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Create,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::CreateObserved,
+                name: legacy_binding.name.clone(),
+                root: legacy_binding.root.clone(),
+                root_identity: legacy_binding.root_identity.clone(),
+                path: legacy_binding.path.clone(),
+                prepared_path_identity: Some(legacy_binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: legacy_binding.branch.clone(),
+                base_oid: head_oid.to_string(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(head_oid.to_string()),
+                created_branch_ref_stamp: None,
+                created_branch_reflog_first_line: None,
+                binding: Some(legacy_binding),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: None,
+                gc_dirtiness_checksum: None,
+                removal_safety: None,
+                worktree_quarantine_path: None,
+                worktree_quarantine_identity: None,
+                metadata_quarantine_path: None,
+                metadata_quarantine_identity: None,
+            };
+            registry
+                .operations
+                .insert("legacy-create-observed".to_string(), op);
             store.save(&lock, &mut registry)?;
+        }
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            recover_pending_operations_with_creation_cleanliness(
+                &repo,
+                &store,
+                &lock,
+                &mut registry,
+                CreationCleanliness::TestOnly,
+            )?;
+            assert!(
+                !registry.operations.contains_key("legacy-create-observed"),
+                "legacy CreateObserved operation must recover cleanly"
+            );
+            let recovered = registry
+                .records
+                .get("legacy-create-observed")
+                .expect("recovered binding");
+            assert!(recovered.created_branch_ref_stamp.is_none());
+            assert!(recovered.created_branch_reflog_first_line.is_none());
         }
         let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
             incarnation,
@@ -2025,6 +2136,115 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
         assert!(repo
             .find_reference(&format!("refs/heads/{}", record.branch))
             .is_ok());
+    }
+
+    // 16. Full GC MUST NOT remove a retry lane (`worker.attempt-2`) whose pending RunRetirement
+    //     was aborted because its base claim owner (`worker`) holds an active path claim,
+    //     AND failed-create `cleanup_create_branch_if_owned` MUST preserve a same-OID replaced branch!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "worker.attempt-2".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("worker", ["README.md"])?;
+        let (store, binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "worker.attempt-2",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            if let Some(ManagedRemovalSafety::RunRetirement {
+                claim_owner_agent_id,
+                ..
+            }) = registry
+                .operations
+                .get_mut("worker.attempt-2")
+                .and_then(|op| op.removal_safety.as_mut())
+            {
+                *claim_owner_agent_id = Some("worker".to_string());
+            }
+            store.save(&lock, &mut registry)?;
+        }
+        // Run full GC (dry_run = false, max_count = Some(0)) -> must preserve `worker.attempt-2`!
+        let _report = manager.gc(WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: false,
+            remove_targets: false,
+            targets_only: false,
+            retention: WorktreeRetentionPolicy {
+                max_age: None,
+                max_count: Some(0),
+                max_total_bytes: None,
+            },
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        })?;
+        assert!(
+            record.path.exists(),
+            "full GC must not remove a lane preserved by retirement recovery or active retry-owner claim"
+        );
+        sync_store.release(claim.token)?;
+
+        // Also test failed-create `cleanup_create_branch_if_owned` rejecting a same-OID replaced branch.
+        let replaced_op = ManagedWorktreeOperation {
+            kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
+            phase: ManagedWorktreeOperationPhase::CreatePrepared,
+            name: binding.name.clone(),
+            root: binding.root.clone(),
+            root_identity: binding.root_identity.clone(),
+            path: binding.path.clone(),
+            prepared_path_identity: Some(binding.path_identity.clone()),
+            staging_root: None,
+            staging_root_identity: None,
+            staging_path: None,
+            staged_path_identity: None,
+            staged_metadata: None,
+            branch: binding.branch.clone(),
+            base_oid: head_oid.to_string(),
+            branch_preexisting_oid: None,
+            branch_ownership: ManagedBranchOwnership::CreatedByMars,
+            owned_branch_oid: Some(head_oid.to_string()),
+            created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+            created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+            binding: None,
+            delete_branch: false,
+            force: false,
+            expected_branch_oid: None,
+            gc_dirtiness_checksum: None,
+            removal_safety: None,
+            worktree_quarantine_path: None,
+            worktree_quarantine_identity: None,
+            metadata_quarantine_path: None,
+            metadata_quarantine_identity: None,
+        };
+        let ref_name = format!("refs/heads/{}", binding.branch);
+        repo.find_reference(&ref_name)?.delete()?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        repo.reference(&ref_name, head_oid, true, "user replaced branch")?;
+        let cleanup_err = cleanup_create_branch_if_owned(&repo, &replaced_op)
+            .expect_err("failed-create cleanup must preserve a same-OID replaced branch");
+        assert!(
+            format!("{cleanup_err:#}").contains("stamp changed")
+                || format!("{cleanup_err:#}").contains("reflog"),
+            "unexpected error: {cleanup_err:#}"
+        );
+        assert!(repo.find_reference(&ref_name).is_ok());
     }
     Ok(())
 }

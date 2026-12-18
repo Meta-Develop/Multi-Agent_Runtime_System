@@ -3373,8 +3373,18 @@ impl WorktreeManager {
         }
 
         let branch_oid = match (|| -> Result<Oid> {
-            let (branch, created_by_mars) =
-                ensure_branch_for_creation(&repo, &branch_name, &commit, creation_policy)?;
+            let active_incarnation = registry_store.active_incarnation(&registry_lock, &name)?;
+            let unique_reflog_token = format!(
+                "mars-branch-incarnation:{}:{}",
+                active_incarnation.generation, active_incarnation.nonce
+            );
+            let (branch, created_by_mars) = ensure_branch_for_creation(
+                &repo,
+                &branch_name,
+                &commit,
+                creation_policy,
+                Some(&unique_reflog_token),
+            )?;
             let branch_oid = branch
                 .get()
                 .target()
@@ -3402,34 +3412,38 @@ impl WorktreeManager {
                     bail!("branch appeared concurrently before worktree creation")
                 }
             }
-            let (created_branch_ref_stamp, created_branch_reflog_first_line) = if created_by_mars {
+            if created_by_mars {
                 let _branch_guard = lock_branch_reference(&repo, &branch_name)?;
                 let current_oid = local_branch_oid(&repo, &branch_name)?
                     .with_context(|| format!("newly created branch '{branch_name}' disappeared"))?;
                 if current_oid != branch_oid {
                     bail!(
-                                "newly created branch '{branch_name}' changed before ownership proof was captured"
-                            );
+                        "newly created branch '{branch_name}' changed before ownership proof was captured"
+                    );
                 }
-                let active_incarnation =
-                    registry_store.active_incarnation(&registry_lock, &name)?;
-                let reflog_line = write_mars_branch_creation_reflog(
+                // Verify the exact unique creation reflog entry written atomically by
+                // `ensure_branch_for_creation` is still the latest entry under the
+                // held branch lock BEFORE accepting the loose-ref filesystem stamp.
+                let (stamp, reflog_entry) = match capture_branch_creation_reflog_entry_for_token(
                     &repo,
                     &branch_name,
                     branch_oid,
-                    active_incarnation.generation,
-                    &active_incarnation.nonce,
-                )?;
-                let stamp = capture_loose_branch_ref_stamp(&repo, &branch_name)?;
+                    &unique_reflog_token,
+                )? {
+                    Some(entry) => (
+                        capture_loose_branch_ref_stamp(&repo, &branch_name)?,
+                        Some(entry),
+                    ),
+                    None => (None, None),
+                };
                 let operation = registry.operations.get_mut(&name).context(
                     "create operation disappeared before branch ownership was persisted",
                 )?;
                 operation.branch_ownership = ManagedBranchOwnership::CreatedByMars;
                 operation.owned_branch_oid = Some(branch_oid.to_string());
-                operation.created_branch_ref_stamp = stamp.clone();
-                operation.created_branch_reflog_first_line = Some(reflog_line.clone());
+                operation.created_branch_ref_stamp = stamp;
+                operation.created_branch_reflog_first_line = reflog_entry;
                 registry_store.save(&registry_lock, &mut registry)?;
-                (stamp, Some(reflog_line))
             } else {
                 let operation = registry.operations.get_mut(&name).context(
                     "create operation disappeared before branch ownership was persisted",
@@ -3439,9 +3453,7 @@ impl WorktreeManager {
                 operation.created_branch_ref_stamp = None;
                 operation.created_branch_reflog_first_line = None;
                 registry_store.save(&registry_lock, &mut registry)?;
-                (None, None)
-            };
-            let _ = (created_branch_ref_stamp, created_branch_reflog_first_line);
+            }
             drop(branch);
             Ok(branch_oid)
         })() {
@@ -4550,16 +4562,22 @@ impl WorktreeManager {
         let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
         let registry_lock = registry_store.lock()?;
         let mut registry = registry_store.load(&registry_lock)?;
-        if options.dry_run || options.targets_only {
+        let preserved_by_retirement = if options.dry_run || options.targets_only {
             recover_pending_operations_skipping_run_retirement(
                 &repo,
                 &registry_store,
                 &registry_lock,
                 &mut registry,
             )?;
+            BTreeSet::new()
         } else {
-            recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
-        }
+            recover_pending_operations_returning_preserved(
+                &repo,
+                &registry_store,
+                &registry_lock,
+                &mut registry,
+            )?
+        };
         validate_retry_supersession_authorities(
             &repo,
             &registry_store.repository,
@@ -4573,7 +4591,9 @@ impl WorktreeManager {
         let mut candidates = Vec::new();
         let bindings = registry.records.values().cloned().collect::<Vec<_>>();
         for binding in bindings {
-            if registry.operations.contains_key(&binding.name) {
+            if registry.operations.contains_key(&binding.name)
+                || preserved_by_retirement.contains(&binding.name)
+            {
                 continue;
             }
             if candidate_agent_ids
@@ -4610,7 +4630,11 @@ impl WorktreeManager {
                 });
                 continue;
             }
-            if active_claims.contains(&binding.name) {
+            let retry_owner_claim_active = binding
+                .name
+                .rsplit_once(".attempt-")
+                .is_some_and(|(owner, _)| active_claims.contains(owner));
+            if active_claims.contains(&binding.name) || retry_owner_claim_active {
                 report.protected_count = report
                     .protected_count
                     .checked_add(1)
