@@ -1468,6 +1468,11 @@ enum ManagedRemovalSafety {
         eligibility: RunRetirementBranchEligibility,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claim_owner_agent_id: Option<String>,
+        /// Filesystem identity of the loose `<commondir>/refs/heads/<branch>`
+        /// file captured at `RemovePrepared` so post-deletion crash recovery
+        /// cannot delete a user-recreated branch with the same name and OID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retiring_branch_file_identity: Option<FileIdentity>,
     },
 }
 
@@ -3841,6 +3846,8 @@ impl WorktreeManager {
                 &binding.metadata_dir_identity,
             );
 
+            let retiring_branch_file_identity =
+                capture_loose_branch_file_identity(&repo, &binding.branch)?;
             let operation = ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Remove,
                 relative_paths: false,
@@ -3869,6 +3876,7 @@ impl WorktreeManager {
                     target: target_snapshot,
                     eligibility,
                     claim_owner_agent_id,
+                    retiring_branch_file_identity,
                 }),
                 worktree_quarantine_path: Some(worktree_quarantine_path),
                 worktree_quarantine_identity: None,

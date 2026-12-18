@@ -2073,11 +2073,19 @@ fn validate_managed_removal_safety(
             target,
             eligibility,
             claim_owner_agent_id,
+            retiring_branch_file_identity,
         } => {
             if let Some(owner) = claim_owner_agent_id.as_deref() {
                 normalize_agent_id(owner).context(
                     "managed run-retirement safety state has invalid claim_owner_agent_id",
                 )?;
+            }
+            if let Some(identity) = retiring_branch_file_identity {
+                if identity.device == 0 || identity.file == 0 {
+                    bail!(
+                        "managed run-retirement branch file identity has invalid filesystem coordinates"
+                    );
+                }
             }
             if operation.kind != ManagedWorktreeOperationKind::Remove
                 || !operation.force
@@ -2189,12 +2197,55 @@ fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnaps
         .context("failed to acquire non-blocking claims lock for run retirement recovery")
 }
 
+fn loose_local_branch_ref_path(repo: &Repository, branch: &str) -> PathBuf {
+    let mut path = repo.commondir().join("refs").join("heads");
+    for component in branch.split('/') {
+        path.push(component);
+    }
+    path
+}
+
+fn capture_loose_branch_file_identity(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Option<FileIdentity>> {
+    validate_branch_name(branch)?;
+    let path = loose_local_branch_ref_path(repo, branch);
+    if !path_entry_exists(&path)? {
+        return Ok(None);
+    }
+    Ok(Some(identity_for_path(&path)?))
+}
+
+fn directory_has_any_regular_or_link_entry(dir: &Path, max_depth: usize) -> Result<bool> {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Ok(true);
+        }
+        for entry in fs::read_dir(&current)
+            .with_context(|| format!("failed to read directory {}", current.display()))?
+        {
+            let entry = entry
+                .with_context(|| format!("failed to read entry in {}", current.display()))?;
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("failed to inspect entry {}", entry.path().display()))?;
+            if ft.is_dir() {
+                stack.push((entry.path(), depth + 1));
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Checks whether a worktree contains any populated submodule, retained
-/// submodule Git metadata under `<metadata_dir>/modules/`, or nested
-/// repository / `.worktrees` boundary. `gc_worktree_dirtiness` passes
-/// `--ignore-submodules=all` and ignores `.worktrees/`, so run retirement must
-/// independently refuse these lanes to prevent deleting nested checkouts or
-/// unpublished submodule commits.
+/// submodule Git metadata under `<metadata_dir>/modules/`, worktree-private
+/// Git refs (`<metadata_dir>/refs/`), unfinished Git operation markers, or
+/// nested repository / ignored worktree-store boundaries (`.worktrees/`,
+/// `.worktrees-quarantine-*`, etc.).
 fn inspect_nested_repositories_and_submodules(
     worktree_path: &Path,
     metadata_dir: &Path,
@@ -2229,32 +2280,83 @@ fn inspect_nested_repositories_and_submodules(
         }
     }
 
-    // 2. Protect non-empty nested `.worktrees/` directory (ignored by GC status).
-    let nested_worktrees = worktree_path.join(".worktrees");
-    if path_entry_exists(&nested_worktrees)? {
-        let meta = fs::symlink_metadata(&nested_worktrees).with_context(|| {
+    // 1b. Protect worktree-private Git references (refs/worktree/, refs/bisect/,
+    //     refs/rewritten/, etc.) and unfinished Git operation markers under metadata_dir.
+    let private_refs_dir = metadata_dir.join("refs");
+    if path_entry_exists(&private_refs_dir)? {
+        let meta = fs::symlink_metadata(&private_refs_dir).with_context(|| {
             format!(
-                "failed to inspect nested .worktrees path {}",
-                nested_worktrees.display()
+                "failed to inspect worktree private refs path {}",
+                private_refs_dir.display()
             )
         })?;
-        if !meta.file_type().is_dir() {
+        if !meta.file_type().is_dir()
+            || directory_has_any_regular_or_link_entry(&private_refs_dir, 16)?
+        {
             return Ok(Some(
-                "managed worktree contains non-directory .worktrees entry; preserving lane"
+                "managed worktree metadata contains worktree-private Git references under refs/; preserving lane"
                     .to_string(),
             ));
         }
-        let mut entries = fs::read_dir(&nested_worktrees).with_context(|| {
+    }
+    for marker in [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "BISECT_START",
+        "sequencer",
+    ] {
+        if path_entry_exists(&metadata_dir.join(marker))? {
+            return Ok(Some(format!(
+                "managed worktree metadata has unfinished Git operation marker '{marker}'; preserving lane"
+            )));
+        }
+    }
+
+    // 2. Protect every ignored worktree-store directory (e.g. `.worktrees/`,
+    //    `.worktrees-quarantine-*`) excluded by GC bounded status.
+    for entry in fs::read_dir(worktree_path).with_context(|| {
+        format!(
+            "failed to scan top-level worktree entries in {}",
+            worktree_path.display()
+        )
+    })? {
+        let entry = entry.with_context(|| {
             format!(
-                "failed to read nested .worktrees directory {}",
-                nested_worktrees.display()
+                "failed to read top-level worktree entry in {}",
+                worktree_path.display()
             )
         })?;
-        if entries.next().is_some() {
-            return Ok(Some(
-                "managed worktree contains nested .worktrees checkout store; preserving lane"
-                    .to_string(),
-            ));
+        let name = entry.file_name();
+        if crate::repo_map::is_ignored_worktree_store_path(Path::new(&name)) {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).with_context(|| {
+                format!(
+                    "failed to inspect ignored worktree-store path {}",
+                    path.display()
+                )
+            })?;
+            if !meta.file_type().is_dir() {
+                return Ok(Some(format!(
+                    "managed worktree contains non-directory worktree-store entry '{}'; preserving lane",
+                    Path::new(&name).display()
+                )));
+            }
+            let mut sub = fs::read_dir(&path).with_context(|| {
+                format!(
+                    "failed to read ignored worktree-store directory {}",
+                    path.display()
+                )
+            })?;
+            if sub.next().is_some() {
+                return Ok(Some(format!(
+                    "managed worktree contains populated worktree-store directory '{}'; preserving lane",
+                    Path::new(&name).display()
+                )));
+            }
         }
     }
 
@@ -3888,6 +3990,7 @@ fn recover_remove_operation(
             target,
             eligibility,
             claim_owner_agent_id,
+            ..
         }) = operation.removal_safety.clone()
         {
             // Only when the source worktree is still intact at `binding.path`
@@ -4387,14 +4490,18 @@ fn recover_remove_operation(
         ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
         if operation.delete_branch {
             let expected = expected_branch_oid.context("remove operation lacks expected branch OID")?;
-            if let Some(ManagedRemovalSafety::RunRetirement { eligibility, .. }) =
-                operation.removal_safety.as_ref()
+            if let Some(ManagedRemovalSafety::RunRetirement {
+                eligibility,
+                retiring_branch_file_identity,
+                ..
+            }) = operation.removal_safety.as_ref()
             {
                 compare_and_delete_run_retirement_branch(
                     repo,
                     &binding.branch,
                     expected,
                     eligibility,
+                    retiring_branch_file_identity.as_ref(),
                     true,
                     "managed run lane retirement",
                 )?;
@@ -4907,6 +5014,42 @@ fn ensure_branch_not_checked_out_elsewhere(
     Ok(())
 }
 
+fn verify_retiring_branch_file_identity(
+    repo: &Repository,
+    branch: &str,
+    expected_identity: Option<&FileIdentity>,
+    action: &str,
+) -> Result<()> {
+    let loose_path = loose_local_branch_ref_path(repo, branch);
+    let loose_exists = path_entry_exists(&loose_path)?;
+    match (expected_identity, loose_exists) {
+        (Some(expected), true) => {
+            let observed = identity_for_path(&loose_path)?;
+            if &observed != expected {
+                bail!(
+                    "branch '{branch}' loose ref file identity changed before {action} (possible user recreation after crash); preserving it"
+                );
+            }
+            Ok(())
+        }
+        (Some(_), false) => {
+            // Loose ref disappeared (e.g. packed or recreated via pack-refs);
+            // refuse deletion because original loose-ref ownership can no longer be proved.
+            bail!(
+                "branch '{branch}' loose ref file identity can no longer be verified before {action}; preserving it"
+            );
+        }
+        (None, true) => {
+            // Branch was packed at prepare time, but a new loose ref file now exists
+            // (possible user recreation after crash).
+            bail!(
+                "branch '{branch}' gained a new loose ref file before {action} (possible user recreation); preserving it"
+            );
+        }
+        (None, false) => Ok(()),
+    }
+}
+
 /// Deletes a MARS-owned retiring branch while enforcing direct-reference checks
 /// and integration-ref ancestry under held libgit2 transactions.
 ///
@@ -4919,6 +5062,7 @@ fn compare_and_delete_run_retirement_branch(
     branch: &str,
     expected: Oid,
     eligibility: &RunRetirementBranchEligibility,
+    expected_branch_file_identity: Option<&FileIdentity>,
     missing_ok: bool,
     action: &str,
 ) -> Result<()> {
@@ -4950,6 +5094,7 @@ fn compare_and_delete_run_retirement_branch(
                 ),
                 Some(_) => {}
             }
+            verify_retiring_branch_file_identity(repo, branch, expected_branch_file_identity, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             retiring_tx
                 .remove(&retiring_ref)
@@ -5054,6 +5199,7 @@ fn compare_and_delete_run_retirement_branch(
                     "branch '{branch}' ({expected}) is no longer an ancestor of '{canonical_integration_ref}' ({trunk_oid}) before {action}; preserving it"
                 );
             }
+            verify_retiring_branch_file_identity(repo, branch, expected_branch_file_identity, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             retiring_tx
                 .remove(&retiring_ref)
