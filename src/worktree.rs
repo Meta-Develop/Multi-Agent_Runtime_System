@@ -4742,7 +4742,9 @@ impl WorktreeManager {
                     });
                     continue;
                 }
-                if registry.operations.contains_key(&binding.name) {
+                if registry.operations.contains_key(&binding.name)
+                    || registry.target_quarantines.contains_key(&binding.name)
+                {
                     continue;
                 }
                 if candidate_agent_ids
