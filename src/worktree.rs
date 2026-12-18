@@ -3640,8 +3640,9 @@ impl WorktreeManager {
         }
 
         let repo = self.open_repository()?;
-        // Linearize active-claim verification before acquiring the registry
-        // lock to match the canonical lock order (claims lock -> registry lock).
+        // Always establish and retain the durable claims serialization lock
+        // before acquiring the registry lock (even when no claim existed yet),
+        // matching the canonical lock order (claims lock -> registry lock).
         let claim_lock = lock_run_retirement_claims(&repo)?;
         let result = (|| -> Result<RunLaneRetirementOutcome> {
             let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
@@ -3652,7 +3653,7 @@ impl WorktreeManager {
                 &registry_store,
                 &registry_lock,
                 &mut registry,
-                claim_lock.as_ref(),
+                Some(&claim_lock),
             )?;
 
             if registry.operations.contains_key(&name) {
@@ -3711,14 +3712,16 @@ impl WorktreeManager {
                 ));
             }
 
-            if let Some(snapshot) = claim_lock.as_ref() {
-                if snapshot.claims().iter().any(|claim| claim.agent_id == name) {
-                    return Ok(RunLaneRetirementOutcome::preserved(
-                        name,
-                        RunLanePreservationReason::ActiveClaim,
-                        "managed worktree lane has an active durable path claim",
-                    ));
-                }
+            if claim_lock
+                .claims()
+                .iter()
+                .any(|claim| claim.agent_id == name)
+            {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::ActiveClaim,
+                    "managed worktree lane has an active durable path claim",
+                ));
             }
 
             let verified =
@@ -3843,7 +3846,7 @@ impl WorktreeManager {
                 &mut registry,
                 operation,
                 Some(&removal_lease),
-                claim_lock.as_ref(),
+                Some(&claim_lock),
                 target_liveness,
             )?;
             match outcome {
@@ -3853,11 +3856,7 @@ impl WorktreeManager {
                 }
             }
         })();
-        if let Some(snapshot) = claim_lock {
-            finish_with_neutral_claim_lock_verification(result, snapshot.verify())
-        } else {
-            result
-        }
+        finish_with_neutral_claim_lock_verification(result, claim_lock.verify())
     }
 
     /// Removes a managed worktree after taking its cooperative exclusive

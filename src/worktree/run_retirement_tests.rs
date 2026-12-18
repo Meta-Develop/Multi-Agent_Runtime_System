@@ -50,6 +50,7 @@ fn prepare_run_retirement_operation(
     PathBuf,
     PathBuf,
 )> {
+    let _claims_init = lock_run_retirement_claims(repo)?;
     let store = ManagedWorktreeRegistryStore::open(repo)?;
     let lock = store.lock()?;
     let mut registry = store.load(&lock)?;
@@ -928,7 +929,7 @@ fn run_retirement_handles_foreign_lock_abandoned_create_and_neutral_arbitration_
             .lock(Some("external operator lock"))?;
 
         let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
-            incarnation,
+            incarnation: incarnation.clone(),
             integration_ref: None,
         })?;
         assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
@@ -941,6 +942,27 @@ fn run_retirement_handles_foreign_lock_abandoned_create_and_neutral_arbitration_
         let listed = manager.list()?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "foreign-locked-lane");
+
+        // Active Git index.lock also preserves the lane without leaving a blocking pending operation.
+        repo.find_worktree("foreign-locked-lane")?.unlock()?;
+        let index_lock = repo
+            .commondir()
+            .join("worktrees")
+            .join("foreign-locked-lane")
+            .join("index.lock");
+        fs::write(&index_lock, b"locked")?;
+        let index_outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(index_outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            index_outcome.reason,
+            Some(RunLanePreservationReason::ForeignWorktreeLock)
+        );
+        let listed2 = manager.list()?;
+        assert_eq!(listed2.len(), 1);
+        fs::remove_file(&index_lock)?;
     }
 
     // 2. Unrelated abandoned create operation fails closed in retire_run_lane (never recovered

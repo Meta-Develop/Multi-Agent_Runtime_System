@@ -3044,6 +3044,42 @@ impl SyncStore {
         })
     }
 
+    /// Non-blocking variant of [`Self::lock_authenticated_snapshot`] for
+    /// recovery paths that already hold the managed-worktree registry lock,
+    /// preventing lock-order inversion with callers that lock claims before
+    /// the registry.
+    pub(crate) fn try_lock_authenticated_snapshot(&self) -> Result<LockedClaimsSnapshot> {
+        let lock = match self.state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockBusy) => {
+                bail!("durable claims lock is busy; deferring run-retirement recovery to avoid lock-order inversion");
+            }
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                bail!("durable claims lock is missing during run-retirement recovery");
+            }
+            Err(ExistingClaimRevalidationError::StateUnavailable { source }) => {
+                return Err(source)
+                    .context("failed to acquire non-blocking claims lock during recovery");
+            }
+            Err(other) => {
+                bail!("failed to acquire non-blocking claims lock during recovery: {other:?}");
+            }
+        };
+        let claims = finish_with_lock_verification(
+            (|| {
+                let store = self.open_authenticated_store(&lock)?;
+                let coordinator = coordinator_from_authenticated(&store.current().value)?;
+                coordinator.snapshot().map_err(Into::into)
+            })(),
+            self.state.verify(&lock),
+        )?;
+        Ok(LockedClaimsSnapshot {
+            state: self.state.clone(),
+            lock,
+            claims,
+        })
+    }
+
     fn with_locked_update<T>(
         &self,
         operation: impl FnOnce(
