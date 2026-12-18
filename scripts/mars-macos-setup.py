@@ -201,6 +201,24 @@ def write_exclusive_file(path, text, mode=0o600):
         stream.write(text)
 
 
+def default_vm_memory_gib(sysconf_fn=None):
+    """Derive default VM memory ceiling (25% of host RAM clamped to 8..16 GiB) without subprocesses."""
+    lookup = getattr(os, 'sysconf', None) if sysconf_fn is None else sysconf_fn
+    if lookup is None:
+        return '8GiB'
+    try:
+        pages = lookup('SC_PHYS_PAGES')
+        page_size = lookup('SC_PAGE_SIZE')
+    except (OSError, ValueError, TypeError):
+        return '8GiB'
+    if (not isinstance(pages, int) or not isinstance(page_size, int)
+            or pages <= 0 or page_size <= 0):
+        return '8GiB'
+    total_gib = (pages * page_size) // (1024 ** 3)
+    target_gib = max(8, min(16, total_gib // 4))
+    return f'{target_gib}GiB'
+
+
 def generate_lima_yaml(cpus=4, memory='8GiB', disk='40GiB',
                        image_location='template://ubuntu-lts'):
     require(isinstance(cpus, int) and 1 <= cpus <= 64, 'cpus must be between 1 and 64')
@@ -1116,7 +1134,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
     parser.add_argument('--vm', default='mars-linux',
                         help='Lima VM name (default: mars-linux)')
     parser.add_argument('--cpus', type=int, default=4)
-    parser.add_argument('--memory', default='8GiB')
+    parser.add_argument('--memory', default=None,
+                        help='VM memory ceiling for new VMs (default: 25%% of host RAM clamped to 8..16GiB)')
     parser.add_argument('--disk', default='40GiB')
     parser.add_argument('--image', default='template://ubuntu-lts',
                         help='Lima base template or image location')
@@ -1134,7 +1153,8 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
 
     try:
         vm = validate_vm_name(args.vm)
-        yaml_text = generate_lima_yaml(args.cpus, args.memory, args.disk, args.image)
+        memory = args.memory if args.memory is not None else default_vm_memory_gib()
+        yaml_text = generate_lima_yaml(args.cpus, memory, args.disk, args.image)
         home_dir = args.home_dir or env.get('HOME') or os.path.expanduser('~')
         require(clean_text(home_dir), 'Host home directory is invalid')
 

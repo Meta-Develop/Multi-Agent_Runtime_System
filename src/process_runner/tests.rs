@@ -5779,6 +5779,54 @@ fn system_call_filter_rejects_each_incomplete_group_and_allow_list() {
     .is_err());
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn aarch64_raw_io_expansion_requires_all_five_representatives() {
+    // Independent hardcoded @raw-io representative set (not derived from production helpers).
+    let expected_raw_io = [
+        "ioperm",
+        "iopl",
+        "pciconfig_iobase",
+        "pciconfig_read",
+        "pciconfig_write",
+    ];
+    let mut base_tokens: Vec<String> = vec!["~expanded-deny-list".to_string()];
+    for (group, representatives) in required_denied_group_representatives() {
+        if group == "@raw-io" {
+            base_tokens.extend(expected_raw_io.iter().map(|s| (*s).to_string()));
+        } else {
+            base_tokens.extend(representatives.iter().map(|s| (*s).to_string()));
+        }
+    }
+    base_tokens.extend(REQUIRED_DENIED_SYSCALLS.iter().map(|s| (*s).to_string()));
+    base_tokens.extend(["socket", "socketpair", "socketcall"].map(str::to_string));
+
+    let full = base_tokens.join(" ");
+    verify_effective_system_call_filter(
+        SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+        &full,
+    )
+    .expect("complete aarch64 @raw-io expansion must pass");
+
+    for missing in expected_raw_io {
+        let incomplete = base_tokens
+            .iter()
+            .filter(|token| token.as_str() != missing)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let error = verify_effective_system_call_filter(
+            SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+            &incomplete,
+        )
+        .expect_err("omitting any aarch64 @raw-io representative must fail closed");
+        assert!(
+            error.to_string().contains("@raw-io"),
+            "missing {missing} error should mention @raw-io: {error}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hard_link_and_fifo_creation_are_allowed_by_every_profile_filter() {
