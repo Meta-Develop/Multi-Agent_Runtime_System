@@ -285,6 +285,12 @@ pub struct ManagedWorktreeIncarnationBinding {
     pub nonce: String,
     pub created_branch_oid: String,
     pub branch_created_by_mars: bool,
+    /// Optional claim-owner agent id when a retry worktree lane (e.g.
+    /// `worker.attempt-2`) executes under a different durable claim owner
+    /// (`worker`). Both `name` and `claim_owner_agent_id` are checked against
+    /// active durable path claims before retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_owner_agent_id: Option<String>,
 }
 
 /// Authenticated branch-deletion eligibility persisted inside a
@@ -1460,6 +1466,8 @@ enum ManagedRemovalSafety {
     RunRetirement {
         target: ManagedGcTargetSnapshot,
         eligibility: RunRetirementBranchEligibility,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_owner_agent_id: Option<String>,
     },
 }
 
@@ -3600,6 +3608,7 @@ impl WorktreeManager {
             nonce: prepared_incarnation.nonce,
             created_branch_oid: binding.created_branch_oid.clone(),
             branch_created_by_mars: binding.branch_created_by_mars,
+            claim_owner_agent_id: None,
         };
         // Publication and record cloning are done. Release the process-global
         // registry flock before the cleanliness scan so it does not queue behind
@@ -3714,15 +3723,22 @@ impl WorktreeManager {
                 ));
             }
 
-            if claim_lock
-                .claims()
-                .iter()
-                .any(|claim| claim.agent_id == name)
-            {
+            let claim_owner_agent_id = request
+                .incarnation
+                .claim_owner_agent_id
+                .as_deref()
+                .map(normalize_agent_id)
+                .transpose()?;
+            if claim_lock.claims().iter().any(|claim| {
+                claim.agent_id == name
+                    || claim_owner_agent_id
+                        .as_deref()
+                        .is_some_and(|owner| claim.agent_id == owner)
+            }) {
                 return Ok(RunLaneRetirementOutcome::preserved(
                     name,
                     RunLanePreservationReason::ActiveClaim,
-                    "managed worktree lane has an active durable path claim",
+                    "managed worktree lane or its claim owner has an active durable path claim",
                 ));
             }
 
@@ -3757,7 +3773,9 @@ impl WorktreeManager {
                     ));
                 }
             }
-            if let Some(submodule_detail) = inspect_populated_submodule(&verified.path)? {
+            if let Some(submodule_detail) =
+                inspect_nested_repositories_and_submodules(&verified.path, &binding.metadata_dir)?
+            {
                 return Ok(RunLaneRetirementOutcome::preserved(
                     name,
                     RunLanePreservationReason::PopulatedSubmodule,
@@ -3850,6 +3868,7 @@ impl WorktreeManager {
                 removal_safety: Some(ManagedRemovalSafety::RunRetirement {
                     target: target_snapshot,
                     eligibility,
+                    claim_owner_agent_id,
                 }),
                 worktree_quarantine_path: Some(worktree_quarantine_path),
                 worktree_quarantine_identity: None,

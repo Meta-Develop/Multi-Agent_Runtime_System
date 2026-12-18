@@ -2072,7 +2072,13 @@ fn validate_managed_removal_safety(
         ManagedRemovalSafety::RunRetirement {
             target,
             eligibility,
+            claim_owner_agent_id,
         } => {
+            if let Some(owner) = claim_owner_agent_id.as_deref() {
+                normalize_agent_id(owner).context(
+                    "managed run-retirement safety state has invalid claim_owner_agent_id",
+                )?;
+            }
             if operation.kind != ManagedWorktreeOperationKind::Remove
                 || !operation.force
                 || !operation.delete_branch
@@ -2183,11 +2189,76 @@ fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnaps
         .context("failed to acquire non-blocking claims lock for run retirement recovery")
 }
 
-/// Checks whether a worktree contains any populated submodule or populated
-/// gitlink directory. `gc_worktree_dirtiness` passes `--ignore-submodules=all`,
-/// so run retirement must independently refuse lanes with populated submodules
-/// to avoid deleting uncommitted nested repository contents.
-fn inspect_populated_submodule(worktree_path: &Path) -> Result<Option<String>> {
+/// Checks whether a worktree contains any populated submodule, retained
+/// submodule Git metadata under `<metadata_dir>/modules/`, or nested
+/// repository / `.worktrees` boundary. `gc_worktree_dirtiness` passes
+/// `--ignore-submodules=all` and ignores `.worktrees/`, so run retirement must
+/// independently refuse these lanes to prevent deleting nested checkouts or
+/// unpublished submodule commits.
+fn inspect_nested_repositories_and_submodules(
+    worktree_path: &Path,
+    metadata_dir: &Path,
+) -> Result<Option<String>> {
+    // 1. Protect retained submodule Git directories under linked worktree metadata
+    //    (even when the submodule checkout directory is deinitialized / empty).
+    let modules_dir = metadata_dir.join("modules");
+    if path_entry_exists(&modules_dir)? {
+        let meta = fs::symlink_metadata(&modules_dir).with_context(|| {
+            format!(
+                "failed to inspect worktree metadata modules path {}",
+                modules_dir.display()
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            return Ok(Some(
+                "managed worktree metadata contains non-directory modules entry; preserving lane"
+                    .to_string(),
+            ));
+        }
+        let mut entries = fs::read_dir(&modules_dir).with_context(|| {
+            format!(
+                "failed to read worktree metadata modules directory {}",
+                modules_dir.display()
+            )
+        })?;
+        if entries.next().is_some() {
+            return Ok(Some(
+                "managed worktree metadata retains submodule Git directories under modules/; preserving lane"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // 2. Protect non-empty nested `.worktrees/` directory (ignored by GC status).
+    let nested_worktrees = worktree_path.join(".worktrees");
+    if path_entry_exists(&nested_worktrees)? {
+        let meta = fs::symlink_metadata(&nested_worktrees).with_context(|| {
+            format!(
+                "failed to inspect nested .worktrees path {}",
+                nested_worktrees.display()
+            )
+        })?;
+        if !meta.file_type().is_dir() {
+            return Ok(Some(
+                "managed worktree contains non-directory .worktrees entry; preserving lane"
+                    .to_string(),
+            ));
+        }
+        let mut entries = fs::read_dir(&nested_worktrees).with_context(|| {
+            format!(
+                "failed to read nested .worktrees directory {}",
+                nested_worktrees.display()
+            )
+        })?;
+        if entries.next().is_some() {
+            return Ok(Some(
+                "managed worktree contains nested .worktrees checkout store; preserving lane"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // 3. Protect populated gitlink / submodule entries.
     let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
         format!(
             "failed to open managed worktree {} for submodule inspection",
@@ -2240,6 +2311,61 @@ fn inspect_populated_submodule(worktree_path: &Path) -> Result<Option<String>> {
                 "managed worktree contains populated submodule '{}'; preserving lane",
                 rel.display()
             )));
+        }
+    }
+
+    // 4. Bounded walk for any independent nested `.git` repository boundary
+    //    (excluding the worktree's own top-level `.git` file).
+    let mut stack = vec![(worktree_path.to_path_buf(), 0usize)];
+    let mut visited_entries = 0usize;
+    const MAX_NESTED_SCAN_DEPTH: usize = 32;
+    const MAX_NESTED_SCAN_ENTRIES: usize = 16_384;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_NESTED_SCAN_DEPTH {
+            return Ok(Some(format!(
+                "managed worktree exceeded nested repository scan depth at {}; preserving lane",
+                dir.display()
+            )));
+        }
+        let read_dir = fs::read_dir(&dir).with_context(|| {
+            format!(
+                "failed to scan directory {} for nested repository boundaries",
+                dir.display()
+            )
+        })?;
+        for entry in read_dir {
+            visited_entries = visited_entries.saturating_add(1);
+            if visited_entries > MAX_NESTED_SCAN_ENTRIES {
+                return Ok(Some(
+                    "managed worktree exceeded nested repository scan entry limit; preserving lane"
+                        .to_string(),
+                ));
+            }
+            let entry = entry.with_context(|| {
+                format!(
+                    "failed to read directory entry in {} during nested repository scan",
+                    dir.display()
+                )
+            })?;
+            let name = entry.file_name();
+            if name == ".git" {
+                if depth > 0 {
+                    return Ok(Some(format!(
+                        "managed worktree contains nested Git repository boundary at {}; preserving lane",
+                        entry.path().display()
+                    )));
+                }
+                continue;
+            }
+            let file_type = entry.file_type().with_context(|| {
+                format!(
+                    "failed to inspect entry type for {} during nested repository scan",
+                    entry.path().display()
+                )
+            })?;
+            if file_type.is_dir() {
+                stack.push((entry.path(), depth + 1));
+            }
         }
     }
     Ok(None)
@@ -3761,6 +3887,7 @@ fn recover_remove_operation(
         if let Some(ManagedRemovalSafety::RunRetirement {
             target,
             eligibility,
+            claim_owner_agent_id,
         }) = operation.removal_safety.clone()
         {
             // Only when the source worktree is still intact at `binding.path`
@@ -3771,17 +3898,19 @@ fn recover_remove_operation(
             // clear `RemovePrepared`; we continue quarantine recovery and
             // enforce branch eligibility fail-closed before `BranchDeleted`.
             if path_exists {
+                let claim_matches = |claims: &[crate::sync::PathClaim]| {
+                    claims.iter().any(|claim| {
+                        claim.agent_id == binding.name
+                            || claim_owner_agent_id
+                                .as_deref()
+                                .is_some_and(|owner| claim.agent_id == owner)
+                    })
+                };
                 let claim_active = if let Some(snapshot) = held_claims {
-                    snapshot
-                        .claims()
-                        .iter()
-                        .any(|claim| claim.agent_id == binding.name)
+                    claim_matches(snapshot.claims())
                 } else {
                     let snapshot = try_lock_run_retirement_claims(repo)?;
-                    let active = snapshot
-                        .claims()
-                        .iter()
-                        .any(|claim| claim.agent_id == binding.name);
+                    let active = claim_matches(snapshot.claims());
                     // Retain the non-blocking claims lock across cleanliness,
                     // eligibility, and quarantine so no concurrent claim can
                     // be acquired before destructive quarantine begins, while
@@ -3980,7 +4109,10 @@ fn recover_remove_operation(
                         return outcome;
                     }
                 }
-                if let Some(submodule_detail) = inspect_populated_submodule(&verified.path)? {
+                if let Some(submodule_detail) = inspect_nested_repositories_and_submodules(
+                    &verified.path,
+                    &binding.metadata_dir,
+                )? {
                     let outcome = abort_prepared_run_retirement(
                         repo,
                         store,
@@ -4662,6 +4794,70 @@ fn run_retirement_post_commit_hook(repo: &Repository, integration_ref: &str) -> 
     Ok(())
 }
 
+fn head_ref_chain_targets_branch(
+    repo: &Repository,
+    head: &git2::Reference<'_>,
+    target_ref: &str,
+    checkout_label: &str,
+    action: &str,
+) -> Result<bool> {
+    const MAX_SYMREF_HOPS: usize = 16;
+    let mut visited = BTreeSet::new();
+    let mut current_target = head
+        .symbolic_target()
+        .with_context(|| {
+            format!("failed to decode HEAD symbolic target for {checkout_label} before {action}")
+        })?
+        .map(str::to_string);
+    for _ in 0..MAX_SYMREF_HOPS {
+        let Some(ref_name) = current_target else {
+            return Ok(false);
+        };
+        if ref_name == target_ref {
+            return Ok(true);
+        }
+        if !visited.insert(ref_name.clone()) {
+            bail!(
+                "symbolic HEAD chain for {checkout_label} contains a cycle at '{ref_name}' before {action}; preserving branch"
+            );
+        }
+        match repo.find_reference(&ref_name) {
+            Ok(next) => {
+                let kind = next.kind().with_context(|| {
+                    format!(
+                        "reference '{ref_name}' in HEAD chain for {checkout_label} has unknown type before {action}"
+                    )
+                })?;
+                if kind == git2::ReferenceType::Direct {
+                    return Ok(false);
+                }
+                current_target = next
+                    .symbolic_target()
+                    .with_context(|| {
+                        format!(
+                            "failed to decode symbolic target '{ref_name}' in HEAD chain for {checkout_label} before {action}"
+                        )
+                    })?
+                    .map(str::to_string);
+            }
+            Err(error) if error.code() == ErrorCode::NotFound => {
+                // Unborn / dangling symbolic target: terminal name already checked against target_ref.
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to resolve symbolic HEAD chain reference '{ref_name}' for {checkout_label} before {action}"
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "symbolic HEAD chain for {checkout_label} exceeded {MAX_SYMREF_HOPS} hops before {action}; preserving branch"
+    )
+}
+
 fn ensure_branch_not_checked_out_elsewhere(
     repo: &Repository,
     branch: &str,
@@ -4672,10 +4868,7 @@ fn ensure_branch_not_checked_out_elsewhere(
     let head = repo
         .find_reference("HEAD")
         .with_context(|| format!("failed to inspect primary HEAD before {action}"))?;
-    let head_sym = head
-        .symbolic_target()
-        .with_context(|| format!("failed to decode primary HEAD target before {action}"))?;
-    if head_sym == Some(target_ref.as_str()) {
+    if head_ref_chain_targets_branch(repo, &head, &target_ref, "primary worktree", action)? {
         bail!(
             "branch '{branch}' is currently checked out in the primary worktree before {action}; preserving it"
         );
@@ -4704,10 +4897,8 @@ fn ensure_branch_not_checked_out_elsewhere(
         let wt_head = wt_repo.find_reference("HEAD").with_context(|| {
             format!("failed to inspect HEAD of linked worktree '{wt_name}' before {action}")
         })?;
-        let wt_head_sym = wt_head.symbolic_target().with_context(|| {
-            format!("failed to decode HEAD target of linked worktree '{wt_name}' before {action}")
-        })?;
-        if wt_head_sym == Some(target_ref.as_str()) {
+        let label = format!("linked worktree '{wt_name}'");
+        if head_ref_chain_targets_branch(&wt_repo, &wt_head, &target_ref, &label, action)? {
             bail!(
                 "branch '{branch}' is currently checked out in linked worktree '{wt_name}' before {action}; preserving it"
             );

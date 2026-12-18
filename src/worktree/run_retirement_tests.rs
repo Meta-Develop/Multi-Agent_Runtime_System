@@ -99,6 +99,7 @@ fn prepare_run_retirement_operation(
         removal_safety: Some(ManagedRemovalSafety::RunRetirement {
             target: ManagedGcTargetSnapshot::Absent,
             eligibility,
+            claim_owner_agent_id: None,
         }),
         worktree_quarantine_path: Some(worktree_quarantine.clone()),
         worktree_quarantine_identity: None,
@@ -269,6 +270,7 @@ fn run_retirement_preserves_preexisting_and_unknown_branch_ownership() -> Result
             eligibility: RunRetirementBranchEligibility::ZeroCommit {
                 base_oid: binding.base_oid.clone(),
             },
+            claim_owner_agent_id: None,
         }),
         worktree_quarantine_path: None,
         worktree_quarantine_identity: None,
@@ -513,6 +515,7 @@ fn run_retirement_rejects_incarnation_mismatch_and_missing_proof() -> Result<()>
             nonce: String::new(),
             created_branch_oid: incarnation2.created_branch_oid.clone(),
             branch_created_by_mars: true,
+            claim_owner_agent_id: None,
         },
         integration_ref: None,
     })?;
@@ -906,6 +909,30 @@ fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> R
     assert!(repo
         .find_reference("refs/heads/checked-out-retiring")
         .is_ok());
+
+    // Multi-hop symbolic chain: HEAD -> refs/heads/alias-chain -> refs/heads/checked-out-retiring.
+    repo.reference_symbolic(
+        "refs/heads/alias-chain",
+        "refs/heads/checked-out-retiring",
+        true,
+        "create symref chain",
+    )?;
+    repo.set_head("refs/heads/alias-chain")?;
+    let err_chain = compare_and_delete_run_retirement_branch(
+        &repo,
+        "checked-out-retiring",
+        head_oid,
+        &RunRetirementBranchEligibility::ZeroCommit {
+            base_oid: head_oid.to_string(),
+        },
+        false,
+        "test symref chain primary branch",
+    )
+    .expect_err("symbolic chain resolving to retiring branch must be blocked");
+    assert!(err_chain.to_string().contains("currently checked out"));
+    assert!(repo
+        .find_reference("refs/heads/checked-out-retiring")
+        .is_ok());
     Ok(())
 }
 
@@ -1242,6 +1269,126 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
             surviving_lock.exists(),
             "surviving integration_ref.lock must be preserved untouched during idempotent recovery"
         );
+    }
+
+    // 5. Nested `.worktrees/` checkout store and deinitialized submodule `modules/` metadata
+    //    are both preserved at entrypoint and during RemovePrepared recovery.
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "nested-and-modules-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        // 5a: Nested `.worktrees/child/` (ignored by GC status) must be preserved.
+        let nested_wt = record.path.join(".worktrees").join("child");
+        fs::create_dir_all(&nested_wt)?;
+        fs::write(nested_wt.join("wip.txt"), "nested wip\n")?;
+        let nested_outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation: incarnation.clone(),
+            integration_ref: None,
+        })?;
+        assert_eq!(nested_outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            nested_outcome.reason,
+            Some(RunLanePreservationReason::PopulatedSubmodule)
+        );
+        assert!(nested_wt.join("wip.txt").exists());
+        fs::remove_dir_all(record.path.join(".worktrees"))?;
+
+        // 5b: Retained submodule metadata under `<metadata_dir>/modules/example` (deinitialized
+        //     submodule with empty checkout) must be preserved at entrypoint AND recovery.
+        let modules_example = repo
+            .commondir()
+            .join("worktrees")
+            .join("nested-and-modules-lane")
+            .join("modules")
+            .join("example");
+        fs::create_dir_all(&modules_example)?;
+        fs::write(modules_example.join("HEAD"), b"ref: refs/heads/main\n")?;
+        let mod_outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(mod_outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            mod_outcome.reason,
+            Some(RunLanePreservationReason::PopulatedSubmodule)
+        );
+        let (store, _binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "nested-and-modules-lane",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+        assert!(!registry.operations.contains_key("nested-and-modules-lane"));
+        assert!(registry.records.contains_key("nested-and-modules-lane"));
+        assert!(modules_example.join("HEAD").exists());
+    }
+
+    // 6. Retry worktree lane (`worker.attempt-2`) executing under `claim_owner_agent_id = "worker"`
+    //    must detect active claims held by `"worker"` at BOTH entrypoint and RemovePrepared recovery.
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, mut incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "worker.attempt-2".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        incarnation.claim_owner_agent_id = Some("worker".to_string());
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("worker", ["README.md"])?;
+
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(outcome.reason, Some(RunLanePreservationReason::ActiveClaim));
+        assert!(record.path.exists());
+
+        // Also verify RemovePrepared recovery respects persisted claim_owner_agent_id.
+        let (store, _binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "worker.attempt-2",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            if let Some(ManagedRemovalSafety::RunRetirement {
+                claim_owner_agent_id,
+                ..
+            }) = registry
+                .operations
+                .get_mut("worker.attempt-2")
+                .and_then(|op| op.removal_safety.as_mut())
+            {
+                *claim_owner_agent_id = Some("worker".to_string());
+            }
+            store.save(&lock, &mut registry)?;
+        }
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+        assert!(!registry.operations.contains_key("worker.attempt-2"));
+        assert!(registry.records.contains_key("worker.attempt-2"));
+        assert!(record.path.exists());
+        sync_store.release(claim.token)?;
     }
     Ok(())
 }
