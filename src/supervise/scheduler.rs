@@ -4272,7 +4272,18 @@ pub(super) fn retire_finalized_run_lanes_with_checkpoint(
             integration_ref: None,
         };
         let settled = match manager.retire_run_lane(request) {
-            Ok(_) => true,
+            Ok(outcome) => match outcome.status {
+                crate::worktree::RunLaneRetirementStatus::Retired => true,
+                crate::worktree::RunLaneRetirementStatus::Preserved => !matches!(
+                    outcome.reason,
+                    Some(
+                        crate::worktree::RunLanePreservationReason::ActiveClaim
+                            | crate::worktree::RunLanePreservationReason::ActiveLease
+                            | crate::worktree::RunLanePreservationReason::TargetLiveOrUnknown
+                            | crate::worktree::RunLanePreservationReason::ForeignWorktreeLock
+                    )
+                ),
+            },
             Err(error) => {
                 tracing::warn!(
                     lane = %incarnation.name,

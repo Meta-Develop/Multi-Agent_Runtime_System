@@ -8125,9 +8125,19 @@ pub fn resume_supervisor_run(
         if let Ok((mut checkpoint, snapshot)) =
             open_supervisor_checkpoint_for_resume(&repo, &run_id)
         {
-            if snapshot.finalized {
-                if let Some(plan) = snapshot.final_report.as_ref() {
-                    if plan.report == report && !plan.retirement_incarnations.is_empty() {
+            if let Some(plan) = snapshot.final_report.as_ref() {
+                if plan.report == report {
+                    let checkpoint_finalized = if snapshot.finalized {
+                        true
+                    } else if snapshot.finalization_started {
+                        // Recover the crash window between `artifact_writer.finalize()`
+                        // and `checkpoint.finalized()` before replaying retirement.
+                        checkpoint.finalized(&plan.report, &plan.report_bytes)?;
+                        true
+                    } else {
+                        false
+                    };
+                    if checkpoint_finalized && !plan.retirement_incarnations.is_empty() {
                         let outstanding: Vec<_> = plan
                             .retirement_incarnations
                             .iter()
