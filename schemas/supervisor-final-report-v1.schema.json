@@ -4339,7 +4339,8 @@
                         "claude-code",
                         "gemini-cli",
                         "deepseek",
-                        "vibe"
+                        "vibe",
+                        "antigravity"
                       ]
                     },
                     "selection_source": {
@@ -11587,7 +11588,8 @@
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
-                              "vibe"
+                              "vibe",
+                              "antigravity"
                             ]
                           },
                           "selection_source": {
@@ -21144,7 +21146,8 @@
                                                                 "claude-code",
                                                                 "gemini-cli",
                                                                 "deepseek",
-                                                                "vibe"
+                                                                "vibe",
+                                                                "antigravity"
                                                               ]
                                                             }
                                                           },
@@ -26240,7 +26243,8 @@
                                         "claude-code",
                                         "gemini-cli",
                                         "deepseek",
-                                        "vibe"
+                                        "vibe",
+                                        "antigravity"
                                       ]
                                     }
                                   },
@@ -26686,7 +26690,8 @@
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
-                              "vibe"
+                              "vibe",
+                              "antigravity"
                             ]
                           }
                         },

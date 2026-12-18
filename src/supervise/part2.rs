@@ -808,7 +808,8 @@ fn test_runtime_model_catalog(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => Ok(RuntimeModelCatalog::OperatorDeclared),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => Ok(RuntimeModelCatalog::OperatorDeclared),
     }
 }
 

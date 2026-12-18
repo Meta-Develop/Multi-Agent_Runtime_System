@@ -163,6 +163,46 @@ export default function Providers() {
         .
       </p>
 
+      {(() => {
+        const antigravity = providerOnboardingGuide('antigravity')
+        if (!antigravity) return null
+        return (
+          <section
+            aria-labelledby="additional-cli-runtimes-heading"
+            className="rounded-lg border border-border-subtle bg-surface-raised p-4 text-xs"
+          >
+            <h2
+              id="additional-cli-runtimes-heading"
+              className="text-sm font-semibold text-ink"
+            >
+              Additional Supported CLI Runtimes
+            </h2>
+            <div className="mt-2 space-y-1 text-ink-muted">
+              <p className="font-medium text-ink">
+                Antigravity CLI (<code className="font-mono">agy</code>)
+              </p>
+              {antigravity.cliInstallCommand && (
+                <p>
+                  Install:{' '}
+                  <code className="font-mono text-ink">
+                    {antigravity.cliInstallCommand}
+                  </code>
+                </p>
+              )}
+              {antigravity.cliLoginCommand && (
+                <p>
+                  CLI sign-in:{' '}
+                  <code className="font-mono text-ink">
+                    {antigravity.cliLoginCommand}
+                  </code>
+                </p>
+              )}
+              {antigravity.note && <p>{antigravity.note}</p>}
+            </div>
+          </section>
+        )
+      })()}
+
       <section
         aria-labelledby="environment-setup-heading"
         className="rounded-lg border border-border-subtle bg-surface-raised p-5"

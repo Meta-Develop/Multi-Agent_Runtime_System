@@ -28,6 +28,8 @@ pub enum AdapterId {
     DeepSeek,
     #[serde(rename = "vibe")]
     Vibe,
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 
 impl AdapterId {
@@ -61,7 +63,7 @@ impl AdapterId {
         Ok(self.managed_parent_control_protocol())
     }
 
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Codex,
         Self::Fake,
         Self::Grok,
@@ -70,6 +72,7 @@ impl AdapterId {
         Self::GeminiCli,
         Self::DeepSeek,
         Self::Vibe,
+        Self::Antigravity,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -82,6 +85,7 @@ impl AdapterId {
             Self::GeminiCli => "gemini-cli",
             Self::DeepSeek => "deepseek",
             Self::Vibe => "vibe",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -95,6 +99,7 @@ impl AdapterId {
             "gemini-cli" | "gemini" => Some(Self::GeminiCli),
             "deepseek" | "dsh" => Some(Self::DeepSeek),
             "vibe" => Some(Self::Vibe),
+            "antigravity" | "agy" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -110,6 +115,7 @@ impl AdapterId {
             // Resolution refuses this bare name. Launch requires absolute MARS_DSH_BIN.
             Self::DeepSeek => "dsh",
             Self::Vibe => "vibe",
+            Self::Antigravity => "agy",
         }
     }
 
@@ -121,6 +127,7 @@ impl AdapterId {
             Self::GeminiCli => Some("MARS_GEMINI"),
             Self::DeepSeek => Some("MARS_DSH"),
             Self::Vibe => Some("MARS_VIBE"),
+            Self::Antigravity => Some("MARS_ANTIGRAVITY"),
             Self::Codex | Self::Fake => None,
         }
     }
@@ -139,6 +146,7 @@ impl AdapterId {
             RuntimeId::GeminiCli => Self::GeminiCli,
             RuntimeId::DeepSeek => Self::DeepSeek,
             RuntimeId::Vibe => Self::Vibe,
+            RuntimeId::Antigravity => Self::Antigravity,
         }
     }
 
@@ -152,6 +160,7 @@ impl AdapterId {
             Self::GeminiCli => Some(RuntimeId::GeminiCli),
             Self::DeepSeek => Some(RuntimeId::DeepSeek),
             Self::Vibe => Some(RuntimeId::Vibe),
+            Self::Antigravity => Some(RuntimeId::Antigravity),
         }
     }
 
@@ -182,6 +191,7 @@ impl AdapterId {
             Self::GeminiCli => RuntimeCapabilities::GEMINI_CLI,
             Self::DeepSeek => RuntimeCapabilities::DEEPSEEK,
             Self::Vibe => RuntimeCapabilities::VIBE,
+            Self::Antigravity => RuntimeCapabilities::ANTIGRAVITY,
         }
     }
 
@@ -195,7 +205,8 @@ impl AdapterId {
             | Self::ClaudeCode
             | Self::GeminiCli
             | Self::DeepSeek
-            | Self::Vibe => AdapterTrustClass::ExplicitCustom,
+            | Self::Vibe
+            | Self::Antigravity => AdapterTrustClass::ExplicitCustom,
         }
     }
 
@@ -232,7 +243,9 @@ impl AdapterId {
                 env_var: "VIBE_HOME",
                 relative_path: ".vibe",
             }),
-            Self::Fake => None,
+            // Antigravity CLI uses ~/.gemini/antigravity-cli under HOME; no
+            // dedicated override env var is verified yet, so keep this None.
+            Self::Antigravity | Self::Fake => None,
         }
     }
 }
@@ -529,6 +542,18 @@ impl RuntimeCapabilities {
         model_catalog: ModelCatalogSource::OperatorDeclared,
         usage_reporting: UsageReporting::Aggregate,
         session_resume: SessionResume::Unsupported,
+    };
+
+    /// Static Antigravity (`agy`) row. Enforces immutable `--mode plan --sandbox`
+    /// read-only launch posture and refuses both primary and managed-worktree
+    /// writable admission until full confinement qualification is proven.
+    pub const ANTIGRAVITY: Self = Self {
+        blocking_pre_action_callback: BlockingPreActionCallback::None,
+        writable_workspace: WorkspaceWritability::Unsupported,
+        side_effect_confinement: SideEffectConfinement::Unverified,
+        model_catalog: ModelCatalogSource::OperatorDeclared,
+        usage_reporting: UsageReporting::None,
+        session_resume: SessionResume::Supported,
     };
 
     pub const fn matrix_cells(self) -> [(&'static str, MatrixStatus); 6] {
@@ -1041,6 +1066,46 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_identity_round_trips_and_refuses_all_writable_targets() {
+        assert_eq!(
+            AdapterId::parse("antigravity"),
+            Some(AdapterId::Antigravity)
+        );
+        assert_eq!(AdapterId::parse("agy"), Some(AdapterId::Antigravity));
+        assert_eq!(AdapterId::Antigravity.default_binary(), "agy");
+        assert_eq!(
+            AdapterId::Antigravity.env_prefix(),
+            Some("MARS_ANTIGRAVITY")
+        );
+        let json = serde_json::to_string(&AdapterId::Antigravity).unwrap();
+        assert_eq!(json, "\"antigravity\"");
+        assert_eq!(
+            serde_json::from_str::<AdapterId>(&json).unwrap(),
+            AdapterId::Antigravity
+        );
+        assert_eq!(
+            serde_json::from_str::<RuntimeId>("\"antigravity\"").unwrap(),
+            RuntimeId::Antigravity
+        );
+        let caps = AdapterId::Antigravity.capabilities();
+        assert_eq!(caps.writable_workspace, WorkspaceWritability::Unsupported);
+        assert_eq!(
+            caps.side_effect_confinement,
+            SideEffectConfinement::Unverified
+        );
+        assert_eq!(
+            caps.blocking_pre_action_callback,
+            BlockingPreActionCallback::None
+        );
+        assert!(AdapterId::Antigravity
+            .writable_launch_refusal(WritableLaunchTarget::PrimaryWorktree)
+            .is_some());
+        assert!(AdapterId::Antigravity
+            .writable_launch_refusal(WritableLaunchTarget::ManagedChildWorktree)
+            .is_some());
+    }
+
+    #[test]
     fn allowlist_ignores_unknown_names_and_does_not_fail_startup() {
         assert_eq!(parse_adapter_allowlist(None), AdapterId::ALL);
         assert_eq!(
@@ -1069,6 +1134,11 @@ mod tests {
             assert_eq!(home.relative_path, relative_path);
         }
         assert_eq!(AdapterId::Fake.private_state_home(), None);
+        assert_eq!(AdapterId::Antigravity.private_state_home(), None);
+        assert_eq!(
+            AdapterId::Antigravity.trust_class(),
+            AdapterTrustClass::ExplicitCustom
+        );
         assert_eq!(
             AdapterId::Codex.trust_class(),
             AdapterTrustClass::TrustedSystem

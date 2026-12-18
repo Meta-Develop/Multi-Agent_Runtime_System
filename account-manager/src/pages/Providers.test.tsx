@@ -95,6 +95,17 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
     expect(
       screen.getByText('No automated setup instructions for this provider.'),
     ).toBeInTheDocument()
+
+    // Antigravity CLI onboarding is reachable even before an in-app provider adapter is registered
+    expect(
+      screen.getByRole('heading', { name: 'Additional Supported CLI Runtimes' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByText('agy login --no-browser')).toBeInTheDocument()
   })
 
   it('switches OS setup tabs and surfaces exact verified prerequisite commands and disclosures', async () => {

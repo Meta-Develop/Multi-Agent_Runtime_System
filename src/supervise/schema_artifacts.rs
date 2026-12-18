@@ -87,7 +87,7 @@ fn operator_pricing_contract_schema_value() -> serde_json::Value {
                     "type": "object", "additionalProperties": false,
                     "required": ["runtime", "model", "account_id", "plan_id"],
                     "properties": {
-                        "runtime": {"enum": ["fake", "codex", "grok", "cursor", "claude-code", "gemini-cli", "deepseek", "vibe"]},
+                        "runtime": {"enum": ["fake", "codex", "grok", "cursor", "claude-code", "gemini-cli", "deepseek", "vibe", "antigravity"]},
                         "model": {"type": "string", "minLength": 1},
                         "account_id": {"type": "string", "minLength": 1},
                         "plan_id": {"type": "string", "minLength": 1}
@@ -2996,7 +2996,7 @@ fn orchestrator_assignment_schema_value() -> serde_json::Value {
         "properties": {
             "id": identifier_schema_value(),
             "phase": {"enum": ["planning", "execution"]},
-            "runtime": {"enum": ["codex", "fake", "grok", "cursor", "claude-code", "gemini-cli", "deepseek", "vibe"]},
+            "runtime": {"enum": ["codex", "fake", "grok", "cursor", "claude-code", "gemini-cli", "deepseek", "vibe", "antigravity"]},
             "role": {"enum": ["child_orchestrator", "worker", "researcher"]},
             "role_category": role_category_schema_value(),
             "selection_source": assignment_selection_source_schema_value(),

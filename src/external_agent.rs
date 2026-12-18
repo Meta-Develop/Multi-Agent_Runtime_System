@@ -3301,6 +3301,7 @@ pub enum ExternalAgentInvocation {
     GeminiCli,
     DeepSeek,
     Vibe,
+    Antigravity,
 }
 
 impl ExternalAgentInvocation {
@@ -3313,6 +3314,7 @@ impl ExternalAgentInvocation {
                 | Self::GeminiCli
                 | Self::DeepSeek
                 | Self::Vibe
+                | Self::Antigravity
         )
     }
 
@@ -3325,6 +3327,7 @@ impl ExternalAgentInvocation {
             Self::GeminiCli => Some(AdapterId::GeminiCli),
             Self::DeepSeek => Some(AdapterId::DeepSeek),
             Self::Vibe => Some(AdapterId::Vibe),
+            Self::Antigravity => Some(AdapterId::Antigravity),
         }
     }
 }
@@ -4248,6 +4251,7 @@ impl ExternalAgentCommand {
                 RuntimeId::GeminiCli => ExternalAgentInvocation::GeminiCli,
                 RuntimeId::DeepSeek => ExternalAgentInvocation::DeepSeek,
                 RuntimeId::Vibe => ExternalAgentInvocation::Vibe,
+                RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
                 RuntimeId::Codex | RuntimeId::Fake => {
                     return self;
                 }
@@ -7849,7 +7853,8 @@ fn assignment_process_launch_kind_allowed_for_invocation(
                     | ExternalAgentInvocation::Cursor
                     | ExternalAgentInvocation::ClaudeCode
                     | ExternalAgentInvocation::GeminiCli
-                    | ExternalAgentInvocation::DeepSeek => true,
+                    | ExternalAgentInvocation::DeepSeek
+                    | ExternalAgentInvocation::Antigravity => true,
                     ExternalAgentInvocation::CodexConsultant
                     | ExternalAgentInvocation::ClaudeConsultant => false,
                     ExternalAgentInvocation::Vibe => unreachable!("filtered above"),

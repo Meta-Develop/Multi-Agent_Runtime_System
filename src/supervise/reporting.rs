@@ -1144,7 +1144,8 @@ fn external_process_quiescent_for_scratch(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => run.scratch_quiescence_verified(),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => run.scratch_quiescence_verified(),
     }
 }
 
@@ -2460,7 +2461,8 @@ pub(super) fn external_safety_verified(run: &ExternalAgentRun, runtime: Supervis
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => {
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => {
             run.process_tree
                 .is_some_and(ProcessTreeEvidence::is_verified_empty)
                 && run

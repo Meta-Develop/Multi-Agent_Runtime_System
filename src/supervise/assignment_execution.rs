@@ -220,7 +220,8 @@ pub(super) fn configured_runtime_program(
         SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::Vibe => Ok(
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => Ok(
             crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?
                 .binary
                 .filter(|path| !path.as_os_str().is_empty())
@@ -250,7 +251,8 @@ fn bind_runtime_output_schema(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => None,
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => None,
     };
     Ok(command)
 }
@@ -5021,7 +5023,8 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Vibe
-            | SupervisorRuntime::DeepSeek,
+            | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Antigravity,
         ) => {
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
@@ -8501,7 +8504,8 @@ fn dispatch_and_collect_parent_auditor(
         SupervisorRuntime::Grok
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
-        | SupervisorRuntime::GeminiCli => {
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
             {
                 drop(auditor_incoming_root);

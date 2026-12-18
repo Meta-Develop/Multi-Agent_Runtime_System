@@ -132,6 +132,9 @@ pub enum RuntimeId {
     #[serde(rename = "vibe")]
     #[value(name = "vibe")]
     Vibe,
+    #[serde(rename = "antigravity")]
+    #[value(name = "antigravity", alias = "agy")]
+    Antigravity,
 }
 
 /// Common launch boundary implemented by every subprocess runtime adapter.
@@ -361,6 +364,7 @@ pub fn adapter_for(id: AdapterId) -> Box<dyn AgentRuntimeAdapter> {
         AdapterId::GeminiCli => Box::new(GeminiAdapter::from_environment()),
         AdapterId::DeepSeek => Box::new(DeepSeekAdapter::from_environment()),
         AdapterId::Vibe => Box::new(VibeAdapter::from_environment()),
+        AdapterId::Antigravity => Box::new(AntigravityAdapter::from_environment()),
     }
 }
 
@@ -403,6 +407,29 @@ impl VibeAdapter {
 impl AgentRuntimeAdapter for VibeAdapter {
     fn adapter_id(&self) -> AdapterId {
         AdapterId::Vibe
+    }
+
+    fn config(&self) -> &RuntimeAdapterConfig {
+        &self.config
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityAdapter {
+    config: RuntimeAdapterConfig,
+}
+
+impl AntigravityAdapter {
+    pub fn from_environment() -> Self {
+        Self {
+            config: RuntimeAdapterConfig::from_adapter_environment(AdapterId::Antigravity),
+        }
+    }
+}
+
+impl AgentRuntimeAdapter for AntigravityAdapter {
+    fn adapter_id(&self) -> AdapterId {
+        AdapterId::Antigravity
     }
 
     fn config(&self) -> &RuntimeAdapterConfig {
@@ -677,6 +704,11 @@ impl RuntimeAdapterConfig {
                 OutputCaptureMode::Stdout,
                 false,
             ),
+            AdapterId::Antigravity => (
+                Self::antigravity_immutable_argument_template(),
+                OutputCaptureMode::Stdout,
+                false,
+            ),
             AdapterId::Codex | AdapterId::Fake => (Vec::new(), OutputCaptureMode::default(), false),
         };
         let binary = if adapter == AdapterId::ClaudeCode {
@@ -737,6 +769,7 @@ impl RuntimeAdapterConfig {
             AdapterId::ClaudeCode => config.restore_immutable_claude_descriptor(),
             AdapterId::DeepSeek => config.restore_immutable_deepseek_descriptor(),
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
+            AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
             _ => {}
         }
         Ok(config)
@@ -780,6 +813,7 @@ impl RuntimeAdapterConfig {
             AdapterId::ClaudeCode => config.restore_immutable_claude_descriptor(),
             AdapterId::DeepSeek => config.restore_immutable_deepseek_descriptor(),
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
+            AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
             _ => {}
         }
         config
@@ -801,10 +835,52 @@ impl RuntimeAdapterConfig {
         self.feed_prompt_on_stdin = false;
     }
 
+    pub(crate) fn antigravity_immutable_argument_template() -> Vec<String> {
+        vec![
+            "--mode".into(),
+            "plan".into(),
+            "--sandbox".into(),
+            "--output-format".into(),
+            "text".into(),
+            "--no-server".into(),
+            "--model".into(),
+            "{model}".into(),
+            "--print".into(),
+            "{prompt_text}".into(),
+        ]
+    }
+
+    fn restore_immutable_antigravity_descriptor(&mut self) {
+        self.argument_template = Self::antigravity_immutable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+    }
+
+    /// Verify that an Antigravity launch config still matches the immutable
+    /// read-only plan/sandbox contract (only the executable path may differ).
+    pub(crate) fn validate_immutable_antigravity_descriptor(&self) -> Result<()> {
+        let mut expected = Self::defaults_for(AdapterId::Antigravity);
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "Antigravity launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
+                 argument template (--mode plan --sandbox), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable Antigravity defaults"
+            );
+        }
+        Ok(())
+    }
+
     fn replace_operator_argument_template(&mut self, adapter: AdapterId, args: &str) {
         if matches!(
             adapter,
-            AdapterId::Grok | AdapterId::ClaudeCode | AdapterId::DeepSeek | AdapterId::Vibe
+            AdapterId::Grok
+                | AdapterId::ClaudeCode
+                | AdapterId::DeepSeek
+                | AdapterId::Vibe
+                | AdapterId::Antigravity
         ) {
             return;
         }
@@ -2841,7 +2917,7 @@ mod tests {
                 Some("blocking_pre_action_callback != All"),
                 "{id} writable gate must be capability-derived, not vendor-named"
             );
-            let expected = if id == AdapterId::Fake {
+            let expected = if matches!(id, AdapterId::Fake | AdapterId::Antigravity) {
                 "writable_workspace == unsupported"
             } else {
                 "side_effect_confinement != verified"
@@ -2944,6 +3020,7 @@ mod tests {
     fn shared_conformance_suite_covers_every_known_adapter() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let prompt = workspace.path().join("prompt.txt");
+        std::fs::write(&prompt, "conformance prompt")?;
         let output = workspace.path().join("out.txt");
         for adapter in AdapterId::ALL {
             let config = RuntimeAdapterConfig::defaults_for(adapter);
@@ -3114,6 +3191,78 @@ mod tests {
             include_str!("fixtures/grok-help.txt"),
             "pinned grok help fixture",
         );
+    }
+
+    #[test]
+    fn antigravity_descriptor_ignores_non_bin_env_overrides_and_rejects_mutations() -> Result<()> {
+        let env = [
+            ("MARS_ANTIGRAVITY_BIN", "/usr/local/bin/agy"),
+            (
+                "MARS_ANTIGRAVITY_ARGS",
+                "--dangerously-skip-permissions --print {prompt_text}",
+            ),
+            ("MARS_ANTIGRAVITY_ENV", "SOME_VAR"),
+            ("MARS_ANTIGRAVITY_CWD_FLAG", "--workspace"),
+            ("MARS_ANTIGRAVITY_OUTPUT_CAPTURE", "output_file"),
+            ("MARS_ANTIGRAVITY_STDIN_PROMPT", "1"),
+        ];
+        let lookup = |name: &str| {
+            env.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+                .ok_or(env::VarError::NotPresent)
+        };
+        let loaded = RuntimeAdapterConfig::try_from_adapter_environment_lookup(
+            AdapterId::Antigravity,
+            lookup,
+        )?;
+        assert_eq!(loaded.binary_path(), Path::new("/usr/local/bin/agy"));
+        assert_eq!(
+            loaded.argument_template,
+            RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+        assert!(loaded.env_passthrough.is_empty());
+        assert_eq!(loaded.working_dir_flag, None);
+        assert_eq!(loaded.output_capture, OutputCaptureMode::Stdout);
+        assert!(!loaded.feed_prompt_on_stdin);
+        loaded.validate_immutable_antigravity_descriptor()?;
+
+        // Mutating argument template to strip --mode plan or --sandbox must fail closed
+        let mut tampered = loaded.clone();
+        tampered.argument_template.retain(|arg| arg != "--sandbox");
+        assert!(tampered
+            .validate_immutable_antigravity_descriptor()
+            .is_err());
+
+        // Rendering valid prompt fixture expands expected immutable argv
+        let workspace = tempfile::tempdir()?;
+        let prompt = workspace.path().join("prompt.txt");
+        std::fs::write(&prompt, "check status")?;
+        let output = workspace.path().join("out.txt");
+        let spec = loaded.render(&launch_context(
+            &prompt,
+            Some("gemini-4-neon-medium"),
+            None,
+            workspace.path(),
+            &output,
+        ))?;
+        assert_eq!(
+            spec.argv,
+            vec![
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--output-format",
+                "text",
+                "--no-server",
+                "--model",
+                "gemini-4-neon-medium",
+                "--print",
+                "check status",
+            ]
+        );
+        assert_eq!(spec.output_capture, OutputCaptureMode::Stdout);
+        Ok(())
     }
 
     #[test]
