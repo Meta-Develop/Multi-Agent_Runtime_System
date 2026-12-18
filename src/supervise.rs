@@ -90,7 +90,8 @@ use crate::{
     sync::{normalize_repo_relative_path, paths_overlap, ClaimToken, PathClaim},
     sync_store::SyncStore,
     worktree::{
-        ManagedWorktreeWriteLease, RepositoryCleanlinessCapability, WorktreeCreateOptions,
+        ManagedWorktreeIncarnationBinding, ManagedWorktreeWriteLease,
+        RepositoryCleanlinessCapability, RunLaneRetirementRequest, WorktreeCreateOptions,
         WorktreeManager, WorktreeRecord,
     },
 };
@@ -4871,6 +4872,7 @@ struct AssignmentExecutionOutcome {
     claimed_paths: Vec<PathBuf>,
     semantic_tokens: Vec<crate::semantic_coord::SemanticIntentToken>,
     quarantined_authority: QuarantinedAssignmentAuthority,
+    created_worktree_incarnations: Vec<ManagedWorktreeIncarnationBinding>,
     released_claims: Vec<PathClaim>,
     release_errors: Vec<String>,
     released_semantic_intents: Vec<SemanticIntent>,

@@ -2069,6 +2069,248 @@ fn validate_managed_removal_safety(
             }
             Ok(())
         }
+        ManagedRemovalSafety::RunRetirement {
+            target,
+            eligibility,
+        } => {
+            if operation.kind != ManagedWorktreeOperationKind::Remove
+                || !operation.force
+                || !operation.delete_branch
+            {
+                bail!("managed run-retirement safety state has incompatible removal flags");
+            }
+            if operation.branch_ownership != ManagedBranchOwnership::CreatedByMars {
+                bail!(
+                    "managed run-retirement safety state requires CreatedByMars branch ownership"
+                );
+            }
+            let binding = operation
+                .binding
+                .as_ref()
+                .context("managed run-retirement operation lacks create-time binding")?;
+            if !binding.branch_created_by_mars {
+                bail!("managed run-retirement binding indicates branch was not created by MARS");
+            }
+            let expected_branch_oid = operation
+                .expected_branch_oid
+                .as_deref()
+                .context("managed run-retirement operation lacks expected branch OID")?;
+            Oid::from_str(expected_branch_oid)
+                .context("managed run-retirement operation has malformed expected branch OID")?;
+            let owned_branch_oid = operation
+                .owned_branch_oid
+                .as_deref()
+                .context("managed run-retirement operation lacks owned branch OID")?;
+            Oid::from_str(owned_branch_oid)
+                .context("managed run-retirement operation has malformed owned branch OID")?;
+            if let ManagedGcTargetSnapshot::Present { identity } = target {
+                if identity.device == 0 || identity.file == 0 {
+                    bail!(
+                        "managed run-retirement target snapshot has an invalid filesystem identity"
+                    );
+                }
+            }
+            validate_run_retirement_eligibility_metadata(binding, expected_branch_oid, eligibility)?;
+            Ok(())
+        }
+    }
+}
+
+fn validate_run_retirement_integration_ref_format(
+    integration_ref: &str,
+    retiring_branch: &str,
+) -> Result<String> {
+    if !integration_ref.starts_with("refs/heads/")
+        || integration_ref.trim() != integration_ref
+        || integration_ref.contains("..")
+    {
+        bail!(
+            "run retirement integration reference must be a canonical local branch ref such as refs/heads/main"
+        );
+    }
+    let normalized =
+        git2::Reference::normalize_name(integration_ref, git2::ReferenceFormat::ALLOW_ONELEVEL)
+            .context("run retirement integration reference is invalid")?;
+    if normalized != integration_ref {
+        bail!("run retirement integration reference is not canonical");
+    }
+    let retiring_ref = format!("refs/heads/{retiring_branch}");
+    if normalized == retiring_ref {
+        bail!("run retirement integration reference cannot self-reference retiring branch '{retiring_branch}'");
+    }
+    Ok(normalized)
+}
+
+fn validate_run_retirement_eligibility_metadata(
+    binding: &ManagedWorktreeBinding,
+    expected_branch_oid: &str,
+    eligibility: &RunRetirementBranchEligibility,
+) -> Result<()> {
+    match eligibility {
+        RunRetirementBranchEligibility::ZeroCommit { base_oid } => {
+            Oid::from_str(base_oid)
+                .context("managed run-retirement zero-commit eligibility has malformed base OID")?;
+            if base_oid != &binding.base_oid {
+                bail!(
+                    "managed run-retirement zero-commit base OID does not match binding base OID"
+                );
+            }
+            if expected_branch_oid != base_oid {
+                bail!(
+                    "managed run-retirement zero-commit expected branch OID does not match base OID"
+                );
+            }
+            Ok(())
+        }
+        RunRetirementBranchEligibility::MergedInto { integration_ref } => {
+            validate_run_retirement_integration_ref_format(integration_ref, &binding.branch)?;
+            Ok(())
+        }
+    }
+}
+
+fn lock_run_retirement_claims(repo: &Repository) -> Result<Option<LockedClaimsSnapshot>> {
+    let Some(state_root) = crate::repository_state::existing_shared_path(repo)? else {
+        return Ok(None);
+    };
+    if !path_entry_exists(&state_root.join(ClaimsStatePresence::Authenticated.root_name()))?
+        && !path_entry_exists(&state_root.join(ClaimsStatePresence::Legacy.file_name()))?
+    {
+        return Ok(None);
+    }
+    let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+    let snapshot = SyncStore::open(repo_path)?
+        .lock_authenticated_snapshot()
+        .context("failed to lock authenticated claims for run retirement")?;
+    Ok(Some(snapshot))
+}
+
+enum RunRetirementEligibilityCheck {
+    Eligible {
+        branch_oid: Oid,
+        eligibility: RunRetirementBranchEligibility,
+    },
+    Ineligible {
+        reason: RunLanePreservationReason,
+        detail: String,
+    },
+}
+
+fn inspect_direct_local_branch_oid(
+    repo: &Repository,
+    ref_name: &str,
+) -> Result<Option<(Oid, git2::ReferenceType)>> {
+    match repo.find_reference(ref_name) {
+        Ok(reference) => {
+            let kind = reference
+                .kind()
+                .with_context(|| format!("reference '{ref_name}' has unknown type"))?;
+            if kind != git2::ReferenceType::Direct {
+                return Ok(Some((Oid::ZERO_SHA1, kind)));
+            }
+            let oid = reference
+                .target()
+                .with_context(|| format!("direct reference '{ref_name}' has no target OID"))?;
+            Ok(Some((oid, kind)))
+        }
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to inspect reference '{ref_name}'"))
+        }
+    }
+}
+
+fn evaluate_run_retirement_branch_eligibility(
+    repo: &Repository,
+    binding: &ManagedWorktreeBinding,
+    integration_ref: Option<&str>,
+) -> Result<RunRetirementEligibilityCheck> {
+    let retiring_ref = format!("refs/heads/{}", binding.branch);
+    let Some((branch_oid, branch_kind)) = inspect_direct_local_branch_oid(repo, &retiring_ref)?
+    else {
+        return Ok(RunRetirementEligibilityCheck::Ineligible {
+            reason: RunLanePreservationReason::BranchTipMoved,
+            detail: format!("managed branch '{}' no longer exists", binding.branch),
+        });
+    };
+    if branch_kind != git2::ReferenceType::Direct {
+        return Ok(RunRetirementEligibilityCheck::Ineligible {
+            reason: RunLanePreservationReason::BranchTipMoved,
+            detail: format!(
+                "managed branch '{}' is not a direct reference",
+                binding.branch
+            ),
+        });
+    }
+    if let Some(raw_integration_ref) = integration_ref {
+        let canonical = match validate_run_retirement_integration_ref_format(
+            raw_integration_ref,
+            &binding.branch,
+        ) {
+            Ok(name) => name,
+            Err(error) => {
+                return Ok(RunRetirementEligibilityCheck::Ineligible {
+                    reason: RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor,
+                    detail: error.to_string(),
+                });
+            }
+        };
+        let Some((trunk_oid, trunk_kind)) = inspect_direct_local_branch_oid(repo, &canonical)?
+        else {
+            return Ok(RunRetirementEligibilityCheck::Ineligible {
+                reason: RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor,
+                detail: format!("integration reference '{canonical}' was not found"),
+            });
+        };
+        if trunk_kind != git2::ReferenceType::Direct {
+            return Ok(RunRetirementEligibilityCheck::Ineligible {
+                reason: RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor,
+                detail: format!("integration reference '{canonical}' is not a direct reference"),
+            });
+        }
+        if repo.find_commit(trunk_oid).is_err() {
+            return Ok(RunRetirementEligibilityCheck::Ineligible {
+                reason: RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor,
+                detail: format!("integration reference '{canonical}' does not point to a commit"),
+            });
+        }
+        let is_merged = branch_oid == trunk_oid
+            || repo
+                .graph_descendant_of(trunk_oid, branch_oid)
+                .context("failed to verify managed branch ancestry against integration ref")?;
+        if !is_merged {
+            return Ok(RunRetirementEligibilityCheck::Ineligible {
+                reason: RunLanePreservationReason::IntegrationRefInvalidOrNotAncestor,
+                detail: format!(
+                    "managed branch '{}' ({branch_oid}) is not an ancestor of '{canonical}' ({trunk_oid})",
+                    binding.branch
+                ),
+            });
+        }
+        Ok(RunRetirementEligibilityCheck::Eligible {
+            branch_oid,
+            eligibility: RunRetirementBranchEligibility::MergedInto {
+                integration_ref: canonical,
+            },
+        })
+    } else {
+        let base_oid = Oid::from_str(&binding.base_oid)
+            .context("managed worktree binding has malformed base OID")?;
+        if branch_oid != base_oid {
+            return Ok(RunRetirementEligibilityCheck::Ineligible {
+                reason: RunLanePreservationReason::UniqueUnmergedCommits,
+                detail: format!(
+                    "managed branch '{}' ({branch_oid}) diverged from base OID {base_oid}",
+                    binding.branch
+                ),
+            });
+        }
+        Ok(RunRetirementEligibilityCheck::Eligible {
+            branch_oid,
+            eligibility: RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: binding.base_oid.clone(),
+            },
+        })
     }
 }
 
@@ -2280,6 +2522,14 @@ fn recover_remove_operation_with_lease(
     )
 }
 
+enum RemoveRecoveryOutcome {
+    Completed,
+    AbortedPreserved {
+        reason: RunLanePreservationReason,
+        detail: String,
+    },
+}
+
 fn recover_remove_operation_with_lease_using_target_liveness(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
@@ -2289,6 +2539,30 @@ fn recover_remove_operation_with_lease_using_target_liveness(
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
     target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
 ) -> Result<()> {
+    let _ = recover_remove_operation_with_lease_and_claims(
+        repo,
+        store,
+        lock,
+        registry,
+        operation,
+        held_removal_lease,
+        None,
+        target_liveness,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_remove_operation_with_lease_and_claims(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    operation: ManagedWorktreeOperation,
+    held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
+    held_claims: Option<&LockedClaimsSnapshot>,
+    target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
+) -> Result<RemoveRecoveryOutcome> {
     let name = operation.name.clone();
     let _lease = if let Some(lease) =
         held_removal_lease.filter(|lease| lease.name.as_str() == name.as_str())
@@ -2306,17 +2580,25 @@ fn recover_remove_operation_with_lease_using_target_liveness(
                 })?,
         )
     };
-    recover_remove_operation(repo, store, lock, registry, operation, target_liveness)
+    recover_remove_operation(
+        repo,
+        store,
+        lock,
+        registry,
+        operation,
+        held_claims,
+        target_liveness,
+    )
 }
 
-fn recover_failed_create(
+fn recover_failed_create<T>(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
     cleanliness: CreationCleanliness<'_>,
     error: anyhow::Error,
-) -> Result<WorktreeRecord> {
+) -> Result<T> {
     recover_pending_operations_with_creation_cleanliness(
         repo, store, lock, registry, cleanliness,
     )
@@ -3265,14 +3547,38 @@ fn ensure_gc_target_snapshot_matches(
     }
 }
 
+fn abort_prepared_run_retirement(
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    binding: &ManagedWorktreeBinding,
+    worktree_quarantine: &Path,
+    prepared_quarantine: bool,
+    preserved: (RunLanePreservationReason, String),
+) -> Result<RemoveRecoveryOutcome> {
+    let (reason, detail) = preserved;
+    if prepared_quarantine {
+        remove_quarantined_bound_directory(
+            &binding.root,
+            worktree_quarantine,
+            &binding.path_identity,
+        )?;
+    }
+    store.verify_authenticated_registry(lock, registry)?;
+    registry.operations.remove(&binding.name);
+    store.save(lock, registry)?;
+    Ok(RemoveRecoveryOutcome::AbortedPreserved { reason, detail })
+}
+
 fn recover_remove_operation(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
     mut operation: ManagedWorktreeOperation,
+    held_claims: Option<&LockedClaimsSnapshot>,
     target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
-) -> Result<()> {
+) -> Result<RemoveRecoveryOutcome> {
     let binding = operation.binding.clone().with_context(|| {
         format!(
             "remove operation '{}' has no create-time binding",
@@ -3327,79 +3633,253 @@ fn recover_remove_operation(
                 operation.name
             );
         }
-        verify_recovering_branch(
-            repo,
-            &binding,
-            expected_branch_oid,
-            operation.delete_branch,
-            true,
-        )?;
-        if path_exists {
-            let verified = verify_managed_worktree_binding(
-                repo,
-                &store.repository,
-                &binding,
-                operation.delete_branch,
-            )?;
-            let current_target = gc_target_if_present(&verified.path)?;
-            if let Some(ManagedRemovalSafety::GarbageCollection { target, .. }) =
-                operation.removal_safety.as_ref()
-            {
-                ensure_gc_target_snapshot_matches(
-                    &operation.name,
-                    target,
-                    current_target.as_ref(),
-                )?;
-            }
-            if let Some(target) = current_target.as_ref() {
-                match target_liveness(target) {
-                    #[cfg(target_os = "linux")]
-                    WorktreeTargetLiveness::Clear => {}
-                    #[cfg(target_os = "linux")]
-                    WorktreeTargetLiveness::Live(evidence) => bail!(
-                        "pending removal '{}' refused target liveness state=live before quarantine: {}",
-                        operation.name,
-                        serde_json::to_string(&evidence)
-                            .context("failed to encode target liveness evidence")?
-                    ),
-                    WorktreeTargetLiveness::Unknown(evidence) => bail!(
-                        "pending removal '{}' refused target liveness state=unknown before quarantine: {}",
-                        operation.name,
-                        serde_json::to_string(&evidence)
-                            .context("failed to encode target liveness evidence")?
-                    ),
+        if let Some(ManagedRemovalSafety::RunRetirement {
+            target,
+            eligibility,
+        }) = operation.removal_safety.clone()
+        {
+            // Only when the source worktree is still intact at `binding.path`
+            // (and quarantine is absent or a prepared-but-empty container) may
+            // we safely abort `RemovePrepared` on changed eligibility/safety.
+            // If `!path_exists`, the physical move to quarantine already
+            // happened (direct or container-backed payload) so we must NOT
+            // clear `RemovePrepared`; we continue quarantine recovery and
+            // enforce branch eligibility fail-closed before `BranchDeleted`.
+            if path_exists {
+                let claim_active = if let Some(snapshot) = held_claims {
+                    snapshot
+                        .claims()
+                        .iter()
+                        .any(|claim| claim.agent_id == binding.name)
+                } else if let Some(snapshot) = lock_run_retirement_claims(repo)? {
+                    let active = snapshot
+                        .claims()
+                        .iter()
+                        .any(|claim| claim.agent_id == binding.name);
+                    snapshot.verify()?;
+                    active
+                } else {
+                    false
+                };
+                if claim_active {
+                    return abort_prepared_run_retirement(
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::ActiveClaim,
+                            "managed worktree lane acquired an active durable path claim before quarantine"
+                                .to_string(),
+                        ),
+                    );
                 }
-            }
-            match operation.removal_safety.as_ref() {
-                Some(ManagedRemovalSafety::GarbageCollection { dirtiness, .. }) => {
-                    let current = gc_worktree_dirtiness(&verified.path)?;
-                    let current_snapshot =
-                        managed_gc_dirtiness_snapshot(&current).with_context(|| {
-                            format!(
-                            "pending GC removal '{}' observed tracked changes before quarantine",
-                            operation.name
-                        )
-                        })?;
-                    if &current_snapshot != dirtiness {
-                        bail!(
-                            "pending GC removal '{}' dirtiness changed before quarantine",
-                            operation.name
+
+                let verified = verify_managed_worktree_binding(
+                    repo,
+                    &store.repository,
+                    &binding,
+                    operation.delete_branch,
+                )?;
+                let current_target = gc_target_if_present(&verified.path)?;
+                if let Err(error) =
+                    ensure_gc_target_snapshot_matches(&operation.name, &target, current_target.as_ref())
+                {
+                    return abort_prepared_run_retirement(
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::TargetLiveOrUnknown,
+                            error.to_string(),
+                        ),
+                    );
+                }
+                if let Some(target) = current_target.as_ref() {
+                    match target_liveness(target) {
+                        #[cfg(target_os = "linux")]
+                        WorktreeTargetLiveness::Clear => {}
+                        #[cfg(target_os = "linux")]
+                        WorktreeTargetLiveness::Live(evidence) => {
+                            return abort_prepared_run_retirement(
+                                store,
+                                lock,
+                                registry,
+                                &binding,
+                                &worktree_quarantine,
+                                prepared_quarantine,
+                                (
+                                    RunLanePreservationReason::TargetLiveOrUnknown,
+                                    format!(
+                                        "pending run retirement '{}' target became live before quarantine: {}",
+                                        operation.name,
+                                        serde_json::to_string(&evidence)
+                                            .context("failed to encode target liveness evidence")?
+                                    ),
+                                ),
+                            );
+                        }
+                        WorktreeTargetLiveness::Unknown(evidence) => {
+                            return abort_prepared_run_retirement(
+                                store,
+                                lock,
+                                registry,
+                                &binding,
+                                &worktree_quarantine,
+                                prepared_quarantine,
+                                (
+                                    RunLanePreservationReason::TargetLiveOrUnknown,
+                                    format!(
+                                        "pending run retirement '{}' target liveness became unknown before quarantine: {}",
+                                        operation.name,
+                                        serde_json::to_string(&evidence)
+                                            .context("failed to encode target liveness evidence")?
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                }
+                match gc_worktree_dirtiness(&verified.path)? {
+                    WorktreeGcDirtiness::Clean => {}
+                    WorktreeGcDirtiness::TrackedDirty(_)
+                    | WorktreeGcDirtiness::UntrackedOnly(_) => {
+                        return abort_prepared_run_retirement(
+                            store,
+                            lock,
+                            registry,
+                            &binding,
+                            &worktree_quarantine,
+                            prepared_quarantine,
+                            (
+                                RunLanePreservationReason::DirtyWorktree,
+                                "managed worktree became dirty before quarantine".to_string(),
+                            ),
                         );
                     }
                 }
-                Some(ManagedRemovalSafety::Explicit) if operation.force => {}
-                Some(ManagedRemovalSafety::Explicit) => {
-                    ensure_clean_worktree(&verified.path).with_context(|| {
-                        format!(
-                            "pending explicit removal '{}' requires a clean worktree",
-                            operation.name
-                        )
-                    })?;
+                let integration_ref = match &eligibility {
+                    RunRetirementBranchEligibility::ZeroCommit { .. } => None,
+                    RunRetirementBranchEligibility::MergedInto { integration_ref } => {
+                        Some(integration_ref.as_str())
+                    }
+                };
+                match evaluate_run_retirement_branch_eligibility(repo, &binding, integration_ref)? {
+                    RunRetirementEligibilityCheck::Eligible { branch_oid, .. }
+                        if Some(branch_oid) == expected_branch_oid => {}
+                    RunRetirementEligibilityCheck::Eligible { branch_oid, .. } => {
+                        return abort_prepared_run_retirement(
+                            store,
+                            lock,
+                            registry,
+                            &binding,
+                            &worktree_quarantine,
+                            prepared_quarantine,
+                            (
+                                RunLanePreservationReason::BranchTipMoved,
+                                format!(
+                                    "managed branch '{}' moved to {branch_oid} before quarantine",
+                                    binding.branch
+                                ),
+                            ),
+                        );
+                    }
+                    RunRetirementEligibilityCheck::Ineligible { reason, detail } => {
+                        return abort_prepared_run_retirement(
+                            store,
+                            lock,
+                            registry,
+                            &binding,
+                            &worktree_quarantine,
+                            prepared_quarantine,
+                            (reason, detail),
+                        );
+                    }
                 }
-                None => bail!(
-                    "legacy pending removal '{}' has ambiguous safety state; rerun explicit remove --force to reauthorize it",
-                    operation.name
-                ),
+            }
+        } else {
+            verify_recovering_branch(
+                repo,
+                &binding,
+                expected_branch_oid,
+                operation.delete_branch,
+                true,
+            )?;
+            if path_exists {
+                let verified = verify_managed_worktree_binding(
+                    repo,
+                    &store.repository,
+                    &binding,
+                    operation.delete_branch,
+                )?;
+                let current_target = gc_target_if_present(&verified.path)?;
+                if let Some(ManagedRemovalSafety::GarbageCollection { target, .. }) =
+                    operation.removal_safety.as_ref()
+                {
+                    ensure_gc_target_snapshot_matches(
+                        &operation.name,
+                        target,
+                        current_target.as_ref(),
+                    )?;
+                }
+                if let Some(target) = current_target.as_ref() {
+                    match target_liveness(target) {
+                        #[cfg(target_os = "linux")]
+                        WorktreeTargetLiveness::Clear => {}
+                        #[cfg(target_os = "linux")]
+                        WorktreeTargetLiveness::Live(evidence) => bail!(
+                            "pending removal '{}' refused target liveness state=live before quarantine: {}",
+                            operation.name,
+                            serde_json::to_string(&evidence)
+                                .context("failed to encode target liveness evidence")?
+                        ),
+                        WorktreeTargetLiveness::Unknown(evidence) => bail!(
+                            "pending removal '{}' refused target liveness state=unknown before quarantine: {}",
+                            operation.name,
+                            serde_json::to_string(&evidence)
+                                .context("failed to encode target liveness evidence")?
+                        ),
+                    }
+                }
+                match operation.removal_safety.as_ref() {
+                    Some(ManagedRemovalSafety::GarbageCollection { dirtiness, .. }) => {
+                        let current = gc_worktree_dirtiness(&verified.path)?;
+                        let current_snapshot =
+                            managed_gc_dirtiness_snapshot(&current).with_context(|| {
+                                format!(
+                                    "pending GC removal '{}' observed tracked changes before quarantine",
+                                    operation.name
+                                )
+                            })?;
+                        if &current_snapshot != dirtiness {
+                            bail!(
+                                "pending GC removal '{}' dirtiness changed before quarantine",
+                                operation.name
+                            );
+                        }
+                    }
+                    Some(ManagedRemovalSafety::Explicit) if operation.force => {}
+                    Some(ManagedRemovalSafety::Explicit) => {
+                        ensure_clean_worktree(&verified.path).with_context(|| {
+                            format!(
+                                "pending explicit removal '{}' requires a clean worktree",
+                                operation.name
+                            )
+                        })?;
+                    }
+                    Some(ManagedRemovalSafety::RunRetirement { .. }) => {
+                        unreachable!("RunRetirement handled above")
+                    }
+                    None => bail!(
+                        "legacy pending removal '{}' has ambiguous safety state; rerun explicit remove --force to reauthorize it",
+                        operation.name
+                    ),
+                }
             }
         }
         ensure_removal_worktree_lock(repo, &binding)?;
@@ -3516,13 +3996,27 @@ fn recover_remove_operation(
         ensure_original_binding_absent(&binding.path, "worktree")?;
         ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
         if operation.delete_branch {
-            compare_and_delete_local_branch(
-                repo,
-                &binding.branch,
-                expected_branch_oid.context("remove operation lacks expected branch OID")?,
-                true,
-                "managed worktree removal",
-            )?;
+            let expected = expected_branch_oid.context("remove operation lacks expected branch OID")?;
+            if let Some(ManagedRemovalSafety::RunRetirement { eligibility, .. }) =
+                operation.removal_safety.as_ref()
+            {
+                compare_and_delete_run_retirement_branch(
+                    repo,
+                    &binding.branch,
+                    expected,
+                    eligibility,
+                    true,
+                    "managed run lane retirement",
+                )?;
+            } else {
+                compare_and_delete_local_branch(
+                    repo,
+                    &binding.branch,
+                    expected,
+                    true,
+                    "managed worktree removal",
+                )?;
+            }
         }
         operation.phase = ManagedWorktreeOperationPhase::BranchDeleted;
         registry
@@ -3541,7 +4035,8 @@ fn recover_remove_operation(
     store.verify_authenticated_registry(lock, registry)?;
     registry.records.remove(&operation.name);
     registry.operations.remove(&operation.name);
-    store.save(lock, registry)
+    store.save(lock, registry)?;
+    Ok(RemoveRecoveryOutcome::Completed)
 }
 
 fn path_entry_exists(path: &Path) -> Result<bool> {
@@ -3806,6 +4301,188 @@ fn compare_and_delete_local_branch(
     transaction
         .commit()
         .with_context(|| format!("failed to commit branch '{branch}' deletion for {action}"))
+}
+
+#[cfg(test)]
+type RunRetirementPostCommitHook =
+    Box<dyn Fn(&Repository, &str) -> Result<()> + Send + Sync + 'static>;
+
+#[cfg(test)]
+static RUN_RETIREMENT_POST_COMMIT_HOOK: std::sync::Mutex<Option<RunRetirementPostCommitHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct RunRetirementPostCommitHookGuard;
+
+#[cfg(test)]
+impl Drop for RunRetirementPostCommitHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = RUN_RETIREMENT_POST_COMMIT_HOOK.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(test)]
+fn set_run_retirement_post_commit_hook(
+    hook: RunRetirementPostCommitHook,
+) -> RunRetirementPostCommitHookGuard {
+    if let Ok(mut guard) = RUN_RETIREMENT_POST_COMMIT_HOOK.lock() {
+        *guard = Some(hook);
+    }
+    RunRetirementPostCommitHookGuard
+}
+
+#[cfg(test)]
+fn run_retirement_post_commit_hook(repo: &Repository, integration_ref: &str) -> Result<()> {
+    let guard = RUN_RETIREMENT_POST_COMMIT_HOOK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("run retirement post-commit hook mutex poisoned"))?;
+    if let Some(hook) = guard.as_ref() {
+        hook(repo, integration_ref)?;
+    }
+    Ok(())
+}
+
+/// Deletes a MARS-owned retiring branch while enforcing direct-reference checks
+/// and integration-ref ancestry under held libgit2 transactions.
+///
+/// For `MergedInto`, two separate `git2::Transaction` instances are locked in
+/// deterministic lexicographical order so `retiring_tx.commit()` cannot unlock
+/// `integration_ref` before `retiring_ref` is deleted (libgit2 1.9.3 iterates
+/// a single transaction's lock map in hash order and unlocks unmodified refs).
+fn compare_and_delete_run_retirement_branch(
+    repo: &Repository,
+    branch: &str,
+    expected: Oid,
+    eligibility: &RunRetirementBranchEligibility,
+    missing_ok: bool,
+    action: &str,
+) -> Result<()> {
+    validate_branch_name(branch)?;
+    let retiring_ref = format!("refs/heads/{branch}");
+    match eligibility {
+        RunRetirementBranchEligibility::ZeroCommit { base_oid } => {
+            let expected_base = Oid::from_str(base_oid)
+                .context("run retirement zero-commit eligibility has malformed base OID")?;
+            if expected != expected_base {
+                bail!(
+                    "branch '{branch}' expected OID {expected} does not match zero-commit base OID {expected_base} for {action}; preserving it"
+                );
+            }
+            let mut retiring_tx = repo
+                .transaction()
+                .with_context(|| format!("failed to start ref transaction for {action}"))?;
+            retiring_tx
+                .lock_ref(&retiring_ref)
+                .with_context(|| format!("failed to lock branch '{branch}' for {action}"))?;
+            match inspect_direct_local_branch_oid(repo, &retiring_ref)? {
+                None if missing_ok => return Ok(()),
+                None => bail!("branch '{branch}' disappeared before {action}"),
+                Some((_, kind)) if kind != git2::ReferenceType::Direct => bail!(
+                    "branch '{branch}' is not a direct reference before {action}; preserving it"
+                ),
+                Some((observed, _)) if observed != expected => bail!(
+                    "branch '{branch}' changed before {action}; expected {expected}, observed {observed}; preserving it"
+                ),
+                Some(_) => {}
+            }
+            retiring_tx
+                .remove(&retiring_ref)
+                .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;
+            retiring_tx
+                .commit()
+                .with_context(|| format!("failed to commit branch '{branch}' deletion for {action}"))
+        }
+        RunRetirementBranchEligibility::MergedInto { integration_ref } => {
+            let canonical_integration_ref =
+                validate_run_retirement_integration_ref_format(integration_ref, branch)?;
+            let mut integration_tx = repo.transaction().with_context(|| {
+                format!("failed to start integration ref transaction for {action}")
+            })?;
+            let mut retiring_tx = repo
+                .transaction()
+                .with_context(|| format!("failed to start retiring ref transaction for {action}"))?;
+            if canonical_integration_ref.as_str() < retiring_ref.as_str() {
+                integration_tx
+                    .lock_ref(&canonical_integration_ref)
+                    .with_context(|| {
+                        format!(
+                            "failed to lock integration ref '{canonical_integration_ref}' for {action}"
+                        )
+                    })?;
+                retiring_tx
+                    .lock_ref(&retiring_ref)
+                    .with_context(|| format!("failed to lock branch '{branch}' for {action}"))?;
+            } else {
+                retiring_tx
+                    .lock_ref(&retiring_ref)
+                    .with_context(|| format!("failed to lock branch '{branch}' for {action}"))?;
+                integration_tx
+                    .lock_ref(&canonical_integration_ref)
+                    .with_context(|| {
+                        format!(
+                            "failed to lock integration ref '{canonical_integration_ref}' for {action}"
+                        )
+                    })?;
+            }
+            match inspect_direct_local_branch_oid(repo, &retiring_ref)? {
+                None if missing_ok => {
+                    drop(retiring_tx);
+                    drop(integration_tx);
+                    return Ok(());
+                }
+                None => bail!("branch '{branch}' disappeared before {action}"),
+                Some((_, kind)) if kind != git2::ReferenceType::Direct => bail!(
+                    "branch '{branch}' is not a direct reference before {action}; preserving it"
+                ),
+                Some((observed, _)) if observed != expected => bail!(
+                    "branch '{branch}' changed before {action}; expected {expected}, observed {observed}; preserving it"
+                ),
+                Some(_) => {}
+            }
+            let Some((trunk_oid, trunk_kind)) =
+                inspect_direct_local_branch_oid(repo, &canonical_integration_ref)?
+            else {
+                bail!(
+                    "integration reference '{canonical_integration_ref}' disappeared before {action}; preserving branch '{branch}'"
+                );
+            };
+            if trunk_kind != git2::ReferenceType::Direct {
+                bail!(
+                    "integration reference '{canonical_integration_ref}' is not a direct reference before {action}; preserving branch '{branch}'"
+                );
+            }
+            repo.find_commit(trunk_oid).with_context(|| {
+                format!(
+                    "integration reference '{canonical_integration_ref}' does not point to a commit before {action}"
+                )
+            })?;
+            let is_merged = expected == trunk_oid
+                || repo
+                    .graph_descendant_of(trunk_oid, expected)
+                    .with_context(|| {
+                        format!(
+                            "failed to verify branch '{branch}' ancestry against '{canonical_integration_ref}' before {action}"
+                        )
+                    })?;
+            if !is_merged {
+                bail!(
+                    "branch '{branch}' ({expected}) is no longer an ancestor of '{canonical_integration_ref}' ({trunk_oid}) before {action}; preserving it"
+                );
+            }
+            retiring_tx
+                .remove(&retiring_ref)
+                .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;
+            retiring_tx
+                .commit()
+                .with_context(|| format!("failed to commit branch '{branch}' deletion for {action}"))?;
+            #[cfg(test)]
+            run_retirement_post_commit_hook(repo, &canonical_integration_ref)?;
+            drop(integration_tx);
+            Ok(())
+        }
+    }
 }
 
 fn local_branch_oid(repo: &Repository, branch: &str) -> Result<Option<Oid>> {
