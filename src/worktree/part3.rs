@@ -2169,20 +2169,18 @@ fn validate_run_retirement_eligibility_metadata(
     }
 }
 
-fn lock_run_retirement_claims(repo: &Repository) -> Result<Option<LockedClaimsSnapshot>> {
-    let Some(state_root) = crate::repository_state::existing_shared_path(repo)? else {
-        return Ok(None);
-    };
-    if !path_entry_exists(&state_root.join(ClaimsStatePresence::Authenticated.root_name()))?
-        && !path_entry_exists(&state_root.join(ClaimsStatePresence::Legacy.file_name()))?
-    {
-        return Ok(None);
-    }
+fn lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot> {
     let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
-    let snapshot = SyncStore::open(repo_path)?
+    SyncStore::open(repo_path)?
         .lock_authenticated_snapshot()
-        .context("failed to lock authenticated claims for run retirement")?;
-    Ok(Some(snapshot))
+        .context("failed to lock authenticated claims for run retirement")
+}
+
+fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot> {
+    let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+    SyncStore::open(repo_path)?
+        .try_lock_authenticated_snapshot()
+        .context("failed to acquire non-blocking claims lock for run retirement recovery")
 }
 
 enum RunRetirementEligibilityCheck {
@@ -3716,18 +3714,18 @@ fn recover_remove_operation(
                         .claims()
                         .iter()
                         .any(|claim| claim.agent_id == binding.name)
-                } else if let Some(snapshot) = lock_run_retirement_claims(repo)? {
+                } else {
+                    let snapshot = try_lock_run_retirement_claims(repo)?;
                     let active = snapshot
                         .claims()
                         .iter()
                         .any(|claim| claim.agent_id == binding.name);
-                    // Retain the claims lock across cleanliness, eligibility,
-                    // and quarantine so no concurrent claim can be acquired
-                    // before destructive quarantine begins.
+                    // Retain the non-blocking claims lock across cleanliness,
+                    // eligibility, and quarantine so no concurrent claim can
+                    // be acquired before destructive quarantine begins, while
+                    // never blocking in reverse lock order under registry_lock.
                     _recovery_claims_guard = Some(snapshot);
                     active
-                } else {
-                    false
                 };
                 if claim_active {
                     let outcome = abort_prepared_run_retirement(
@@ -4406,6 +4404,12 @@ fn inspect_foreign_worktree_lock(
         "MACO removal quarantine; child process must be stopped";
     let is_removal_reason =
         |reason: &str| matches!(reason, REMOVAL_LOCK_REASON | LEGACY_REMOVAL_LOCK_REASON);
+    if path_entry_exists(&binding.metadata_dir.join("index.lock"))? {
+        return Ok(Some(format!(
+            "managed worktree '{}' has an active Git index lock",
+            binding.name
+        )));
+    }
     let Ok(worktree) = repo.find_worktree(&binding.name) else {
         return Ok(None);
     };
@@ -4549,29 +4553,45 @@ fn run_retirement_post_commit_hook(repo: &Repository, integration_ref: &str) -> 
 
 fn ensure_branch_not_checked_out(repo: &Repository, branch: &str, action: &str) -> Result<()> {
     let target_ref = format!("refs/heads/{branch}");
-    if let Ok(head) = repo.find_reference("HEAD") {
-        if head.symbolic_target() == Ok(Some(target_ref.as_str())) {
-            bail!(
-                "branch '{branch}' is currently checked out in the primary worktree before {action}; preserving it"
-            );
-        }
+    let head = repo
+        .find_reference("HEAD")
+        .with_context(|| format!("failed to inspect primary HEAD before {action}"))?;
+    let head_sym = head
+        .symbolic_target()
+        .with_context(|| format!("failed to decode primary HEAD target before {action}"))?;
+    if head_sym == Some(target_ref.as_str()) {
+        bail!(
+            "branch '{branch}' is currently checked out in the primary worktree before {action}; preserving it"
+        );
     }
-    if let Ok(worktrees) = repo.worktrees() {
-        for idx in 0..worktrees.len() {
-            let Ok(Some(wt_name)) = worktrees.get(idx) else {
-                continue;
-            };
-            if let Ok(wt) = repo.find_worktree(wt_name) {
-                if let Ok(wt_repo) = Repository::open_from_worktree(&wt) {
-                    if let Ok(wt_head) = wt_repo.find_reference("HEAD") {
-                        if wt_head.symbolic_target() == Ok(Some(target_ref.as_str())) {
-                            bail!(
-                                "branch '{branch}' is currently checked out in linked worktree '{wt_name}' before {action}; preserving it"
-                            );
-                        }
-                    }
-                }
-            }
+    let worktrees = repo
+        .worktrees()
+        .with_context(|| format!("failed to enumerate linked worktrees before {action}"))?;
+    for idx in 0..worktrees.len() {
+        let wt_name = worktrees
+            .get(idx)
+            .with_context(|| {
+                format!("failed to decode linked worktree name at index {idx} before {action}")
+            })?
+            .with_context(|| {
+                format!("linked worktree name at index {idx} was missing before {action}")
+            })?;
+        let wt = repo.find_worktree(wt_name).with_context(|| {
+            format!("failed to open linked worktree '{wt_name}' before {action}")
+        })?;
+        let wt_repo = Repository::open_from_worktree(&wt).with_context(|| {
+            format!("failed to open repository for linked worktree '{wt_name}' before {action}")
+        })?;
+        let wt_head = wt_repo.find_reference("HEAD").with_context(|| {
+            format!("failed to inspect HEAD of linked worktree '{wt_name}' before {action}")
+        })?;
+        let wt_head_sym = wt_head.symbolic_target().with_context(|| {
+            format!("failed to decode HEAD target of linked worktree '{wt_name}' before {action}")
+        })?;
+        if wt_head_sym == Some(target_ref.as_str()) {
+            bail!(
+                "branch '{branch}' is currently checked out in linked worktree '{wt_name}' before {action}; preserving it"
+            );
         }
     }
     Ok(())
