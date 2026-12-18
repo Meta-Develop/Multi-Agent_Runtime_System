@@ -1948,6 +1948,11 @@ fn merge_isolated_worker_outcome(
     }
     outcome.budget_dispatch_stopped |= child.budget_dispatch_stopped;
     outcome.external_containment_failed |= child.external_containment_failed;
+    if !child.assignment_failed && !child.authority_requires_quarantine() {
+        outcome
+            .created_worktree_incarnations
+            .append(&mut child.created_worktree_incarnations);
+    }
 }
 
 fn refuse_stopped_isolated_worker(
@@ -22260,3 +22265,35 @@ mod managed_parent_process_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod worker_dispatch_limits_tests;
+
+#[cfg(test)]
+#[test]
+fn merge_isolated_worker_outcome_propagates_only_eligible_incarnations() {
+    let eligible_binding = crate::worktree::ManagedWorktreeIncarnationBinding {
+        name: "isolated-worker-ok".to_string(),
+        generation: 1,
+        nonce: "nonce-ok".to_string(),
+        created_branch_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        branch_created_by_mars: true,
+    };
+    let failed_binding = crate::worktree::ManagedWorktreeIncarnationBinding {
+        name: "isolated-worker-failed".to_string(),
+        generation: 1,
+        nonce: "nonce-fail".to_string(),
+        created_branch_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        branch_created_by_mars: true,
+    };
+    let mut parent = AssignmentExecutionOutcome::default();
+    let child_ok = AssignmentExecutionOutcome {
+        created_worktree_incarnations: vec![eligible_binding.clone()],
+        ..AssignmentExecutionOutcome::default()
+    };
+    let child_failed = AssignmentExecutionOutcome {
+        assignment_failed: true,
+        created_worktree_incarnations: vec![failed_binding],
+        ..AssignmentExecutionOutcome::default()
+    };
+    merge_isolated_worker_outcome(&mut parent, child_ok);
+    merge_isolated_worker_outcome(&mut parent, child_failed);
+    assert_eq!(parent.created_worktree_incarnations, vec![eligible_binding]);
+}

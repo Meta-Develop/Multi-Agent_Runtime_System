@@ -325,6 +325,7 @@ pub enum RunLanePreservationReason {
     IntegrationRefInvalidOrNotAncestor,
     BranchTipMoved,
     PendingOperationPresent,
+    ForeignWorktreeLock,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2900,12 +2901,13 @@ impl WorktreeManager {
         let repo = self.open_repository()?;
         let claim_boundary = NeutralClaimBoundary::acquire(&repo, &validated.options.agent_id)?;
         let result = (|| -> Result<WorktreeRecord> {
-            let record = self.create_disabled_legacy(
+            let (record, _) = self.create_disabled_legacy_with_incarnation_and_claims(
                 validated.options,
                 CreationCleanliness::Bound(cleanliness),
                 WorktreeCreationPolicy::NeutralFresh {
                     exact_base_oid: validated.exact_base_oid,
                 },
+                Some(&claim_boundary.snapshot),
             )?;
             cleanliness.require_clean_for_manager(self)?;
             Ok(record)
@@ -3014,13 +3016,16 @@ impl WorktreeManager {
         let validated = options.validate()?;
         let repo = self.open_repository()?;
         let claim_boundary = NeutralClaimBoundary::acquire(&repo, &validated.options.agent_id)?;
-        let result = self.create_disabled_legacy(
-            validated.options,
-            CreationCleanliness::TestOnly,
-            WorktreeCreationPolicy::NeutralFresh {
-                exact_base_oid: validated.exact_base_oid,
-            },
-        );
+        let result = self
+            .create_disabled_legacy_with_incarnation_and_claims(
+                validated.options,
+                CreationCleanliness::TestOnly,
+                WorktreeCreationPolicy::NeutralFresh {
+                    exact_base_oid: validated.exact_base_oid,
+                },
+                Some(&claim_boundary.snapshot),
+            )
+            .map(|(record, _)| record);
         finish_with_neutral_claim_lock_verification(result, claim_boundary.verify())
     }
 
@@ -3041,6 +3046,22 @@ impl WorktreeManager {
         options: WorktreeCreateOptions,
         cleanliness: CreationCleanliness<'_>,
         creation_policy: WorktreeCreationPolicy,
+    ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
+        self.create_disabled_legacy_with_incarnation_and_claims(
+            options,
+            cleanliness,
+            creation_policy,
+            None,
+        )
+    }
+
+    #[allow(dead_code)]
+    fn create_disabled_legacy_with_incarnation_and_claims(
+        &self,
+        options: WorktreeCreateOptions,
+        cleanliness: CreationCleanliness<'_>,
+        creation_policy: WorktreeCreationPolicy,
+        held_claims: Option<&LockedClaimsSnapshot>,
     ) -> Result<(WorktreeRecord, ManagedWorktreeIncarnationBinding)> {
         #[cfg(test)]
         let _create_gap_hook_guard = CreateCheckoutGapHookGuard;
@@ -3104,12 +3125,13 @@ impl WorktreeManager {
                 Some((name, branch_name))
             }
         };
-        recover_pending_operations_with_creation_cleanliness(
+        recover_pending_operations_with_creation_cleanliness_and_claims(
             &repo,
             &registry_store,
             &registry_lock,
             &mut registry,
             cleanliness,
+            held_claims,
         )?;
         let (name, branch_name) = match neutral_identity {
             Some(identity) => identity,
@@ -3701,6 +3723,13 @@ impl WorktreeManager {
 
             let verified =
                 verify_managed_worktree_binding(&repo, &registry_store.repository, &binding, true)?;
+            if let Some(foreign_reason) = inspect_foreign_worktree_lock(&repo, &binding)? {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::ForeignWorktreeLock,
+                    foreign_reason,
+                ));
+            }
             match gc_worktree_dirtiness(&verified.path)? {
                 WorktreeGcDirtiness::Clean => {}
                 WorktreeGcDirtiness::TrackedDirty(_) | WorktreeGcDirtiness::UntrackedOnly(_) => {

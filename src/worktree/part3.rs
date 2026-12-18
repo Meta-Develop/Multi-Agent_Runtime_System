@@ -2394,6 +2394,24 @@ fn recover_pending_operations_without_creation_cleanliness(
     registry: &mut ManagedWorktreeRegistry,
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
 ) -> Result<()> {
+    recover_pending_operations_without_creation_cleanliness_and_claims(
+        repo,
+        store,
+        lock,
+        registry,
+        held_removal_lease,
+        None,
+    )
+}
+
+fn recover_pending_operations_without_creation_cleanliness_and_claims(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
+    held_claims: Option<&LockedClaimsSnapshot>,
+) -> Result<()> {
     let names = registry.operations.keys().cloned().collect::<Vec<_>>();
     for name in &names {
         store.verify_authenticated_registry(lock, registry)?;
@@ -2455,13 +2473,15 @@ fn recover_pending_operations_without_creation_cleanliness(
         if operation.kind == ManagedWorktreeOperationKind::Create {
             continue;
         }
-        recover_remove_operation_with_lease(
+        let _ = recover_remove_operation_with_lease_and_claims(
             repo,
             store,
             lock,
             registry,
             operation,
             held_removal_lease,
+            held_claims,
+            &worktree_target_liveness,
         )?;
     }
     store.verify_authenticated_registry(lock, registry)
@@ -2474,6 +2494,24 @@ fn recover_pending_operations_with_claims(
     registry: &mut ManagedWorktreeRegistry,
     held_claims: Option<&LockedClaimsSnapshot>,
 ) -> Result<()> {
+    recover_pending_operations_without_creation_cleanliness_and_claims(
+        repo,
+        store,
+        lock,
+        registry,
+        None,
+        held_claims,
+    )
+}
+
+fn recover_pending_operations_with_creation_cleanliness_and_claims(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    cleanliness: CreationCleanliness<'_>,
+    held_claims: Option<&LockedClaimsSnapshot>,
+) -> Result<()> {
     recover_pending_operations_with_authority_and_claims(
         repo,
         store,
@@ -2481,7 +2519,7 @@ fn recover_pending_operations_with_claims(
         registry,
         None,
         held_claims,
-        CreationCleanliness::NonpublishableSimulation,
+        cleanliness,
     )
 }
 
@@ -2543,25 +2581,6 @@ fn recover_pending_operations_with_authority_and_claims(
         }
     }
     reconcile_creation_locks(repo, store, lock, registry, cleanliness)
-}
-
-fn recover_remove_operation_with_lease(
-    repo: &Repository,
-    store: &ManagedWorktreeRegistryStore,
-    lock: &ManagedWorktreeRegistryLock,
-    registry: &mut ManagedWorktreeRegistry,
-    operation: ManagedWorktreeOperation,
-    held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
-) -> Result<()> {
-    recover_remove_operation_with_lease_using_target_liveness(
-        repo,
-        store,
-        lock,
-        registry,
-        operation,
-        held_removal_lease,
-        &worktree_target_liveness,
-    )
 }
 
 enum RemoveRecoveryOutcome {
@@ -3740,6 +3759,28 @@ fn recover_remove_operation(
                     &binding,
                     operation.delete_branch,
                 )?;
+                if let Some(foreign_reason) = inspect_foreign_worktree_lock(repo, &binding)? {
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::ForeignWorktreeLock,
+                            foreign_reason,
+                        ),
+                    );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
+                }
                 let current_target = gc_target_if_present(&verified.path)?;
                 if let Err(error) =
                     ensure_gc_target_snapshot_matches(&operation.name, &target, current_target.as_ref())
@@ -4357,6 +4398,31 @@ fn ensure_removal_worktree_lock(repo: &Repository, binding: &ManagedWorktreeBind
     }
 }
 
+fn inspect_foreign_worktree_lock(
+    repo: &Repository,
+    binding: &ManagedWorktreeBinding,
+) -> Result<Option<String>> {
+    const LEGACY_REMOVAL_LOCK_REASON: &str =
+        "MACO removal quarantine; child process must be stopped";
+    let is_removal_reason =
+        |reason: &str| matches!(reason, REMOVAL_LOCK_REASON | LEGACY_REMOVAL_LOCK_REASON);
+    let Ok(worktree) = repo.find_worktree(&binding.name) else {
+        return Ok(None);
+    };
+    match worktree
+        .is_locked()
+        .with_context(|| format!("failed to inspect worktree lock for '{}'", binding.name))?
+    {
+        WorktreeLockStatus::Unlocked => Ok(None),
+        WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => Ok(None),
+        WorktreeLockStatus::Locked(reason) => Ok(Some(format!(
+            "managed worktree '{}' is locked by another owner ({})",
+            binding.name,
+            reason.unwrap_or_else(|| "no reason recorded".to_string())
+        ))),
+    }
+}
+
 fn unlock_verified_removal_worktree_lock(
     repo: &Repository,
     binding: &ManagedWorktreeBinding,
@@ -4447,6 +4513,7 @@ static RUN_RETIREMENT_POST_COMMIT_HOOK: std::sync::Mutex<Option<RunRetirementPos
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
+#[allow(dead_code)]
 struct RunRetirementPostCommitHookGuard;
 
 #[cfg(test)]
@@ -4459,6 +4526,7 @@ impl Drop for RunRetirementPostCommitHookGuard {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn set_run_retirement_post_commit_hook(
     hook: RunRetirementPostCommitHook,
 ) -> RunRetirementPostCommitHookGuard {
@@ -4475,6 +4543,36 @@ fn run_retirement_post_commit_hook(repo: &Repository, integration_ref: &str) -> 
         .map_err(|_| anyhow::anyhow!("run retirement post-commit hook mutex poisoned"))?;
     if let Some(hook) = guard.as_ref() {
         hook(repo, integration_ref)?;
+    }
+    Ok(())
+}
+
+fn ensure_branch_not_checked_out(repo: &Repository, branch: &str, action: &str) -> Result<()> {
+    let target_ref = format!("refs/heads/{branch}");
+    if let Ok(head) = repo.find_reference("HEAD") {
+        if head.symbolic_target() == Ok(Some(target_ref.as_str())) {
+            bail!(
+                "branch '{branch}' is currently checked out in the primary worktree before {action}; preserving it"
+            );
+        }
+    }
+    if let Ok(worktrees) = repo.worktrees() {
+        for idx in 0..worktrees.len() {
+            let Ok(Some(wt_name)) = worktrees.get(idx) else {
+                continue;
+            };
+            if let Ok(wt) = repo.find_worktree(wt_name) {
+                if let Ok(wt_repo) = Repository::open_from_worktree(&wt) {
+                    if let Ok(wt_head) = wt_repo.find_reference("HEAD") {
+                        if wt_head.symbolic_target() == Ok(Some(target_ref.as_str())) {
+                            bail!(
+                                "branch '{branch}' is currently checked out in linked worktree '{wt_name}' before {action}; preserving it"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -4522,6 +4620,7 @@ fn compare_and_delete_run_retirement_branch(
                 ),
                 Some(_) => {}
             }
+            ensure_branch_not_checked_out(repo, branch, action)?;
             retiring_tx
                 .remove(&retiring_ref)
                 .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;
@@ -4606,6 +4705,7 @@ fn compare_and_delete_run_retirement_branch(
                     "branch '{branch}' ({expected}) is no longer an ancestor of '{canonical_integration_ref}' ({trunk_oid}) before {action}; preserving it"
                 );
             }
+            ensure_branch_not_checked_out(repo, branch, action)?;
             retiring_tx
                 .remove(&retiring_ref)
                 .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;

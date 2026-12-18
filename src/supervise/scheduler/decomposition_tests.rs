@@ -5643,6 +5643,7 @@ fn finalize_does_not_coerce_environment_none_to_zero() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn persist_retires_finalized_zero_commit_run_lane_after_finalize_and_checkpoint() {
     let (_temp, repo) = test_repository();
@@ -5748,6 +5749,7 @@ fn persist_retires_finalized_zero_commit_run_lane_after_finalize_and_checkpoint(
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
     // Case A: artifact_writer.finalize fails (active unclosed scratch without quiescence).
@@ -5811,7 +5813,7 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
         .expect_err("artifact finalize failure must fail persist");
         let err_msg = format!("{err:#}");
         assert!(
-            err_msg.contains("scratch") || err_msg.contains("finalize"),
+            err_msg.contains("outstanding scratch"),
             "unexpected artifact finalize error: {err_msg}"
         );
         assert!(
