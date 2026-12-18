@@ -12,9 +12,9 @@
 //!   and newly admitted O1 departments is serialized via explicit `depends_on`
 //!   edges recorded in an append-only [`PlanRevision`] ledger.
 
-use super::escalation::{EscalationDispositionState, RunEscalationLedger};
+use super::escalation::{EscalationDispositionState, EscalationProposalKind, RunEscalationLedger};
 use super::{AgentRole, OrchestratorAssignment};
-use crate::sync::paths_overlap;
+use crate::sync::{normalize_repo_relative_path, paths_overlap};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,10 +114,11 @@ impl DynamicO1ExpansionController {
                     assignment.id
                 );
             }
+            let normalized_paths = normalize_assignment_scope(assignment)?;
             tracked_assignments.insert(
                 assignment.id.clone(),
                 TrackedAssignmentScope {
-                    assigned_paths: assignment.assigned_paths.clone(),
+                    assigned_paths: normalized_paths,
                 },
             );
         }
@@ -140,8 +141,8 @@ impl DynamicO1ExpansionController {
     }
 
     /// Admits one or more dynamically planned O1 departments under strict
-    /// Single-O2 authority, depth, budget, round-ceiling, and disjoint-claim
-    /// serialization guards.
+    /// Single-O2 authority, depth, budget, round-ceiling, autonomy/human-gate,
+    /// atomic staging, and normalized disjoint-claim serialization guards.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_o1_expansion(
         &mut self,
@@ -151,6 +152,7 @@ impl DynamicO1ExpansionController {
         rationale: String,
         ledger: &mut RunEscalationLedger,
         remaining_budget_ok: bool,
+        human_approval_evidence: Option<&str>,
     ) -> Result<DynamicO1AdmissionOutcome> {
         // 1. Single O2 Authority Guard: only top-level O2 (`Supervisor`) may expand O1s.
         if caller_role != AgentRole::Supervisor {
@@ -168,15 +170,35 @@ impl DynamicO1ExpansionController {
         if rationale.trim().is_empty() {
             bail!("dynamic O1 expansion requires a non-empty rationale");
         }
+        let mut unique_triggers = BTreeSet::new();
+        let mut requires_human_gate = !self.policy.autonomous_within_budget;
         for proposal_id in &trigger_proposal_ids {
-            if ledger.get(proposal_id).is_none() {
+            if !unique_triggers.insert(proposal_id.as_str()) {
+                bail!(
+                    "duplicate trigger escalation proposal ID '{proposal_id}' in admission request"
+                );
+            }
+            let Some(record) = ledger.get(proposal_id) else {
                 bail!("dynamic O1 expansion references unknown proposal '{proposal_id}'");
+            };
+            match &record.state {
+                EscalationDispositionState::Pending => {
+                    if record.proposal.kind == EscalationProposalKind::HumanDecisionRequired {
+                        requires_human_gate = true;
+                    }
+                }
+                EscalationDispositionState::AwaitingHuman { .. } => {
+                    requires_human_gate = true;
+                }
+                other => bail!(
+                    "dynamic O1 expansion cannot use proposal '{proposal_id}' in state {other:?}"
+                ),
             }
         }
 
-        // 2. Fixed 3-tier hierarchy guard (`O2 -> O1 -> Terminal`): ensure every
-        //    admitted assignment is O1-level (never a peer Supervisor / O2) with
-        //    non-empty unique IDs.
+        // 2. Fixed 3-tier hierarchy guard (`O2 -> O1 -> Terminal`): require
+        //    `ChildOrchestrator` at O1 tier and terminal roles only for nested
+        //    workers, with normalized non-empty unique IDs and scopes.
         if self.max_depth > MAX_RUN_SCOPED_HIERARCHY_DEPTH {
             bail!(
                 "hierarchy depth {} exceeds fixed 3-tier ceiling {MAX_RUN_SCOPED_HIERARCHY_DEPTH}",
@@ -184,11 +206,13 @@ impl DynamicO1ExpansionController {
             );
         }
         let mut seen_new_ids = BTreeSet::new();
+        let mut normalized_new_scopes = Vec::with_capacity(new_assignments.len());
         for assignment in &new_assignments {
-            if assignment.role == AgentRole::Supervisor {
+            if assignment.role != AgentRole::ChildOrchestrator {
                 bail!(
-                    "single-O2 invariant violation: dynamic expansion assignment '{}' cannot have role Supervisor",
-                    assignment.id
+                    "single-O2 invariant violation: dynamic expansion assignment '{}' must have role ChildOrchestrator (got {:?})",
+                    assignment.id,
+                    assignment.role
                 );
             }
             if assignment.id.trim().is_empty() {
@@ -213,10 +237,43 @@ impl DynamicO1ExpansionController {
                         assignment.id
                     );
                 }
+                if matches!(
+                    worker.role,
+                    AgentRole::Supervisor | AgentRole::ChildOrchestrator
+                ) {
+                    bail!(
+                        "fixed 3-tier hierarchy violation: nested worker '{}' under O1 '{}' cannot have role {:?}",
+                        worker.id,
+                        assignment.id,
+                        worker.role
+                    );
+                }
             }
+            normalized_new_scopes.push(normalize_assignment_scope(assignment)?);
         }
 
-        // 3. Replan round ceiling, shared max_child_assignments, and budget guards.
+        // 3. Autonomy policy, human-decision gate, replan round ceiling, shared
+        //    `max_child_assignments`, and budget guards.
+        let has_human_approval = human_approval_evidence.is_some_and(|ev| !ev.trim().is_empty());
+        if requires_human_gate && !has_human_approval {
+            let reason = if !self.policy.autonomous_within_budget {
+                "dynamic O1 expansion requires explicit human approval under current policy"
+                    .to_string()
+            } else {
+                "trigger escalation requires explicit human approval evidence before O1 expansion"
+                    .to_string()
+            };
+            for proposal_id in &trigger_proposal_ids {
+                if matches!(
+                    ledger.get(proposal_id).map(|r| &r.state),
+                    Some(EscalationDispositionState::Pending)
+                ) {
+                    ledger.request_human_decision(proposal_id, reason.clone())?;
+                }
+            }
+            return Ok(DynamicO1AdmissionOutcome::RequiresHumanApproval { reason });
+        }
+
         let next_revision = self
             .revisions
             .len()
@@ -272,21 +329,24 @@ impl DynamicO1ExpansionController {
             return Ok(DynamicO1AdmissionOutcome::RequiresHumanApproval { reason });
         }
 
-        // 4. Disjoint claim-scope serialization: record explicit dependency
-        //    edges `(new_o1_id, existing_overlapping_id)` whenever a newly added
-        //    O1 overlaps `assigned_paths` with any existing or earlier-in-batch
-        //    assignment so the scheduler serializes them strictly.
+        // 4. Atomic staging: compute normalized overlap dependency edges and
+        //    stage ledger approvals on clones so a failed admission never
+        //    partially mutates controller or ledger state.
+        let mut staged_tracked = self.tracked_assignments.clone();
         let mut added_dependency_edges = Vec::new();
-        for assignment in &new_assignments {
-            for (existing_id, existing_scope) in &self.tracked_assignments {
-                if scopes_overlap(&assignment.assigned_paths, &existing_scope.assigned_paths) {
+        for (assignment, normalized_paths) in new_assignments
+            .iter()
+            .zip(normalized_new_scopes.into_iter())
+        {
+            for (existing_id, existing_scope) in &staged_tracked {
+                if scopes_overlap(&normalized_paths, &existing_scope.assigned_paths) {
                     added_dependency_edges.push((assignment.id.clone(), existing_id.clone()));
                 }
             }
-            self.tracked_assignments.insert(
+            staged_tracked.insert(
                 assignment.id.clone(),
                 TrackedAssignmentScope {
-                    assigned_paths: assignment.assigned_paths.clone(),
+                    assigned_paths: normalized_paths,
                 },
             );
         }
@@ -295,8 +355,14 @@ impl DynamicO1ExpansionController {
             .iter()
             .map(|assignment| assignment.id.clone())
             .collect();
+        let mut staged_ledger = ledger.clone();
         for proposal_id in &trigger_proposal_ids {
-            ledger.approve_replan(proposal_id, next_revision, added_o1_assignment_ids.clone())?;
+            staged_ledger.approve_replan(
+                proposal_id,
+                next_revision,
+                added_o1_assignment_ids.clone(),
+                human_approval_evidence,
+            )?;
         }
 
         let revision = PlanRevision {
@@ -306,22 +372,30 @@ impl DynamicO1ExpansionController {
             added_dependency_edges,
             rationale,
         };
+        // Commit all staged state atomically after every fallible check passed.
+        self.tracked_assignments = staged_tracked;
         self.revisions.push(revision.clone());
+        *ledger = staged_ledger;
         Ok(DynamicO1AdmissionOutcome::Admitted {
             revision,
             admitted_assignments: new_assignments,
         })
     }
 
-    /// Records verified completion of an assignment and automatically resolves
-    /// any `ApprovedReplan` escalation proposals whose spawned O1 assignments
-    /// have all succeeded.
+    /// Records verified completion of a known tracked assignment and
+    /// automatically resolves any `ApprovedReplan` escalation proposals whose
+    /// spawned O1 assignments have all succeeded.
     pub fn record_assignment_completion(
         &mut self,
         assignment_id: &str,
         succeeded: bool,
         ledger: &mut RunEscalationLedger,
     ) -> Result<Vec<String>> {
+        if !self.tracked_assignments.contains_key(assignment_id) {
+            bail!(
+                "cannot record completion for unknown assignment '{assignment_id}' not tracked by this run"
+            );
+        }
         if !succeeded {
             return Ok(Vec::new());
         }
@@ -353,6 +427,19 @@ impl DynamicO1ExpansionController {
         }
         Ok(newly_resolved)
     }
+}
+
+fn normalize_assignment_scope(assignment: &OrchestratorAssignment) -> Result<Vec<PathBuf>> {
+    let mut normalized = BTreeSet::new();
+    for path in &assignment.assigned_paths {
+        normalized.insert(normalize_repo_relative_path(path)?);
+    }
+    for worker in &assignment.worker_assignments {
+        for path in &worker.assigned_paths {
+            normalized.insert(normalize_repo_relative_path(path)?);
+        }
+    }
+    Ok(normalized.into_iter().collect())
 }
 
 fn scopes_overlap(left: &[PathBuf], right: &[PathBuf]) -> bool {
@@ -412,18 +499,42 @@ mod tests {
                 "Spawn security department".to_string(),
                 &mut ledger,
                 true,
+                None,
             )
             .expect_err("O1 must not spawn sibling O1");
         assert!(format!("{err:#}").contains("single-O2 invariant violation"));
 
-        // Top-level O2 (`Supervisor`) admits the overlapping O1 and serializes it via `depends_on`.
+        // Duplicate trigger IDs must fail atomically without mutating controller or ledger.
+        let before_revisions = controller.revisions().to_vec();
+        let before_ledger = ledger.clone();
+        assert!(controller
+            .admit_o1_expansion(
+                AgentRole::Supervisor,
+                vec!["esc-auth".to_string(), "esc-auth".to_string()],
+                vec![make_assignment("o1-security", &["src/auth"])],
+                "Duplicate trigger".to_string(),
+                &mut ledger,
+                true,
+                None,
+            )
+            .is_err());
+        assert_eq!(controller.revisions(), before_revisions.as_slice());
+        assert_eq!(ledger, before_ledger);
+
+        // Unknown completion ID must be rejected.
+        assert!(controller
+            .record_assignment_completion("o1-security", true, &mut ledger)
+            .is_err());
+
+        // Top-level O2 (`Supervisor`) admits the overlapping O1 and serializes it via dependency edges.
         let outcome = controller.admit_o1_expansion(
             AgentRole::Supervisor,
             vec!["esc-auth".to_string()],
-            vec![make_assignment("o1-security", &["src/auth"])],
+            vec![make_assignment("o1-security", &["src/../src/auth"])],
             "Add security O1 department for auth subsystem".to_string(),
             &mut ledger,
             true,
+            None,
         )?;
         match outcome {
             DynamicO1AdmissionOutcome::Admitted {
@@ -473,6 +584,7 @@ mod tests {
             "Round 1".to_string(),
             &mut ledger,
             true,
+            None,
         )?;
         assert!(matches!(first, DynamicO1AdmissionOutcome::Admitted { .. }));
 
@@ -484,6 +596,7 @@ mod tests {
             "Round 2".to_string(),
             &mut ledger,
             true,
+            None,
         )?;
         assert!(matches!(
             second,
