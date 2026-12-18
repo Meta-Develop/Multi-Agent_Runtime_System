@@ -429,6 +429,15 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertIn('runtime identity verification failed', err)
         self.assertEqual(dispatched, [])
 
+        # `machine-global claim` missing --config, missing --root-id, or using transient /run config must fail closed
+        for bad_mg in (
+            ['machine-global', 'claim', 'worker', '--root-id', 'runtime', '--path', 'foo'],
+            ['machine-global', 'claim', 'worker', '--config', '/home/user/cfg/mg.json', '--path', 'foo'],
+            ['machine-global', 'claim', 'worker', '--config', '/run/user/501/mg.json', '--root-id', 'runtime', '--path', 'foo'],
+        ):
+            rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + bad_mg)
+            self.assertEqual(rc, 1, f'expected refusal for {bad_mg}')
+
         # `machine-global claim --config ... --root-id runtime` must also verify runtime identity before dispatch
         rc, _out, err = self._run_cli([
             '--repo', '/home/user/repo',
