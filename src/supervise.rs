@@ -4898,6 +4898,7 @@ struct AssignmentExecutionOutcome {
     semantic_tokens: Vec<crate::semantic_coord::SemanticIntentToken>,
     quarantined_authority: QuarantinedAssignmentAuthority,
     created_worktree_incarnations: Vec<ManagedWorktreeIncarnationBinding>,
+    escalation_proposals: Vec<EscalationProposal>,
     released_claims: Vec<PathClaim>,
     release_errors: Vec<String>,
     released_semantic_intents: Vec<SemanticIntent>,
