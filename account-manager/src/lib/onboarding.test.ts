@@ -12,14 +12,17 @@ import {
 describe('onboarding helpers', () => {
   it('detects macOS, Windows, and Linux platforms with safe Linux fallback', () => {
     expect(
-      detectHostPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)', 'MacIntel'),
+      detectHostPlatform(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0)',
+        'MacIntel',
+      ),
     ).toBe('macos')
     expect(
       detectHostPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32'),
     ).toBe('windows')
-    expect(detectHostPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64')).toBe(
-      'linux',
-    )
+    expect(
+      detectHostPlatform('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64'),
+    ).toBe('linux')
     expect(detectHostPlatform('', '')).toBe('linux')
   })
 
@@ -53,7 +56,9 @@ describe('onboarding helpers', () => {
     expect(win.steps[0]?.detail).toMatch(/may restart the distro/i)
     expect(win.steps[0]?.detail).toMatch(/does not install MARS itself/i)
     expect(win.steps[1]?.detail).toMatch(/compatible Linux `mars` binary/i)
-    expect(win.steps[2]?.detail).toMatch(/Native Windows host diagnostics are separate/i)
+    expect(win.steps[2]?.detail).toMatch(
+      /Native Windows host diagnostics are separate/i,
+    )
 
     const linux = HOST_SETUP_GUIDES.linux
     expect(linux.steps.map((s) => s.command)).toEqual([
@@ -61,7 +66,9 @@ describe('onboarding helpers', () => {
       './target/release/mars doctor --repo .',
     ])
     expect(linux.steps[1]?.detail).toMatch(/systemd-run --user/)
-    expect(MANUAL_INSTALL_DISCLOSURE).toMatch(/does not silently run privileged/i)
+    expect(MANUAL_INSTALL_DISCLOSURE).toMatch(
+      /does not silently run privileged/i,
+    )
     expect(CLI_LOGIN_DISCLOSURE).toMatch(/does not automatically create/i)
   })
 
@@ -75,7 +82,9 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('claude-code')?.cliLoginCommand).toBe(
       'claude auth login',
     )
-    expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe('gemini')
+    expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe(
+      'gemini',
+    )
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
     expect(providerOnboardingGuide('constructor')).toBeNull()
     expect(providerOnboardingGuide('toString')).toBeNull()

@@ -76,7 +76,10 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       name: 'Sign in (GUI OAuth)',
     })
     expect(oauthLinks).toHaveLength(1)
-    expect(oauthLinks[0]).toHaveAttribute('href', '/accounts?provider=codex-cli')
+    expect(oauthLinks[0]).toHaveAttribute(
+      'href',
+      '/accounts?provider=codex-cli',
+    )
 
     // not-installed codex-cli shows install hint + CLI login
     expect(screen.getByText('npm install -g @openai/codex')).toBeInTheDocument()
@@ -128,13 +131,17 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
 
     await user.click(screen.getByRole('tab', { name: 'Windows (WSL2)' }))
     expect(
-      screen.getByText(String.raw`.\scripts\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`),
+      screen.getByText(
+        String.raw`.\scripts\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
+      ),
     ).toBeInTheDocument()
     expect(
       screen.getByText('wsl -d Ubuntu -- mars doctor --repo <linux-repo>'),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/may restart the distro, but does not install MARS itself/i),
+      screen.getByText(
+        /may restart the distro, but does not install MARS itself/i,
+      ),
     ).toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: 'Linux (Native)' }))
@@ -159,9 +166,9 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
     )
 
     await waitFor(() => {
-      expect(screen.getAllByRole('button', { name: 'Copy' }).length).toBeGreaterThan(
-        0,
-      )
+      expect(
+        screen.getAllByRole('button', { name: 'Copy' }).length,
+      ).toBeGreaterThan(0)
     })
 
     await user.click(screen.getAllByRole('button', { name: 'Copy' })[0]!)
@@ -192,7 +199,9 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       ),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/does not automatically create a MARS-managed stored account/i),
+      screen.getByText(
+        /does not automatically create a MARS-managed stored account/i,
+      ),
     ).toBeInTheDocument()
 
     rerender(

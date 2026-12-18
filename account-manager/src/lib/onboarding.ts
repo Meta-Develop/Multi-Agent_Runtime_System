@@ -34,11 +34,9 @@ export function detectHostPlatform(
   platform?: string,
 ): HostPlatform {
   const ua =
-    userAgent ??
-    (typeof navigator !== 'undefined' ? navigator.userAgent : '')
+    userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '')
   const plat =
-    platform ??
-    (typeof navigator !== 'undefined' ? navigator.platform : '')
+    platform ?? (typeof navigator !== 'undefined' ? navigator.platform : '')
   const combined = `${plat} ${ua}`.toLowerCase()
   if (combined.includes('mac') || combined.includes('darwin')) {
     return 'macos'
