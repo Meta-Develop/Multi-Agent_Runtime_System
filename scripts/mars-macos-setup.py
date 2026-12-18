@@ -117,18 +117,18 @@ def command(argv, capture=False, timeout=None, input_bytes=None):
     """Shell-free host runner with close_fds=True."""
     binary = input_bytes is not None
     options = {
-        'stdin': subprocess.PIPE if binary else subprocess.DEVNULL,
         'close_fds': True,
         'check': False,
         'timeout': timeout,
     }
-    if not binary:
+    if binary:
+        options['input'] = input_bytes
+    else:
+        options['stdin'] = subprocess.DEVNULL
         options['text'] = True
         options['encoding'] = 'utf-8'
     if capture:
         options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if binary:
-        options['input'] = input_bytes
     return subprocess.run(argv, **options)
 
 
@@ -451,38 +451,77 @@ state_file = os.path.join(state_root, 'machine-global-state-v1.json')
 with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8') as stream:
     boot_id = stream.read().strip()
 
+
+def reject_symlink_ancestors(path):
+    cur = path
+    while cur and cur != '/':
+        if os.path.lexists(cur) and os.path.islink(cur):
+            sys.stderr.write(f'symlink component refused in runtime path: {cur}\n')
+            sys.exit(5)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def disjoint(a, b):
+    a = a.rstrip('/') or '/'
+    b = b.rstrip('/') or '/'
+    return not (a == b or a.startswith(b + '/') or b.startswith(a + '/'))
+
+
+reject_symlink_ancestors(runtime_root)
+state_real = os.path.realpath(state_root)
+
 config_exists = os.path.lexists(config_path)
 state_exists = os.path.lexists(state_file)
 identity_exists = os.path.lexists(identity_path)
 
 if config_exists or state_exists:
-    if not identity_exists:
-        sys.stderr.write('existing machine-global config/state without runtime identity sidecar; use a fresh state/config/runtime set\n')
+    if not config_exists or not stat.S_ISREG(os.lstat(config_path).st_mode):
+        sys.stderr.write('existing machine-global state without regular config file\n')
         sys.exit(2)
-    info = os.lstat(identity_path)
-    if not stat.S_ISREG(info.st_mode):
-        sys.stderr.write('runtime identity sidecar is not a regular file\n')
+    if not identity_exists or not stat.S_ISREG(os.lstat(identity_path).st_mode):
+        sys.stderr.write('existing machine-global config/state without regular runtime identity sidecar; use a fresh state/config/runtime set\n')
         sys.exit(2)
+    with open(config_path, 'r', encoding='utf-8') as stream:
+        cfg = json.load(stream)
+    if (not isinstance(cfg, dict) or cfg.get('version') != 1 or
+            cfg.get('state_root') != state_real or not isinstance(cfg.get('roots'), list)):
+        sys.stderr.write('existing machine-global.json failed schema or state_root validation\n')
+        sys.exit(2)
+    runtime_entries = [r for r in cfg['roots'] if isinstance(r, dict) and r.get('id') == 'runtime']
+    if len(runtime_entries) != 1 or not isinstance(runtime_entries[0].get('path'), str):
+        sys.stderr.write('existing machine-global.json missing unique runtime root declaration\n')
+        sys.exit(2)
+    declared_rt = runtime_entries[0]['path']
+    reject_symlink_ancestors(declared_rt)
     with open(identity_path, 'r', encoding='utf-8') as stream:
         recorded = json.load(stream)
-    if not os.path.isdir(runtime_root) or os.path.islink(runtime_root):
+    if not os.path.isdir(declared_rt) or os.path.islink(declared_rt):
         sys.stderr.write('declared runtime root is missing or replaced; satisfy Release the runtime and use a fresh config/state/runtime set\n')
         sys.exit(3)
-    rt_stat = os.lstat(runtime_root)
-    if (recorded.get('boot_id') != boot_id or
+    rt_real = os.path.realpath(declared_rt)
+    rt_stat = os.lstat(rt_real)
+    if (declared_rt != rt_real or
+            not disjoint(rt_real, state_real) or
+            recorded.get('canonical_path') != rt_real or
+            recorded.get('boot_id') != boot_id or
             recorded.get('device') != rt_stat.st_dev or
-            recorded.get('inode') != rt_stat.st_ino or
-            recorded.get('canonical_path') != os.path.realpath(runtime_root)):
-        sys.stderr.write('declared runtime root identity changed (reboot or replacement); satisfy Release the runtime and use a fresh config/state/runtime set\n')
+            recorded.get('inode') != rt_stat.st_ino):
+        sys.stderr.write('declared runtime root identity changed (reboot, config drift, or replacement); satisfy Release the runtime and use a fresh config/state/runtime set\n')
         sys.exit(4)
-    print(json.dumps({'status': 'verified_existing', 'boot_id': boot_id}))
+    print(json.dumps({'status': 'verified_existing', 'boot_id': boot_id, 'canonical_path': rt_real}))
     sys.exit(0)
 
 os.makedirs(runtime_root, mode=0o700, exist_ok=True)
+reject_symlink_ancestors(runtime_root)
 os.chmod(runtime_root, 0o700)
 rt_real = os.path.realpath(runtime_root)
+if rt_real != runtime_root or not disjoint(rt_real, state_real):
+    sys.stderr.write('resolved runtime root is aliased or overlaps state_root\n')
+    sys.exit(5)
 rt_stat = os.lstat(rt_real)
-state_real = os.path.realpath(state_root)
 cfg_payload = {
     'version': 1,
     'state_root': state_real,
@@ -508,7 +547,7 @@ fd_id = os.open(identity_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os
 with os.fdopen(fd_id, 'w', encoding='utf-8') as stream:
     json.dump(id_payload, stream, indent=2)
     stream.write('\n')
-print(json.dumps({'status': 'created', 'boot_id': boot_id, 'device': rt_stat.st_dev, 'inode': rt_stat.st_ino}))
+print(json.dumps({'status': 'created', 'boot_id': boot_id, 'canonical_path': rt_real, 'device': rt_stat.st_dev, 'inode': rt_stat.st_ino}))
 '''
 
 
@@ -630,24 +669,29 @@ def resolve_guest_rustup(vm, guest_home, run):
     return None
 
 
+RUSTUP_BOOTSTRAP_INNER = (
+    'set -eu; '
+    'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs '
+    '| sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$1"'
+)
+
+
 def ensure_guest_rustup_and_toolchain(vm, guest_home, guest_uid, channel, run):
     rustup_bin = resolve_guest_rustup(vm, guest_home, run)
     rustup_units = []
     if rustup_bin is None:
         unit = make_scope_unit('rustup')
         rustup_units.append(unit)
-        bootstrap_script = (
+        bootstrap_outer = (
             'set -eu; '
             'export XDG_RUNTIME_DIR="/run/user/$1"; '
             'export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
             'exec /usr/bin/systemd-run --user --scope --unit="$2" --quiet -p Delegate=yes -- '
-            '/bin/sh -c "set -eu; curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs '
-            '| sh -s -- -y --no-modify-path --profile minimal --default-toolchain \\"$1\\"" '
-            'mars-rustup-install "$3"'
+            '/bin/sh -c "$3" mars-rustup-install "$4"'
         )
         res = run(lima_shell_prefix(vm, '/') +
-                  ['/bin/sh', '-c', bootstrap_script, 'mars-macos-setup',
-                   str(guest_uid), unit, channel],
+                  ['/bin/sh', '-c', bootstrap_outer, 'mars-macos-setup',
+                   str(guest_uid), unit, RUSTUP_BOOTSTRAP_INNER, channel],
                   capture=True, timeout=600)
         require(res.returncode == 0,
                 'Guest rustup bootstrap failed: ' + (res.stderr or '').strip())
@@ -704,10 +748,11 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
             'Failed to create named-ref HEAD git bundle from --mars-source')
     bundle_bytes = bytes(bundle_res.stdout)
 
-    bundle_path = f'{mars_src}/.mars-transfer.bundle'
+    nonce = f'{expected_revision[:12]}-{os.getpid()}-{secrets.token_hex(4)}'
+    bundle_path = f'{mars_src}/.mars-transfer-{nonce}.bundle'
     write_bundle_res = run(
         lima_shell_prefix(vm, '/') +
-        ['/bin/sh', '-c', 'set -eu; cat > "$1"', 'mars-bundle-write', bundle_path],
+        ['/bin/sh', '-c', 'set -eu; umask 077; cat > "$1"', 'mars-bundle-write', bundle_path],
         capture=True, timeout=120, input_bytes=bundle_bytes)
     require(write_bundle_res.returncode == 0, 'Failed to stream git bundle into guest')
 
@@ -722,10 +767,11 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
     require(bundled_head == expected_revision,
             f'Bundled HEAD {bundled_head!r} does not match expected_revision {expected_revision!r}')
 
-    checkout_dir = f'{mars_src}/checkout'
+    checkout_dir = f'{mars_src}/build-{nonce}'
     unbundle_script = (
         'set -eu; '
-        'rm -rf -- "$2"; '
+        'umask 077; '
+        'if [ -e "$2" ] || [ -L "$2" ]; then printf "existing_checkout_refused\\n" >&2; exit 1; fi; '
         '/usr/bin/git clone --quiet "$1" "$2"; '
         'rm -f -- "$1"; '
         '/usr/bin/git -C "$2" checkout --quiet --detach "$3"'
@@ -920,7 +966,7 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                     yaml_path = tf.name
                 try:
                     start_res = run(
-                        ['limactl', 'start', f'--name={vm}', '--tty=false', yaml_path],
+                        ['limactl', 'start', f'--name={vm}', '--mount-none', '--tty=false', yaml_path],
                         capture=True, timeout=900)
                     require(start_res.returncode == 0,
                             'limactl start failed: ' + (start_res.stderr or '').strip())
@@ -969,10 +1015,15 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
             config_path = f'{config_dir}/machine-global.json'
             identity_path = f'{config_dir}/machine-global-runtime-identity.json'
 
-            verify_and_create_persistent_dirs(
+            dir_entries = verify_and_create_persistent_dirs(
                 vm, state_root, config_dir, mars_src, runtime_root, run)
             rt_status = verify_or_create_machine_global(
                 vm, config_path, identity_path, state_root, runtime_root, run)
+            rt_canonical = rt_status.get('canonical_path')
+            if rt_canonical:
+                for entry in dir_entries:
+                    check_separation(entry['resolved'], rt_canonical,
+                                     f'Resolved {entry["input"]} overlaps resolved runtime root')
 
             if existing_guest_mars_matches(vm, expected_revision, run):
                 mars_install_result = {

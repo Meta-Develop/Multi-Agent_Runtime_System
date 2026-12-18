@@ -191,7 +191,7 @@ class MarsMacosSetupTests(unittest.TestCase):
                 return FakeResult(0, b'FAKE-BUNDLE-BYTES')
             if argv == ['limactl', 'list', '-q']:
                 return FakeResult(0, '')
-            if argv[:3] == ['limactl', 'start', '--name=mars-linux']:
+            if argv[:4] == ['limactl', 'start', '--name=mars-linux', '--mount-none']:
                 self.assertTrue(os.path.exists(MOD.vm_creating_path(self.home_dir, 'mars-linux')))
                 with open(argv[-1], 'r', encoding='utf-8') as stream:
                     yaml_body = stream.read()
@@ -250,6 +250,8 @@ class MarsMacosSetupTests(unittest.TestCase):
             if 'list-heads' in argv:
                 return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
             if 'checkout --quiet --detach' in ' '.join(argv):
+                self.assertNotIn('rm -rf', ' '.join(argv))
+                self.assertIn('existing_checkout_refused', ' '.join(argv))
                 return FakeResult(0, '')
             if 'rev-parse' in argv and 'HEAD' in argv:
                 return FakeResult(0, EXPECTED_REV + '\n')
@@ -291,6 +293,8 @@ class MarsMacosSetupTests(unittest.TestCase):
             if 'list-heads' in argv:
                 return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
             if 'checkout --quiet --detach' in ' '.join(argv):
+                self.assertNotIn('rm -rf', ' '.join(argv))
+                self.assertIn('existing_checkout_refused', ' '.join(argv))
                 return FakeResult(0, '')
             if 'rev-parse' in argv:
                 return FakeResult(0, EXPECTED_REV + '\n')
@@ -350,6 +354,8 @@ class MarsMacosSetupTests(unittest.TestCase):
             if 'list-heads' in argv:
                 return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
             if 'checkout --quiet --detach' in ' '.join(argv):
+                self.assertNotIn('rm -rf', ' '.join(argv))
+                self.assertIn('existing_checkout_refused', ' '.join(argv))
                 return FakeResult(0, '')
             if 'rev-parse' in argv:
                 return FakeResult(0, EXPECTED_REV + '\n')
@@ -381,14 +387,15 @@ class MarsMacosSetupTests(unittest.TestCase):
 
     def test_runtime_identity_sidecar_detects_reboot_and_replacement_without_state_file(self):
         # Exercise GUEST_RUNTIME_IDENTITY_SCRIPT logic directly with a patched boot_id
-        state_root = os.path.join(self.home_dir, 'state')
-        cfg_dir = os.path.join(self.home_dir, 'cfg')
-        rt_root = os.path.join(self.home_dir, 'rt')
+        real_home = os.path.realpath(self.home_dir)
+        state_root = os.path.join(real_home, 'state')
+        cfg_dir = os.path.join(real_home, 'cfg')
+        rt_root = os.path.join(real_home, 'rt')
         os.makedirs(state_root, mode=0o700)
         os.makedirs(cfg_dir, mode=0o700)
         cfg_path = os.path.join(cfg_dir, 'machine-global.json')
         id_path = os.path.join(cfg_dir, 'machine-global-runtime-identity.json')
-        fake_boot = os.path.join(self.home_dir, 'boot_id')
+        fake_boot = os.path.join(real_home, 'boot_id')
         with open(fake_boot, 'w', encoding='utf-8') as stream:
             stream.write('boot-uuid-1\n')
 
@@ -424,6 +431,47 @@ class MarsMacosSetupTests(unittest.TestCase):
                              capture_output=True, text=True, check=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('identity changed', res.stderr)
+
+        # Symlink runtime root refused on initial creation
+        sym_rt = os.path.join(real_home, 'sym-rt')
+        os.symlink(state_root, sym_rt)
+        cfg2 = os.path.join(cfg_dir, 'mg2.json')
+        id2 = os.path.join(cfg_dir, 'mg2-id.json')
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg2, id2, state_root, sym_rt],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('symlink component refused', res.stderr)
+
+        # Existing config with drifted declared runtime path fails closed
+        with open(cfg_path, 'r', encoding='utf-8') as stream:
+            cfg_doc = json.load(stream)
+        cfg_doc['roots'][0]['path'] = os.path.join(real_home, 'other-rt')
+        with open(cfg_path, 'w', encoding='utf-8') as stream:
+            json.dump(cfg_doc, stream)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_real_command_helper_handles_binary_input_without_stdin_conflict(self):
+        res = MOD.command([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())'],
+                          capture=True, input_bytes=b'\x00binary-bundle\xff')
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, b'\x00binary-bundle\xff')
+
+    def test_rustup_bootstrap_shell_passes_channel_not_uid(self):
+        # Verify real /bin/sh outer+inner expansion receives channel "1.94.1", never uid "501"
+        inner_probe = 'printf "%s" "$1"'
+        outer = (
+            'set -eu; '
+            '/bin/sh -c "$3" mars-rustup-install "$4"'
+        )
+        res = subprocess.run(
+            ['/bin/sh', '-c', outer, 'mars-macos-setup', '501', 'unit.scope', inner_probe, '1.94.1'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, '1.94.1')
+        self.assertIn('--default-toolchain "$1"', MOD.RUSTUP_BOOTSTRAP_INNER)
 
 
 if __name__ == '__main__':
