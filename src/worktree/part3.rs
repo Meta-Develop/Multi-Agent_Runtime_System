@@ -2178,9 +2178,71 @@ fn lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot>
 
 fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot> {
     let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
-    SyncStore::open(repo_path)?
+    SyncStore::open_existing_without_init(repo_path)?
         .try_lock_authenticated_snapshot()
         .context("failed to acquire non-blocking claims lock for run retirement recovery")
+}
+
+/// Checks whether a worktree contains any populated submodule or populated
+/// gitlink directory. `gc_worktree_dirtiness` passes `--ignore-submodules=all`,
+/// so run retirement must independently refuse lanes with populated submodules
+/// to avoid deleting uncommitted nested repository contents.
+fn inspect_populated_submodule(worktree_path: &Path) -> Result<Option<String>> {
+    let wt_repo = crate::git_repository::open(worktree_path).with_context(|| {
+        format!(
+            "failed to open managed worktree {} for submodule inspection",
+            worktree_path.display()
+        )
+    })?;
+    let mut gitlink_paths = BTreeSet::new();
+    let index = wt_repo.index().with_context(|| {
+        format!(
+            "failed to open Git index in {} for submodule inspection",
+            worktree_path.display()
+        )
+    })?;
+    for entry in index.iter() {
+        if entry.mode == u32::from(git2::FileMode::Commit) {
+            let rel = std::str::from_utf8(&entry.path).with_context(|| {
+                format!(
+                    "non-UTF-8 gitlink path in {} during submodule inspection",
+                    worktree_path.display()
+                )
+            })?;
+            gitlink_paths.insert(PathBuf::from(rel));
+        }
+    }
+    if let Ok(submodules) = wt_repo.submodules() {
+        for sub in submodules {
+            gitlink_paths.insert(sub.path().to_path_buf());
+        }
+    }
+    for rel in gitlink_paths {
+        let abs = worktree_path.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            return Ok(Some(format!(
+                "managed worktree contains non-directory submodule entry '{}'; preserving lane",
+                rel.display()
+            )));
+        }
+        let mut entries = fs::read_dir(&abs).with_context(|| {
+            format!(
+                "failed to inspect submodule directory {} in {}",
+                rel.display(),
+                worktree_path.display()
+            )
+        })?;
+        if entries.next().is_some() {
+            return Ok(Some(format!(
+                "managed worktree contains populated submodule '{}'; preserving lane",
+                rel.display()
+            )));
+        }
+    }
+    Ok(None)
 }
 
 enum RunRetirementEligibilityCheck {
@@ -3779,6 +3841,33 @@ fn recover_remove_operation(
                     }
                     return outcome;
                 }
+                if let Err(checkout_error) = ensure_branch_not_checked_out_elsewhere(
+                    repo,
+                    &binding.branch,
+                    Some(&binding.name),
+                    "managed run lane retirement",
+                ) {
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::BranchCheckedOutElsewhere,
+                            checkout_error.to_string(),
+                        ),
+                    );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
+                }
                 let current_target = gc_target_if_present(&verified.path)?;
                 if let Err(error) =
                     ensure_gc_target_snapshot_matches(&operation.name, &target, current_target.as_ref())
@@ -3890,6 +3979,28 @@ fn recover_remove_operation(
                         }
                         return outcome;
                     }
+                }
+                if let Some(submodule_detail) = inspect_populated_submodule(&verified.path)? {
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::PopulatedSubmodule,
+                            submodule_detail,
+                        ),
+                    );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
                 }
                 let integration_ref = match &eligibility {
                     RunRetirementBranchEligibility::ZeroCommit { .. } => None,
@@ -4551,7 +4662,12 @@ fn run_retirement_post_commit_hook(repo: &Repository, integration_ref: &str) -> 
     Ok(())
 }
 
-fn ensure_branch_not_checked_out(repo: &Repository, branch: &str, action: &str) -> Result<()> {
+fn ensure_branch_not_checked_out_elsewhere(
+    repo: &Repository,
+    branch: &str,
+    exclude_worktree_name: Option<&str>,
+    action: &str,
+) -> Result<()> {
     let target_ref = format!("refs/heads/{branch}");
     let head = repo
         .find_reference("HEAD")
@@ -4576,6 +4692,9 @@ fn ensure_branch_not_checked_out(repo: &Repository, branch: &str, action: &str) 
             .with_context(|| {
                 format!("linked worktree name at index {idx} was missing before {action}")
             })?;
+        if exclude_worktree_name == Some(wt_name) {
+            continue;
+        }
         let wt = repo.find_worktree(wt_name).with_context(|| {
             format!("failed to open linked worktree '{wt_name}' before {action}")
         })?;
@@ -4640,7 +4759,7 @@ fn compare_and_delete_run_retirement_branch(
                 ),
                 Some(_) => {}
             }
-            ensure_branch_not_checked_out(repo, branch, action)?;
+            ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             retiring_tx
                 .remove(&retiring_ref)
                 .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;
@@ -4651,6 +4770,25 @@ fn compare_and_delete_run_retirement_branch(
         RunRetirementBranchEligibility::MergedInto { integration_ref } => {
             let canonical_integration_ref =
                 validate_run_retirement_integration_ref_format(integration_ref, branch)?;
+            // For post-deletion idempotent recovery (`missing_ok`), first check
+            // under a retiring-ref-only lock whether the retiring branch is
+            // already absent. If so, complete idempotently without locking
+            // `integration_ref` so a surviving `<integration_ref>.lock` left
+            // by a crash between `retiring_tx.commit()` and `drop(integration_tx)`
+            // (or a foreign integration lock) cannot block recovery.
+            if missing_ok {
+                let mut probe_tx = repo.transaction().with_context(|| {
+                    format!("failed to start retiring ref probe transaction for {action}")
+                })?;
+                probe_tx.lock_ref(&retiring_ref).with_context(|| {
+                    format!("failed to lock branch '{branch}' for idempotent probe in {action}")
+                })?;
+                if inspect_direct_local_branch_oid(repo, &retiring_ref)?.is_none() {
+                    drop(probe_tx);
+                    return Ok(());
+                }
+                drop(probe_tx);
+            }
             let mut integration_tx = repo.transaction().with_context(|| {
                 format!("failed to start integration ref transaction for {action}")
             })?;
@@ -4725,7 +4863,7 @@ fn compare_and_delete_run_retirement_branch(
                     "branch '{branch}' ({expected}) is no longer an ancestor of '{canonical_integration_ref}' ({trunk_oid}) before {action}; preserving it"
                 );
             }
-            ensure_branch_not_checked_out(repo, branch, action)?;
+            ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             retiring_tx
                 .remove(&retiring_ref)
                 .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;

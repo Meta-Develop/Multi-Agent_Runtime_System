@@ -326,6 +326,8 @@ pub enum RunLanePreservationReason {
     BranchTipMoved,
     PendingOperationPresent,
     ForeignWorktreeLock,
+    PopulatedSubmodule,
+    BranchCheckedOutElsewhere,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3733,6 +3735,18 @@ impl WorktreeManager {
                     foreign_reason,
                 ));
             }
+            if let Err(checkout_error) = ensure_branch_not_checked_out_elsewhere(
+                &repo,
+                &binding.branch,
+                Some(&binding.name),
+                "managed run lane retirement",
+            ) {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::BranchCheckedOutElsewhere,
+                    checkout_error.to_string(),
+                ));
+            }
             match gc_worktree_dirtiness(&verified.path)? {
                 WorktreeGcDirtiness::Clean => {}
                 WorktreeGcDirtiness::TrackedDirty(_) | WorktreeGcDirtiness::UntrackedOnly(_) => {
@@ -3742,6 +3756,13 @@ impl WorktreeManager {
                         "managed worktree has tracked or untracked changes",
                     ));
                 }
+            }
+            if let Some(submodule_detail) = inspect_populated_submodule(&verified.path)? {
+                return Ok(RunLaneRetirementOutcome::preserved(
+                    name,
+                    RunLanePreservationReason::PopulatedSubmodule,
+                    submodule_detail,
+                ));
             }
 
             let current_target = gc_target_if_present(&verified.path)?;

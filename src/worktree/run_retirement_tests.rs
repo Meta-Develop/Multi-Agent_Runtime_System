@@ -1065,3 +1065,183 @@ fn run_retirement_handles_foreign_lock_abandoned_create_and_neutral_arbitration_
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and_surviving_lock(
+) -> Result<()> {
+    // 1. Claims lock contention: try_lock_run_retirement_claims fails immediately (non-blocking)
+    //    without acquiring any blocking init lock when another holder owns the claims lock.
+    {
+        let (_temp, _repo_path, repo, _head_oid) = init_test_repo()?;
+        let held = lock_run_retirement_claims(&repo)?;
+        let started = std::time::Instant::now();
+        let err = try_lock_run_retirement_claims(&repo).expect_err(
+            "non-blocking recovery lock must fail immediately when claims lock is held",
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "non-blocking claims lock waited too long ({elapsed:?}), indicating blocking init/lock"
+        );
+        assert!(
+            format!("{err:#}").contains("busy"),
+            "expected busy error, got: {err:#}"
+        );
+        drop(held);
+    }
+
+    // 2. Populated submodule with uncommitted changes is preserved at BOTH entrypoint and
+    //    RemovePrepared recovery (despite GC status passing --ignore-submodules=all).
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        // Add a gitlink entry (mode 160000) to HEAD so worktrees inherit a submodule entry.
+        {
+            let sig = Signature::now("Test Author", "test@example.com")?;
+            let parent = repo.find_commit(head_oid)?;
+            let parent_tree = parent.tree()?;
+            let mut builder = repo.treebuilder(Some(&parent_tree))?;
+            builder.insert("submod", head_oid, 0o160000)?;
+            let new_tree_id = builder.write()?;
+            let new_tree = repo.find_tree(new_tree_id)?;
+            let new_oid = repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "add gitlink submodule entry",
+                &new_tree,
+                &[&parent],
+            )?;
+            let _ = new_oid;
+            let mut checkout = git2::build::CheckoutBuilder::new();
+            checkout.force();
+            repo.checkout_head(Some(&mut checkout))?;
+        }
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "submodule-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        // Populate the submodule directory with an uncommitted file inside the worktree.
+        let sub_dir = record.path.join("submod");
+        fs::create_dir_all(&sub_dir)?;
+        fs::write(
+            sub_dir.join("dirty-sub.txt"),
+            "uncommitted submodule work\n",
+        )?;
+
+        // Entrypoint must preserve the lane as PopulatedSubmodule.
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::PopulatedSubmodule)
+        );
+        assert!(sub_dir.join("dirty-sub.txt").exists());
+
+        // RemovePrepared recovery must also abort and preserve the populated submodule.
+        let current_head = repo.head()?.peel_to_commit()?.id();
+        let (store, _binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "submodule-lane",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: current_head.to_string(),
+            },
+            current_head,
+        )?;
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+        assert!(!registry.operations.contains_key("submodule-lane"));
+        assert!(registry.records.contains_key("submodule-lane"));
+        assert!(sub_dir.join("dirty-sub.txt").exists());
+    }
+
+    // 3. Pre-quarantine checkout guard: if the primary worktree already checks out the retiring
+    //    branch, retire_run_lane preserves the lane BEFORE quarantine and leaves no stuck operation.
+    {
+        let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "checked-out-prequarantine".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        // Simulate primary HEAD checking out the retiring branch (e.g. git checkout --ignore-other-worktrees).
+        fs::write(
+            repo.path().join("HEAD"),
+            format!("ref: refs/heads/{}\n", record.branch),
+        )?;
+
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::BranchCheckedOutElsewhere)
+        );
+        assert!(record.path.exists());
+        assert_eq!(manager.list()?.len(), 1);
+    }
+
+    // 4. Surviving <integration_ref>.lock after post-deletion crash: idempotent recovery at
+    //    MetadataDeleted completes without locking integration_ref AND preserves the .lock file.
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "surviving-lock-recover".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        repo.reference("refs/heads/lock-trunk", head_oid, true, "trunk")?;
+        let (store, binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "surviving-lock-recover",
+            RunRetirementBranchEligibility::MergedInto {
+                integration_ref: "refs/heads/lock-trunk".to_string(),
+            },
+            head_oid,
+        )?;
+        fs::remove_dir_all(&binding.path)?;
+        fs::remove_dir_all(&binding.metadata_dir)?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let op = registry
+                .operations
+                .get_mut("surviving-lock-recover")
+                .expect("op");
+            op.phase = ManagedWorktreeOperationPhase::MetadataDeleted;
+            store.save(&lock, &mut registry)?;
+        }
+        // Simulate retiring branch already deleted + surviving refs/heads/lock-trunk.lock file.
+        repo.find_reference(&format!("refs/heads/{}", record.branch))?
+            .delete()?;
+        let surviving_lock = repo.commondir().join("refs/heads/lock-trunk.lock");
+        fs::write(&surviving_lock, b"foreign-or-crash-lock")?;
+
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+        assert!(!registry.operations.contains_key("surviving-lock-recover"));
+        assert!(!registry.records.contains_key("surviving-lock-recover"));
+        assert!(
+            surviving_lock.exists(),
+            "surviving integration_ref.lock must be preserved untouched during idempotent recovery"
+        );
+    }
+    Ok(())
+}
