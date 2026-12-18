@@ -820,6 +820,78 @@ fn sync_repo_to_guest(
         anyhow::bail!("failed to initialize guest repository mirror directory {guest_repo}");
     }
 
+    // Propagate repository-local `user.name` and `user.email` (strictly isolated from
+    // global/system Git config) and unset stale guest keys when absent on the host.
+    for key in ["user.name", "user.email"] {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(host_repo)
+            .args(["config", "--local", "--get", key])
+            .output()?;
+        if out.status.success() {
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !value.is_empty() {
+                let set_status = std::process::Command::new(limactl)
+                    .args([
+                        "shell",
+                        "--workdir",
+                        "/",
+                        vm_name,
+                        "--",
+                        "env",
+                        "GIT_CONFIG_GLOBAL=/dev/null",
+                        "GIT_CONFIG_NOSYSTEM=1",
+                        "git",
+                        "-C",
+                        guest_repo,
+                        "config",
+                        "--local",
+                        key,
+                        &value,
+                    ])
+                    .status()?;
+                if !set_status.success() {
+                    anyhow::bail!(
+                        "failed to set repository-local {key} in guest mirror {guest_repo}"
+                    );
+                }
+                continue;
+            }
+        } else if out.status.code() != Some(1) {
+            anyhow::bail!(
+                "failed to read repository-local {key} from host repository {}",
+                host_repo.display()
+            );
+        }
+        // Key is absent (or empty) in host local config: clear any stale value in guest mirror.
+        let unset_status = std::process::Command::new(limactl)
+            .args([
+                "shell",
+                "--workdir",
+                "/",
+                vm_name,
+                "--",
+                "env",
+                "GIT_CONFIG_GLOBAL=/dev/null",
+                "GIT_CONFIG_NOSYSTEM=1",
+                "git",
+                "-C",
+                guest_repo,
+                "config",
+                "--local",
+                "--unset-all",
+                key,
+            ])
+            .status()?;
+        if !unset_status.success() && unset_status.code() != Some(5) {
+            anyhow::bail!(
+                "failed to clear stale repository-local {key} in guest mirror {guest_repo}"
+            );
+        }
+    }
+
     if let Some(host_head_oid) = host_head.as_deref() {
         // Export host refs additively via git bundle into a temporary host file and fetch in guest.
         let pid = std::process::id();
