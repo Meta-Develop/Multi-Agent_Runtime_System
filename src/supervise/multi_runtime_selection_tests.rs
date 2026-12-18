@@ -214,8 +214,7 @@ fn worker_selects_exact_cheapest_winner_across_vibe_claude_and_codex() -> Result
 }
 
 #[test]
-fn researcher_keeps_codex_automatically_and_admits_antigravity_only_on_explicit_override(
-) -> Result<()> {
+fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let (_temporary, repo) = crate::supervise::tests::injected_repository();
     let _binding = bind_multi_runtime_programs(
@@ -227,8 +226,7 @@ fn researcher_keeps_codex_automatically_and_admits_antigravity_only_on_explicit_
         ],
     )?;
 
-    // Automatic Researcher selection stays on Codex so Antigravity (which lacks parent-held
-    // per-path custody) never displaces a working Codex Researcher.
+    // With built-in provisional priors and bound Antigravity, Researcher selects gemini-4-carbon-medium.
     let mut plan = bounded_researcher_plan()?;
     let resolution = resolve_for_plan(&mut plan)?;
     assert!(
@@ -238,11 +236,8 @@ fn researcher_keeps_codex_automatically_and_admits_antigravity_only_on_explicit_
     );
     let researcher = decision_for(&resolution, AgentRole::Researcher)?;
     let choice = researcher.choice.as_ref().context("Researcher choice")?;
-    assert_eq!(choice.candidate.runtime, "codex");
-    assert!(researcher
-        .candidate_set
-        .iter()
-        .all(|c| c.candidate.runtime != "antigravity"));
+    assert_eq!(choice.candidate.runtime, "antigravity");
+    assert_eq!(choice.candidate.model, "gemini-4-carbon-medium");
 
     // Authority roles must remain Codex and never offer Antigravity, Claude Code, or Vibe.
     for authority_role in [
@@ -259,32 +254,27 @@ fn researcher_keeps_codex_automatically_and_admits_antigravity_only_on_explicit_
         )));
     }
 
-    // When explicitly requested via debug_override for Researcher, Antigravity is exposed.
-    let priors = selector_priors_with_terminal_worker_economics()?;
-    let task = task_profile_for_role(AgentRole::Researcher);
-    let override_agy = DebugOverride {
-        candidate: selection::CandidateKey {
-            runtime: "antigravity".to_string(),
-            model: "gemini-4-neon-high".to_string(),
-            effort: SelectorEffort::High,
-        },
-        reason: "explicit researcher override".to_string(),
-        requested_by: "test".to_string(),
-    };
-    let mut catalogs = Vec::new();
-    append_antigravity_research_catalog(
-        &mut catalogs,
-        AgentRole::Researcher,
-        Some(&override_agy),
-        &task,
-        &priors,
-    )?;
-    assert_eq!(catalogs.len(), 1);
-    assert_eq!(catalogs[0].runtime, "antigravity");
-    assert!(catalogs[0]
+    // When gemini-4-neon-high is strictly cheaper than carbon-medium, neon-high wins automatically.
+    let mut neon = selection::built_in_prior_dataset()?
         .models
-        .iter()
-        .any(|m| m.model == "gemini-4-neon-high"));
+        .into_iter()
+        .find(|m| m.runtime == "antigravity" && m.model == "gemini-4-neon-high")
+        .context("built-in antigravity neon prior")?;
+    for fit in &mut neon.class_fit {
+        fit.execution_cost_microunits = 10_000;
+        fit.review_cost_microunits = 5_000;
+        fit.rework_cost_microunits = 1_000;
+        fit.rereview_cost_microunits = 1_000;
+    }
+    let _priors = bind_custom_prior_models(&repo, vec![neon])?;
+    let mut plan = bounded_researcher_plan()?;
+    let resolution = resolve_for_plan(&mut plan)?;
+    let choice = decision_for(&resolution, AgentRole::Researcher)?
+        .choice
+        .as_ref()
+        .context("Researcher choice")?;
+    assert_eq!(choice.candidate.runtime, "antigravity");
+    assert_eq!(choice.candidate.model, "gemini-4-neon-high");
 
     Ok(())
 }
