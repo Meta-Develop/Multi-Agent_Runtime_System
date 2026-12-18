@@ -1023,15 +1023,17 @@ and review gates still apply. See
 [`src/runtime_adapter/vibe.rs`](src/runtime_adapter/vibe.rs) and
 [`src/external_agent/vibe.rs`](src/external_agent/vibe.rs).
 
-Vibe models enter selection only from operator prior data (`--prior-data`)
-for a run whose Vibe executable is bound (`--additional-runtime-bin vibe=PATH`).
-With both present, each Vibe prior row whose class fit covers the task is an
-automatic Worker candidate: the selector ranks it against the other runtimes'
-candidates under the same quality gate, task-shape ceiling, authority
+Built-in provisional Vibe prior rows (`mistral-large-4-0`) are bundled in the
+selector dataset and can be extended or overridden via operator prior data
+(`--prior-data`), while a bound Vibe executable
+(`--additional-runtime-bin vibe=PATH`) is still required to expose the Vibe
+Worker lane. With both present, each Vibe prior row whose class fit covers the
+task is an automatic Worker candidate: the selector ranks it against the other
+runtimes' candidates under the same quality gate, task-shape ceiling, authority
 prohibitions and cost objective, with no Vibe-specific preference. An explicit
 Worker `role_models` entry still decides the Worker model, other roles never
-receive a Vibe candidate, and a run without a bound Vibe executable or without
-Vibe prior rows selects as before.
+receive a Vibe candidate, and a run without a bound Vibe executable selects as
+before.
 
 MARS launches every Vibe Worker turn with `--max-turns 200`, `--max-tokens 10000000`
 and `--time-limit 3600`. The token limit counts Vibe's cumulative session tokens,

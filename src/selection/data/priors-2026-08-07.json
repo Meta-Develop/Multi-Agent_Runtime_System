@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "dataset_id": "mars-runtime-model-effort-priors",
-  "revision": "2026-11-18.1",
+  "revision": "2026-12-18.1",
   "published_on": "2026-10-29",
   "objective_profiles": [
     {
@@ -258,6 +258,106 @@
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
       "class_fit": [],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "vibe",
+      "model": "mistral-large-4-0",
+      "observed_on": "2026-12-18",
+      "source_id": "dated-provisional-vibe-mistral-large-4-0-prior-2026-12-18",
+      "prior_scope": "provisional operator baseline class-fit prior for bounded terminal Worker work",
+      "limitations": [
+        "provisional operator baseline values inherited from existing bounded-leaf prior scale, not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "bounded terminal leaf only; no delegating, review, audit, gate, or publication authority"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "long_context_eligible": false,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 35,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":65000,"review_cost_microunits":25000,"rework_cost_microunits":12000,"rereview_cost_microunits":5000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "claude-code",
+      "model": "claude-sonnet-4-6",
+      "observed_on": "2026-12-18",
+      "source_id": "dated-provisional-claude-sonnet-4-6-prior-2026-12-18",
+      "prior_scope": "provisional operator baseline class-fit prior for bounded terminal Worker work",
+      "limitations": [
+        "provisional operator baseline values inherited from existing bounded-leaf prior scale, not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "bounded terminal leaf only; no delegating, review, audit, gate, or publication authority"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "long_context_eligible": false,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 45,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":80000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon-high",
+      "observed_on": "2026-12-18",
+      "source_id": "dated-provisional-antigravity-gemini-4-neon-high-prior-2026-12-18",
+      "prior_scope": "provisional operator baseline class-fit prior for read-only Researcher work",
+      "limitations": [
+        "provisional operator baseline values inherited from existing review_gate prior scale, not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "read-only terminal Researcher only; no writable workspace, delegating, review, audit, gate, or publication authority"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "long_context_eligible": false,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 45,
+      "class_fit": [
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":85000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "antigravity",
+      "model": "gemini-4-carbon-medium",
+      "observed_on": "2026-12-18",
+      "source_id": "dated-provisional-antigravity-gemini-4-carbon-medium-prior-2026-12-18",
+      "prior_scope": "provisional operator baseline class-fit prior for read-only Researcher work",
+      "limitations": [
+        "provisional operator baseline values inherited from existing review_gate prior scale, not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "read-only terminal Researcher only; no writable workspace, delegating, review, audit, gate, or publication authority"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "long_context_eligible": false,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": [],
+      "strength_rank": 35,
+      "class_fit": [
+        {"task_class":"review_gate","effort":"medium","quality_basis_points":8600,"sample_size":1,"execution_cost_microunits":55000,"review_cost_microunits":25000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000}
+      ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
     }

@@ -423,9 +423,9 @@ fn vibe_lane_requires_both_bound_executable_and_prior_rows() -> Result<()> {
     for (program, prior) in [(false, true), (true, false)] {
         let _binding = bind_vibe_fixture_programs(&repo, program)?;
         let _prior = if prior {
-            Some(vibe_selection_prior(&repo, None)?)
+            vibe_selection_prior(&repo, None)?
         } else {
-            None
+            super::super::prior_input::bind_test_priors_without_runtime(&repo, "vibe")?
         };
         let mut plan = automatic_worker_plan()?;
         let resolution = resolve_automatic(&mut plan)?;
@@ -534,6 +534,7 @@ fn vibe_lane_absence_records_missing_prior_rows() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let (_temporary, repo) = super::super::tests::injected_repository();
     let _binding = bind_vibe_fixture_programs(&repo, true)?;
+    let _prior = super::super::prior_input::bind_test_priors_without_runtime(&repo, "vibe")?;
     let mut plan = automatic_worker_plan()?;
     let resolution = resolve_automatic(&mut plan)?;
     assert!(

@@ -4886,7 +4886,8 @@ fn prepare_supervisor_run(
         &plan,
         &validated_scheduler_assignment_schedule(&plan, &plan_metadata)?,
         plan_metadata.resolved_routing_policy.as_ref(),
-    )?;
+    )?
+    .with_researcher_source_inputs(&assignment_metadata.source_inputs);
     let mut selector_plan = plan.clone();
     selector_plan.assignments = selector_plan
         .assignments
