@@ -166,7 +166,8 @@ export default function AddAccountForm({
             <code className="font-mono text-ink">
               {macosGuestCliCommand(cliLoginCommand)}
             </code>{' '}
-            inside the macOS Lima guest VM). {CLI_LOGIN_DISCLOSURE}
+            from your macOS host to authenticate inside the Lima guest VM).{' '}
+            {CLI_LOGIN_DISCLOSURE}
           </p>
         </div>
       )}

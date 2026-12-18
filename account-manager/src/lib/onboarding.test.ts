@@ -77,6 +77,9 @@ describe('onboarding helpers', () => {
     )
     expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe('gemini')
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
+    expect(providerOnboardingGuide('constructor')).toBeNull()
+    expect(providerOnboardingGuide('toString')).toBeNull()
+    expect(providerOnboardingGuide('__proto__')).toBeNull()
     expect(macosGuestCliCommand('codex login')).toBe(
       'limactl shell --workdir / mars-linux -- codex login',
     )
