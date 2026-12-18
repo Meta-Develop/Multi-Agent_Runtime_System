@@ -17396,6 +17396,14 @@
                         ],
                         "type": "object"
                       },
+                      "reset_remaining_basis_points": {
+                        "maximum": 10000,
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
                       "runtime": {
                         "minLength": 1,
                         "type": "string"
@@ -17410,6 +17418,7 @@
                       "entitlement_capacity_units",
                       "entitlement_remaining_units",
                       "pool_pressure_basis_points",
+                      "reset_remaining_basis_points",
                       "observed_consumption_units",
                       "marginal_cost_microunits",
                       "exhausted",
@@ -21555,6 +21564,18 @@
                                     }
                                   ]
                                 },
+                                "reset_remaining_basis_points": {
+                                  "oneOf": [
+                                    {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "runtime": {
                                   "minLength": 1,
                                   "type": "string"
@@ -21569,6 +21590,7 @@
                                 "entitlement_capacity_units",
                                 "entitlement_remaining_units",
                                 "pool_pressure_basis_points",
+                                "reset_remaining_basis_points",
                                 "observed_consumption_units",
                                 "marginal_cost_microunits",
                                 "exhausted",
@@ -24975,6 +24997,18 @@
                                 }
                               ]
                             },
+                            "reset_remaining_basis_points": {
+                              "oneOf": [
+                                {
+                                  "maximum": 10000,
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
                             "runtime": {
                               "minLength": 1,
                               "type": "string"
@@ -24989,6 +25023,7 @@
                             "entitlement_capacity_units",
                             "entitlement_remaining_units",
                             "pool_pressure_basis_points",
+                            "reset_remaining_basis_points",
                             "observed_consumption_units",
                             "marginal_cost_microunits",
                             "exhausted",

@@ -202,6 +202,7 @@ fn runtime_pool_state() -> Value {
         "entitlement_capacity_units" => nonnegative_integer(),
         "entitlement_remaining_units" => nonnegative_integer(),
         "pool_pressure_basis_points" => basis_points(),
+        "reset_remaining_basis_points" => nullable(basis_points()),
         "observed_consumption_units" => nonnegative_integer(),
         "marginal_cost_microunits" => nonnegative_integer(),
         "exhausted" => json!({"type": "boolean"}),

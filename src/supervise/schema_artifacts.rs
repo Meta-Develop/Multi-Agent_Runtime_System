@@ -1601,6 +1601,7 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
             "runtime", "admission_open", "pool_reference", "pool_kind",
             "entitlement_bounded", "entitlement_capacity_units",
             "entitlement_remaining_units", "pool_pressure_basis_points",
+            "reset_remaining_basis_points",
             "observed_consumption_units", "marginal_cost_microunits", "exhausted",
             "exhaustion_behavior", "authorized_alternatives", "observation_revision",
             "observation_source", "admission_provenance", "failover_provenance"
@@ -1614,6 +1615,7 @@ fn runtime_pool_state_schema_value() -> serde_json::Value {
             "entitlement_capacity_units": {"type": "integer", "minimum": 0},
             "entitlement_remaining_units": {"type": "integer", "minimum": 0},
             "pool_pressure_basis_points": {"type": "integer", "minimum": 0, "maximum": 10000},
+            "reset_remaining_basis_points": {"type": ["integer", "null"], "minimum": 0, "maximum": 10000},
             "observed_consumption_units": {"type": "integer", "minimum": 0},
             "marginal_cost_microunits": {"type": "integer", "minimum": 0},
             "exhausted": {"type": "boolean"},

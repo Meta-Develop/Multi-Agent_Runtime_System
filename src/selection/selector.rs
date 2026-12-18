@@ -651,6 +651,15 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
                 pool.runtime
             ));
         }
+        if pool
+            .reset_remaining_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return invalid(format!(
+                "pool '{}' reset_remaining_basis_points exceeds 10000 basis points",
+                pool.runtime
+            ));
+        }
         if pool.entitlement_bounded
             && pool.entitlement_remaining_units > pool.entitlement_capacity_units
         {
@@ -2056,22 +2065,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         posterior_quality_basis_points,
         "pool-pressure cost per accepted task",
     )?;
-    let entitlement_scarcity_bp = if !pool.entitlement_bounded {
-        0
-    } else if pool.entitlement_capacity_units == 0 {
-        10_000
-    } else {
-        let used = pool
-            .entitlement_capacity_units
-            .checked_sub(pool.entitlement_remaining_units)
-            .ok_or_else(|| {
-                SelectionError::InvalidInput(
-                    "remaining entitlement exceeds capacity while scoring".to_string(),
-                )
-            })?;
-        ((u128::from(used) * 10_000) / u128::from(pool.entitlement_capacity_units)).min(10_000)
-            as u16
-    };
+    let entitlement_scarcity_bp = effective_entitlement_scarcity_bp(pool)?;
     let entitlement_scarcity_cost_microunits = normalize_cost_per_accepted(
         scale_basis_points(
             profile.entitlement_scarcity_full_cost_microunits,
@@ -2516,6 +2510,35 @@ fn posterior_quality_basis_points(
         })
         .ok_or_else(|| SelectionError::InvalidInput("quality numerator overflowed".to_string()))?;
     Ok((numerator / denominator).min(10_000) as u16)
+}
+
+pub(super) fn effective_entitlement_scarcity_bp(
+    pool: &RuntimePoolState,
+) -> Result<u16, SelectionError> {
+    if !pool.entitlement_bounded {
+        return Ok(0);
+    }
+    if pool.entitlement_capacity_units == 0 {
+        return Ok(10_000);
+    }
+    let used = pool
+        .entitlement_capacity_units
+        .checked_sub(pool.entitlement_remaining_units)
+        .ok_or_else(|| {
+            SelectionError::InvalidInput(
+                "remaining entitlement exceeds capacity while scoring".to_string(),
+            )
+        })?;
+    let raw_scarcity_bp =
+        ((u128::from(used) * 10_000) / u128::from(pool.entitlement_capacity_units)).min(10_000)
+            as u16;
+    Ok(match pool.reset_remaining_basis_points {
+        Some(reset_remaining_bp) if pool.entitlement_remaining_units > 0 => {
+            ((u128::from(raw_scarcity_bp) * u128::from(reset_remaining_bp)) / 10_000).min(10_000)
+                as u16
+        }
+        _ => raw_scarcity_bp,
+    })
 }
 
 fn expected_cost_per_accepted(
