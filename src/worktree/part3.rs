@@ -2125,7 +2125,11 @@ fn validate_managed_removal_safety(
                     );
                 }
             }
-            validate_run_retirement_eligibility_metadata(binding, expected_branch_oid, eligibility)?;
+            validate_run_retirement_eligibility_metadata(
+                binding,
+                expected_branch_oid,
+                eligibility,
+            )?;
             Ok(())
         }
     }
@@ -2283,6 +2287,78 @@ fn capture_branch_reflog_first_line(repo: &Repository, branch: &str) -> Result<O
     Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
 }
 
+fn write_mars_branch_creation_reflog(
+    repo: &Repository,
+    branch: &str,
+    branch_oid: Oid,
+    incarnation_generation: u64,
+    incarnation_nonce: &str,
+) -> Result<String> {
+    validate_branch_name(branch)?;
+    let path = loose_local_branch_reflog_path(repo, branch);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create reflog parent directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let line = format!(
+        "0000000000000000000000000000000000000000 {branch_oid} MARS <mars@local> {unix_secs} +0000\tmars-branch-incarnation:{incarnation_generation}:{incarnation_nonce}"
+    );
+    fs::write(&path, format!("{line}\n"))
+        .with_context(|| format!("failed to write MARS creation reflog {}", path.display()))?;
+    Ok(line)
+}
+
+fn read_branch_reflog_lines_bounded(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Option<Vec<String>>> {
+    use std::io::Read as _;
+    const MAX_REFLOG_BYTES: u64 = 4 * 1024 * 1024;
+    validate_branch_name(branch)?;
+    let path = loose_local_branch_reflog_path(repo, branch);
+    if !path_entry_exists(&path)? {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&path)
+        .with_context(|| format!("failed to inspect branch reflog {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "branch reflog '{}' at {} is not a regular file",
+            branch,
+            path.display()
+        );
+    }
+    if meta.len() > MAX_REFLOG_BYTES {
+        bail!(
+            "branch reflog '{}' exceeds {MAX_REFLOG_BYTES}-byte continuity inspection limit",
+            branch
+        );
+    }
+    let file = fs::File::open(&path)
+        .with_context(|| format!("failed to open branch reflog {}", path.display()))?;
+    let mut raw = String::new();
+    file.take(MAX_REFLOG_BYTES.saturating_add(1))
+        .read_to_string(&mut raw)
+        .with_context(|| format!("failed to read branch reflog {}", path.display()))?;
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(lines))
+}
+
 fn verify_created_branch_ownership_continuity(
     repo: &Repository,
     binding: &ManagedWorktreeBinding,
@@ -2297,6 +2373,18 @@ fn verify_created_branch_ownership_continuity(
     }
     let created_oid = Oid::from_str(&binding.created_branch_oid)
         .context("managed worktree binding has malformed created_branch_oid")?;
+    let Some(expected_line) = binding.created_branch_reflog_first_line.as_deref() else {
+        bail!(
+            "branch '{}' lacks creation-time unique reflog proof before {action}; preserving it",
+            binding.branch
+        );
+    };
+    if !expected_line.contains("\tmars-branch-incarnation:") {
+        bail!(
+            "branch '{}' creation-time reflog proof lacks MARS incarnation token before {action}; preserving it",
+            binding.branch
+        );
+    }
     if observed_branch_oid == created_oid {
         let Some(expected_stamp) = binding.created_branch_ref_stamp.as_ref() else {
             bail!(
@@ -2316,26 +2404,65 @@ fn verify_created_branch_ownership_continuity(
                 binding.branch
             );
         }
-        if let Some(expected_line) = binding.created_branch_reflog_first_line.as_deref() {
-            let observed_line = capture_branch_reflog_first_line(repo, &binding.branch)?;
-            if observed_line.as_deref() != Some(expected_line) {
-                bail!(
-                    "branch '{}' reflog creation entry changed since MARS creation before {action} (possible delete and recreate); preserving it",
-                    binding.branch
-                );
-            }
-        }
-    } else {
-        let Some(expected_line) = binding.created_branch_reflog_first_line.as_deref() else {
-            bail!(
-                "branch '{}' lacks creation-time reflog proof for moved tip before {action}; preserving it",
-                binding.branch
-            );
-        };
         let observed_line = capture_branch_reflog_first_line(repo, &binding.branch)?;
         if observed_line.as_deref() != Some(expected_line) {
             bail!(
-                "branch '{}' reflog creation entry changed or disappeared since MARS creation before {action} (possible delete and recreate); preserving it",
+                "branch '{}' reflog creation entry changed since MARS creation before {action} (possible delete and recreate); preserving it",
+                binding.branch
+            );
+        }
+    } else {
+        let Some(lines) = read_branch_reflog_lines_bounded(repo, &binding.branch)? else {
+            bail!(
+                "branch '{}' reflog is missing for moved tip before {action}; preserving it",
+                binding.branch
+            );
+        };
+        if lines.first().map(String::as_str) != Some(expected_line) {
+            bail!(
+                "branch '{}' reflog creation entry changed since MARS creation before {action} (possible delete and recreate); preserving it",
+                binding.branch
+            );
+        }
+        let zero_oid = Oid::ZERO_SHA1;
+        let mut expected_prev = zero_oid;
+        for (idx, line) in lines.iter().enumerate() {
+            let mut parts = line.split_whitespace();
+            let old_oid = parts
+                .next()
+                .and_then(|s| Oid::from_str(s).ok())
+                .with_context(|| {
+                    format!(
+                        "branch '{}' reflog line {idx} has invalid old OID before {action}",
+                        binding.branch
+                    )
+                })?;
+            let new_oid = parts
+                .next()
+                .and_then(|s| Oid::from_str(s).ok())
+                .with_context(|| {
+                    format!(
+                        "branch '{}' reflog line {idx} has invalid new OID before {action}",
+                        binding.branch
+                    )
+                })?;
+            if old_oid != expected_prev {
+                bail!(
+                    "branch '{}' reflog chain broke at line {idx} (expected old OID {expected_prev}, observed {old_oid}) before {action} (possible delete and recreate); preserving it",
+                    binding.branch
+                );
+            }
+            if idx == 0 && new_oid != created_oid {
+                bail!(
+                    "branch '{}' reflog creation OID {new_oid} does not match recorded {created_oid} before {action}; preserving it",
+                    binding.branch
+                );
+            }
+            expected_prev = new_oid;
+        }
+        if expected_prev != observed_branch_oid {
+            bail!(
+                "branch '{}' reflog tip {expected_prev} does not match observed branch OID {observed_branch_oid} before {action}; preserving it",
                 binding.branch
             );
         }
@@ -2352,8 +2479,8 @@ fn directory_has_any_regular_or_link_entry(dir: &Path, max_depth: usize) -> Resu
         for entry in fs::read_dir(&current)
             .with_context(|| format!("failed to read directory {}", current.display()))?
         {
-            let entry = entry
-                .with_context(|| format!("failed to read entry in {}", current.display()))?;
+            let entry =
+                entry.with_context(|| format!("failed to read entry in {}", current.display()))?;
             let ft = entry
                 .file_type()
                 .with_context(|| format!("failed to inspect entry {}", entry.path().display()))?;
@@ -2433,6 +2560,34 @@ fn inspect_worktree_metadata_private_state(metadata_dir: &Path) -> Result<Option
         }
     }
     Ok(None)
+}
+
+fn inspect_quarantined_metadata_private_state(
+    metadata_root: &Path,
+    metadata_quarantine: &Path,
+    expected_identity: &FileIdentity,
+) -> Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = SafeRoot::open_existing(metadata_root)?;
+        let quarantine_name = metadata_quarantine
+            .file_name()
+            .context("metadata quarantine path lacks a final component")?;
+        let Some(payload_root) =
+            crate::safe_state::quarantined_payload_root(&root, quarantine_name, expected_identity)?
+        else {
+            bail!(
+                "metadata quarantine '{}' has no identity-verified payload for private-state inspection",
+                metadata_quarantine.display()
+            );
+        };
+        inspect_worktree_metadata_private_state(payload_root.path())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (metadata_root, expected_identity);
+        inspect_worktree_metadata_private_state(metadata_quarantine)
+    }
 }
 
 /// Checks whether a worktree contains any populated submodule, retained
@@ -2834,6 +2989,37 @@ fn recover_pending_operations_without_creation_cleanliness_and_claims(
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
     held_claims: Option<&LockedClaimsSnapshot>,
 ) -> Result<()> {
+    recover_pending_operations_without_creation_cleanliness_inner(
+        repo,
+        store,
+        lock,
+        registry,
+        held_removal_lease,
+        held_claims,
+        false,
+    )
+}
+
+fn recover_pending_operations_skipping_run_retirement(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+) -> Result<()> {
+    recover_pending_operations_without_creation_cleanliness_inner(
+        repo, store, lock, registry, None, None, true,
+    )
+}
+
+fn recover_pending_operations_without_creation_cleanliness_inner(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
+    held_claims: Option<&LockedClaimsSnapshot>,
+    skip_run_retirement: bool,
+) -> Result<()> {
     let names = registry.operations.keys().cloned().collect::<Vec<_>>();
     for name in &names {
         store.verify_authenticated_registry(lock, registry)?;
@@ -2893,6 +3079,14 @@ fn recover_pending_operations_without_creation_cleanliness_and_claims(
             bail!("managed worktree operation key/name mismatch for '{name}'");
         }
         if operation.kind == ManagedWorktreeOperationKind::Create {
+            continue;
+        }
+        if skip_run_retirement
+            && matches!(
+                operation.removal_safety.as_ref(),
+                Some(ManagedRemovalSafety::RunRetirement { .. })
+            )
+        {
             continue;
         }
         let _ = recover_remove_operation_with_lease_and_claims(
@@ -3576,6 +3770,8 @@ fn recover_create_operation_in(
             operation.branch_ownership == ManagedBranchOwnership::CreatedByMars,
             base_oid,
             expected_branch_oid,
+            operation.created_branch_ref_stamp.clone(),
+            operation.created_branch_reflog_first_line.clone(),
         )?;
         binding.created_at_unix_nanos = Some(unix_now_nanos()?);
         operation.phase = ManagedWorktreeOperationPhase::CreateObserved;
@@ -3631,6 +3827,8 @@ fn recover_create_operation_in(
             operation.branch_ownership == ManagedBranchOwnership::CreatedByMars,
             base_oid,
             expected_branch_oid,
+            operation.created_branch_ref_stamp.clone(),
+            operation.created_branch_reflog_first_line.clone(),
         )?;
         observed_binding.created_at_unix_nanos = binding.created_at_unix_nanos;
         if binding != observed_binding {
@@ -3829,7 +4027,28 @@ fn verify_create_branch_exact(
     operation: &ManagedWorktreeOperation,
 ) -> Result<Oid> {
     let expected = expected_create_branch_oid(operation)?;
-    verify_local_branch_oid(repo, &operation.branch, expected)
+    let observed = verify_local_branch_oid(repo, &operation.branch, expected)?;
+    if operation.branch_ownership == ManagedBranchOwnership::CreatedByMars {
+        if let Some(expected_stamp) = operation.created_branch_ref_stamp.as_ref() {
+            let current_stamp = capture_loose_branch_ref_stamp(repo, &operation.branch)?;
+            if current_stamp.as_ref() != Some(expected_stamp) {
+                bail!(
+                    "MARS-created branch '{}' loose ref stamp changed during worktree creation",
+                    operation.branch
+                );
+            }
+        }
+        if let Some(expected_line) = operation.created_branch_reflog_first_line.as_deref() {
+            let current_line = capture_branch_reflog_first_line(repo, &operation.branch)?;
+            if current_line.as_deref() != Some(expected_line) {
+                bail!(
+                    "MARS-created branch '{}' reflog creation entry changed during worktree creation",
+                    operation.branch
+                );
+            }
+        }
+    }
+    Ok(observed)
 }
 
 fn ensure_creation_worktree_locked(repo: &Repository, name: &str) -> Result<()> {
@@ -4235,9 +4454,11 @@ fn recover_remove_operation(
                     return outcome;
                 }
                 let current_target = gc_target_if_present(&verified.path)?;
-                if let Err(error) =
-                    ensure_gc_target_snapshot_matches(&operation.name, &target, current_target.as_ref())
-                {
+                if let Err(error) = ensure_gc_target_snapshot_matches(
+                    &operation.name,
+                    &target,
+                    current_target.as_ref(),
+                ) {
                     let outcome = abort_prepared_run_retirement(
                         repo,
                         store,
@@ -4604,7 +4825,11 @@ fn recover_remove_operation(
             operation.removal_safety.as_ref(),
             Some(ManagedRemovalSafety::RunRetirement { .. })
         ) {
-            if let Some(detail) = inspect_worktree_metadata_private_state(&metadata_quarantine)? {
+            if let Some(detail) = inspect_quarantined_metadata_private_state(
+                &metadata_root,
+                &metadata_quarantine,
+                &binding.metadata_dir_identity,
+            )? {
                 bail!("{detail}");
             }
         }
@@ -4647,13 +4872,27 @@ fn recover_remove_operation(
         store.verify_authenticated_registry(lock, registry)?;
         ensure_original_binding_absent(&binding.path, "worktree")?;
         ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
+        let metadata_root = store.repository.common_dir.join("worktrees");
         let metadata_quarantine = operation_metadata_quarantine_path(&operation)?;
         let metadata_quarantine_identity = operation
             .metadata_quarantine_identity
             .as_ref()
             .context("worktree-deleted operation lacks metadata quarantine identity")?;
+        if matches!(
+            operation.removal_safety.as_ref(),
+            Some(ManagedRemovalSafety::RunRetirement { .. })
+        ) && path_entry_exists(&metadata_quarantine)?
+        {
+            if let Some(detail) = inspect_quarantined_metadata_private_state(
+                &metadata_root,
+                &metadata_quarantine,
+                metadata_quarantine_identity,
+            )? {
+                bail!("{detail}");
+            }
+        }
         remove_quarantined_bound_directory(
-            &store.repository.common_dir.join("worktrees"),
+            &metadata_root,
             &metadata_quarantine,
             metadata_quarantine_identity,
         )?;
@@ -4669,7 +4908,8 @@ fn recover_remove_operation(
         ensure_original_binding_absent(&binding.path, "worktree")?;
         ensure_original_binding_absent(&binding.metadata_dir, "metadata")?;
         if operation.delete_branch {
-            let expected = expected_branch_oid.context("remove operation lacks expected branch OID")?;
+            let expected =
+                expected_branch_oid.context("remove operation lacks expected branch OID")?;
             let run_retirement_branch = match operation.removal_safety.as_ref() {
                 Some(ManagedRemovalSafety::RunRetirement {
                     eligibility,
@@ -5010,14 +5250,14 @@ fn unlock_verified_removal_worktree_lock(
         .is_locked()
         .with_context(|| format!("failed to inspect worktree lock for '{}'", binding.name))?
     {
-        WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => worktree
-            .unlock()
-            .with_context(|| {
+        WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => {
+            worktree.unlock().with_context(|| {
                 format!(
                     "failed to unlock MARS removal lock for preserved worktree '{}'",
                     binding.name
                 )
-            }),
+            })
+        }
         WorktreeLockStatus::Unlocked | WorktreeLockStatus::Locked(_) => Ok(()),
     }
 }
@@ -5239,9 +5479,7 @@ fn verify_retiring_branch_ref_stamp(
     action: &str,
 ) -> Result<()> {
     let Some(expected) = expected_stamp else {
-        bail!(
-            "branch '{branch}' lacks retiring loose ref stamp before {action}; preserving it"
-        );
+        bail!("branch '{branch}' lacks retiring loose ref stamp before {action}; preserving it");
     };
     let Some(observed) = capture_loose_branch_ref_stamp(repo, branch)? else {
         bail!(
@@ -5266,16 +5504,32 @@ fn verify_attempted_run_retirement_branch_absent(
     let mut probe_tx = repo.transaction().with_context(|| {
         format!("failed to start retiring ref recovery probe transaction for {action}")
     })?;
-    probe_tx.lock_ref(&retiring_ref).with_context(|| {
-        format!("failed to lock branch '{branch}' for post-attempt recovery probe in {action}")
-    })?;
-    if inspect_direct_local_branch_oid(repo, &retiring_ref)?.is_some() {
-        bail!(
-            "branch '{branch}' still exists during recovery after {action} already attempted deletion; preserving it rather than deleting a potentially recreated branch"
-        );
+    match probe_tx.lock_ref(&retiring_ref) {
+        Ok(()) => {
+            if inspect_direct_local_branch_oid(repo, &retiring_ref)?.is_some() {
+                bail!(
+                    "branch '{branch}' still exists during recovery after {action} already attempted deletion; preserving it rather than deleting a potentially recreated branch"
+                );
+            }
+            drop(probe_tx);
+            Ok(())
+        }
+        Err(error) if error.code() == ErrorCode::Locked => {
+            // If libgit2 crashed between unlinking the loose ref and removing
+            // `<ref>.lock`, or if a foreign writer holds a lock on an absent
+            // ref name, complete idempotently when the branch is already absent
+            // WITHOUT touching or removing the lock file (preserving foreign locks).
+            if inspect_direct_local_branch_oid(repo, &retiring_ref)?.is_none() {
+                return Ok(());
+            }
+            bail!(
+                "branch '{branch}' is locked and still exists during recovery after {action} already attempted deletion; preserving it"
+            );
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!("failed to lock branch '{branch}' for post-attempt recovery probe in {action}")
+        }),
     }
-    drop(probe_tx);
-    Ok(())
 }
 
 /// Deletes a MARS-owned retiring branch while enforcing direct-reference checks
@@ -5329,12 +5583,12 @@ fn compare_and_delete_run_retirement_branch(
             verify_retiring_branch_ref_stamp(repo, branch, expected_branch_ref_stamp, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             on_before_commit()?;
-            retiring_tx
-                .remove(&retiring_ref)
-                .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;
-            retiring_tx
-                .commit()
-                .with_context(|| format!("failed to commit branch '{branch}' deletion for {action}"))
+            retiring_tx.remove(&retiring_ref).with_context(|| {
+                format!("failed to stage branch '{branch}' deletion for {action}")
+            })?;
+            retiring_tx.commit().with_context(|| {
+                format!("failed to commit branch '{branch}' deletion for {action}")
+            })
         }
         RunRetirementBranchEligibility::MergedInto { integration_ref } => {
             let canonical_integration_ref =
@@ -5361,9 +5615,9 @@ fn compare_and_delete_run_retirement_branch(
             let mut integration_tx = repo.transaction().with_context(|| {
                 format!("failed to start integration ref transaction for {action}")
             })?;
-            let mut retiring_tx = repo
-                .transaction()
-                .with_context(|| format!("failed to start retiring ref transaction for {action}"))?;
+            let mut retiring_tx = repo.transaction().with_context(|| {
+                format!("failed to start retiring ref transaction for {action}")
+            })?;
             if canonical_integration_ref.as_str() < retiring_ref.as_str() {
                 integration_tx
                     .lock_ref(&canonical_integration_ref)
@@ -5436,12 +5690,12 @@ fn compare_and_delete_run_retirement_branch(
             verify_retiring_branch_ref_stamp(repo, branch, expected_branch_ref_stamp, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             on_before_commit()?;
-            retiring_tx
-                .remove(&retiring_ref)
-                .with_context(|| format!("failed to stage branch '{branch}' deletion for {action}"))?;
-            retiring_tx
-                .commit()
-                .with_context(|| format!("failed to commit branch '{branch}' deletion for {action}"))?;
+            retiring_tx.remove(&retiring_ref).with_context(|| {
+                format!("failed to stage branch '{branch}' deletion for {action}")
+            })?;
+            retiring_tx.commit().with_context(|| {
+                format!("failed to commit branch '{branch}' deletion for {action}")
+            })?;
             #[cfg(test)]
             run_retirement_post_commit_hook(repo, &canonical_integration_ref)?;
             drop(integration_tx);
@@ -5720,6 +5974,8 @@ fn capture_managed_worktree_binding(
     branch_created_by_mars: bool,
     base_oid: Oid,
     created_branch_oid: Oid,
+    created_branch_ref_stamp: Option<BranchRefStamp>,
+    created_branch_reflog_first_line: Option<String>,
 ) -> Result<ManagedWorktreeBinding> {
     root.verify()?;
     let path = fs::canonicalize(root.path().join(name))
@@ -5758,10 +6014,7 @@ fn capture_managed_worktree_binding(
     }
 
     let (created_branch_ref_stamp, created_branch_reflog_first_line) = if branch_created_by_mars {
-        (
-            capture_loose_branch_ref_stamp(repo, branch)?,
-            capture_branch_reflog_first_line(repo, branch)?,
-        )
+        (created_branch_ref_stamp, created_branch_reflog_first_line)
     } else {
         (None, None)
     };
