@@ -5685,11 +5685,49 @@ fn persist_retires_finalized_zero_commit_run_lane_after_finalize_and_checkpoint(
             .expect("default objective profile"),
     );
 
+    let consultant = SupervisorConsultantPlan::default();
+    let assignment_metadata = AssignmentMetadata::new();
+    let plan_metadata = SupervisorPlanMetadata::default();
+    let budget_ledger =
+        RunBudgetLedger::new(RunBudgetLimits::default()).expect("checkpoint budget ledger");
+    report.run_budget = Some(
+        budget_ledger
+            .report()
+            .expect("checkpoint final report budget"),
+    );
+    let mut checkpoint = SupervisorCheckpointWriter::create(
+        &repo,
+        SupervisorCheckpointPreparation::new(
+            &run_id,
+            &current_head_oid(&repo).expect("checkpoint primary base"),
+            normalized_supervisor_plan_sha256(
+                &plan,
+                &consultant,
+                &assignment_metadata,
+                &plan_metadata,
+            )
+            .expect("checkpoint normalized plan binding"),
+            1,
+            &plan,
+            writer
+                .resume_binding()
+                .expect("checkpoint artifact binding"),
+            budget_ledger.report().expect("checkpoint initial budget"),
+        ),
+    )
+    .expect("create supervise checkpoint");
+    checkpoint
+        .scheduler_closed(
+            writer.resume_binding().expect("scheduler close binding"),
+            budget_ledger.report().expect("scheduler close budget"),
+        )
+        .expect("close checkpoint scheduler");
+
     let persisted = persist_supervisor_final_report_with_post_retirement(
         report,
         &mut journal,
         writer,
-        None,
+        Some(&mut checkpoint),
         Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
         || Ok(()),
         Some((&repo, std::slice::from_ref(&incarnation))),
@@ -5771,7 +5809,11 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
             Some((&repo, std::slice::from_ref(&incarnation))),
         )
         .expect_err("artifact finalize failure must fail persist");
-        assert!(!err.to_string().is_empty());
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("scratch") || err_msg.contains("finalize"),
+            "unexpected artifact finalize error: {err_msg}"
+        );
         assert!(
             record.path.exists(),
             "lane worktree must be preserved when artifact finalize fails"
@@ -5876,7 +5918,13 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
             Some((&repo, std::slice::from_ref(&incarnation))),
         )
         .expect_err("checkpoint.finalized failure must fail persist");
-        assert!(!err.to_string().is_empty());
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains(
+                "injected supervise checkpoint failure before phase 'artifact_finalized'"
+            ),
+            "unexpected checkpoint failure error: {err_msg}"
+        );
         assert!(
             record.path.exists(),
             "lane worktree must be preserved when checkpoint finalization fails"
@@ -5887,6 +5935,72 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
                 .find_reference(&format!("refs/heads/{}", record.branch))
                 .is_ok(),
             "lane branch must be preserved when checkpoint finalization fails"
+        );
+    }
+
+    // Case C: Degraded manifest-boundary path (checkpoint_writer = None) must NOT retire lane.
+    {
+        let (_temp, repo) = test_repository();
+        let manager = WorktreeManager::new(&repo);
+        let (record, incarnation) = manager
+            .create_for_test_with_incarnation(crate::worktree::WorktreeCreateOptions {
+                agent_id: "degraded-no-checkpoint-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })
+            .expect("create managed run lane");
+        let run_id = RunId::new("post-finalize-no-checkpoint").expect("valid run id");
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "scheduler-retire-no-checkpoint-test",
+        )
+        .expect("reserve artifacts");
+        write_supervisor_final_schema(
+            &mut writer,
+            Path::new("schemas/supervisor-final-report.schema.json"),
+        )
+        .expect("write schema");
+        let _field_guide_store = FieldGuideStore::open(&repo, FieldGuideLimits::default())
+            .expect("init field guide store");
+        let mut journal = initialize_orchestration_event_journal(&repo, &run_id, None);
+        let plan = test_plan(Vec::new());
+        let mut report =
+            build_supervisor_final_report(test_report_construction(&plan, run_id.clone()));
+        report.success = true;
+        report.accepted = true;
+        report.rejected = false;
+        report
+            .role_economics_profile
+            .as_mut()
+            .expect("role economics")
+            .resolved_objective_profile = Some(
+            crate::objective_profile::default_resolved_objective_profile()
+                .expect("default objective profile"),
+        );
+
+        persist_supervisor_final_report_with_post_retirement(
+            report,
+            &mut journal,
+            writer,
+            None,
+            Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
+            || Ok(()),
+            Some((&repo, std::slice::from_ref(&incarnation))),
+        )
+        .expect("persist without checkpoint succeeds");
+        assert!(
+            record.path.exists(),
+            "lane must be preserved when checkpoint finalization did not run"
+        );
+        let git_repo = crate::git_repository::open(&repo).expect("open git repo");
+        assert!(
+            git_repo
+                .find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok(),
+            "lane branch must be preserved when checkpoint finalization did not run"
         );
     }
 }

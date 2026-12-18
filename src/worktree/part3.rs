@@ -2467,12 +2467,50 @@ fn recover_pending_operations_without_creation_cleanliness(
     store.verify_authenticated_registry(lock, registry)
 }
 
+fn recover_pending_operations_with_claims(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    held_claims: Option<&LockedClaimsSnapshot>,
+) -> Result<()> {
+    recover_pending_operations_with_authority_and_claims(
+        repo,
+        store,
+        lock,
+        registry,
+        None,
+        held_claims,
+        CreationCleanliness::NonpublishableSimulation,
+    )
+}
+
 fn recover_pending_operations_with_authority(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
+    cleanliness: CreationCleanliness<'_>,
+) -> Result<()> {
+    recover_pending_operations_with_authority_and_claims(
+        repo,
+        store,
+        lock,
+        registry,
+        held_removal_lease,
+        None,
+        cleanliness,
+    )
+}
+
+fn recover_pending_operations_with_authority_and_claims(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+    held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
+    held_claims: Option<&LockedClaimsSnapshot>,
     cleanliness: CreationCleanliness<'_>,
 ) -> Result<()> {
     let names = registry.operations.keys().cloned().collect::<Vec<_>>();
@@ -2490,14 +2528,18 @@ fn recover_pending_operations_with_authority(
             ManagedWorktreeOperationKind::Create => {
                 recover_create_operation(repo, store, lock, registry, operation, cleanliness)?
             }
-            ManagedWorktreeOperationKind::Remove => recover_remove_operation_with_lease(
-                repo,
-                store,
-                lock,
-                registry,
-                operation,
-                held_removal_lease,
-            )?,
+            ManagedWorktreeOperationKind::Remove => {
+                let _ = recover_remove_operation_with_lease_and_claims(
+                    repo,
+                    store,
+                    lock,
+                    registry,
+                    operation,
+                    held_removal_lease,
+                    held_claims,
+                    &worktree_target_liveness,
+                )?;
+            }
         }
     }
     reconcile_creation_locks(repo, store, lock, registry, cleanliness)
@@ -3547,7 +3589,9 @@ fn ensure_gc_target_snapshot_matches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn abort_prepared_run_retirement(
+    repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
@@ -3564,6 +3608,7 @@ fn abort_prepared_run_retirement(
             &binding.path_identity,
         )?;
     }
+    unlock_verified_removal_worktree_lock(repo, binding)?;
     store.verify_authenticated_registry(lock, registry)?;
     registry.operations.remove(&binding.name);
     store.save(lock, registry)?;
@@ -3633,6 +3678,7 @@ fn recover_remove_operation(
                 operation.name
             );
         }
+        let mut _recovery_claims_guard: Option<LockedClaimsSnapshot> = None;
         if let Some(ManagedRemovalSafety::RunRetirement {
             target,
             eligibility,
@@ -3656,13 +3702,17 @@ fn recover_remove_operation(
                         .claims()
                         .iter()
                         .any(|claim| claim.agent_id == binding.name);
-                    snapshot.verify()?;
+                    // Retain the claims lock across cleanliness, eligibility,
+                    // and quarantine so no concurrent claim can be acquired
+                    // before destructive quarantine begins.
+                    _recovery_claims_guard = Some(snapshot);
                     active
                 } else {
                     false
                 };
                 if claim_active {
-                    return abort_prepared_run_retirement(
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
                         store,
                         lock,
                         registry,
@@ -3675,6 +3725,13 @@ fn recover_remove_operation(
                                 .to_string(),
                         ),
                     );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
                 }
 
                 let verified = verify_managed_worktree_binding(
@@ -3687,7 +3744,8 @@ fn recover_remove_operation(
                 if let Err(error) =
                     ensure_gc_target_snapshot_matches(&operation.name, &target, current_target.as_ref())
                 {
-                    return abort_prepared_run_retirement(
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
                         store,
                         lock,
                         registry,
@@ -3699,6 +3757,13 @@ fn recover_remove_operation(
                             error.to_string(),
                         ),
                     );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
                 }
                 if let Some(target) = current_target.as_ref() {
                     match target_liveness(target) {
@@ -3706,7 +3771,8 @@ fn recover_remove_operation(
                         WorktreeTargetLiveness::Clear => {}
                         #[cfg(target_os = "linux")]
                         WorktreeTargetLiveness::Live(evidence) => {
-                            return abort_prepared_run_retirement(
+                            let outcome = abort_prepared_run_retirement(
+                                repo,
                                 store,
                                 lock,
                                 registry,
@@ -3723,9 +3789,17 @@ fn recover_remove_operation(
                                     ),
                                 ),
                             );
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                return finish_with_neutral_claim_lock_verification(
+                                    outcome,
+                                    snapshot.verify(),
+                                );
+                            }
+                            return outcome;
                         }
                         WorktreeTargetLiveness::Unknown(evidence) => {
-                            return abort_prepared_run_retirement(
+                            let outcome = abort_prepared_run_retirement(
+                                repo,
                                 store,
                                 lock,
                                 registry,
@@ -3742,6 +3816,13 @@ fn recover_remove_operation(
                                     ),
                                 ),
                             );
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                return finish_with_neutral_claim_lock_verification(
+                                    outcome,
+                                    snapshot.verify(),
+                                );
+                            }
+                            return outcome;
                         }
                     }
                 }
@@ -3749,7 +3830,8 @@ fn recover_remove_operation(
                     WorktreeGcDirtiness::Clean => {}
                     WorktreeGcDirtiness::TrackedDirty(_)
                     | WorktreeGcDirtiness::UntrackedOnly(_) => {
-                        return abort_prepared_run_retirement(
+                        let outcome = abort_prepared_run_retirement(
+                            repo,
                             store,
                             lock,
                             registry,
@@ -3761,6 +3843,13 @@ fn recover_remove_operation(
                                 "managed worktree became dirty before quarantine".to_string(),
                             ),
                         );
+                        if let Some(snapshot) = _recovery_claims_guard.take() {
+                            return finish_with_neutral_claim_lock_verification(
+                                outcome,
+                                snapshot.verify(),
+                            );
+                        }
+                        return outcome;
                     }
                 }
                 let integration_ref = match &eligibility {
@@ -3773,7 +3862,8 @@ fn recover_remove_operation(
                     RunRetirementEligibilityCheck::Eligible { branch_oid, .. }
                         if Some(branch_oid) == expected_branch_oid => {}
                     RunRetirementEligibilityCheck::Eligible { branch_oid, .. } => {
-                        return abort_prepared_run_retirement(
+                        let outcome = abort_prepared_run_retirement(
+                            repo,
                             store,
                             lock,
                             registry,
@@ -3788,9 +3878,17 @@ fn recover_remove_operation(
                                 ),
                             ),
                         );
+                        if let Some(snapshot) = _recovery_claims_guard.take() {
+                            return finish_with_neutral_claim_lock_verification(
+                                outcome,
+                                snapshot.verify(),
+                            );
+                        }
+                        return outcome;
                     }
                     RunRetirementEligibilityCheck::Ineligible { reason, detail } => {
-                        return abort_prepared_run_retirement(
+                        let outcome = abort_prepared_run_retirement(
+                            repo,
                             store,
                             lock,
                             registry,
@@ -3799,6 +3897,13 @@ fn recover_remove_operation(
                             prepared_quarantine,
                             (reason, detail),
                         );
+                        if let Some(snapshot) = _recovery_claims_guard.take() {
+                            return finish_with_neutral_claim_lock_verification(
+                                outcome,
+                                snapshot.verify(),
+                            );
+                        }
+                        return outcome;
                     }
                 }
             }
@@ -3895,6 +4000,9 @@ fn recover_remove_operation(
             .operations
             .insert(operation.name.clone(), operation.clone());
         store.save(lock, registry)?;
+        if let Some(snapshot) = _recovery_claims_guard.take() {
+            snapshot.verify()?;
+        }
     }
 
     if operation.phase == ManagedWorktreeOperationPhase::WorktreeQuarantined {
@@ -4246,6 +4354,33 @@ fn ensure_removal_worktree_lock(repo: &Repository, binding: &ManagedWorktreeBind
     {
         WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => Ok(()),
         _ => bail!("managed worktree removal lock was not retained"),
+    }
+}
+
+fn unlock_verified_removal_worktree_lock(
+    repo: &Repository,
+    binding: &ManagedWorktreeBinding,
+) -> Result<()> {
+    const LEGACY_REMOVAL_LOCK_REASON: &str =
+        "MACO removal quarantine; child process must be stopped";
+    let is_removal_reason =
+        |reason: &str| matches!(reason, REMOVAL_LOCK_REASON | LEGACY_REMOVAL_LOCK_REASON);
+    let Ok(worktree) = repo.find_worktree(&binding.name) else {
+        return Ok(());
+    };
+    match worktree
+        .is_locked()
+        .with_context(|| format!("failed to inspect worktree lock for '{}'", binding.name))?
+    {
+        WorktreeLockStatus::Locked(Some(reason)) if is_removal_reason(&reason) => worktree
+            .unlock()
+            .with_context(|| {
+                format!(
+                    "failed to unlock MARS removal lock for preserved worktree '{}'",
+                    binding.name
+                )
+            }),
+        WorktreeLockStatus::Unlocked | WorktreeLockStatus::Locked(_) => Ok(()),
     }
 }
 

@@ -4385,11 +4385,16 @@ fn persist_supervisor_final_report_with_post_retirement(
         RunArtifactFamily::Supervise.final_report_relative_path(),
         final_report.publishable,
     )?;
-    if let Some(checkpoint) = checkpoint_writer {
+    let checkpoint_finalized = if let Some(checkpoint) = checkpoint_writer {
         checkpoint.finalized(&final_report, &report_bytes)?;
-    }
-    if let Some((repo, incarnations)) = post_retirement {
-        retire_finalized_run_lanes(repo, &final_report, incarnations);
+        true
+    } else {
+        false
+    };
+    if checkpoint_finalized {
+        if let Some((repo, incarnations)) = post_retirement {
+            retire_finalized_run_lanes(repo, &final_report, incarnations);
+        }
     }
     Ok(final_report)
 }
