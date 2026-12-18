@@ -845,10 +845,12 @@ fn contains_exact_path_token(text: &str, needle: &str) -> bool {
             .chars()
             .next_back()
             .is_none_or(|c| !is_path_token_char(c));
-        let after_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_path_token_char(c));
+        let mut after_chars = text[end..].chars();
+        let after_ok = match after_chars.next() {
+            None => true,
+            Some('.') => after_chars.next().is_none_or(|c| !is_path_token_char(c)),
+            Some(c) => !is_path_token_char(c),
+        };
         if before_ok && after_ok {
             return true;
         }
@@ -871,7 +873,11 @@ pub(crate) fn narrow_goal_paths(goal_text: &str, candidate_paths: &[PathBuf]) ->
             Err(_) => continue,
         };
         let as_str = normalized.to_string_lossy().replace('\\', "/");
-        if contains_exact_path_token(goal_text, &as_str) {
+        let file_name_matched = normalized
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| contains_exact_path_token(goal_text, name));
+        if contains_exact_path_token(goal_text, &as_str) || file_name_matched {
             matched.insert(normalized);
         }
     }
