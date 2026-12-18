@@ -652,6 +652,19 @@ impl ManagedWorktreeRegistryStore {
     }
 
     fn load_existing_read_only(&self) -> Result<Option<ManagedWorktreeRegistry>> {
+        Ok(self
+            .load_existing_read_only_with_incarnations()?
+            .map(|(registry, _)| registry))
+    }
+
+    fn load_existing_read_only_with_incarnations(
+        &self,
+    ) -> Result<
+        Option<(
+            ManagedWorktreeRegistry,
+            BTreeMap<String, ManagedIncarnation>,
+        )>,
+    > {
         if let Some(context) = &self.context {
             context.revalidate()?;
         }
@@ -686,7 +699,27 @@ impl ManagedWorktreeRegistryStore {
             snapshot.generation,
         )?;
         self.verify_lock(&lock)?;
-        Ok(Some(snapshot.value.registry))
+        Ok(Some((snapshot.value.registry, snapshot.value.incarnations)))
+    }
+
+    fn worktree_has_active_execution_lease_from_incarnations(
+        &self,
+        incarnations: &BTreeMap<String, ManagedIncarnation>,
+        name: &str,
+    ) -> Result<bool> {
+        let Some(incarnation) = incarnations.get(name) else {
+            return Ok(false);
+        };
+        let lease_name = managed_worktree_lease_name(name, incarnation)?;
+        if ManagedProcessLease::is_active(&lease_name) {
+            return Ok(true);
+        }
+        match KernelStateLock::try_acquire_existing_exclusive_direct(&self.state_root, &lease_name)?
+        {
+            ExistingExclusiveLock::Missing => Ok(false),
+            ExistingExclusiveLock::Busy => Ok(true),
+            ExistingExclusiveLock::Acquired(_lock) => Ok(false),
+        }
     }
 
     fn try_acquire_shared_worktree_read_lock(
@@ -878,6 +911,7 @@ impl ManagedWorktreeRegistryStore {
             repository: self.repository.clone(),
             records: BTreeMap::new(),
             operations: BTreeMap::new(),
+            target_quarantines: BTreeMap::new(),
         }
     }
 
@@ -1943,14 +1977,68 @@ fn parse_managed_worktree_lease_name(name: &str) -> Result<(String, ManagedIncar
 }
 
 fn managed_registry_checksum(registry: &ManagedWorktreeRegistry) -> Result<String> {
-    let payload = serde_json::to_vec(&(
-        registry.version,
-        &registry.repository,
-        &registry.records,
-        &registry.operations,
-    ))
+    let payload = if registry.target_quarantines.is_empty() {
+        serde_json::to_vec(&(
+            registry.version,
+            &registry.repository,
+            &registry.records,
+            &registry.operations,
+        ))
+    } else {
+        serde_json::to_vec(&(
+            registry.version,
+            &registry.repository,
+            &registry.records,
+            &registry.operations,
+            &registry.target_quarantines,
+        ))
+    }
     .context("failed to encode managed worktree registry checksum payload")?;
     Ok(stable_checksum(&payload))
+}
+
+fn recover_pending_target_quarantines(
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+) -> Result<()> {
+    let keys: Vec<String> = registry.target_quarantines.keys().cloned().collect();
+    for lane_name in keys {
+        let Some(record) = registry.target_quarantines.get(&lane_name).cloned() else {
+            continue;
+        };
+        let source_still_bound = path_entry_exists(&record.target_path)?
+            && identity_for_path(&record.target_path)
+                .ok()
+                .as_ref()
+                .is_some_and(|id| id == &record.target_identity);
+        if source_still_bound {
+            // Crashed before physical rename; clear the journal entry without deleting target/.
+            registry.target_quarantines.remove(&lane_name);
+            store.save(lock, registry)?;
+            continue;
+        }
+        if let Some(detail) = inspect_quarantined_worktree_nested_repositories(
+            &record.worktree_path,
+            &record.quarantine_path,
+            &record.target_identity,
+            false,
+        )? {
+            bail!(
+                "refusing to delete quarantined target '{}' for lane '{}': {detail}",
+                record.quarantine_path.display(),
+                lane_name
+            );
+        }
+        remove_quarantined_bound_directory(
+            &record.worktree_path,
+            &record.quarantine_path,
+            &record.target_identity,
+        )?;
+        registry.target_quarantines.remove(&lane_name);
+        store.save(lock, registry)?;
+    }
+    Ok(())
 }
 
 fn validate_registry_bounds(registry: &ManagedWorktreeRegistry) -> Result<()> {
@@ -2538,16 +2626,16 @@ fn inspect_quarantined_metadata_private_state(
     metadata_quarantine: &Path,
     expected_identity: &FileIdentity,
 ) -> Result<Option<String>> {
+    let quarantine_name = metadata_quarantine
+        .file_name()
+        .context("metadata quarantine path lacks a final component")?;
+    let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+        quarantine_name,
+        expected_identity,
+    )?;
     #[cfg(target_os = "linux")]
     {
         let root = SafeRoot::open_existing(metadata_root)?;
-        let quarantine_name = metadata_quarantine
-            .file_name()
-            .context("metadata quarantine path lacks a final component")?;
-        let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
-            quarantine_name,
-            expected_identity,
-        )?;
         // Inspect both the original quarantine coordinate and the deterministic
         // cleanup coordinate used by `remove_quarantined_bound_directory`.
         for candidate_name in [quarantine_name, cleanup_name.as_os_str()] {
@@ -2569,31 +2657,108 @@ fn inspect_quarantined_metadata_private_state(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (metadata_root, expected_identity);
-        if path_entry_exists(metadata_quarantine)? {
-            return inspect_worktree_metadata_private_state(metadata_quarantine);
+        let cleanup_path = metadata_root.join(&cleanup_name);
+        for candidate in [metadata_quarantine, cleanup_path.as_path()] {
+            if !path_entry_exists(candidate)? {
+                continue;
+            }
+            let observed = identity_for_path(candidate).with_context(|| {
+                format!(
+                    "failed to verify identity of quarantined metadata path {}",
+                    candidate.display()
+                )
+            })?;
+            if &observed != expected_identity {
+                bail!(
+                    "quarantined metadata path {} has unexpected identity; refusing deletion",
+                    candidate.display()
+                );
+            }
+            if let Some(detail) = inspect_worktree_metadata_private_state(candidate)? {
+                return Ok(Some(detail));
+            }
         }
         Ok(None)
     }
 }
 
-/// Checks whether a worktree contains any populated submodule, retained
-/// submodule Git metadata under `<metadata_dir>/modules/`, worktree-private
-/// Git refs (`<metadata_dir>/refs/`), unfinished Git operation markers, or
-/// nested repository / ignored worktree-store boundaries (`.worktrees/`,
-/// `.worktrees-quarantine-*`, etc.).
-fn inspect_nested_repositories_and_submodules(
-    worktree_path: &Path,
-    metadata_dir: &Path,
+fn inspect_quarantined_worktree_nested_repositories(
+    worktree_root: &Path,
+    worktree_quarantine: &Path,
+    expected_identity: &FileIdentity,
+    skip_top_level_git: bool,
 ) -> Result<Option<String>> {
-    // 1. Protect retained submodule metadata, worktree-private Git references,
-    //    and unfinished Git operation markers under metadata_dir.
-    if let Some(detail) = inspect_worktree_metadata_private_state(metadata_dir)? {
-        return Ok(Some(detail));
+    let quarantine_name = worktree_quarantine
+        .file_name()
+        .context("worktree quarantine path lacks a final component")?;
+    let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+        quarantine_name,
+        expected_identity,
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        let root = SafeRoot::open_existing(worktree_root)?;
+        // Inspect both the original quarantine coordinate (direct or
+        // container-backed) and the deterministic cleanup coordinate used by
+        // `remove_quarantined_bound_directory`.
+        for candidate_name in [quarantine_name, cleanup_name.as_os_str()] {
+            if !root.direct_child_exists(candidate_name)? {
+                continue;
+            }
+            if let Some(payload_root) = crate::safe_state::quarantined_payload_root(
+                &root,
+                candidate_name,
+                expected_identity,
+            )? {
+                if skip_top_level_git {
+                    if let Some(detail) =
+                        inspect_populated_worktree_store_dirs(payload_root.path())?
+                    {
+                        return Ok(Some(detail));
+                    }
+                }
+                if let Some(detail) =
+                    inspect_nested_git_boundaries(payload_root.path(), skip_top_level_git)?
+                {
+                    return Ok(Some(detail));
+                }
+            }
+        }
+        Ok(None)
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let cleanup_path = worktree_root.join(&cleanup_name);
+        for candidate in [worktree_quarantine, cleanup_path.as_path()] {
+            if !path_entry_exists(candidate)? {
+                continue;
+            }
+            let observed = identity_for_path(candidate).with_context(|| {
+                format!(
+                    "failed to verify identity of quarantined worktree path {}",
+                    candidate.display()
+                )
+            })?;
+            if &observed != expected_identity {
+                bail!(
+                    "quarantined worktree path {} has unexpected identity; refusing deletion",
+                    candidate.display()
+                );
+            }
+            if skip_top_level_git {
+                if let Some(detail) = inspect_populated_worktree_store_dirs(candidate)? {
+                    return Ok(Some(detail));
+                }
+            }
+            if let Some(detail) = inspect_nested_git_boundaries(candidate, skip_top_level_git)? {
+                return Ok(Some(detail));
+            }
+        }
+        Ok(None)
+    }
+}
 
-    // 2. Protect every ignored worktree-store directory (e.g. `.worktrees/`,
-    //    `.worktrees-quarantine-*`) excluded by GC bounded status.
+fn inspect_populated_worktree_store_dirs(worktree_path: &Path) -> Result<Option<String>> {
     for entry in fs::read_dir(worktree_path).with_context(|| {
         format!(
             "failed to scan top-level worktree entries in {}",
@@ -2644,6 +2809,29 @@ fn inspect_nested_repositories_and_submodules(
                 )));
             }
         }
+    }
+    Ok(None)
+}
+
+/// Checks whether a worktree contains any populated submodule, retained
+/// submodule Git metadata under `<metadata_dir>/modules/`, worktree-private
+/// Git refs (`<metadata_dir>/refs/`), unfinished Git operation markers, or
+/// nested repository / ignored worktree-store boundaries (`.worktrees/`,
+/// `.worktrees-quarantine-*`, etc.).
+fn inspect_nested_repositories_and_submodules(
+    worktree_path: &Path,
+    metadata_dir: &Path,
+) -> Result<Option<String>> {
+    // 1. Protect retained submodule metadata, worktree-private Git references,
+    //    and unfinished Git operation markers under metadata_dir.
+    if let Some(detail) = inspect_worktree_metadata_private_state(metadata_dir)? {
+        return Ok(Some(detail));
+    }
+
+    // 2. Protect every ignored worktree-store directory (e.g. `.worktrees/`,
+    //    `.worktrees-quarantine-*`) excluded by GC bounded status.
+    if let Some(detail) = inspect_populated_worktree_store_dirs(worktree_path)? {
+        return Ok(Some(detail));
     }
 
     // 3. Protect populated gitlink / submodule entries.
@@ -2820,6 +3008,12 @@ fn inspect_nested_git_boundaries(root: &Path, skip_top_level_git: bool) -> Resul
                 dir.display()
             )
         })?;
+        let mut has_head = false;
+        let mut has_objects = false;
+        let mut has_refs = false;
+        let mut has_packed_refs = false;
+        let mut has_config = false;
+        let mut child_dirs = Vec::new();
         for entry in read_dir {
             visited_entries = visited_entries.saturating_add(1);
             if visited_entries > MAX_NESTED_SCAN_ENTRIES {
@@ -2850,9 +3044,34 @@ fn inspect_nested_git_boundaries(root: &Path, skip_top_level_git: bool) -> Resul
                     entry.path().display()
                 )
             })?;
-            if file_type.is_dir() {
-                stack.push((entry.path(), depth + 1));
+            if name == "HEAD" {
+                has_head = true;
+            } else if name == "objects" {
+                has_objects = true;
+            } else if name == "refs" {
+                has_refs = true;
+            } else if name == "packed-refs" {
+                has_packed_refs = true;
+            } else if name == "config" {
+                has_config = true;
             }
+            if file_type.is_dir() {
+                child_dirs.push(entry.path());
+            }
+        }
+        // Protect bare Git repositories and ambiguous Git administrative
+        // directories (e.g., `HEAD` + `objects`/`refs`/`packed-refs`/`config`,
+        // or `objects` + `refs`) using no-follow entry inspection.
+        if (has_head && (has_objects || has_refs || has_packed_refs || has_config))
+            || (has_objects && has_refs)
+        {
+            return Ok(Some(format!(
+                "managed worktree contains nested bare Git repository or Git administrative directory at {}; preserving lane",
+                dir.display()
+            )));
+        }
+        for child_dir in child_dirs {
+            stack.push((child_dir, depth + 1));
         }
     }
     Ok(None)
@@ -4809,6 +5028,98 @@ fn recover_remove_operation(
                         return outcome;
                     }
                 }
+                // Re-check target snapshot and process liveness AFTER slow Git
+                // status, nested-repository, and branch eligibility scans so a
+                // build that created or began using `target/` during the scans
+                // cannot be deleted.
+                let current_target = gc_target_if_present(&verified.path)?;
+                if let Err(error) = ensure_gc_target_snapshot_matches(
+                    &operation.name,
+                    &target,
+                    current_target.as_ref(),
+                ) {
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::TargetLiveOrUnknown,
+                            error.to_string(),
+                        ),
+                    );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
+                }
+                if let Some(target_dir) = current_target.as_ref() {
+                    match target_liveness(target_dir) {
+                        #[cfg(target_os = "linux")]
+                        WorktreeTargetLiveness::Clear => {}
+                        #[cfg(target_os = "linux")]
+                        WorktreeTargetLiveness::Live(evidence) => {
+                            let outcome = abort_prepared_run_retirement(
+                                repo,
+                                store,
+                                lock,
+                                registry,
+                                &binding,
+                                &worktree_quarantine,
+                                prepared_quarantine,
+                                (
+                                    RunLanePreservationReason::TargetLiveOrUnknown,
+                                    format!(
+                                        "pending run retirement '{}' target became live after scans: {}",
+                                        operation.name,
+                                        serde_json::to_string(&evidence)
+                                            .context("failed to encode target liveness evidence")?
+                                    ),
+                                ),
+                            );
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                return finish_with_neutral_claim_lock_verification(
+                                    outcome,
+                                    snapshot.verify(),
+                                );
+                            }
+                            return outcome;
+                        }
+                        WorktreeTargetLiveness::Unknown(evidence) => {
+                            let outcome = abort_prepared_run_retirement(
+                                repo,
+                                store,
+                                lock,
+                                registry,
+                                &binding,
+                                &worktree_quarantine,
+                                prepared_quarantine,
+                                (
+                                    RunLanePreservationReason::TargetLiveOrUnknown,
+                                    format!(
+                                        "pending run retirement '{}' target liveness became unknown after scans: {}",
+                                        operation.name,
+                                        serde_json::to_string(&evidence)
+                                            .context("failed to encode target liveness evidence")?
+                                    ),
+                                ),
+                            );
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                return finish_with_neutral_claim_lock_verification(
+                                    outcome,
+                                    snapshot.verify(),
+                                );
+                            }
+                            return outcome;
+                        }
+                    }
+                }
                 // Acquire the short-lived non-blocking claims lock AFTER all
                 // slow cleanliness, nested-repository, and eligibility checks
                 // so `claims.lock` is held only across physical quarantine.
@@ -4841,6 +5152,34 @@ fn recover_remove_operation(
                             RunLanePreservationReason::ActiveClaim,
                             "managed worktree lane acquired an active durable path claim before quarantine"
                                 .to_string(),
+                        ),
+                    );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
+                }
+                // Final fast target identity recheck right at the quarantine boundary.
+                let boundary_target = gc_target_if_present(&verified.path)?;
+                if let Err(error) = ensure_gc_target_snapshot_matches(
+                    &operation.name,
+                    &target,
+                    boundary_target.as_ref(),
+                ) {
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::TargetLiveOrUnknown,
+                            error.to_string(),
                         ),
                     );
                     if let Some(snapshot) = _recovery_claims_guard.take() {
@@ -4923,6 +5262,36 @@ fn recover_remove_operation(
                                 "pending GC removal '{}' dirtiness changed before quarantine",
                                 operation.name
                             );
+                        }
+                        // Re-check target snapshot and liveness AFTER slow scans.
+                        let rechecked_target = gc_target_if_present(&verified.path)?;
+                        if let Some(ManagedRemovalSafety::GarbageCollection { target, .. }) =
+                            operation.removal_safety.as_ref()
+                        {
+                            ensure_gc_target_snapshot_matches(
+                                &operation.name,
+                                target,
+                                rechecked_target.as_ref(),
+                            )?;
+                        }
+                        if let Some(target_dir) = rechecked_target.as_ref() {
+                            match target_liveness(target_dir) {
+                                #[cfg(target_os = "linux")]
+                                WorktreeTargetLiveness::Clear => {}
+                                #[cfg(target_os = "linux")]
+                                WorktreeTargetLiveness::Live(evidence) => bail!(
+                                    "pending removal '{}' refused target liveness state=live after scans: {}",
+                                    operation.name,
+                                    serde_json::to_string(&evidence)
+                                        .context("failed to encode target liveness evidence")?
+                                ),
+                                WorktreeTargetLiveness::Unknown(evidence) => bail!(
+                                    "pending removal '{}' refused target liveness state=unknown after scans: {}",
+                                    operation.name,
+                                    serde_json::to_string(&evidence)
+                                        .context("failed to encode target liveness evidence")?
+                                ),
+                            }
                         }
                         let retry_owner = binding
                             .name
@@ -5112,6 +5481,25 @@ fn recover_remove_operation(
             .worktree_quarantine_identity
             .as_ref()
             .context("metadata-quarantined operation lacks worktree quarantine identity")?;
+        if matches!(
+            operation.removal_safety.as_ref(),
+            Some(
+                ManagedRemovalSafety::RunRetirement { .. }
+                    | ManagedRemovalSafety::GarbageCollection { .. }
+            )
+        ) {
+            if let Some(detail) = inspect_quarantined_worktree_nested_repositories(
+                &binding.root,
+                &worktree_quarantine,
+                worktree_quarantine_identity,
+                true,
+            )? {
+                if defer_gc_preservation {
+                    return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+                }
+                bail!("{detail}");
+            }
+        }
         remove_quarantined_bound_directory(
             &binding.root,
             &worktree_quarantine,
@@ -5776,6 +6164,93 @@ fn ensure_branch_not_checked_out_elsewhere(
     Ok(())
 }
 
+fn with_locked_worktree_heads<F>(
+    repo: &Repository,
+    branch: &str,
+    action: &str,
+    commit_fn: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Result<()>,
+{
+    let mut primary_head_tx = repo
+        .transaction()
+        .with_context(|| format!("failed to start primary HEAD lock transaction for {action}"))?;
+    primary_head_tx
+        .lock_ref("HEAD")
+        .with_context(|| format!("failed to lock primary HEAD before {action}"))?;
+
+    let mut worktree_names = BTreeSet::new();
+    let worktrees = repo
+        .worktrees()
+        .with_context(|| format!("failed to enumerate linked worktrees before {action}"))?;
+    for idx in 0..worktrees.len() {
+        let wt_name = worktrees
+            .get(idx)
+            .with_context(|| {
+                format!("failed to decode linked worktree name at index {idx} before {action}")
+            })?
+            .with_context(|| {
+                format!("linked worktree name at index {idx} was missing before {action}")
+            })?;
+        worktree_names.insert(wt_name.to_string());
+    }
+
+    let mut linked_repos = Vec::with_capacity(worktree_names.len());
+    for wt_name in &worktree_names {
+        let wt = repo.find_worktree(wt_name).with_context(|| {
+            format!("failed to open linked worktree '{wt_name}' before {action}")
+        })?;
+        let wt_repo = Repository::open_from_worktree(&wt).with_context(|| {
+            format!("failed to open repository for linked worktree '{wt_name}' before {action}")
+        })?;
+        linked_repos.push((wt_name.clone(), wt_repo));
+    }
+
+    let mut linked_head_txs = Vec::with_capacity(linked_repos.len());
+    for (wt_name, wt_repo) in &linked_repos {
+        let mut wt_tx = wt_repo.transaction().with_context(|| {
+            format!(
+                "failed to start HEAD lock transaction for linked worktree '{wt_name}' before {action}"
+            )
+        })?;
+        wt_tx.lock_ref("HEAD").with_context(|| {
+            format!("failed to lock HEAD of linked worktree '{wt_name}' before {action}")
+        })?;
+        linked_head_txs.push(wt_tx);
+    }
+
+    // Re-enumerate linked worktrees after acquiring all HEAD locks so a
+    // concurrently registered worktree cannot escape checkout verification.
+    let mut post_lock_names = BTreeSet::new();
+    let post_worktrees = repo
+        .worktrees()
+        .with_context(|| format!("failed to re-enumerate linked worktrees before {action}"))?;
+    for idx in 0..post_worktrees.len() {
+        let wt_name = post_worktrees
+            .get(idx)
+            .with_context(|| {
+                format!("failed to decode linked worktree name at index {idx} before {action}")
+            })?
+            .with_context(|| {
+                format!("linked worktree name at index {idx} was missing before {action}")
+            })?;
+        post_lock_names.insert(wt_name.to_string());
+    }
+    if post_lock_names != worktree_names {
+        bail!(
+            "linked worktree set changed while locking HEADs before {action}; preserving branch '{branch}'"
+        );
+    }
+
+    // Final checkout verification under held primary + linked HEAD locks.
+    ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
+    let result = commit_fn();
+    drop(linked_head_txs);
+    drop(primary_head_tx);
+    result
+}
+
 fn verify_retiring_branch_ref_stamp(
     repo: &Repository,
     branch: &str,
@@ -5887,11 +6362,13 @@ fn compare_and_delete_run_retirement_branch(
             verify_retiring_branch_ref_stamp(repo, branch, expected_branch_ref_stamp, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             on_before_commit()?;
-            retiring_tx.remove(&retiring_ref).with_context(|| {
-                format!("failed to stage branch '{branch}' deletion for {action}")
-            })?;
-            retiring_tx.commit().with_context(|| {
-                format!("failed to commit branch '{branch}' deletion for {action}")
+            with_locked_worktree_heads(repo, branch, action, || {
+                retiring_tx.remove(&retiring_ref).with_context(|| {
+                    format!("failed to stage branch '{branch}' deletion for {action}")
+                })?;
+                retiring_tx.commit().with_context(|| {
+                    format!("failed to commit branch '{branch}' deletion for {action}")
+                })
             })
         }
         RunRetirementBranchEligibility::MergedInto { integration_ref } => {
@@ -5994,11 +6471,13 @@ fn compare_and_delete_run_retirement_branch(
             verify_retiring_branch_ref_stamp(repo, branch, expected_branch_ref_stamp, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
             on_before_commit()?;
-            retiring_tx.remove(&retiring_ref).with_context(|| {
-                format!("failed to stage branch '{branch}' deletion for {action}")
-            })?;
-            retiring_tx.commit().with_context(|| {
-                format!("failed to commit branch '{branch}' deletion for {action}")
+            with_locked_worktree_heads(repo, branch, action, || {
+                retiring_tx.remove(&retiring_ref).with_context(|| {
+                    format!("failed to stage branch '{branch}' deletion for {action}")
+                })?;
+                retiring_tx.commit().with_context(|| {
+                    format!("failed to commit branch '{branch}' deletion for {action}")
+                })
             })?;
             #[cfg(test)]
             run_retirement_post_commit_hook(repo, &canonical_integration_ref)?;
