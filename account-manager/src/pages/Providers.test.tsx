@@ -187,6 +187,11 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
       screen.getByText('limactl shell --workdir / mars-linux -- codex login'),
     ).toBeInTheDocument()
     expect(
+      screen.getByText(
+        /from your macOS host to authenticate inside the Lima guest VM/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
       screen.getByText(/does not automatically create a MARS-managed stored account/i),
     ).toBeInTheDocument()
 

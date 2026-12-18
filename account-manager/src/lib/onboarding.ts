@@ -189,7 +189,9 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
 export function providerOnboardingGuide(
   providerId: string,
 ): ProviderOnboardingGuide | null {
-  return PROVIDER_GUIDES[providerId] ?? null
+  return Object.hasOwn(PROVIDER_GUIDES, providerId)
+    ? (PROVIDER_GUIDES[providerId] ?? null)
+    : null
 }
 
 /**
