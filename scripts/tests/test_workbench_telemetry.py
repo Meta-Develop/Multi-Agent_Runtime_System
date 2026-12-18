@@ -161,6 +161,46 @@ class TelemetryProjectionTests(unittest.TestCase):
         self.assertEqual(len(listed["runs"]), 1)
         self.assertEqual(listed["runs"][0]["mars"]["telemetry"], mars["telemetry"])
 
+    def test_invalid_or_oversized_telemetry_is_dropped_without_invalidating_finalized_status(self):
+        run_id = "wb-" + "c" * 32
+        service = object.__new__(S.Service)
+        service.args = SimpleNamespace(mars="/usr/local/bin/mars", repo="/tmp/repo")
+        service.mars_argv = lambda argv: list(argv)
+
+        # 32 distinct models: accepted and projected
+        ok_final = sample_final_report(run_id=run_id)
+        ok_final["role_usage"]["worker"]["models"] = [f"model-{i}" for i in range(31)]
+        ok_final["role_usage"]["auditor"]["models"] = ["model-31"]
+        ok_payload = json.dumps({
+            "run_id": run_id,
+            "lifecycle": "finalized",
+            "final_report_exists": True,
+            "final_report": ok_final,
+        })
+        with patch.object(S, "invoke", return_value=(0, ok_payload)):
+            ok_mars = service.mars_status(run_id)
+        self.assertTrue(ok_mars["available"])
+        self.assertEqual(ok_mars["lifecycle"], "finalized")
+        self.assertEqual(len(ok_mars["telemetry"]["models"]), 32)
+
+        # 33 distinct models: telemetry is rejected/omitted, but finalized status & success remain intact
+        over_final = sample_final_report(run_id=run_id)
+        over_final["role_usage"]["worker"]["models"] = [f"model-{i}" for i in range(32)]
+        over_final["role_usage"]["auditor"]["models"] = ["model-32"]
+        over_payload = json.dumps({
+            "run_id": run_id,
+            "lifecycle": "finalized",
+            "final_report_exists": True,
+            "final_report": over_final,
+        })
+        with patch.object(S, "invoke", return_value=(0, over_payload)):
+            over_mars = service.mars_status(run_id)
+        self.assertTrue(over_mars["available"])
+        self.assertEqual(over_mars["lifecycle"], "finalized")
+        self.assertIs(over_mars["source_report_success"], True)
+        self.assertEqual(over_mars["runtime"], "codex")
+        self.assertNotIn("telemetry", over_mars)
+
 
 if __name__ == "__main__":
     unittest.main()
