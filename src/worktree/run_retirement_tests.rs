@@ -3141,8 +3141,8 @@ fn pre_upgrade_pending_gc_operation_recovers_without_initialized_claims_store() 
     })?;
     // Confirm claims store has NEVER been initialized in this repository.
     assert!(SyncStore::open_existing_without_init(&repo_path)?
-        .try_lock_authenticated_snapshot_if_present()?
-        .is_none());
+        .try_lock_authenticated_snapshot()
+        .is_err());
     let store = ManagedWorktreeRegistryStore::open(&repo)?;
     {
         let lock = store.lock()?;
@@ -3211,6 +3211,104 @@ fn pre_upgrade_pending_gc_operation_recovers_without_initialized_claims_store() 
     assert!(
         !lane_a.path.exists(),
         "pre-upgrade pending GC operation should have recovered cleanly"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_recovery_fails_closed_when_claims_snapshot_exists_without_claims_lock() -> Result<()> {
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (lane, _) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "missing-lock-claimed-lane".to_string(),
+        branch: None,
+        base: None,
+        worktree_root: None,
+    })?;
+    // Initialize claims and acquire an active claim, then delete `claims.lock`
+    // while leaving the authenticated claims snapshot intact!
+    let sync_store = SyncStore::open(&repo_path)?;
+    let _claim = sync_store.claim_paths("missing-lock-claimed-lane", ["README.md"])?;
+    let shared_state =
+        crate::repository_state::existing_shared_path(&repo)?.expect("shared state path exists");
+    let claims_lock_path = shared_state.join("claims.lock");
+    assert!(claims_lock_path.exists());
+    fs::remove_file(&claims_lock_path)?;
+
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get("missing-lock-claimed-lane")
+            .cloned()
+            .expect("binding");
+        let wt_q = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let meta_q = deterministic_remove_quarantine_path(
+            &store.repository.common_dir.join("worktrees"),
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+        registry.operations.insert(
+            binding.name.clone(),
+            ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::RemovePrepared,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+                binding: Some(binding),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: Some(head_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                    dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                    target: ManagedGcTargetSnapshot::Absent,
+                }),
+                worktree_quarantine_path: Some(wt_q),
+                worktree_quarantine_identity: None,
+                metadata_quarantine_path: Some(meta_q),
+                metadata_quarantine_identity: None,
+            },
+        );
+        store.save(&lock, &mut registry)?;
+    }
+
+    let lock = store.lock()?;
+    let mut registry = store.load(&lock)?;
+    let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+        .expect_err("surviving claims state without claims.lock must fail closed");
+    assert!(
+        format!("{err:#}").contains("claims.lock is missing"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        lane.path.exists(),
+        "claimed worktree must be preserved when claims.lock is missing"
     );
     Ok(())
 }
