@@ -3574,7 +3574,7 @@ fn target_only_gc_recovers_interrupted_target_quarantine_and_dry_run_preserves_i
             ManagedTargetQuarantineRecord {
                 lane_name: record.name.clone(),
                 worktree_path: record.path.clone(),
-                worktree_identity,
+                worktree_identity: Some(worktree_identity),
                 target_path: target_dir.clone(),
                 quarantine_path: target_q.clone(),
                 target_identity: quarantined_id,

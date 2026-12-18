@@ -2045,15 +2045,23 @@ fn recover_pending_target_quarantines(
         };
         // Reconcile stale target quarantine records if the owning worktree was
         // already removed or replaced by a different worktree identity.
-        let worktree_still_bound = path_entry_exists(&record.worktree_path)?
-            && identity_for_path(&record.worktree_path)
-                .ok()
-                .as_ref()
-                .is_some_and(|id| id == &record.worktree_identity);
-        if !worktree_still_bound {
+        // Preserve the journal on indeterminate identity lookup errors.
+        if !path_entry_exists(&record.worktree_path)? {
             registry.target_quarantines.remove(&lane_name);
             store.save(lock, registry)?;
             continue;
+        }
+        let expected_worktree_identity = record
+            .worktree_identity
+            .as_ref()
+            .or_else(|| registry.records.get(&lane_name).map(|b| &b.path_identity));
+        if let Some(expected_wt_id) = expected_worktree_identity {
+            let observed_wt_id = identity_for_path(&record.worktree_path)?;
+            if &observed_wt_id != expected_wt_id {
+                registry.target_quarantines.remove(&lane_name);
+                store.save(lock, registry)?;
+                continue;
+            }
         }
         let source_still_bound = path_entry_exists(&record.target_path)?
             && identity_for_path(&record.target_path)
@@ -2654,10 +2662,8 @@ fn verify_created_branch_ownership_continuity(
             }
             if offset > 0 {
                 if let Some((_, reflog_msg)) = line.split_once('\t') {
-                    let trimmed = reflog_msg.trim();
-                    if trimmed.starts_with("Branch: renamed")
-                        || trimmed.starts_with("Branch: copied")
-                    {
+                    let lower = reflog_msg.trim().to_ascii_lowercase();
+                    if lower.starts_with("branch: renamed") || lower.starts_with("branch: copied") {
                         bail!(
                             "branch '{}' reflog contains copied/renamed branch transition at entry {offset} before {action}; preserving it",
                             binding.branch
@@ -8216,22 +8222,31 @@ fn create_branch_with_unique_reflog<'repo>(
     validate_branch_name(branch_name)?;
     let reference_name = format!("refs/heads/{branch_name}");
     // Reject parent/child reference namespace collisions across both loose and
-    // packed references before opening the raw ref transaction (libgit2's
-    // transaction lock/commit path skips `reference_path_available()`).
-    let child_prefix = format!("{reference_name}/");
+    // packed references (including non-UTF-8 reference names) before opening
+    // the raw ref transaction (libgit2's transaction path skips
+    // `reference_path_available()`).
+    let ref_bytes = reference_name.as_bytes();
+    let mut child_prefix_bytes = Vec::with_capacity(ref_bytes.len() + 1);
+    child_prefix_bytes.extend_from_slice(ref_bytes);
+    child_prefix_bytes.push(b'/');
     for existing in repo.references().with_context(|| {
         format!("failed to enumerate references before creating branch '{branch_name}'")
     })? {
         let existing = existing.with_context(|| {
             format!("failed to read reference while checking namespace for '{branch_name}'")
         })?;
-        if let Ok(existing_name) = existing.name() {
-            if existing_name == reference_name
-                || existing_name.starts_with(&child_prefix)
-                || reference_name.starts_with(&format!("{existing_name}/"))
-            {
-                bail!("branch '{branch_name}' conflicts with existing reference '{existing_name}'");
-            }
+        let existing_bytes = existing.name_bytes();
+        let is_ancestor = ref_bytes.len() > existing_bytes.len()
+            && ref_bytes.starts_with(existing_bytes)
+            && ref_bytes[existing_bytes.len()] == b'/';
+        if existing_bytes == ref_bytes
+            || existing_bytes.starts_with(&child_prefix_bytes)
+            || is_ancestor
+        {
+            bail!(
+                "branch '{branch_name}' conflicts with existing reference '{}'",
+                String::from_utf8_lossy(existing_bytes)
+            );
         }
     }
     let mut tx = repo

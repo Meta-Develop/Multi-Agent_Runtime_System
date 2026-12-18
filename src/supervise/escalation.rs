@@ -173,12 +173,15 @@ impl RunEscalationLedger {
         Ok(())
     }
 
-    /// Transitions `Pending | AwaitingHuman -> ApprovedReplan`.
+    /// Transitions `Pending -> ApprovedReplan` (autonomous) or
+    /// `AwaitingHuman -> ApprovedReplan` (only when explicit non-empty
+    /// `human_approval_evidence` is supplied).
     pub fn approve_replan(
         &mut self,
         proposal_id: &str,
         replan_round: u32,
         spawned_assignment_ids: Vec<String>,
+        human_approval_evidence: Option<&str>,
     ) -> Result<()> {
         if replan_round == 0 {
             bail!("replan_round must be >= 1");
@@ -195,8 +198,26 @@ impl RunEscalationLedger {
             .get_mut(proposal_id)
             .ok_or_else(|| anyhow::anyhow!("unknown escalation proposal '{proposal_id}'"))?;
         match &record.state {
-            EscalationDispositionState::Pending
-            | EscalationDispositionState::AwaitingHuman { .. } => {
+            EscalationDispositionState::Pending => {
+                if record.proposal.kind == EscalationProposalKind::HumanDecisionRequired
+                    && human_approval_evidence.is_none_or(|ev| ev.trim().is_empty())
+                {
+                    bail!(
+                        "proposal '{proposal_id}' requires explicit human approval evidence before replan"
+                    );
+                }
+                record.state = EscalationDispositionState::ApprovedReplan {
+                    replan_round,
+                    spawned_assignment_ids,
+                };
+                Ok(())
+            }
+            EscalationDispositionState::AwaitingHuman { .. } => {
+                if human_approval_evidence.is_none_or(|ev| ev.trim().is_empty()) {
+                    bail!(
+                        "proposal '{proposal_id}' is AwaitingHuman and cannot transition to ApprovedReplan without explicit human approval evidence"
+                    );
+                }
                 record.state = EscalationDispositionState::ApprovedReplan {
                     replan_round,
                     spawned_assignment_ids,
@@ -387,7 +408,7 @@ mod tests {
             .is_err());
 
         // Pending -> ApprovedReplan -> Resolved.
-        ledger.approve_replan("esc-1", 1, vec!["o1-db".to_string()])?;
+        ledger.approve_replan("esc-1", 1, vec!["o1-db".to_string()], None)?;
         assert!(ledger.has_unresolved());
 
         // Cannot mark resolved without verifying spawned assignment IDs.
