@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "dataset_id": "mars-runtime-model-effort-priors",
-  "revision": "2026-12-18.3",
+  "revision": "2026-12-18.4",
   "published_on": "2026-10-29",
   "objective_profiles": [
     {
@@ -270,12 +270,11 @@
       "limitations": [
         "execution cost derived from confirmed Mistral API pricing (docs.mistral.ai/inference/pricing and live vibe 3.2.4 config: USD 0.70/1M input, USD 2.10/1M output) over a 50k-input/10k-output proxy task; quality is an operator proxy (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
-        "outcome ledger remains authoritative for local cost and acceptance",
-        "git_publication and unknown_judgment roles remain prohibited"
+        "outcome ledger remains authoritative for local cost and acceptance"
       ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [],
       "long_context_eligible": true,
       "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
       "strong_gate_fallback_efforts": ["xhigh"],
@@ -298,12 +297,11 @@
       "limitations": [
         "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
-        "outcome ledger remains authoritative for local cost and acceptance",
-        "git_publication and unknown_judgment roles remain prohibited"
+        "outcome ledger remains authoritative for local cost and acceptance"
       ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [],
       "long_context_eligible": true,
       "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
       "strong_gate_fallback_efforts": ["xhigh"],
@@ -313,6 +311,33 @@
         {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":130000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
         {"task_class":"review_gate","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":90000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
         {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":132000,"review_cost_microunits":20000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "claude-code",
+      "model": "claude-opus-4-6",
+      "observed_on": "2026-12-18",
+      "source_id": "dated-pricing-proxy-claude-opus-4-6-prior-2026-12-18",
+      "prior_scope": "provisional operator class-fit prior for CAM-backed Claude Code Opus across all roles",
+      "limitations": [
+        "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "CLI availability does not establish model quality or cost",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
+      "strong_gate_fallback_efforts": ["xhigh"],
+      "strength_rank": 60,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":135000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9500,"sample_size":1,"execution_cost_microunits":175000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":135000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9500,"sample_size":1,"execution_cost_microunits":175000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []

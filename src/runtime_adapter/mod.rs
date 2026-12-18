@@ -712,11 +712,7 @@ impl RuntimeAdapterConfig {
             ),
             AdapterId::Codex | AdapterId::Fake => (Vec::new(), OutputCaptureMode::default(), false),
         };
-        let binary = if adapter == AdapterId::ClaudeCode {
-            claude::CLAUDE_NATIVE_EXECUTABLE
-        } else {
-            adapter.default_binary()
-        };
+        let binary = adapter.default_binary();
         Self {
             binary: Some(PathBuf::from(binary)),
             argument_template: template,
@@ -969,7 +965,13 @@ impl RuntimeAdapterConfig {
     }
 
     fn restore_immutable_claude_descriptor(&mut self) {
-        self.binary = Some(PathBuf::from(claude::CLAUDE_NATIVE_EXECUTABLE));
+        if self
+            .binary
+            .as_deref()
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            self.binary = Some(PathBuf::from(AdapterId::ClaudeCode.default_binary()));
+        }
         self.argument_template = claude::immutable_argument_template();
         self.env_passthrough.clear();
         self.working_dir_flag = None;
@@ -2604,15 +2606,15 @@ mod tests {
 
     #[test]
     fn claude_defaults_match_contained_native_worker_and_feed_prompt_on_stdin() -> Result<()> {
-        let adapter = ClaudeCodeAdapter::from_environment();
+        let adapter = ClaudeCodeAdapter {
+            config: RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode),
+            hosted_callback: None,
+        };
         assert_eq!(adapter.adapter_id(), AdapterId::ClaudeCode);
         assert_eq!(adapter.capabilities(), RuntimeCapabilities::CLAUDE_CODE);
         assert!(!adapter.capabilities().admits_writable_release());
         let config = adapter.config();
-        assert_eq!(
-            config.binary_path(),
-            Path::new(claude::CLAUDE_NATIVE_EXECUTABLE)
-        );
+        assert_eq!(config.binary_path(), Path::new("claude"));
         assert_eq!(config.output_capture, OutputCaptureMode::Stdout);
         assert!(config.feed_prompt_on_stdin);
         assert_eq!(
@@ -3123,12 +3125,8 @@ mod tests {
             assert_eq!(adapter.adapter_id(), id);
             assert_eq!(adapter.capabilities(), id.capabilities());
             assert_eq!(
-                adapter.config().binary_path(),
-                if id == AdapterId::ClaudeCode {
-                    Path::new(claude::CLAUDE_NATIVE_EXECUTABLE)
-                } else {
-                    Path::new(id.default_binary())
-                }
+                RuntimeAdapterConfig::defaults_for(id).binary_path(),
+                Path::new(id.default_binary())
             );
             assert!(
                 !adapter.capabilities().admits_writable_release(),
@@ -3149,14 +3147,7 @@ mod tests {
         let output = workspace.path().join("out.txt");
         for adapter in AdapterId::ALL {
             let config = RuntimeAdapterConfig::defaults_for(adapter);
-            assert_eq!(
-                config.binary_path(),
-                if adapter == AdapterId::ClaudeCode {
-                    Path::new(claude::CLAUDE_NATIVE_EXECUTABLE)
-                } else {
-                    Path::new(adapter.default_binary())
-                }
-            );
+            assert_eq!(config.binary_path(), Path::new(adapter.default_binary()));
             assert!(
                 adapter.capabilities().writable_refusal().is_some(),
                 "{adapter} must refuse primary-writable release until a hosted All-callback exists"
@@ -3187,14 +3178,7 @@ mod tests {
                 workspace.path(),
                 &output,
             ))?;
-            assert_eq!(
-                spec.program,
-                PathBuf::from(if adapter == AdapterId::ClaudeCode {
-                    claude::CLAUDE_NATIVE_EXECUTABLE
-                } else {
-                    adapter.default_binary()
-                })
-            );
+            assert_eq!(spec.program, PathBuf::from(adapter.default_binary()));
             assert_eq!(spec.cwd, workspace.path());
         }
         Ok(())
@@ -3209,7 +3193,7 @@ mod tests {
         )
     }
 
-    fn installed_cli_help(binary: &str) -> Option<String> {
+    fn installed_cli_help(binary: impl AsRef<std::ffi::OsStr>) -> Option<String> {
         let output = Command::new(binary).arg("--help").output().ok()?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -3220,9 +3204,14 @@ mod tests {
         }
     }
 
-    fn require_installed_cli_help(binary: &str) -> String {
-        installed_cli_help(binary)
-            .unwrap_or_else(|| panic!("{VERIFY_INSTALLED_CLIS_ENV}=1 requires `{binary}` on PATH"))
+    fn require_installed_cli_help(binary: impl AsRef<std::ffi::OsStr>) -> String {
+        let binary = binary.as_ref();
+        installed_cli_help(binary).unwrap_or_else(|| {
+            panic!(
+                "{VERIFY_INSTALLED_CLIS_ENV}=1 requires `{}` on PATH",
+                Path::new(binary).display()
+            )
+        })
     }
 
     fn assert_help_contains(help: &str, flags: &[&str], label: &str) {
@@ -3487,8 +3476,24 @@ mod tests {
         if !installed_cli_verification_enabled() {
             return;
         }
+        let binary = claude::resolve_configured_claude_executable(
+            env::var_os("MARS_CLAUDE_BIN").as_deref(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{VERIFY_INSTALLED_CLIS_ENV}=1 requires a valid Claude CLI via MARS_CLAUDE_BIN or PATH: {error:#}"
+            )
+        });
+        crate::external_agent::validate_external_program_identity(&binary, false).unwrap_or_else(
+            |error| {
+                panic!(
+                    "{VERIFY_INSTALLED_CLIS_ENV}=1 refused unsafe Claude CLI '{}': {error:#}",
+                    binary.display()
+                )
+            },
+        );
         assert_claude_help_contract(
-            &require_installed_cli_help(claude::CLAUDE_NATIVE_EXECUTABLE),
+            &require_installed_cli_help(&binary),
             "installed claude help",
         );
     }
