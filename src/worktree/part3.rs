@@ -2258,62 +2258,24 @@ fn capture_loose_branch_ref_stamp(
     }))
 }
 
-fn capture_branch_reflog_first_line(repo: &Repository, branch: &str) -> Result<Option<String>> {
-    use std::io::{BufRead as _, Read as _};
-    validate_branch_name(branch)?;
-    let path = loose_local_branch_reflog_path(repo, branch);
-    if !path_entry_exists(&path)? {
-        return Ok(None);
-    }
-    let meta = fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect branch reflog {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "branch reflog '{}' at {} is not a regular file",
-            branch,
-            path.display()
-        );
-    }
-    let file = fs::File::open(&path)
-        .with_context(|| format!("failed to open branch reflog {}", path.display()))?;
-    let mut reader = std::io::BufReader::new(file.take(4096));
-    let mut line = String::new();
-    let bytes = reader
-        .read_line(&mut line)
-        .with_context(|| format!("failed to read branch reflog {}", path.display()))?;
-    if bytes == 0 {
-        return Ok(None);
-    }
-    Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
-}
-
-fn write_mars_branch_creation_reflog(
+fn capture_branch_creation_reflog_entry_for_token(
     repo: &Repository,
     branch: &str,
-    branch_oid: Oid,
-    incarnation_generation: u64,
-    incarnation_nonce: &str,
-) -> Result<String> {
-    validate_branch_name(branch)?;
-    let path = loose_local_branch_reflog_path(repo, branch);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create reflog parent directory {}",
-                parent.display()
-            )
-        })?;
+    expected_oid: Oid,
+    unique_token: &str,
+) -> Result<Option<String>> {
+    let Some(lines) = read_branch_reflog_lines_bounded(repo, branch)? else {
+        return Ok(None);
+    };
+    let Some(last) = lines.last() else {
+        return Ok(None);
+    };
+    let expected_prefix = format!("0000000000000000000000000000000000000000 {expected_oid} ");
+    let expected_suffix = format!("\t{unique_token}");
+    if last.starts_with(&expected_prefix) && last.ends_with(&expected_suffix) {
+        return Ok(Some(last.clone()));
     }
-    let unix_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let line = format!(
-        "0000000000000000000000000000000000000000 {branch_oid} MARS <mars@local> {unix_secs} +0000\tmars-branch-incarnation:{incarnation_generation}:{incarnation_nonce}"
-    );
-    fs::write(&path, format!("{line}\n"))
-        .with_context(|| format!("failed to write MARS creation reflog {}", path.display()))?;
-    Ok(line)
+    Ok(None)
 }
 
 fn read_branch_reflog_lines_bounded(
@@ -2385,6 +2347,12 @@ fn verify_created_branch_ownership_continuity(
             binding.branch
         );
     }
+    let Some(lines) = read_branch_reflog_lines_bounded(repo, &binding.branch)? else {
+        bail!(
+            "branch '{}' reflog is missing before {action}; preserving it",
+            binding.branch
+        );
+    };
     if observed_branch_oid == created_oid {
         let Some(expected_stamp) = binding.created_branch_ref_stamp.as_ref() else {
             bail!(
@@ -2404,36 +2372,35 @@ fn verify_created_branch_ownership_continuity(
                 binding.branch
             );
         }
-        let observed_line = capture_branch_reflog_first_line(repo, &binding.branch)?;
-        if observed_line.as_deref() != Some(expected_line) {
+        if lines.last().map(String::as_str) != Some(expected_line) {
             bail!(
                 "branch '{}' reflog creation entry changed since MARS creation before {action} (possible delete and recreate); preserving it",
                 binding.branch
             );
         }
     } else {
-        let Some(lines) = read_branch_reflog_lines_bounded(repo, &binding.branch)? else {
+        let matching_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| (line == expected_line).then_some(idx))
+            .collect();
+        if matching_indices.len() != 1 {
             bail!(
-                "branch '{}' reflog is missing for moved tip before {action}; preserving it",
-                binding.branch
-            );
-        };
-        if lines.first().map(String::as_str) != Some(expected_line) {
-            bail!(
-                "branch '{}' reflog creation entry changed since MARS creation before {action} (possible delete and recreate); preserving it",
+                "branch '{}' unique creation reflog entry was not found uniquely before {action} (possible delete and recreate); preserving it",
                 binding.branch
             );
         }
+        let start_idx = matching_indices[0];
         let zero_oid = Oid::ZERO_SHA1;
         let mut expected_prev = zero_oid;
-        for (idx, line) in lines.iter().enumerate() {
+        for (offset, line) in lines[start_idx..].iter().enumerate() {
             let mut parts = line.split_whitespace();
             let old_oid = parts
                 .next()
                 .and_then(|s| Oid::from_str(s).ok())
                 .with_context(|| {
                     format!(
-                        "branch '{}' reflog line {idx} has invalid old OID before {action}",
+                        "branch '{}' reflog entry {offset} has invalid old OID before {action}",
                         binding.branch
                     )
                 })?;
@@ -2442,17 +2409,29 @@ fn verify_created_branch_ownership_continuity(
                 .and_then(|s| Oid::from_str(s).ok())
                 .with_context(|| {
                     format!(
-                        "branch '{}' reflog line {idx} has invalid new OID before {action}",
+                        "branch '{}' reflog entry {offset} has invalid new OID before {action}",
                         binding.branch
                     )
                 })?;
-            if old_oid != expected_prev {
+            if new_oid == zero_oid {
                 bail!(
-                    "branch '{}' reflog chain broke at line {idx} (expected old OID {expected_prev}, observed {old_oid}) before {action} (possible delete and recreate); preserving it",
+                    "branch '{}' reflog contains an intermediate deletion (zero new OID) at entry {offset} before {action}; preserving it",
                     binding.branch
                 );
             }
-            if idx == 0 && new_oid != created_oid {
+            if offset > 0 && old_oid == zero_oid {
+                bail!(
+                    "branch '{}' reflog contains a post-creation recreation (zero old OID) at entry {offset} before {action}; preserving it",
+                    binding.branch
+                );
+            }
+            if old_oid != expected_prev {
+                bail!(
+                    "branch '{}' reflog chain broke at entry {offset} (expected old OID {expected_prev}, observed {old_oid}) before {action} (possible delete and recreate); preserving it",
+                    binding.branch
+                );
+            }
+            if offset == 0 && new_oid != created_oid {
                 bail!(
                     "branch '{}' reflog creation OID {new_oid} does not match recorded {created_oid} before {action}; preserving it",
                     binding.branch
@@ -2573,20 +2552,36 @@ fn inspect_quarantined_metadata_private_state(
         let quarantine_name = metadata_quarantine
             .file_name()
             .context("metadata quarantine path lacks a final component")?;
-        let Some(payload_root) =
-            crate::safe_state::quarantined_payload_root(&root, quarantine_name, expected_identity)?
-        else {
-            bail!(
-                "metadata quarantine '{}' has no identity-verified payload for private-state inspection",
-                metadata_quarantine.display()
-            );
-        };
-        inspect_worktree_metadata_private_state(payload_root.path())
+        let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+            quarantine_name,
+            expected_identity,
+        )?;
+        // Inspect both the original quarantine coordinate and the deterministic
+        // cleanup coordinate used by `remove_quarantined_bound_directory`.
+        for candidate_name in [quarantine_name, cleanup_name.as_os_str()] {
+            if !root.direct_child_exists(candidate_name)? {
+                continue;
+            }
+            if let Some(payload_root) = crate::safe_state::quarantined_payload_root(
+                &root,
+                candidate_name,
+                expected_identity,
+            )? {
+                if let Some(detail) = inspect_worktree_metadata_private_state(payload_root.path())?
+                {
+                    return Ok(Some(detail));
+                }
+            }
+        }
+        Ok(None)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (metadata_root, expected_identity);
-        inspect_worktree_metadata_private_state(metadata_quarantine)
+        if path_entry_exists(metadata_quarantine)? {
+            return inspect_worktree_metadata_private_state(metadata_quarantine);
+        }
+        Ok(None)
     }
 }
 
@@ -2989,7 +2984,7 @@ fn recover_pending_operations_without_creation_cleanliness_and_claims(
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
     held_claims: Option<&LockedClaimsSnapshot>,
 ) -> Result<()> {
-    recover_pending_operations_without_creation_cleanliness_inner(
+    let _ = recover_pending_operations_without_creation_cleanliness_inner(
         repo,
         store,
         lock,
@@ -2997,6 +2992,18 @@ fn recover_pending_operations_without_creation_cleanliness_and_claims(
         held_removal_lease,
         held_claims,
         false,
+    )?;
+    Ok(())
+}
+
+fn recover_pending_operations_returning_preserved(
+    repo: &Repository,
+    store: &ManagedWorktreeRegistryStore,
+    lock: &ManagedWorktreeRegistryLock,
+    registry: &mut ManagedWorktreeRegistry,
+) -> Result<BTreeSet<String>> {
+    recover_pending_operations_without_creation_cleanliness_inner(
+        repo, store, lock, registry, None, None, false,
     )
 }
 
@@ -3006,9 +3013,10 @@ fn recover_pending_operations_skipping_run_retirement(
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
 ) -> Result<()> {
-    recover_pending_operations_without_creation_cleanliness_inner(
+    let _ = recover_pending_operations_without_creation_cleanliness_inner(
         repo, store, lock, registry, None, None, true,
-    )
+    )?;
+    Ok(())
 }
 
 fn recover_pending_operations_without_creation_cleanliness_inner(
@@ -3019,7 +3027,7 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
     held_claims: Option<&LockedClaimsSnapshot>,
     skip_run_retirement: bool,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let names = registry.operations.keys().cloned().collect::<Vec<_>>();
     for name in &names {
         store.verify_authenticated_registry(lock, registry)?;
@@ -3068,6 +3076,7 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
         }
     }
 
+    let mut preserved = BTreeSet::new();
     for name in names {
         store.verify_authenticated_registry(lock, registry)?;
         let operation = registry
@@ -3089,18 +3098,24 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
         {
             continue;
         }
-        let _ = recover_remove_operation_with_lease_and_claims(
-            repo,
-            store,
-            lock,
-            registry,
-            operation,
-            held_removal_lease,
-            held_claims,
-            &worktree_target_liveness,
-        )?;
+        if matches!(
+            recover_remove_operation_with_lease_and_claims(
+                repo,
+                store,
+                lock,
+                registry,
+                operation,
+                held_removal_lease,
+                held_claims,
+                &worktree_target_liveness,
+            )?,
+            RemoveRecoveryOutcome::AbortedPreserved { .. }
+        ) {
+            preserved.insert(name);
+        }
     }
-    store.verify_authenticated_registry(lock, registry)
+    store.verify_authenticated_registry(lock, registry)?;
+    Ok(preserved)
 }
 
 fn recover_pending_operations_with_claims(
@@ -4039,8 +4054,9 @@ fn verify_create_branch_exact(
             }
         }
         if let Some(expected_line) = operation.created_branch_reflog_first_line.as_deref() {
-            let current_line = capture_branch_reflog_first_line(repo, &operation.branch)?;
-            if current_line.as_deref() != Some(expected_line) {
+            let last_line = read_branch_reflog_lines_bounded(repo, &operation.branch)?
+                .and_then(|lines| lines.into_iter().last());
+            if last_line.as_deref() != Some(expected_line) {
                 bail!(
                     "MARS-created branch '{}' reflog creation entry changed during worktree creation",
                     operation.branch
@@ -4881,8 +4897,7 @@ fn recover_remove_operation(
         if matches!(
             operation.removal_safety.as_ref(),
             Some(ManagedRemovalSafety::RunRetirement { .. })
-        ) && path_entry_exists(&metadata_quarantine)?
-        {
+        ) {
             if let Some(detail) = inspect_quarantined_metadata_private_state(
                 &metadata_root,
                 &metadata_quarantine,
@@ -5276,13 +5291,51 @@ fn cleanup_create_branch_if_owned(
         .transpose()
         .context("create operation owned branch OID is malformed")?
         .context("create operation marked branch-owned without an owned OID")?;
-    compare_and_delete_local_branch(
+    let branch = operation.branch.as_str();
+    validate_branch_name(branch)?;
+    let reference_name = format!("refs/heads/{branch}");
+    let mut transaction = repo
+        .transaction()
+        .context("failed to start ref transaction for failed worktree creation cleanup")?;
+    transaction.lock_ref(&reference_name).with_context(|| {
+        format!("failed to lock branch '{branch}' for failed worktree creation cleanup")
+    })?;
+    match local_branch_oid(repo, branch)? {
+        None => return Ok(()),
+        Some(observed) if observed != expected => bail!(
+            "branch '{branch}' changed before failed worktree creation cleanup; expected {expected}, observed {observed}; preserving it"
+        ),
+        Some(_) => {}
+    }
+    if let Some(expected_stamp) = operation.created_branch_ref_stamp.as_ref() {
+        verify_retiring_branch_ref_stamp(
+            repo,
+            branch,
+            Some(expected_stamp),
+            "failed worktree creation cleanup",
+        )?;
+    }
+    if let Some(expected_line) = operation.created_branch_reflog_first_line.as_deref() {
+        let last_line = read_branch_reflog_lines_bounded(repo, branch)?
+            .and_then(|lines| lines.into_iter().last());
+        if last_line.as_deref() != Some(expected_line) {
+            bail!(
+                "branch '{branch}' reflog creation entry changed before failed worktree creation cleanup; preserving it"
+            );
+        }
+    }
+    ensure_branch_not_checked_out_elsewhere(
         repo,
-        &operation.branch,
-        expected,
-        true,
+        branch,
+        None,
         "failed worktree creation cleanup",
-    )
+    )?;
+    transaction.remove(&reference_name).with_context(|| {
+        format!("failed to stage branch '{branch}' deletion for failed worktree creation cleanup")
+    })?;
+    transaction.commit().with_context(|| {
+        format!("failed to commit branch '{branch}' deletion for failed worktree creation cleanup")
+    })
 }
 
 fn compare_and_delete_local_branch(
@@ -7223,17 +7276,53 @@ fn resolve_base_commit<'repo>(
         .context("base revision does not resolve to a commit")
 }
 
+fn create_branch_with_unique_reflog<'repo>(
+    repo: &'repo Repository,
+    branch_name: &str,
+    commit: &git2::Commit<'repo>,
+    reflog_message: Option<&str>,
+) -> Result<git2::Branch<'repo>> {
+    validate_branch_name(branch_name)?;
+    let reference_name = format!("refs/heads/{branch_name}");
+    let mut tx = repo
+        .transaction()
+        .with_context(|| format!("failed to start ref transaction for branch '{branch_name}'"))?;
+    tx.lock_ref(&reference_name)
+        .with_context(|| format!("failed to lock branch '{branch_name}' for creation"))?;
+    match repo.find_reference(&reference_name) {
+        Ok(_) => bail!("branch '{branch_name}' already exists"),
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to inspect branch '{branch_name}' before creation")
+            });
+        }
+    }
+    let sig = repo
+        .signature()
+        .or_else(|_| git2::Signature::now("MARS", "mars@local"))
+        .context("failed to build signature for MARS branch creation reflog")?;
+    let msg = reflog_message.unwrap_or("branch: Created by MARS");
+    tx.set_target(&reference_name, commit.id(), Some(&sig), msg)
+        .with_context(|| format!("failed to stage creation of branch '{branch_name}'"))?;
+    tx.commit()
+        .with_context(|| format!("failed to commit creation of branch '{branch_name}'"))?;
+    repo.find_branch(branch_name, BranchType::Local)
+        .with_context(|| format!("failed to open newly created branch '{branch_name}'"))
+}
+
 fn ensure_branch<'repo>(
     repo: &'repo Repository,
     branch_name: &str,
     commit: &git2::Commit<'repo>,
+    creation_reflog_message: Option<&str>,
 ) -> Result<(git2::Branch<'repo>, bool)> {
     match repo.find_branch(branch_name, BranchType::Local) {
         Ok(branch) => Ok((branch, false)),
-        Err(error) if error.code() == ErrorCode::NotFound => repo
-            .branch(branch_name, commit, false)
-            .map(|branch| (branch, true))
-            .with_context(|| format!("failed to create local branch '{branch_name}'")),
+        Err(error) if error.code() == ErrorCode::NotFound => {
+            create_branch_with_unique_reflog(repo, branch_name, commit, creation_reflog_message)
+                .map(|branch| (branch, true))
+        }
         Err(error) => Err(error).with_context(|| format!("failed to open branch '{branch_name}'")),
     }
 }
@@ -7243,15 +7332,19 @@ fn ensure_branch_for_creation<'repo>(
     branch_name: &str,
     commit: &git2::Commit<'repo>,
     creation_policy: WorktreeCreationPolicy,
+    creation_reflog_message: Option<&str>,
 ) -> Result<(git2::Branch<'repo>, bool)> {
     match creation_policy {
-        WorktreeCreationPolicy::Standard => ensure_branch(repo, branch_name, commit),
-        WorktreeCreationPolicy::NeutralFresh { .. } => repo
-            .branch(branch_name, commit, false)
-            .map(|branch| (branch, true))
-            .with_context(|| {
-                format!("failed to create fresh neutral worktree branch '{branch_name}'")
-            }),
+        WorktreeCreationPolicy::Standard => {
+            ensure_branch(repo, branch_name, commit, creation_reflog_message)
+        }
+        WorktreeCreationPolicy::NeutralFresh { .. } => {
+            create_branch_with_unique_reflog(repo, branch_name, commit, creation_reflog_message)
+                .map(|branch| (branch, true))
+                .with_context(|| {
+                    format!("failed to create fresh neutral worktree branch '{branch_name}'")
+                })
+        }
     }
 }
 
