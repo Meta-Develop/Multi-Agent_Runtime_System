@@ -2948,6 +2948,21 @@ impl WorktreeManager {
         let validated = options.validate()?;
         cleanliness.require_clean_for_manager(self)?;
         let repo = self.open_repository()?;
+        // Recover unrelated pending operations BEFORE acquiring the neutral
+        // claim boundary so slow scans/cleanup never hold `claims.lock`.
+        {
+            let pre_store = ManagedWorktreeRegistryStore::open(&repo)?;
+            let pre_lock = pre_store.lock()?;
+            let mut pre_registry = pre_store.load(&pre_lock)?;
+            recover_pending_operations_with_creation_cleanliness_and_claims(
+                &repo,
+                &pre_store,
+                &pre_lock,
+                &mut pre_registry,
+                CreationCleanliness::Bound(cleanliness),
+                None,
+            )?;
+        }
         let claim_boundary = NeutralClaimBoundary::acquire(&repo, &validated.options.agent_id)?;
         let result = (|| -> Result<WorktreeRecord> {
             let (record, _) = self.create_disabled_legacy_with_incarnation_and_claims(
@@ -3064,6 +3079,21 @@ impl WorktreeManager {
     ) -> Result<WorktreeRecord> {
         let validated = options.validate()?;
         let repo = self.open_repository()?;
+        // Recover unrelated pending operations BEFORE acquiring the neutral
+        // claim boundary so slow scans/cleanup never hold `claims.lock`.
+        {
+            let pre_store = ManagedWorktreeRegistryStore::open(&repo)?;
+            let pre_lock = pre_store.lock()?;
+            let mut pre_registry = pre_store.load(&pre_lock)?;
+            recover_pending_operations_with_creation_cleanliness_and_claims(
+                &repo,
+                &pre_store,
+                &pre_lock,
+                &mut pre_registry,
+                CreationCleanliness::TestOnly,
+                None,
+            )?;
+        }
         let claim_boundary = NeutralClaimBoundary::acquire(&repo, &validated.options.agent_id)?;
         let result = self
             .create_disabled_legacy_with_incarnation_and_claims(
@@ -4636,7 +4666,14 @@ impl WorktreeManager {
                 let store = ManagedWorktreeRegistryStore::open(&repo)?;
                 let lock = store.lock()?;
                 let mut registry = store.load(&lock)?;
-                recover_pending_target_quarantines(&store, &lock, &mut registry)?;
+                recover_pending_target_quarantines(
+                    &repo,
+                    &store,
+                    &lock,
+                    &mut registry,
+                    candidate_agent_ids.as_ref(),
+                    &target_liveness,
+                )?;
                 let preserved = if options.targets_only {
                     recover_pending_operations_skipping_removals_with_claims(
                         &repo,
@@ -5234,6 +5271,19 @@ impl WorktreeManager {
                             )?;
                             continue;
                         };
+                        if inspect_subtree_for_nested_repositories(&preflight_target.path)?
+                            .is_some()
+                        {
+                            add_gc_candidate_protection(
+                                &mut report,
+                                &candidate,
+                                WorktreeGcReason::Dirty,
+                                Some(preflight_target.path.clone()),
+                                None,
+                                candidate.untracked_paths.clone(),
+                            )?;
+                            continue;
+                        }
                         let (reason, target) = if options.dry_run {
                             (WorktreeGcReason::TargetWouldRemove, preflight_target)
                         } else {
@@ -5422,23 +5472,16 @@ impl WorktreeManager {
                                 if !worktree_gc_target_identity_is_current(&boundary_target) {
                                     return Ok(None);
                                 }
-                                match quarantine_bound_directory(
+                                // Propagate any quarantine error without clearing the
+                                // durable journal record, because `quarantine_bound_directory`
+                                // can fail AFTER renaming (e.g. during parent sync).
+                                let identity = quarantine_bound_directory(
                                     &candidate.binding.path,
                                     &boundary_target.path,
                                     &target_quarantine_path,
                                     &boundary_target.identity,
-                                ) {
-                                    Ok(identity) => Ok(Some(identity)),
-                                    Err(_)
-                                        if identity_for_path(&boundary_target.path)
-                                            .ok()
-                                            .as_ref()
-                                            .is_none_or(|id| id != &boundary_target.identity) =>
-                                    {
-                                        Ok(None)
-                                    }
-                                    Err(error) => Err(error),
-                                }
+                                )?;
+                                Ok(Some(identity))
                             })();
                             let quarantined_identity = finish_with_neutral_claim_lock_verification(
                                 quarantine_step,
@@ -5458,14 +5501,31 @@ impl WorktreeManager {
                                 )?;
                                 continue;
                             };
-                            // Recursive deletion runs AFTER `claims.lock` has been dropped.
-                            remove_quarantined_bound_directory(
+                            // Post-quarantine nested-repo inspection and recursive
+                            // deletion run AFTER `claims.lock` has been dropped.
+                            // Retain the durable journal record if a late nested repo
+                            // is discovered inside the quarantined payload.
+                            match inspect_and_remove_quarantined_target(
                                 &candidate.binding.path,
                                 &target_quarantine_path,
                                 &quarantined_identity,
-                            )?;
-                            registry.target_quarantines.remove(&candidate.binding.name);
-                            store.save(lock, &mut registry)?;
+                            )? {
+                                QuarantinedTargetRemovalOutcome::Removed => {
+                                    registry.target_quarantines.remove(&candidate.binding.name);
+                                    store.save(lock, &mut registry)?;
+                                }
+                                QuarantinedTargetRemovalOutcome::Preserved { .. } => {
+                                    add_gc_candidate_protection(
+                                        &mut report,
+                                        &candidate,
+                                        WorktreeGcReason::Dirty,
+                                        Some(target_quarantine_path.clone()),
+                                        None,
+                                        candidate.untracked_paths.clone(),
+                                    )?;
+                                    continue;
+                                }
+                            }
                             report.target_removed_count = report
                                 .target_removed_count
                                 .checked_add(1)

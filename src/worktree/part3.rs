@@ -1997,13 +1997,49 @@ fn managed_registry_checksum(registry: &ManagedWorktreeRegistry) -> Result<Strin
     Ok(stable_checksum(&payload))
 }
 
+enum QuarantinedTargetRemovalOutcome {
+    Removed,
+    Preserved { detail: String },
+}
+
+fn inspect_and_remove_quarantined_target(
+    worktree_path: &Path,
+    quarantine_path: &Path,
+    expected_identity: &FileIdentity,
+) -> Result<QuarantinedTargetRemovalOutcome> {
+    if let Some(detail) = inspect_quarantined_worktree_nested_repositories(
+        worktree_path,
+        quarantine_path,
+        expected_identity,
+        false,
+    )? {
+        return Ok(QuarantinedTargetRemovalOutcome::Preserved { detail });
+    }
+    remove_quarantined_bound_directory(worktree_path, quarantine_path, expected_identity)?;
+    Ok(QuarantinedTargetRemovalOutcome::Removed)
+}
+
 fn recover_pending_target_quarantines(
+    repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
     lock: &ManagedWorktreeRegistryLock,
     registry: &mut ManagedWorktreeRegistry,
+    candidate_agent_ids: Option<&BTreeSet<String>>,
+    target_liveness: &dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
 ) -> Result<()> {
     let keys: Vec<String> = registry.target_quarantines.keys().cloned().collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let repo_root = repo.workdir().unwrap_or_else(|| repo.path());
+    let active_claims: BTreeSet<String> = SyncStore::query_snapshot(repo_root)?
+        .into_iter()
+        .map(|claim| claim.agent_id)
+        .collect();
     for lane_name in keys {
+        if candidate_agent_ids.is_some_and(|ids| !ids.contains(&lane_name)) {
+            continue;
+        }
         let Some(record) = registry.target_quarantines.get(&lane_name).cloned() else {
             continue;
         };
@@ -2018,25 +2054,71 @@ fn recover_pending_target_quarantines(
             store.save(lock, registry)?;
             continue;
         }
-        if let Some(detail) = inspect_quarantined_worktree_nested_repositories(
-            &record.worktree_path,
-            &record.quarantine_path,
-            &record.target_identity,
-            false,
-        )? {
-            bail!(
-                "refusing to delete quarantined target '{}' for lane '{}': {detail}",
-                record.quarantine_path.display(),
-                lane_name
-            );
+        // Check active durable claims for the lane or its retry owner; defer if claimed.
+        let retry_owner = lane_name.rsplit_once(".attempt-").map(|(owner, _)| owner);
+        if active_claims.contains(&lane_name)
+            || retry_owner.is_some_and(|owner| active_claims.contains(owner))
+        {
+            continue;
         }
-        remove_quarantined_bound_directory(
+        // Acquire a removal lease if the lane is still registered; defer if an execution lease is held.
+        let _removal_lease = if registry.records.contains_key(&lane_name) {
+            match store.try_acquire_worktree_removal_lease(lock, &lane_name) {
+                Ok(lease) => Some(lease),
+                Err(error) if is_active_lease_error(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        // Check target liveness against the actual quarantined payload before deletion.
+        if path_entry_exists(&record.quarantine_path)? {
+            let canonical_path = fs::canonicalize(&record.quarantine_path).with_context(|| {
+                format!(
+                    "failed to resolve quarantined target {}",
+                    record.quarantine_path.display()
+                )
+            })?;
+            let lane_canonical_path =
+                fs::canonicalize(&record.worktree_path).with_context(|| {
+                    format!(
+                        "failed to resolve managed worktree {}",
+                        record.worktree_path.display()
+                    )
+                })?;
+            let lane_identity = identity_for_path(&record.worktree_path)?;
+            let liveness_target = WorktreeGcTarget {
+                path: record.quarantine_path.clone(),
+                canonical_path,
+                identity: record.target_identity.clone(),
+                lane_canonical_path,
+                lane_identity,
+            };
+            match target_liveness(&liveness_target) {
+                #[cfg(target_os = "linux")]
+                WorktreeTargetLiveness::Clear => {}
+                #[cfg(target_os = "linux")]
+                WorktreeTargetLiveness::Live(_) => continue,
+                WorktreeTargetLiveness::Unknown(_) => continue,
+            }
+        }
+        match inspect_and_remove_quarantined_target(
             &record.worktree_path,
             &record.quarantine_path,
             &record.target_identity,
-        )?;
-        registry.target_quarantines.remove(&lane_name);
-        store.save(lock, registry)?;
+        )? {
+            QuarantinedTargetRemovalOutcome::Removed => {
+                registry.target_quarantines.remove(&lane_name);
+                store.save(lock, registry)?;
+            }
+            QuarantinedTargetRemovalOutcome::Preserved { detail } => {
+                tracing::warn!(
+                    lane = %lane_name,
+                    detail = %detail,
+                    "deferring quarantined target cleanup because nested repository was discovered"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -2618,6 +2700,32 @@ fn inspect_worktree_metadata_private_state(metadata_dir: &Path) -> Result<Option
             )));
         }
     }
+    // Recursively inspect metadata subdirectories for any hidden nested or bare
+    // Git repository (ignoring the metadata root's own outer HEAD/gitdir layout).
+    for entry in fs::read_dir(metadata_dir).with_context(|| {
+        format!(
+            "failed to scan worktree metadata subdirectories in {}",
+            metadata_dir.display()
+        )
+    })? {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read worktree metadata entry in {}",
+                metadata_dir.display()
+            )
+        })?;
+        let ft = entry.file_type().with_context(|| {
+            format!(
+                "failed to inspect worktree metadata entry {}",
+                entry.path().display()
+            )
+        })?;
+        if ft.is_dir() {
+            if let Some(detail) = inspect_nested_git_boundaries(&entry.path(), false)? {
+                return Ok(Some(detail));
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -3029,8 +3137,17 @@ fn inspect_nested_git_boundaries(root: &Path, skip_top_level_git: bool) -> Resul
                 )
             })?;
             let name = entry.file_name();
+            let file_type = entry.file_type().with_context(|| {
+                format!(
+                    "failed to inspect entry type for {} during nested repository scan",
+                    entry.path().display()
+                )
+            })?;
             if name == ".git" {
-                if !skip_top_level_git || depth > 0 {
+                // Only exempt the worktree's own top-level regular `.git`
+                // pointer file; reject replacement directories, symlinks, or
+                // any nested `.git` entry.
+                if !skip_top_level_git || depth > 0 || !file_type.is_file() {
                     return Ok(Some(format!(
                         "managed worktree contains nested Git repository boundary at {}; preserving lane",
                         entry.path().display()
@@ -3038,12 +3155,6 @@ fn inspect_nested_git_boundaries(root: &Path, skip_top_level_git: bool) -> Resul
                 }
                 continue;
             }
-            let file_type = entry.file_type().with_context(|| {
-                format!(
-                    "failed to inspect entry type for {} during nested repository scan",
-                    entry.path().display()
-                )
-            })?;
             if name == "HEAD" {
                 has_head = true;
             } else if name == "objects" {
@@ -5370,21 +5481,26 @@ fn recover_remove_operation(
             }
         }
         ensure_removal_worktree_lock(repo, &binding)?;
-        let quarantined = quarantine_bound_directory(
+        let quarantine_result = quarantine_bound_directory(
             &binding.root,
             &binding.path,
             &worktree_quarantine,
             &binding.path_identity,
-        )?;
+        );
+        // Verify and release `claims.lock` IMMEDIATELY after physical quarantine
+        // so it is never held across authenticated registry saves, rollovers, or
+        // retired-lease scavenging.
+        let quarantined = if let Some(snapshot) = _recovery_claims_guard.take() {
+            finish_with_neutral_claim_lock_verification(quarantine_result, snapshot.verify())?
+        } else {
+            quarantine_result?
+        };
         operation.phase = ManagedWorktreeOperationPhase::WorktreeQuarantined;
         operation.worktree_quarantine_identity = Some(quarantined);
         registry
             .operations
             .insert(operation.name.clone(), operation.clone());
         store.save(lock, registry)?;
-        if let Some(snapshot) = _recovery_claims_guard.take() {
-            snapshot.verify()?;
-        }
     }
 
     if operation.phase == ManagedWorktreeOperationPhase::WorktreeQuarantined {
@@ -5963,17 +6079,17 @@ fn cleanup_create_branch_if_owned(
             "branch '{branch}' reflog creation entry changed before failed worktree creation cleanup; preserving it"
         );
     }
-    ensure_branch_not_checked_out_elsewhere(
-        repo,
-        branch,
-        None,
-        "failed worktree creation cleanup",
-    )?;
-    transaction.remove(&reference_name).with_context(|| {
-        format!("failed to stage branch '{branch}' deletion for failed worktree creation cleanup")
-    })?;
-    transaction.commit().with_context(|| {
-        format!("failed to commit branch '{branch}' deletion for failed worktree creation cleanup")
+    with_locked_worktree_heads(repo, branch, "failed worktree creation cleanup", || {
+        transaction.remove(&reference_name).with_context(|| {
+            format!(
+                "failed to stage branch '{branch}' deletion for failed worktree creation cleanup"
+            )
+        })?;
+        transaction.commit().with_context(|| {
+            format!(
+                "failed to commit branch '{branch}' deletion for failed worktree creation cleanup"
+            )
+        })
     })
 }
 
@@ -6361,8 +6477,8 @@ fn compare_and_delete_run_retirement_branch(
             verify_created_branch_ownership_continuity(repo, binding, expected, action)?;
             verify_retiring_branch_ref_stamp(repo, branch, expected_branch_ref_stamp, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
-            on_before_commit()?;
             with_locked_worktree_heads(repo, branch, action, || {
+                on_before_commit()?;
                 retiring_tx.remove(&retiring_ref).with_context(|| {
                     format!("failed to stage branch '{branch}' deletion for {action}")
                 })?;
@@ -6470,8 +6586,8 @@ fn compare_and_delete_run_retirement_branch(
             verify_created_branch_ownership_continuity(repo, binding, expected, action)?;
             verify_retiring_branch_ref_stamp(repo, branch, expected_branch_ref_stamp, action)?;
             ensure_branch_not_checked_out_elsewhere(repo, branch, None, action)?;
-            on_before_commit()?;
             with_locked_worktree_heads(repo, branch, action, || {
+                on_before_commit()?;
                 retiring_tx.remove(&retiring_ref).with_context(|| {
                     format!("failed to stage branch '{branch}' deletion for {action}")
                 })?;
