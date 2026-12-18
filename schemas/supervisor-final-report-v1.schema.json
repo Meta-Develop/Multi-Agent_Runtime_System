@@ -3104,6 +3104,7 @@
                   "child_orchestrator",
                   "worker",
                   "researcher",
+                  "gate_classifier",
                   "auditor"
                 ],
                 "type": "string"
@@ -3154,6 +3155,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "replan_round": {
+                    "maximum": 4294967295,
                     "minimum": 1,
                     "type": "integer"
                   },
@@ -8592,6 +8594,7 @@
                           "child_orchestrator",
                           "worker",
                           "researcher",
+                          "gate_classifier",
                           "auditor"
                         ],
                         "type": "string"
@@ -10682,6 +10685,7 @@
                     "child_orchestrator",
                     "worker",
                     "researcher",
+                    "gate_classifier",
                     "auditor"
                   ],
                   "type": "string"
@@ -16391,6 +16395,7 @@
                           "child_orchestrator",
                           "worker",
                           "researcher",
+                          "gate_classifier",
                           "auditor"
                         ],
                         "type": "string"
@@ -16677,6 +16682,7 @@
             "type": "string"
           },
           "revision": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": "integer"
           },

@@ -3039,7 +3039,7 @@ pub struct WorkerReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub field_guide_entries: Vec<FieldGuideEntrySuggestion>,
@@ -3074,7 +3074,7 @@ pub struct AuditorReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub rejection_kind: Option<AuditorRejectionKind>,
@@ -3115,7 +3115,7 @@ pub struct OrchestratorReviewReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub field_guide_entries: Vec<FieldGuideEntrySuggestion>,
