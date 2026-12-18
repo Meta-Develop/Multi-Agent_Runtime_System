@@ -4517,173 +4517,120 @@ impl WorktreeManager {
         let worktree_root = resolve_worktree_root(&repo, options.worktree_root.clone())?;
         let allowed_untracked_paths =
             normalize_gc_allowed_untracked_paths(&options.allowed_untracked_paths)?;
-        let active_claims = active_claim_agent_ids(&repo)?;
-        let exclude_agent_id = options
-            .exclude_agent_id
-            .as_deref()
-            .map(normalize_agent_id)
-            .transpose()?;
-        let candidate_agent_ids = options
-            .candidate_agent_ids
-            .as_ref()
-            .map(|ids| normalize_gc_agent_id_set(ids, "candidate"))
-            .transpose()?;
-        let superseded_by_agent_id =
-            normalize_gc_supersession_map(&options.superseded_by_agent_id)?;
-        if let Some(candidate_agent_ids) = &candidate_agent_ids {
-            if !superseded_by_agent_id
-                .keys()
-                .all(|predecessor| candidate_agent_ids.contains(predecessor))
-            {
-                bail!("superseded worktree selectors must be included in candidate selectors");
-            }
-        }
-        let mut report = WorktreeGcReport {
-            dry_run: options.dry_run,
-            remove_targets: options.remove_targets,
-            targets_only: options.targets_only,
-            max_age_seconds: options.retention.max_age.map(|age| age.as_secs()),
-            max_count: options.retention.max_count,
-            max_total_bytes: options.retention.max_total_bytes,
-            allowed_untracked_paths: allowed_untracked_paths.iter().cloned().collect(),
-            considered_count: 0,
-            removed_count: 0,
-            protected_count: 0,
-            retained_count: 0,
-            target_removed_count: 0,
-            orphan_removed_count: 0,
-            apparent_considered_bytes: 0,
-            estimated_reclaimable_bytes: 0,
-            estimated_reclaimed_bytes: 0,
-            entries: Vec::new(),
-        };
-
-        let mut registered_names = BTreeSet::new();
-        let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
-        let registry_lock = registry_store.lock()?;
-        let mut registry = registry_store.load(&registry_lock)?;
-        let preserved_by_retirement = if options.dry_run || options.targets_only {
-            recover_pending_operations_skipping_run_retirement(
-                &repo,
-                &registry_store,
-                &registry_lock,
-                &mut registry,
-            )?;
-            BTreeSet::new()
-        } else {
-            recover_pending_operations_returning_preserved(
-                &repo,
-                &registry_store,
-                &registry_lock,
-                &mut registry,
-            )?
-        };
-        validate_retry_supersession_authorities(
-            &repo,
-            &registry_store.repository,
-            &registry,
-            &superseded_by_agent_id,
-        )?;
-        for name in registry.records.keys() {
-            registered_names.insert(name.clone());
-        }
-
-        let mut candidates = Vec::new();
-        let bindings = registry.records.values().cloned().collect::<Vec<_>>();
-        for binding in bindings {
-            if registry.operations.contains_key(&binding.name)
-                || preserved_by_retirement.contains(&binding.name)
-            {
-                continue;
-            }
-            if candidate_agent_ids
+        // Acquire the authenticated claims lock BEFORE the registry lock
+        // (canonical lock order: claims lock -> registry lock) and hold it
+        // across candidate inspection, recovery, and destructive quarantine.
+        let claim_lock = lock_run_retirement_claims(&repo)?;
+        let result = (|| -> Result<WorktreeGcReport> {
+            let active_claims: BTreeSet<String> = claim_lock
+                .claims()
+                .iter()
+                .map(|claim| claim.agent_id.clone())
+                .collect();
+            let exclude_agent_id = options
+                .exclude_agent_id
+                .as_deref()
+                .map(normalize_agent_id)
+                .transpose()?;
+            let candidate_agent_ids = options
+                .candidate_agent_ids
                 .as_ref()
-                .is_some_and(|ids| !ids.contains(&binding.name))
-            {
-                continue;
+                .map(|ids| normalize_gc_agent_id_set(ids, "candidate"))
+                .transpose()?;
+            let superseded_by_agent_id =
+                normalize_gc_supersession_map(&options.superseded_by_agent_id)?;
+            if let Some(candidate_agent_ids) = &candidate_agent_ids {
+                if !superseded_by_agent_id
+                    .keys()
+                    .all(|predecessor| candidate_agent_ids.contains(predecessor))
+                {
+                    bail!("superseded worktree selectors must be included in candidate selectors");
+                }
             }
-            if restrict_to_requested_root && binding.root != worktree_root {
-                continue;
-            }
-            report.considered_count = report
-                .considered_count
-                .checked_add(1)
-                .context("worktree GC considered count overflowed")?;
-            if exclude_agent_id.as_deref() == Some(binding.name.as_str()) {
-                report.retained_count = report
-                    .retained_count
-                    .checked_add(1)
-                    .context("worktree GC retained count overflowed")?;
-                report.entries.push(WorktreeGcEntry {
-                    name: binding.name,
-                    branch: Some(binding.branch),
-                    path: binding.path,
-                    status: WorktreeGcStatus::Retained,
-                    reason: WorktreeGcReason::ExcludedCurrentWorktree,
-                    target_path: None,
-                    target_liveness: None,
-                    apparent_worktree_bytes: None,
-                    apparent_target_bytes: None,
-                    untracked_paths: Vec::new(),
-                    gate_denial: None,
-                    retention_operation_id: None,
-                });
-                continue;
-            }
-            let retry_owner_claim_active = binding
-                .name
-                .rsplit_once(".attempt-")
-                .is_some_and(|(owner, _)| active_claims.contains(owner));
-            if active_claims.contains(&binding.name) || retry_owner_claim_active {
-                report.protected_count = report
-                    .protected_count
-                    .checked_add(1)
-                    .context("worktree GC protected count overflowed")?;
-                report.entries.push(WorktreeGcEntry {
-                    name: binding.name,
-                    branch: Some(binding.branch),
-                    path: binding.path,
-                    status: WorktreeGcStatus::Protected,
-                    reason: WorktreeGcReason::ActiveClaim,
-                    target_path: None,
-                    target_liveness: None,
-                    apparent_worktree_bytes: None,
-                    apparent_target_bytes: None,
-                    untracked_paths: Vec::new(),
-                    gate_denial: None,
-                    retention_operation_id: None,
-                });
-                continue;
-            }
-            let verified = verify_managed_worktree_binding(
+            let mut report = WorktreeGcReport {
+                dry_run: options.dry_run,
+                remove_targets: options.remove_targets,
+                targets_only: options.targets_only,
+                max_age_seconds: options.retention.max_age.map(|age| age.as_secs()),
+                max_count: options.retention.max_count,
+                max_total_bytes: options.retention.max_total_bytes,
+                allowed_untracked_paths: allowed_untracked_paths.iter().cloned().collect(),
+                considered_count: 0,
+                removed_count: 0,
+                protected_count: 0,
+                retained_count: 0,
+                target_removed_count: 0,
+                orphan_removed_count: 0,
+                apparent_considered_bytes: 0,
+                estimated_reclaimable_bytes: 0,
+                estimated_reclaimed_bytes: 0,
+                entries: Vec::new(),
+            };
+
+            let mut registered_names = BTreeSet::new();
+            let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
+            let registry_lock = registry_store.lock()?;
+            let mut registry = registry_store.load(&registry_lock)?;
+            let preserved_by_retirement = if options.dry_run || options.targets_only {
+                recover_pending_operations_skipping_run_retirement_with_claims(
+                    &repo,
+                    &registry_store,
+                    &registry_lock,
+                    &mut registry,
+                    Some(&claim_lock),
+                )?;
+                BTreeSet::new()
+            } else {
+                recover_pending_operations_returning_preserved_with_claims(
+                    &repo,
+                    &registry_store,
+                    &registry_lock,
+                    &mut registry,
+                    Some(&claim_lock),
+                )?
+            };
+            validate_retry_supersession_authorities(
                 &repo,
                 &registry_store.repository,
-                &binding,
-                false,
+                &registry,
+                &superseded_by_agent_id,
             )?;
-            let branch_merged = match merge_target.as_ref() {
-                Some((_, trunk_oid)) => {
-                    verified.branch_oid == *trunk_oid
-                        || repo
-                            .graph_descendant_of(*trunk_oid, verified.branch_oid)
-                            .context("failed to inspect managed branch ancestry from trunk")?
-                }
-                None => true,
-            };
-            let removal_lease = if options.dry_run {
-                if registry_store
-                    .worktree_has_active_execution_lease(&registry_lock, &binding.name)?
+            for name in registry.records.keys() {
+                registered_names.insert(name.clone());
+            }
+
+            let mut candidates = Vec::new();
+            let bindings = registry.records.values().cloned().collect::<Vec<_>>();
+            for binding in bindings {
+                if registry.operations.contains_key(&binding.name)
+                    || preserved_by_retirement.contains(&binding.name)
                 {
-                    report.protected_count = report
-                        .protected_count
+                    continue;
+                }
+                if candidate_agent_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&binding.name))
+                {
+                    continue;
+                }
+                if restrict_to_requested_root && binding.root != worktree_root {
+                    continue;
+                }
+                report.considered_count = report
+                    .considered_count
+                    .checked_add(1)
+                    .context("worktree GC considered count overflowed")?;
+                if exclude_agent_id.as_deref() == Some(binding.name.as_str()) {
+                    report.retained_count = report
+                        .retained_count
                         .checked_add(1)
-                        .context("worktree GC protected count overflowed")?;
+                        .context("worktree GC retained count overflowed")?;
                     report.entries.push(WorktreeGcEntry {
                         name: binding.name,
                         branch: Some(binding.branch),
-                        path: verified.path,
-                        status: WorktreeGcStatus::Protected,
-                        reason: WorktreeGcReason::ActiveLease,
+                        path: binding.path,
+                        status: WorktreeGcStatus::Retained,
+                        reason: WorktreeGcReason::ExcludedCurrentWorktree,
                         target_path: None,
                         target_liveness: None,
                         apparent_worktree_bytes: None,
@@ -4694,13 +4641,50 @@ impl WorktreeManager {
                     });
                     continue;
                 }
-                None
-            } else {
-                match registry_store
-                    .try_acquire_worktree_removal_lease(&registry_lock, &binding.name)
-                {
-                    Ok(lease) => Some(lease),
-                    Err(error) if is_active_lease_error(&error) => {
+                let retry_owner_claim_active = binding
+                    .name
+                    .rsplit_once(".attempt-")
+                    .is_some_and(|(owner, _)| active_claims.contains(owner));
+                if active_claims.contains(&binding.name) || retry_owner_claim_active {
+                    report.protected_count = report
+                        .protected_count
+                        .checked_add(1)
+                        .context("worktree GC protected count overflowed")?;
+                    report.entries.push(WorktreeGcEntry {
+                        name: binding.name,
+                        branch: Some(binding.branch),
+                        path: binding.path,
+                        status: WorktreeGcStatus::Protected,
+                        reason: WorktreeGcReason::ActiveClaim,
+                        target_path: None,
+                        target_liveness: None,
+                        apparent_worktree_bytes: None,
+                        apparent_target_bytes: None,
+                        untracked_paths: Vec::new(),
+                        gate_denial: None,
+                        retention_operation_id: None,
+                    });
+                    continue;
+                }
+                let verified = verify_managed_worktree_binding(
+                    &repo,
+                    &registry_store.repository,
+                    &binding,
+                    false,
+                )?;
+                let branch_merged = match merge_target.as_ref() {
+                    Some((_, trunk_oid)) => {
+                        verified.branch_oid == *trunk_oid
+                            || repo
+                                .graph_descendant_of(*trunk_oid, verified.branch_oid)
+                                .context("failed to inspect managed branch ancestry from trunk")?
+                    }
+                    None => true,
+                };
+                let removal_lease = if options.dry_run {
+                    if registry_store
+                        .worktree_has_active_execution_lease(&registry_lock, &binding.name)?
+                    {
                         report.protected_count = report
                             .protected_count
                             .checked_add(1)
@@ -4721,74 +4705,41 @@ impl WorktreeManager {
                         });
                         continue;
                     }
-                    Err(error) => {
-                        return Err(error).context("failed to inspect managed worktree lease")
-                    }
-                }
-            };
-            let size = match gc_worktree_size_estimate(&verified.path) {
-                Ok(size) => size,
-                Err(_) => {
-                    report.protected_count = report
-                        .protected_count
-                        .checked_add(1)
-                        .context("worktree GC protected count overflowed")?;
-                    report.entries.push(WorktreeGcEntry {
-                        name: binding.name,
-                        branch: Some(binding.branch),
-                        path: verified.path,
-                        status: WorktreeGcStatus::Protected,
-                        reason: WorktreeGcReason::SizeMeasurementFailed,
-                        target_path: None,
-                        target_liveness: None,
-                        apparent_worktree_bytes: None,
-                        apparent_target_bytes: None,
-                        untracked_paths: Vec::new(),
-                        gate_denial: None,
-                        retention_operation_id: None,
-                    });
-                    continue;
-                }
-            };
-            report.apparent_considered_bytes = report
-                .apparent_considered_bytes
-                .checked_add(size.worktree_bytes)
-                .context("worktree GC apparent considered bytes overflowed")?;
-            let (untracked_paths, tracked_records) = match gc_worktree_dirtiness(&verified.path)? {
-                WorktreeGcDirtiness::Clean => (Vec::new(), Vec::new()),
-                WorktreeGcDirtiness::TrackedDirty(records)
-                    if options.targets_only
-                        && records.iter().all(|(path, _)| !path.starts_with("target")) =>
-                {
-                    (Vec::new(), records)
-                }
-                WorktreeGcDirtiness::TrackedDirty(_) => {
-                    report.protected_count = report
-                        .protected_count
-                        .checked_add(1)
-                        .context("worktree GC protected count overflowed")?;
-                    report.entries.push(WorktreeGcEntry {
-                        name: binding.name,
-                        branch: Some(binding.branch),
-                        path: verified.path,
-                        status: WorktreeGcStatus::Protected,
-                        reason: WorktreeGcReason::Dirty,
-                        target_path: None,
-                        target_liveness: None,
-                        apparent_worktree_bytes: Some(size.worktree_bytes),
-                        apparent_target_bytes: size.target_bytes,
-                        untracked_paths: Vec::new(),
-                        gate_denial: None,
-                        retention_operation_id: None,
-                    });
-                    continue;
-                }
-                WorktreeGcDirtiness::UntrackedOnly(paths) => {
-                    if !options.targets_only
-                        && !paths
-                            .iter()
-                            .all(|path| allowed_untracked_paths.contains(path))
+                    None
+                } else {
+                    match registry_store
+                        .try_acquire_worktree_removal_lease(&registry_lock, &binding.name)
                     {
+                        Ok(lease) => Some(lease),
+                        Err(error) if is_active_lease_error(&error) => {
+                            report.protected_count = report
+                                .protected_count
+                                .checked_add(1)
+                                .context("worktree GC protected count overflowed")?;
+                            report.entries.push(WorktreeGcEntry {
+                                name: binding.name,
+                                branch: Some(binding.branch),
+                                path: verified.path,
+                                status: WorktreeGcStatus::Protected,
+                                reason: WorktreeGcReason::ActiveLease,
+                                target_path: None,
+                                target_liveness: None,
+                                apparent_worktree_bytes: None,
+                                apparent_target_bytes: None,
+                                untracked_paths: Vec::new(),
+                                gate_denial: None,
+                                retention_operation_id: None,
+                            });
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(error).context("failed to inspect managed worktree lease")
+                        }
+                    }
+                };
+                let size = match gc_worktree_size_estimate(&verified.path) {
+                    Ok(size) => size,
+                    Err(_) => {
                         report.protected_count = report
                             .protected_count
                             .checked_add(1)
@@ -4798,455 +4749,521 @@ impl WorktreeManager {
                             branch: Some(binding.branch),
                             path: verified.path,
                             status: WorktreeGcStatus::Protected,
-                            reason: WorktreeGcReason::UntrackedOnly,
+                            reason: WorktreeGcReason::SizeMeasurementFailed,
                             target_path: None,
                             target_liveness: None,
-                            apparent_worktree_bytes: Some(size.worktree_bytes),
-                            apparent_target_bytes: size.target_bytes,
-                            untracked_paths: paths,
+                            apparent_worktree_bytes: None,
+                            apparent_target_bytes: None,
+                            untracked_paths: Vec::new(),
                             gate_denial: None,
                             retention_operation_id: None,
                         });
                         continue;
                     }
-                    (paths, Vec::new())
-                }
-            };
-            let superseded = superseded_by_agent_id.contains_key(&binding.name);
-            candidates.push(WorktreeGcCandidate {
-                binding,
-                branch_oid: verified.branch_oid,
-                branch_merged,
-                superseded,
-                merged_into_reference: merge_target
-                    .as_ref()
-                    .map(|(reference, _)| reference.clone()),
-                removal_lease,
-                untracked_paths,
-                tracked_records,
-                apparent_worktree_bytes: size.worktree_bytes,
-                apparent_target_bytes: size.target_bytes,
-                rebuild_cost_ms: load_lane_rebuild_cost(&verified.path),
-            });
-        }
+                };
+                report.apparent_considered_bytes = report
+                    .apparent_considered_bytes
+                    .checked_add(size.worktree_bytes)
+                    .context("worktree GC apparent considered bytes overflowed")?;
+                let (untracked_paths, tracked_records) =
+                    match gc_worktree_dirtiness(&verified.path)? {
+                        WorktreeGcDirtiness::Clean => (Vec::new(), Vec::new()),
+                        WorktreeGcDirtiness::TrackedDirty(records)
+                            if options.targets_only
+                                && records.iter().all(|(path, _)| !path.starts_with("target")) =>
+                        {
+                            (Vec::new(), records)
+                        }
+                        WorktreeGcDirtiness::TrackedDirty(_) => {
+                            report.protected_count = report
+                                .protected_count
+                                .checked_add(1)
+                                .context("worktree GC protected count overflowed")?;
+                            report.entries.push(WorktreeGcEntry {
+                                name: binding.name,
+                                branch: Some(binding.branch),
+                                path: verified.path,
+                                status: WorktreeGcStatus::Protected,
+                                reason: WorktreeGcReason::Dirty,
+                                target_path: None,
+                                target_liveness: None,
+                                apparent_worktree_bytes: Some(size.worktree_bytes),
+                                apparent_target_bytes: size.target_bytes,
+                                untracked_paths: Vec::new(),
+                                gate_denial: None,
+                                retention_operation_id: None,
+                            });
+                            continue;
+                        }
+                        WorktreeGcDirtiness::UntrackedOnly(paths) => {
+                            if !options.targets_only
+                                && !paths
+                                    .iter()
+                                    .all(|path| allowed_untracked_paths.contains(path))
+                            {
+                                report.protected_count = report
+                                    .protected_count
+                                    .checked_add(1)
+                                    .context("worktree GC protected count overflowed")?;
+                                report.entries.push(WorktreeGcEntry {
+                                    name: binding.name,
+                                    branch: Some(binding.branch),
+                                    path: verified.path,
+                                    status: WorktreeGcStatus::Protected,
+                                    reason: WorktreeGcReason::UntrackedOnly,
+                                    target_path: None,
+                                    target_liveness: None,
+                                    apparent_worktree_bytes: Some(size.worktree_bytes),
+                                    apparent_target_bytes: size.target_bytes,
+                                    untracked_paths: paths,
+                                    gate_denial: None,
+                                    retention_operation_id: None,
+                                });
+                                continue;
+                            }
+                            (paths, Vec::new())
+                        }
+                    };
+                let superseded = superseded_by_agent_id.contains_key(&binding.name);
+                candidates.push(WorktreeGcCandidate {
+                    binding,
+                    branch_oid: verified.branch_oid,
+                    branch_merged,
+                    superseded,
+                    merged_into_reference: merge_target
+                        .as_ref()
+                        .map(|(reference, _)| reference.clone()),
+                    removal_lease,
+                    untracked_paths,
+                    tracked_records,
+                    apparent_worktree_bytes: size.worktree_bytes,
+                    apparent_target_bytes: size.target_bytes,
+                    rebuild_cost_ms: load_lane_rebuild_cost(&verified.path),
+                });
+            }
 
-        let now = unix_now_nanos()?;
-        candidates.sort_by(|left, right| {
-            cmp_retention_keep_order(
-                &RetentionKeepKey {
-                    rebuild_cost_ms: left.rebuild_cost_ms,
-                    apparent_bytes: left.apparent_worktree_bytes,
-                    created_at_unix_nanos: gc_created_at(&left.binding),
-                    name: &left.binding.name,
-                },
-                &RetentionKeepKey {
-                    rebuild_cost_ms: right.rebuild_cost_ms,
-                    apparent_bytes: right.apparent_worktree_bytes,
-                    created_at_unix_nanos: gc_created_at(&right.binding),
-                    name: &right.binding.name,
-                },
-            )
-        });
-        // Retention is committed only on remove / retain / dry-run exits.
-        // Protection continues deliberately drop `decision.committed_state` so
-        // a live, dirty, or identity-changed lane cannot evict an older
-        // finished candidate. `max_count` / `max_total_bytes` therefore
-        // under-count on-disk usage (conservative: never unsafe removal).
-        let mut retention_state = WorktreeGcRetentionState::default();
-        for mut candidate in candidates {
-            let decision = worktree_gc_retention_decision(
-                &candidate,
-                now,
-                options.targets_only,
-                options.retention,
-                retention_state,
-            )?;
-            let preflight_target = gc_target_if_present(&candidate.binding.path)?;
-            let target_cleanup = options.remove_targets && preflight_target.is_some();
-            if decision.should_remove || target_cleanup {
-                if let Some((reason, evidence)) = preflight_target
-                    .as_ref()
-                    .and_then(|target| gc_target_liveness_protection(target, &target_liveness))
-                {
-                    add_gc_candidate_protection(
-                        &mut report,
-                        &candidate,
-                        reason,
-                        preflight_target.as_ref().map(|target| target.path.clone()),
-                        Some(evidence),
-                        candidate.untracked_paths.clone(),
-                    )?;
-                    continue;
-                }
-                match worktree_gc_dirtiness_disposition(
-                    gc_worktree_dirtiness(&candidate.binding.path)?,
+            let now = unix_now_nanos()?;
+            candidates.sort_by(|left, right| {
+                cmp_retention_keep_order(
+                    &RetentionKeepKey {
+                        rebuild_cost_ms: left.rebuild_cost_ms,
+                        apparent_bytes: left.apparent_worktree_bytes,
+                        created_at_unix_nanos: gc_created_at(&left.binding),
+                        name: &left.binding.name,
+                    },
+                    &RetentionKeepKey {
+                        rebuild_cost_ms: right.rebuild_cost_ms,
+                        apparent_bytes: right.apparent_worktree_bytes,
+                        created_at_unix_nanos: gc_created_at(&right.binding),
+                        name: &right.binding.name,
+                    },
+                )
+            });
+            // Retention is committed only on remove / retain / dry-run exits.
+            // Protection continues deliberately drop `decision.committed_state` so
+            // a live, dirty, or identity-changed lane cannot evict an older
+            // finished candidate. `max_count` / `max_total_bytes` therefore
+            // under-count on-disk usage (conservative: never unsafe removal).
+            let mut retention_state = WorktreeGcRetentionState::default();
+            for mut candidate in candidates {
+                let decision = worktree_gc_retention_decision(
+                    &candidate,
+                    now,
                     options.targets_only,
-                    &allowed_untracked_paths,
-                    &candidate.tracked_records,
-                ) {
-                    WorktreeGcDirtinessDisposition::Eligible(paths) => {
-                        candidate.untracked_paths = paths;
-                    }
-                    WorktreeGcDirtinessDisposition::Protected {
-                        reason,
-                        untracked_paths,
-                    } => {
+                    options.retention,
+                    retention_state,
+                )?;
+                let preflight_target = gc_target_if_present(&candidate.binding.path)?;
+                let target_cleanup = options.remove_targets && preflight_target.is_some();
+                if decision.should_remove || target_cleanup {
+                    if let Some((reason, evidence)) = preflight_target
+                        .as_ref()
+                        .and_then(|target| gc_target_liveness_protection(target, &target_liveness))
+                    {
                         add_gc_candidate_protection(
                             &mut report,
                             &candidate,
                             reason,
                             preflight_target.as_ref().map(|target| target.path.clone()),
-                            None,
-                            untracked_paths,
+                            Some(evidence),
+                            candidate.untracked_paths.clone(),
                         )?;
                         continue;
                     }
-                }
-                if preflight_target
-                    .as_ref()
-                    .is_some_and(|target| !worktree_gc_target_identity_is_current(target))
-                {
-                    add_gc_candidate_protection(
-                        &mut report,
-                        &candidate,
-                        WorktreeGcReason::TargetIdentityChanged,
-                        preflight_target.as_ref().map(|target| target.path.clone()),
-                        Some(target_identity_changed_evidence()),
-                        candidate.untracked_paths.clone(),
-                    )?;
-                    continue;
-                }
-            }
-
-            if decision.should_remove {
-                let completion_reason = worktree_gc_completion_reason(&candidate);
-                if options.dry_run {
-                    report.estimated_reclaimable_bytes = report
-                        .estimated_reclaimable_bytes
-                        .checked_add(candidate.apparent_worktree_bytes)
-                        .context("worktree GC estimated reclaimable bytes overflowed")?;
-                    report.removed_count = report
-                        .removed_count
-                        .checked_add(1)
-                        .context("worktree GC removed count overflowed")?;
-                    report.entries.push(WorktreeGcEntry {
-                        name: candidate.binding.name,
-                        branch: Some(candidate.binding.branch),
-                        path: candidate.binding.path,
-                        status: WorktreeGcStatus::WouldRemove,
-                        reason: completion_reason,
-                        target_path: preflight_target.as_ref().map(|target| target.path.clone()),
-                        target_liveness: None,
-                        apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
-                        apparent_target_bytes: candidate.apparent_target_bytes,
-                        untracked_paths: candidate.untracked_paths,
-                        gate_denial: None,
-                        retention_operation_id: None,
-                    });
-                    retention_state = decision.committed_state;
-                    continue;
-                }
-
-                let boundary_target = gc_target_at_apply_boundary(
-                    &candidate.binding.path,
-                    preflight_target.as_ref(),
-                )?;
-                if !worktree_gc_target_bindings_match(
-                    preflight_target.as_ref(),
-                    boundary_target.as_ref(),
-                ) {
-                    add_gc_candidate_protection(
-                        &mut report,
-                        &candidate,
-                        WorktreeGcReason::TargetIdentityChanged,
-                        boundary_target
-                            .as_ref()
-                            .or(preflight_target.as_ref())
-                            .map(|target| target.path.clone()),
-                        Some(target_identity_changed_evidence()),
-                        candidate.untracked_paths.clone(),
-                    )?;
-                    continue;
-                }
-                if let Some((reason, evidence)) = boundary_target
-                    .as_ref()
-                    .and_then(|target| gc_target_liveness_protection(target, &target_liveness))
-                {
-                    add_gc_candidate_protection(
-                        &mut report,
-                        &candidate,
-                        reason,
-                        boundary_target.as_ref().map(|target| target.path.clone()),
-                        Some(evidence),
-                        candidate.untracked_paths.clone(),
-                    )?;
-                    continue;
-                }
-                if !candidate.superseded
-                    && !worktree_gc_candidate_remains_merged(&repo, &candidate)?
-                {
-                    add_gc_candidate_protection(
-                        &mut report,
-                        &candidate,
-                        WorktreeGcReason::UnmergedBranch,
-                        boundary_target.as_ref().map(|target| target.path.clone()),
-                        None,
-                        candidate.untracked_paths.clone(),
-                    )?;
-                    continue;
-                }
-                let removal = remove_gc_candidate(
-                    &repo,
-                    &registry_store,
-                    &registry_lock,
-                    &mut registry,
-                    &candidate,
-                    boundary_target.as_ref(),
-                    WorktreeGcRemovalChecks {
-                        allowed_untracked_paths: &allowed_untracked_paths,
-                        target_liveness: &target_liveness,
-                    },
-                )?;
-                let removed_untracked_paths = match removal {
-                    WorktreeGcRemovalOutcome::Removed { untracked_paths } => untracked_paths,
-                    WorktreeGcRemovalOutcome::TargetIdentityChanged => {
+                    match worktree_gc_dirtiness_disposition(
+                        gc_worktree_dirtiness(&candidate.binding.path)?,
+                        options.targets_only,
+                        &allowed_untracked_paths,
+                        &candidate.tracked_records,
+                    ) {
+                        WorktreeGcDirtinessDisposition::Eligible(paths) => {
+                            candidate.untracked_paths = paths;
+                        }
+                        WorktreeGcDirtinessDisposition::Protected {
+                            reason,
+                            untracked_paths,
+                        } => {
+                            add_gc_candidate_protection(
+                                &mut report,
+                                &candidate,
+                                reason,
+                                preflight_target.as_ref().map(|target| target.path.clone()),
+                                None,
+                                untracked_paths,
+                            )?;
+                            continue;
+                        }
+                    }
+                    if preflight_target
+                        .as_ref()
+                        .is_some_and(|target| !worktree_gc_target_identity_is_current(target))
+                    {
                         add_gc_candidate_protection(
                             &mut report,
                             &candidate,
                             WorktreeGcReason::TargetIdentityChanged,
-                            boundary_target.as_ref().map(|target| target.path.clone()),
+                            preflight_target.as_ref().map(|target| target.path.clone()),
                             Some(target_identity_changed_evidence()),
                             candidate.untracked_paths.clone(),
                         )?;
                         continue;
                     }
-                    WorktreeGcRemovalOutcome::DirtinessChanged {
-                        reason,
-                        untracked_paths,
-                    } => {
+                }
+
+                if decision.should_remove {
+                    let completion_reason = worktree_gc_completion_reason(&candidate);
+                    if options.dry_run {
+                        report.estimated_reclaimable_bytes = report
+                            .estimated_reclaimable_bytes
+                            .checked_add(candidate.apparent_worktree_bytes)
+                            .context("worktree GC estimated reclaimable bytes overflowed")?;
+                        report.removed_count = report
+                            .removed_count
+                            .checked_add(1)
+                            .context("worktree GC removed count overflowed")?;
+                        report.entries.push(WorktreeGcEntry {
+                            name: candidate.binding.name,
+                            branch: Some(candidate.binding.branch),
+                            path: candidate.binding.path,
+                            status: WorktreeGcStatus::WouldRemove,
+                            reason: completion_reason,
+                            target_path: preflight_target
+                                .as_ref()
+                                .map(|target| target.path.clone()),
+                            target_liveness: None,
+                            apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
+                            apparent_target_bytes: candidate.apparent_target_bytes,
+                            untracked_paths: candidate.untracked_paths,
+                            gate_denial: None,
+                            retention_operation_id: None,
+                        });
+                        retention_state = decision.committed_state;
+                        continue;
+                    }
+
+                    let boundary_target = gc_target_at_apply_boundary(
+                        &candidate.binding.path,
+                        preflight_target.as_ref(),
+                    )?;
+                    if !worktree_gc_target_bindings_match(
+                        preflight_target.as_ref(),
+                        boundary_target.as_ref(),
+                    ) {
+                        add_gc_candidate_protection(
+                            &mut report,
+                            &candidate,
+                            WorktreeGcReason::TargetIdentityChanged,
+                            boundary_target
+                                .as_ref()
+                                .or(preflight_target.as_ref())
+                                .map(|target| target.path.clone()),
+                            Some(target_identity_changed_evidence()),
+                            candidate.untracked_paths.clone(),
+                        )?;
+                        continue;
+                    }
+                    if let Some((reason, evidence)) = boundary_target
+                        .as_ref()
+                        .and_then(|target| gc_target_liveness_protection(target, &target_liveness))
+                    {
                         add_gc_candidate_protection(
                             &mut report,
                             &candidate,
                             reason,
                             boundary_target.as_ref().map(|target| target.path.clone()),
-                            None,
-                            untracked_paths,
+                            Some(evidence),
+                            candidate.untracked_paths.clone(),
                         )?;
                         continue;
                     }
-                };
-                registered_names.remove(&candidate.binding.name);
-                report.removed_count = report
-                    .removed_count
-                    .checked_add(1)
-                    .context("worktree GC removed count overflowed")?;
-                report.estimated_reclaimable_bytes = report
-                    .estimated_reclaimable_bytes
-                    .checked_add(candidate.apparent_worktree_bytes)
-                    .context("worktree GC estimated reclaimable bytes overflowed")?;
-                report.estimated_reclaimed_bytes = report
-                    .estimated_reclaimed_bytes
-                    .checked_add(candidate.apparent_worktree_bytes)
-                    .context("worktree GC estimated reclaimed bytes overflowed")?;
-                report.entries.push(WorktreeGcEntry {
-                    name: candidate.binding.name,
-                    branch: Some(candidate.binding.branch),
-                    path: candidate.binding.path,
-                    status: WorktreeGcStatus::Removed,
-                    reason: completion_reason,
-                    target_path: boundary_target.as_ref().map(|target| target.path.clone()),
-                    target_liveness: None,
-                    apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
-                    apparent_target_bytes: candidate.apparent_target_bytes,
-                    untracked_paths: removed_untracked_paths,
-                    gate_denial: None,
-                    retention_operation_id: None,
-                });
-                retention_state = decision.committed_state;
-                continue;
-            }
-
-            if options.remove_targets {
-                if let Some(preflight_target) = preflight_target {
-                    let Some(target_bytes) = candidate.apparent_target_bytes else {
+                    if !candidate.superseded
+                        && !worktree_gc_candidate_remains_merged(&repo, &candidate)?
+                    {
                         add_gc_candidate_protection(
                             &mut report,
                             &candidate,
-                            WorktreeGcReason::SizeMeasurementFailed,
-                            Some(preflight_target.path.clone()),
+                            WorktreeGcReason::UnmergedBranch,
+                            boundary_target.as_ref().map(|target| target.path.clone()),
                             None,
                             candidate.untracked_paths.clone(),
                         )?;
                         continue;
-                    };
-                    let (reason, target) = if options.dry_run {
-                        (WorktreeGcReason::TargetWouldRemove, preflight_target)
-                    } else {
-                        let boundary_target = gc_target_at_apply_boundary(
-                            &candidate.binding.path,
-                            Some(&preflight_target),
-                        )?;
-                        if !worktree_gc_target_bindings_match(
-                            Some(&preflight_target),
-                            boundary_target.as_ref(),
-                        ) {
+                    }
+                    let removal = remove_gc_candidate(
+                        &repo,
+                        &registry_store,
+                        &registry_lock,
+                        &mut registry,
+                        &candidate,
+                        boundary_target.as_ref(),
+                        WorktreeGcRemovalChecks {
+                            allowed_untracked_paths: &allowed_untracked_paths,
+                            target_liveness: &target_liveness,
+                            held_claims: Some(&claim_lock),
+                        },
+                    )?;
+                    let removed_untracked_paths = match removal {
+                        WorktreeGcRemovalOutcome::Removed { untracked_paths } => untracked_paths,
+                        WorktreeGcRemovalOutcome::TargetIdentityChanged => {
                             add_gc_candidate_protection(
                                 &mut report,
                                 &candidate,
                                 WorktreeGcReason::TargetIdentityChanged,
-                                boundary_target
-                                    .as_ref()
-                                    .or(Some(&preflight_target))
-                                    .map(|target| target.path.clone()),
+                                boundary_target.as_ref().map(|target| target.path.clone()),
                                 Some(target_identity_changed_evidence()),
                                 candidate.untracked_paths.clone(),
                             )?;
                             continue;
                         }
-                        let Some(boundary_target) = boundary_target else {
-                            add_gc_candidate_protection(
-                                &mut report,
-                                &candidate,
-                                WorktreeGcReason::TargetIdentityChanged,
-                                Some(preflight_target.path.clone()),
-                                Some(target_identity_changed_evidence()),
-                                candidate.untracked_paths.clone(),
-                            )?;
-                            continue;
-                        };
-                        if let Some((reason, evidence)) =
-                            gc_target_liveness_protection(&boundary_target, &target_liveness)
-                        {
+                        WorktreeGcRemovalOutcome::DirtinessChanged {
+                            reason,
+                            untracked_paths,
+                        } => {
                             add_gc_candidate_protection(
                                 &mut report,
                                 &candidate,
                                 reason,
-                                Some(boundary_target.path.clone()),
-                                Some(evidence),
-                                candidate.untracked_paths.clone(),
-                            )?;
-                            continue;
-                        }
-                        match worktree_gc_dirtiness_disposition(
-                            gc_worktree_dirtiness(&candidate.binding.path)?,
-                            options.targets_only,
-                            &allowed_untracked_paths,
-                            &candidate.tracked_records,
-                        ) {
-                            WorktreeGcDirtinessDisposition::Eligible(paths) => {
-                                candidate.untracked_paths = paths;
-                            }
-                            WorktreeGcDirtinessDisposition::Protected {
-                                reason,
+                                boundary_target.as_ref().map(|target| target.path.clone()),
+                                None,
                                 untracked_paths,
-                            } => {
-                                add_gc_candidate_protection(
-                                    &mut report,
-                                    &candidate,
-                                    reason,
-                                    Some(boundary_target.path.clone()),
-                                    None,
-                                    untracked_paths,
-                                )?;
-                                continue;
-                            }
-                        }
-                        if !worktree_gc_target_identity_is_current(&boundary_target)
-                            || matches!(
-                                remove_worktree_target_dir(
-                                    &candidate.binding.path,
-                                    &boundary_target,
-                                )?,
-                                WorktreeTargetRemovalOutcome::IdentityChanged
-                            )
-                        {
-                            add_gc_candidate_protection(
-                                &mut report,
-                                &candidate,
-                                WorktreeGcReason::TargetIdentityChanged,
-                                Some(boundary_target.path.clone()),
-                                Some(target_identity_changed_evidence()),
-                                candidate.untracked_paths.clone(),
                             )?;
                             continue;
                         }
-                        report.target_removed_count = report
-                            .target_removed_count
-                            .checked_add(1)
-                            .context("worktree GC target count overflowed")?;
-                        report.estimated_reclaimed_bytes = report
-                            .estimated_reclaimed_bytes
-                            .checked_add(target_bytes)
-                            .context("worktree GC estimated reclaimed bytes overflowed")?;
-                        (WorktreeGcReason::TargetRemoved, boundary_target)
                     };
+                    registered_names.remove(&candidate.binding.name);
+                    report.removed_count = report
+                        .removed_count
+                        .checked_add(1)
+                        .context("worktree GC removed count overflowed")?;
                     report.estimated_reclaimable_bytes = report
                         .estimated_reclaimable_bytes
-                        .checked_add(target_bytes)
+                        .checked_add(candidate.apparent_worktree_bytes)
                         .context("worktree GC estimated reclaimable bytes overflowed")?;
-                    report.retained_count = report
-                        .retained_count
-                        .checked_add(1)
-                        .context("worktree GC retained count overflowed")?;
+                    report.estimated_reclaimed_bytes = report
+                        .estimated_reclaimed_bytes
+                        .checked_add(candidate.apparent_worktree_bytes)
+                        .context("worktree GC estimated reclaimed bytes overflowed")?;
                     report.entries.push(WorktreeGcEntry {
                         name: candidate.binding.name,
                         branch: Some(candidate.binding.branch),
                         path: candidate.binding.path,
-                        status: WorktreeGcStatus::Retained,
-                        reason,
-                        target_path: Some(target.path),
+                        status: WorktreeGcStatus::Removed,
+                        reason: completion_reason,
+                        target_path: boundary_target.as_ref().map(|target| target.path.clone()),
                         target_liveness: None,
                         apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
-                        apparent_target_bytes: Some(target_bytes),
-                        untracked_paths: candidate.untracked_paths,
+                        apparent_target_bytes: candidate.apparent_target_bytes,
+                        untracked_paths: removed_untracked_paths,
                         gate_denial: None,
                         retention_operation_id: None,
                     });
                     retention_state = decision.committed_state;
                     continue;
                 }
-            }
-            report.retained_count = report
-                .retained_count
-                .checked_add(1)
-                .context("worktree GC retained count overflowed")?;
-            report.entries.push(WorktreeGcEntry {
-                name: candidate.binding.name,
-                branch: Some(candidate.binding.branch),
-                path: candidate.binding.path,
-                status: WorktreeGcStatus::Retained,
-                reason: if !candidate.branch_merged
-                    && !candidate.superseded
-                    && !options.targets_only
-                {
-                    WorktreeGcReason::UnmergedBranch
-                } else if options.remove_targets {
-                    WorktreeGcReason::NoTarget
-                } else {
-                    WorktreeGcReason::RetentionKeep
-                },
-                target_path: None,
-                target_liveness: None,
-                apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
-                apparent_target_bytes: None,
-                untracked_paths: candidate.untracked_paths,
-                gate_denial: None,
-                retention_operation_id: None,
-            });
-            retention_state = decision.committed_state;
-        }
 
-        if !options.targets_only && candidate_agent_ids.is_none() {
-            prune_unregistered_worktree_directories(
-                &repo,
-                &worktree_root,
-                &registered_names,
-                options.dry_run,
-                options.machine_global_retention.as_ref(),
-                &mut report,
-            )?;
-        }
-        Ok(report)
+                if options.remove_targets {
+                    if let Some(preflight_target) = preflight_target {
+                        let Some(target_bytes) = candidate.apparent_target_bytes else {
+                            add_gc_candidate_protection(
+                                &mut report,
+                                &candidate,
+                                WorktreeGcReason::SizeMeasurementFailed,
+                                Some(preflight_target.path.clone()),
+                                None,
+                                candidate.untracked_paths.clone(),
+                            )?;
+                            continue;
+                        };
+                        let (reason, target) = if options.dry_run {
+                            (WorktreeGcReason::TargetWouldRemove, preflight_target)
+                        } else {
+                            let boundary_target = gc_target_at_apply_boundary(
+                                &candidate.binding.path,
+                                Some(&preflight_target),
+                            )?;
+                            if !worktree_gc_target_bindings_match(
+                                Some(&preflight_target),
+                                boundary_target.as_ref(),
+                            ) {
+                                add_gc_candidate_protection(
+                                    &mut report,
+                                    &candidate,
+                                    WorktreeGcReason::TargetIdentityChanged,
+                                    boundary_target
+                                        .as_ref()
+                                        .or(Some(&preflight_target))
+                                        .map(|target| target.path.clone()),
+                                    Some(target_identity_changed_evidence()),
+                                    candidate.untracked_paths.clone(),
+                                )?;
+                                continue;
+                            }
+                            let Some(boundary_target) = boundary_target else {
+                                add_gc_candidate_protection(
+                                    &mut report,
+                                    &candidate,
+                                    WorktreeGcReason::TargetIdentityChanged,
+                                    Some(preflight_target.path.clone()),
+                                    Some(target_identity_changed_evidence()),
+                                    candidate.untracked_paths.clone(),
+                                )?;
+                                continue;
+                            };
+                            if let Some((reason, evidence)) =
+                                gc_target_liveness_protection(&boundary_target, &target_liveness)
+                            {
+                                add_gc_candidate_protection(
+                                    &mut report,
+                                    &candidate,
+                                    reason,
+                                    Some(boundary_target.path.clone()),
+                                    Some(evidence),
+                                    candidate.untracked_paths.clone(),
+                                )?;
+                                continue;
+                            }
+                            match worktree_gc_dirtiness_disposition(
+                                gc_worktree_dirtiness(&candidate.binding.path)?,
+                                options.targets_only,
+                                &allowed_untracked_paths,
+                                &candidate.tracked_records,
+                            ) {
+                                WorktreeGcDirtinessDisposition::Eligible(paths) => {
+                                    candidate.untracked_paths = paths;
+                                }
+                                WorktreeGcDirtinessDisposition::Protected {
+                                    reason,
+                                    untracked_paths,
+                                } => {
+                                    add_gc_candidate_protection(
+                                        &mut report,
+                                        &candidate,
+                                        reason,
+                                        Some(boundary_target.path.clone()),
+                                        None,
+                                        untracked_paths,
+                                    )?;
+                                    continue;
+                                }
+                            }
+                            if !worktree_gc_target_identity_is_current(&boundary_target)
+                                || matches!(
+                                    remove_worktree_target_dir(
+                                        &candidate.binding.path,
+                                        &boundary_target,
+                                    )?,
+                                    WorktreeTargetRemovalOutcome::IdentityChanged
+                                )
+                            {
+                                add_gc_candidate_protection(
+                                    &mut report,
+                                    &candidate,
+                                    WorktreeGcReason::TargetIdentityChanged,
+                                    Some(boundary_target.path.clone()),
+                                    Some(target_identity_changed_evidence()),
+                                    candidate.untracked_paths.clone(),
+                                )?;
+                                continue;
+                            }
+                            report.target_removed_count = report
+                                .target_removed_count
+                                .checked_add(1)
+                                .context("worktree GC target count overflowed")?;
+                            report.estimated_reclaimed_bytes = report
+                                .estimated_reclaimed_bytes
+                                .checked_add(target_bytes)
+                                .context("worktree GC estimated reclaimed bytes overflowed")?;
+                            (WorktreeGcReason::TargetRemoved, boundary_target)
+                        };
+                        report.estimated_reclaimable_bytes = report
+                            .estimated_reclaimable_bytes
+                            .checked_add(target_bytes)
+                            .context("worktree GC estimated reclaimable bytes overflowed")?;
+                        report.retained_count = report
+                            .retained_count
+                            .checked_add(1)
+                            .context("worktree GC retained count overflowed")?;
+                        report.entries.push(WorktreeGcEntry {
+                            name: candidate.binding.name,
+                            branch: Some(candidate.binding.branch),
+                            path: candidate.binding.path,
+                            status: WorktreeGcStatus::Retained,
+                            reason,
+                            target_path: Some(target.path),
+                            target_liveness: None,
+                            apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
+                            apparent_target_bytes: Some(target_bytes),
+                            untracked_paths: candidate.untracked_paths,
+                            gate_denial: None,
+                            retention_operation_id: None,
+                        });
+                        retention_state = decision.committed_state;
+                        continue;
+                    }
+                }
+                report.retained_count = report
+                    .retained_count
+                    .checked_add(1)
+                    .context("worktree GC retained count overflowed")?;
+                report.entries.push(WorktreeGcEntry {
+                    name: candidate.binding.name,
+                    branch: Some(candidate.binding.branch),
+                    path: candidate.binding.path,
+                    status: WorktreeGcStatus::Retained,
+                    reason: if !candidate.branch_merged
+                        && !candidate.superseded
+                        && !options.targets_only
+                    {
+                        WorktreeGcReason::UnmergedBranch
+                    } else if options.remove_targets {
+                        WorktreeGcReason::NoTarget
+                    } else {
+                        WorktreeGcReason::RetentionKeep
+                    },
+                    target_path: None,
+                    target_liveness: None,
+                    apparent_worktree_bytes: Some(candidate.apparent_worktree_bytes),
+                    apparent_target_bytes: None,
+                    untracked_paths: candidate.untracked_paths,
+                    gate_denial: None,
+                    retention_operation_id: None,
+                });
+                retention_state = decision.committed_state;
+            }
+
+            if !options.targets_only && candidate_agent_ids.is_none() {
+                prune_unregistered_worktree_directories(
+                    &repo,
+                    &worktree_root,
+                    &registered_names,
+                    options.dry_run,
+                    options.machine_global_retention.as_ref(),
+                    &mut report,
+                )?;
+            }
+            Ok(report)
+        })();
+        finish_with_neutral_claim_lock_verification(result, claim_lock.verify())
     }
 
     /// Resolves one execution-facing worktree through the durable MARS

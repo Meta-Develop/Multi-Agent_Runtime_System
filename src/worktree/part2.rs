@@ -1919,6 +1919,7 @@ enum WorktreeGcRemovalOutcome {
 struct WorktreeGcRemovalChecks<'a> {
     allowed_untracked_paths: &'a BTreeSet<PathBuf>,
     target_liveness: &'a dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
+    held_claims: Option<&'a LockedClaimsSnapshot>,
 }
 
 fn remove_gc_candidate(
@@ -2030,13 +2031,14 @@ fn remove_gc_candidate(
         .operations
         .insert(binding.name.clone(), operation.clone());
     registry_store.save(registry_lock, registry)?;
-    recover_remove_operation_with_lease_using_target_liveness(
+    let _ = recover_remove_operation_with_lease_and_claims(
         repo,
         registry_store,
         registry_lock,
         registry,
         operation,
         Some(removal_lease),
+        checks.held_claims,
         checks.target_liveness,
     )?;
     Ok(WorktreeGcRemovalOutcome::Removed {
