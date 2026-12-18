@@ -1,4 +1,9 @@
 import { useId, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  CLI_LOGIN_DISCLOSURE,
+  macosGuestCliCommand,
+  providerOnboardingGuide,
+} from '@/lib/onboarding'
 import type { AuthKind, ProviderDescriptor } from '@/types'
 
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
@@ -29,6 +34,8 @@ export default function AddAccountForm({
   const [validation, setValidation] = useState<string | null>(null)
   const flow = addFlow(provider)
   const isGemini = provider.id === 'gemini-cli'
+  const cliLoginCommand =
+    providerOnboardingGuide(provider.id)?.cliLoginCommand ?? null
 
   async function add(authKind?: AuthKind) {
     const accountId = name.trim()
@@ -148,6 +155,21 @@ export default function AddAccountForm({
         <p id={errorId} className="mt-3 text-sm text-danger" role="alert">
           {validation}
         </p>
+      )}
+      {cliLoginCommand !== null && (
+        <div className="mt-5 rounded border border-border-subtle bg-surface px-3 py-2.5 text-xs text-ink-muted">
+          <p className="font-medium text-ink">Prefer CLI sign-in?</p>
+          <p className="mt-1">
+            Run{' '}
+            <code className="font-mono text-ink">{cliLoginCommand}</code> in
+            your terminal (or{' '}
+            <code className="font-mono text-ink">
+              {macosGuestCliCommand(cliLoginCommand)}
+            </code>{' '}
+            from your macOS host to authenticate inside the Lima guest VM).{' '}
+            {CLI_LOGIN_DISCLOSURE}
+          </p>
+        </div>
       )}
     </form>
   )
