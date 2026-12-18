@@ -748,17 +748,19 @@ pub(super) fn prepare_journal_shell(
     Ok(())
 }
 
-/// Recheck held controls immediately before target release.
+/// Recheck held controls immediately before target release for BOTH writable
+/// and read-only Vibe launches (blocking project `.vibe/config.toml` /
+/// `.vibe/agents` overrides and verifying staged config integrity).
 #[cfg(target_os = "linux")]
 pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
+    staging.home.verify_path_identity()?;
+    reject_project_config(&staging.evidence.cwd, staging.home.path())?;
     if let Some(shell) = &staging.journal_shell {
-        staging.home.verify_path_identity()?;
-        reject_project_config(&staging.evidence.cwd, staging.home.path())?;
         shell.verify()?;
-        let document = staging.config.read_bounded(MAX_PROMPT_BYTES)?;
-        if sha256_hex(&document) != staging.evidence.config_sha256 {
-            bail!("Vibe journal config bytes changed");
-        }
+    }
+    let document = staging.config.read_bounded(MAX_PROMPT_BYTES)?;
+    if sha256_hex(&document) != staging.evidence.config_sha256 {
+        bail!("Vibe staged config bytes changed before release");
     }
     Ok(())
 }

@@ -47,6 +47,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const CLAUDE_NATIVE_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
+pub(crate) const CLAUDE_READ_ONLY_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 pub(crate) const CLAUDE_NATIVE_VERSION: &str = "2.1.137";
 pub(crate) const CLAUDE_NATIVE_EXECUTABLE: &str =
     "/nix/store/325qy6bkl1lrwrhz6s1mzzqpdswzvz7g-claude-code-2.1.137/bin/.claude-wrapped";
@@ -120,6 +121,63 @@ pub(crate) fn immutable_argument_template() -> Vec<String> {
         "--effort".into(),
         "{effort}".into(),
     ]
+}
+
+/// Immutable read-only Claude Code argument template for Researcher, Auditor,
+/// GateClassifier, and read-only ChildOrchestrator (`SupervisorCapturedEnvelope`).
+/// Preventively removes `Edit`, `Write`, `Bash`, `WebFetch`, and `Agent`/subagent
+/// tools at the CLI level (`--tools Read,Glob,Grep --allowedTools Read,Glob,Grep`).
+pub(crate) fn read_only_argument_template() -> Vec<String> {
+    vec![
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+        "--bare".into(),
+        "--setting-sources".into(),
+        String::new(),
+        "--strict-mcp-config".into(),
+        "--disable-slash-commands".into(),
+        "--tools".into(),
+        CLAUDE_READ_ONLY_TOOLS.join(","),
+        "--allowedTools".into(),
+        CLAUDE_READ_ONLY_TOOLS.join(","),
+        "--model".into(),
+        "{model}".into(),
+        "--effort".into(),
+        "{effort}".into(),
+    ]
+}
+
+/// Prove one exact read-only Claude Code launch contract (preventively
+/// disabling write, shell, and native-delegation tools via `--tools Read,Glob,Grep`).
+pub(crate) fn prove_read_only_launch(
+    config: &RuntimeAdapterConfig,
+    context: &LaunchContext<'_>,
+) -> Option<RuntimeCapabilities> {
+    if !context.cwd.is_absolute()
+        || context.model != Some(CLAUDE_MANAGED_PRIMARY_MODEL)
+        || !matches!(
+            context.effort,
+            Some("low" | "medium" | "high" | "xhigh" | "max")
+        )
+        || !config.env_passthrough.is_empty()
+        || config.working_dir_flag.is_some()
+        || config.output_capture != OutputCaptureMode::Stdout
+        || !config.feed_prompt_on_stdin
+        || config.argument_template != read_only_argument_template()
+    {
+        return None;
+    }
+    Some(RuntimeCapabilities {
+        blocking_pre_action_callback: BlockingPreActionCallback::None,
+        writable_workspace: WorkspaceWritability::Unsupported,
+        side_effect_confinement: SideEffectConfinement::Verified,
+        model_catalog: ModelCatalogSource::OperatorDeclared,
+        usage_reporting: UsageReporting::PerTurn,
+        session_resume: SessionResume::Unsupported,
+    })
 }
 
 pub(crate) fn prove_managed_launch(
@@ -203,6 +261,12 @@ pub(crate) enum ClaudeCoverageFailure {
 }
 
 struct UniqueJson(Value);
+
+pub(super) fn parse_unique_json_slice(
+    bytes: &[u8],
+) -> std::result::Result<Value, serde_json::Error> {
+    serde_json::from_slice::<UniqueJson>(bytes).map(|parsed| parsed.0)
+}
 
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -423,6 +487,7 @@ pub(crate) struct ClaudeBrokerBinding {
     reservation_id: u64,
     deadline_unix_millis: u64,
     auth_mode: ClaudeTransportAuthMode,
+    read_only_tools_only: bool,
 }
 
 impl fmt::Debug for ClaudeBrokerBinding {
@@ -435,6 +500,7 @@ impl fmt::Debug for ClaudeBrokerBinding {
             .field("reservation_id", &self.reservation_id)
             .field("deadline_unix_millis", &self.deadline_unix_millis)
             .field("auth_mode", &self.auth_mode)
+            .field("read_only_tools_only", &self.read_only_tools_only)
             .finish()
     }
 }
@@ -464,7 +530,21 @@ impl ClaudeBrokerBinding {
             reservation_id,
             deadline_unix_millis,
             auth_mode,
+            read_only_tools_only: false,
         })
+    }
+
+    pub(crate) fn with_read_only_tools(mut self) -> Self {
+        self.read_only_tools_only = true;
+        self
+    }
+
+    pub(crate) fn allowed_tools(&self) -> &'static [&'static str] {
+        if self.read_only_tools_only {
+            &CLAUDE_READ_ONLY_TOOLS
+        } else {
+            &CLAUDE_NATIVE_TOOLS
+        }
     }
 }
 
@@ -675,11 +755,12 @@ impl ClaudeParentBroker {
             });
             return Err("Claude broker refused an unauthenticated local request".to_string());
         }
+        let allowed_tools = self.grant.binding().allowed_tools();
         let known_primary = request.model.as_deref() == Some(CLAUDE_MANAGED_PRIMARY_MODEL)
             && request
                 .declared_tools
                 .iter()
-                .all(|tool| CLAUDE_NATIVE_TOOLS.contains(&tool.as_str()));
+                .all(|tool| allowed_tools.contains(&tool.as_str()));
         let known_auxiliary = request.model.as_deref() == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
             && request.declared_tools.is_empty();
         if !known_primary && !known_auxiliary {
@@ -2033,13 +2114,14 @@ impl ClaudeWholeCallWitness {
             let known_primary = requested_model == Some(CLAUDE_MANAGED_PRIMARY_MODEL);
             let known_auxiliary = requested_model == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
                 && capture.request.declared_tools.is_empty();
+            let allowed_tools = self.binding.allowed_tools();
             if known_primary {
                 primary_seen |= capture.forwarded;
                 if capture
                     .request
                     .declared_tools
                     .iter()
-                    .any(|tool| !CLAUDE_NATIVE_TOOLS.contains(&tool.as_str()))
+                    .any(|tool| !allowed_tools.contains(&tool.as_str()))
                 {
                     failures.insert(ClaudeCoverageFailure::BrokerRequestCoverage);
                 }
@@ -2066,7 +2148,7 @@ impl ClaudeWholeCallWitness {
                 failures.insert(ClaudeCoverageFailure::BrokerResponseCoverage);
                 continue;
             }
-            let parsed = parse_broker_sse(&response.body);
+            let parsed = parse_broker_sse_with_tools(&response.body, allowed_tools);
             failures.extend(parsed.failures);
             let Some(message) = parsed.message else {
                 continue;
@@ -2116,7 +2198,15 @@ impl ClaudeWholeCallWitness {
     }
 }
 
+#[cfg(test)]
 fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
+    parse_broker_sse_with_tools(body, &CLAUDE_NATIVE_TOOLS)
+}
+
+fn parse_broker_sse_with_tools(
+    body: &[u8],
+    expected_tools: &'static [&'static str],
+) -> ClaudeBrokerSseEvidence {
     let mut failures = BTreeSet::new();
     if body.len() > MAX_BROKER_HTTP_BYTES {
         failures.insert(ClaudeCoverageFailure::BrokerResponseCoverage);
@@ -2228,7 +2318,7 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
                 stopped = true;
             }
             Some("content_block_start") => {
-                check_content_block(event.get("content_block"), &mut failures);
+                check_content_block(event.get("content_block"), expected_tools, &mut failures);
             }
             Some("content_block_delta" | "content_block_stop" | "ping") => {}
             _ => {
@@ -2457,8 +2547,9 @@ impl ClaudeNativeEvidence {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct NativeCollector {
+    expected_tools: &'static [&'static str],
     session_id: Option<String>,
     observed_model: Option<String>,
     messages: BTreeMap<String, ClaudeNativeMessageEvidence>,
@@ -2476,6 +2567,31 @@ struct NativeCollector {
     result_model_usage: Option<BTreeMap<String, ClaudeUsageCounters>>,
     result_usage: Option<ClaudeUsageCounters>,
     result_text: Option<Vec<u8>>,
+}
+
+impl Default for NativeCollector {
+    fn default() -> Self {
+        Self {
+            expected_tools: &CLAUDE_NATIVE_TOOLS,
+            session_id: None,
+            observed_model: None,
+            messages: BTreeMap::new(),
+            message_order: Vec::new(),
+            active_by_session: BTreeMap::new(),
+            output_delta_messages: BTreeSet::new(),
+            assistant_messages: BTreeMap::new(),
+            assistant_uuids: BTreeSet::new(),
+            failures: BTreeSet::new(),
+            init_seen: false,
+            result_seen: false,
+            result_success: false,
+            result_turns: None,
+            result_models: None,
+            result_model_usage: None,
+            result_usage: None,
+            result_text: None,
+        }
+    }
 }
 
 impl NativeCollector {
@@ -2638,7 +2754,7 @@ impl NativeCollector {
         }
         if let Some(content) = message.get("content").and_then(Value::as_array) {
             for block in content {
-                check_content_block(Some(block), &mut self.failures);
+                check_content_block(Some(block), self.expected_tools, &mut self.failures);
             }
         }
         // One API message can produce multiple complete assistant wrappers,
@@ -2675,14 +2791,14 @@ impl NativeCollector {
         let tools = root
             .get("tools")
             .and_then(Value::as_array)
-            .filter(|values| values.len() == CLAUDE_NATIVE_TOOLS.len())
+            .filter(|values| values.len() == self.expected_tools.len())
             .and_then(|values| {
                 values
                     .iter()
                     .map(Value::as_str)
                     .collect::<Option<BTreeSet<_>>>()
             });
-        if tools != Some(CLAUDE_NATIVE_TOOLS.into_iter().collect::<BTreeSet<_>>()) {
+        if tools != Some(self.expected_tools.iter().copied().collect::<BTreeSet<_>>()) {
             self.fail(ClaudeCoverageFailure::EffectiveToolsConflict);
         }
         if !root
@@ -2864,7 +2980,18 @@ fn same_four_usage_buckets(left: ClaudeUsageCounters, right: ClaudeUsageCounters
 }
 
 pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> ClaudeNativeEvidence {
-    let mut collector = NativeCollector::default();
+    collect_native_stream_with_tools(bytes, capture_truncated, &CLAUDE_NATIVE_TOOLS)
+}
+
+pub(crate) fn collect_native_stream_with_tools(
+    bytes: &[u8],
+    capture_truncated: bool,
+    expected_tools: &'static [&'static str],
+) -> ClaudeNativeEvidence {
+    let mut collector = NativeCollector {
+        expected_tools,
+        ..NativeCollector::default()
+    };
     if capture_truncated {
         collector.fail(ClaudeCoverageFailure::CaptureTruncated);
     }
@@ -2936,7 +3063,11 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
                     Some("message_delta") => collector.collect_delta(root, event),
                     Some("message_stop") => collector.collect_stop(root),
                     Some("content_block_start") => {
-                        check_content_block(event.get("content_block"), &mut collector.failures);
+                        check_content_block(
+                            event.get("content_block"),
+                            collector.expected_tools,
+                            &mut collector.failures,
+                        );
                     }
                     Some("content_block_delta" | "content_block_stop" | "ping") => {}
                     Some(value) if value.contains("compact") => {
@@ -2951,7 +3082,7 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
                     && !root
                         .get("tool_name")
                         .and_then(Value::as_str)
-                        .is_some_and(|name| CLAUDE_NATIVE_TOOLS.contains(&name))
+                        .is_some_and(|name| collector.expected_tools.contains(&name))
                 {
                     collector.fail(ClaudeCoverageFailure::EffectiveToolsConflict);
                 }
@@ -2960,6 +3091,131 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
         }
     }
     collector.finish()
+}
+
+/// Extracts workspace-contained file paths successfully read via Claude's
+/// native `Read` tool (matched by `tool_use.id` -> non-error `tool_result`).
+pub(crate) fn extract_read_only_inspected_paths(
+    bytes: &[u8],
+    cwd: &Path,
+) -> BTreeSet<std::path::PathBuf> {
+    let mut pending_reads: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut verified_by_id: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_result_ids: BTreeSet<String> = BTreeSet::new();
+    let mut ambiguous_ids: BTreeSet<String> = BTreeSet::new();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return BTreeSet::new();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(root)) = parse_unique_json_slice(trimmed.as_bytes()) else {
+            continue;
+        };
+        let event_type = root.get("type").and_then(Value::as_str);
+        if event_type == Some("assistant") {
+            if let Some(content) = root
+                .get("message")
+                .and_then(|msg| msg.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in content {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let Some(id) = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        else {
+                            continue;
+                        };
+                        if !seen_ids.insert(id.to_string()) {
+                            pending_reads.remove(id);
+                            verified_by_id.remove(id);
+                            ambiguous_ids.insert(id.to_string());
+                            continue;
+                        }
+                        if block.get("name").and_then(Value::as_str) == Some("Read") {
+                            let path_str =
+                                block
+                                    .get("input")
+                                    .and_then(Value::as_object)
+                                    .and_then(|input| {
+                                        let mut found: Option<&str> = None;
+                                        for key in ["filePath", "file_path", "path"] {
+                                            if let Some(value) = input.get(key) {
+                                                let s = value.as_str()?;
+                                                if let Some(prev) = found {
+                                                    if prev != s {
+                                                        return None;
+                                                    }
+                                                } else {
+                                                    found = Some(s);
+                                                }
+                                            }
+                                        }
+                                        found
+                                    });
+                            if let Some(path_str) = path_str {
+                                if let Ok(normalized) =
+                                    super::antigravity::verify_contained_source_path(
+                                        Path::new(path_str),
+                                        cwd,
+                                    )
+                                {
+                                    pending_reads.insert(id.to_string(), normalized);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if event_type == Some("user") {
+            if let Some(content) = root
+                .get("message")
+                .and_then(|msg| msg.get("content"))
+                .and_then(Value::as_array)
+            {
+                for block in content {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let is_error_ok = match block.get("is_error") {
+                            None => true,
+                            Some(value) => value.as_bool() == Some(false),
+                        };
+                        let status_ok = match block.get("status") {
+                            None => true,
+                            Some(value) => {
+                                matches!(value.as_str(), Some("completed" | "succeeded" | "ok"))
+                            }
+                        };
+                        if let Some(tool_use_id) = block.get("tool_use_id").and_then(Value::as_str)
+                        {
+                            if !seen_result_ids.insert(tool_use_id.to_string()) {
+                                pending_reads.remove(tool_use_id);
+                                verified_by_id.remove(tool_use_id);
+                                ambiguous_ids.insert(tool_use_id.to_string());
+                                continue;
+                            }
+                            if !ambiguous_ids.contains(tool_use_id) {
+                                if let Some(path) = pending_reads.remove(tool_use_id) {
+                                    if is_error_ok && status_ok {
+                                        verified_by_id.insert(tool_use_id.to_string(), path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    verified_by_id
+        .into_iter()
+        .filter(|(id, _)| !ambiguous_ids.contains(id))
+        .map(|(_, path)| path)
+        .collect()
 }
 
 fn counter(
@@ -3112,7 +3368,11 @@ fn check_delta_model(
     }
 }
 
-fn check_content_block(value: Option<&Value>, failures: &mut BTreeSet<ClaudeCoverageFailure>) {
+fn check_content_block(
+    value: Option<&Value>,
+    expected_tools: &[&str],
+    failures: &mut BTreeSet<ClaudeCoverageFailure>,
+) {
     let Some(block) = value.and_then(Value::as_object) else {
         failures.insert(ClaudeCoverageFailure::UnknownStreamEvent);
         return;
@@ -3122,7 +3382,7 @@ fn check_content_block(value: Option<&Value>, failures: &mut BTreeSet<ClaudeCove
             if !block
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| CLAUDE_NATIVE_TOOLS.contains(&name)) =>
+                .is_some_and(|name| expected_tools.contains(&name)) =>
         {
             failures.insert(ClaudeCoverageFailure::EffectiveToolsConflict);
         }
@@ -4033,5 +4293,87 @@ mod tests {
         let mut drifted = config;
         drifted.argument_template.push("--add-dir".to_string());
         assert!(prove_managed_launch(&drifted, &context).is_none());
+    }
+
+    #[test]
+    fn read_only_launch_contract_and_stream_evidence_restrict_tools_to_read_glob_grep() {
+        let config = RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode)
+            .with_claude_read_only_template();
+        let cwd = std::env::current_dir().unwrap();
+        let context = LaunchContext {
+            prompt: std::path::Path::new("prompt"),
+            model: Some(CLAUDE_MANAGED_PRIMARY_MODEL),
+            effort: Some("high"),
+            cwd: &cwd,
+            output: std::path::Path::new("output"),
+        };
+        assert!(prove_read_only_launch(&config, &context).is_some());
+        assert!(prove_managed_launch(&config, &context).is_none());
+
+        let mut ro_events = vec![json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "session-1",
+            "tools": ["Read", "Glob", "Grep"],
+            "mcp_servers": []
+        })];
+        ro_events.extend(identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL));
+        let valid_stream = ro_events
+            .into_iter()
+            .map(line)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+        let evidence =
+            collect_native_stream_with_tools(&valid_stream, false, &CLAUDE_READ_ONLY_TOOLS);
+        // Without a live broker whole-call witness attached, the sole remaining
+        // gap on a valid read-only stream must be NativeCoverageWitnessMissing.
+        assert_eq!(
+            evidence.failures,
+            BTreeSet::from([ClaudeCoverageFailure::NativeCoverageWitnessMissing]),
+            "unexpected read-only stream failures: {:?}",
+            evidence.failures
+        );
+
+        let writable_tool_stream = exact_stream(identity_stream(CLAUDE_MANAGED_PRIMARY_MODEL));
+        let rejected =
+            collect_native_stream_with_tools(&writable_tool_stream, false, &CLAUDE_READ_ONLY_TOOLS);
+        assert!(!rejected.complete());
+        assert!(rejected
+            .failures
+            .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
+
+        let outer = tempfile::tempdir().unwrap();
+        let workspace = outer.path().join("ws");
+        let src_dir = workspace.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let lib_file = src_dir.join("lib.rs");
+        std::fs::write(&lib_file, "pub fn ok() {}\n").unwrap();
+        let errored_file = src_dir.join("errored.rs");
+        std::fs::write(&errored_file, "pub fn err() {}\n").unwrap();
+        let outside_file = outer.path().join("outside.rs");
+        std::fs::write(&outside_file, "pub fn secret() {}\n").unwrap();
+        let canonical_lib = std::fs::canonicalize(&lib_file).unwrap();
+        let read_stream = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/lib.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_2b\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_2c\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_2d\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_path_conflict\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\",\"filePath\":\"src/lib.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_dup\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_dup\",\"name\":\"Read\",\"input\":{\"file_path\":\"../outside.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_post_dup\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}},{\"type\":\"tool_use\",\"id\":\"tu_3\",\"name\":\"Read\",\"input\":{\"file_path\":\"../outside.rs\"}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_1\",\"is_error\":false,\"content\":\"ok\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_2\",\"is_error\":true,\"content\":\"permission denied\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_2b\",\"is_error\":\"true\",\"content\":\"malformed\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_2c\",\"status\":\"failed\",\"content\":\"failed\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_2d\",\"status\":null,\"content\":\"null-status\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_path_conflict\",\"is_error\":false,\"content\":\"conflict\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_dup\",\"is_error\":false,\"content\":\"ambiguous\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_post_dup\",\"is_error\":false,\"content\":\"ok-before-dup\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_3\",\"is_error\":false,\"content\":\"secret\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_post_dup\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/errored.rs\"}}]}}\n"
+        );
+        let inspected = extract_read_only_inspected_paths(read_stream.as_bytes(), &workspace);
+        assert_eq!(inspected, BTreeSet::from([canonical_lib]));
+
+        // Read-only broker SSE rejects Edit/Write tool_use blocks when validated against CLAUDE_READ_ONLY_TOOLS.
+        let edit_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ro\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0}}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_edit\",\"name\":\"Edit\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let parsed = parse_broker_sse_with_tools(edit_sse.as_bytes(), &CLAUDE_READ_ONLY_TOOLS);
+        assert!(parsed
+            .failures
+            .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
+        let ro_binding = broker_binding().with_read_only_tools();
+        assert_eq!(ro_binding.allowed_tools(), &CLAUDE_READ_ONLY_TOOLS);
     }
 }

@@ -698,6 +698,8 @@ fn bind_selected_runtime_launch(
                 | SupervisorRuntime::GeminiCli
                 | SupervisorRuntime::DeepSeek
                 | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
         ) {
             bail!("researcher requires a supported strict Linux read-only runtime");
         }
@@ -805,6 +807,20 @@ fn bind_selected_runtime_launch(
         )
         && assignment.effective_role_category().is_read_only()
         && assignment.worker_assignments.is_empty();
+    let claude_read_only = launch_runtime == SupervisorRuntime::ClaudeCode
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let vibe_read_only = launch_runtime == SupervisorRuntime::Vibe
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
     let managed_control_parent = purpose.is_managed_parent()
         && assignment.role == AgentRole::ChildOrchestrator
         && assignment.phase == AssignmentPhase::Execution
@@ -814,6 +830,13 @@ fn bind_selected_runtime_launch(
         && !gemini_read_only
         && !deepseek_read_only
         && !antigravity_read_only
+        && !claude_read_only
+        && !vibe_read_only
+        && !(managed_control_parent
+            && matches!(
+                launch_runtime,
+                SupervisorRuntime::ClaudeCode | SupervisorRuntime::Vibe
+            ))
         && !loaded_route
     {
         authorize_bounded_leaf_runtime_role(assignment.role).with_context(|| {
@@ -833,6 +856,7 @@ fn bind_selected_runtime_launch(
         SupervisorRuntime::Grok | SupervisorRuntime::ClaudeCode
     ) && !is_writable_native_terminal_worker
         && !managed_control_parent
+        && !claude_read_only
     {
         let requirement = if launch_runtime == SupervisorRuntime::ClaudeCode {
             crate::external_agent::WRITABLE_CLAUDE_TERMINAL_WORKER_REQUIRED
@@ -849,6 +873,8 @@ fn bind_selected_runtime_launch(
     if gemini_read_only
         || deepseek_read_only
         || antigravity_read_only
+        || claude_read_only
+        || vibe_read_only
         || (managed_control_parent && launch_runtime != SupervisorRuntime::Fake)
     {
         command = command.with_workspace_access(WorkspaceAccess::ReadOnly);
@@ -865,6 +891,14 @@ fn bind_selected_runtime_launch(
             crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
         if antigravity_writable_worker {
             adapter_config = adapter_config.with_antigravity_writable_template();
+        } else if claude_read_only
+            || (managed_control_parent && launch_runtime == SupervisorRuntime::ClaudeCode)
+        {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if vibe_read_only
+            || (managed_control_parent && launch_runtime == SupervisorRuntime::Vibe)
+        {
+            adapter_config = adapter_config.with_vibe_read_only_template();
         }
         command = command.with_runtime_adapter(launch_runtime, adapter_config);
         if command.runtime_adapter.is_none() {
@@ -3663,9 +3697,13 @@ fn prepare_child_attempt_with_purpose<'a>(
     // The messaging verifier requires this static appendix at the exact end of
     // the manifested prompt, after source context and any retry instructions.
     let attempt_prompt = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-        crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
-            attempt_prompt,
-        )?
+        if launch_runtime == SupervisorRuntime::Codex {
+            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
+                attempt_prompt,
+            )?
+        } else {
+            attempt_prompt
+        }
     } else if continuation.is_some() {
         attempt_prompt
     } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
@@ -3757,11 +3795,16 @@ fn prepare_child_attempt_with_purpose<'a>(
         configure_researcher_command(command, launch_runtime)?
     } else if evidence_only_reaudit.is_some()
         || managed_parent
-        || (launch_runtime == SupervisorRuntime::GeminiCli
-            && matches!(
-                assignment.role,
-                AgentRole::Auditor | AgentRole::GateClassifier
-            ))
+        || (matches!(
+            launch_runtime,
+            SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
+        ) && matches!(
+            assignment.role,
+            AgentRole::Auditor | AgentRole::GateClassifier
+        ))
     {
         configure_read_only_auditor_command(command)?
     } else {
@@ -3785,6 +3828,8 @@ fn prepare_child_attempt_with_purpose<'a>(
         } else {
             command.with_codex_managed_readonly_continuation()
         };
+    } else if managed_parent && !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+        command = command.with_captured_envelope_continuation();
     }
     command = command.with_writable_launch_target(match execution_target {
         Some(SupervisorExecutionTarget::PrimaryWorktree { .. }) => {
@@ -4604,6 +4649,7 @@ fn bind_assignment_messaging_unless_managed_readonly<'a>(
     }
     if command.codex_managed_readonly_continuation_enabled()
         || command.codex_managed_worker_requests_enabled()
+        || command.captured_envelope_continuation_enabled()
     {
         if command.codex_managed_worker_requests_enabled()
             && command.assignment_messaging_launch().is_none()
@@ -5956,6 +6002,11 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 || !primary_integrity_changes(&prepared.primary_before, &primary_after).is_empty()
             {
                 bail!("captured parent control changed primary integrity");
+            }
+            if prepared.launch_runtime == SupervisorRuntime::ClaudeCode {
+                run.verify_claude_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::Vibe {
+                run.verify_vibe_read_only_evidence(&prepared.command)?;
             }
             let bytes = run
                 .output_last_message()
@@ -8130,10 +8181,14 @@ fn prepare_parent_auditor<'a>(
         auditor_command.program = selected_runtime_program(launch_runtime, options)?;
     }
     if launch_runtime.is_adapter_subprocess() {
-        auditor_command = auditor_command.with_runtime_adapter(
-            launch_runtime,
-            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?,
-        );
+        let mut adapter_config =
+            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
+        if launch_runtime == SupervisorRuntime::ClaudeCode {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if launch_runtime == SupervisorRuntime::Vibe {
+            adapter_config = adapter_config.with_vibe_read_only_template();
+        }
+        auditor_command = auditor_command.with_runtime_adapter(launch_runtime, adapter_config);
     }
     // `lens` already comes from the active budget-policy plan. Keep its per-lens model and
     // effort authoritative even when the selector overrides the auditor runtime: heterogeneous
@@ -8537,7 +8592,8 @@ fn dispatch_and_collect_parent_auditor(
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::Antigravity => {
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
             {
                 drop(auditor_incoming_root);
@@ -8556,9 +8612,6 @@ fn dispatch_and_collect_parent_auditor(
         }
         SupervisorRuntime::DeepSeek => {
             bail!("DeepSeek headless is admitted only as a read-only Researcher");
-        }
-        SupervisorRuntime::Vibe => {
-            bail!("Vibe is admitted only for execution-phase terminal Workers, not auditors");
         }
         SupervisorRuntime::Fake => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)

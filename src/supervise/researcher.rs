@@ -19,6 +19,8 @@ pub(super) fn validate_researcher_assignment(assignment: &OrchestratorAssignment
                 | SupervisorRuntime::GeminiCli
                 | SupervisorRuntime::DeepSeek
                 | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
         )
     }) {
         bail!("researcher requires a supported strict Linux read-only runtime");
@@ -37,6 +39,8 @@ pub(super) fn configure_researcher_command(
                 | SupervisorRuntime::GeminiCli
                 | SupervisorRuntime::DeepSeek
                 | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
         )
     {
         bail!("researcher requires a supported strict Linux read-only runtime");

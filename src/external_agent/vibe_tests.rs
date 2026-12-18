@@ -1,6 +1,7 @@
 //! Vibe integration tests. Synthetic inputs only. The supervised HTTP fixture
 //! uses loopback and never opens a real credential file.
 use super::*;
+use crate::supervise::SupervisorRuntime;
 
 #[cfg(target_os = "linux")]
 pub(crate) const LOOPBACK_FIXTURE_KEY: &str = "synthetic-vibe-loopback-key";
@@ -1133,13 +1134,35 @@ fn vibe_read_only_profile_and_missing_selection_are_refused() {
     read_only.invocation = ExternalAgentInvocation::Vibe;
     let error = ExternalProviderProfile::for_command(&read_only, Default::default())
         .err()
-        .expect("read-only Vibe refused");
+        .expect("read-only Vibe without adapter config refused");
     assert!(
         error
             .to_string()
-            .contains("admitted only for the writable execution-phase"),
+            .contains("read-only Vibe requires an adapter configuration"),
         "{error:#}"
     );
+
+    let mut read_only_with_writable_template = read_only.clone();
+    read_only_with_writable_template.runtime_adapter =
+        Some(RuntimeAdapterConfig::defaults_for(AdapterId::Vibe));
+    let error =
+        ExternalProviderProfile::for_command(&read_only_with_writable_template, Default::default())
+            .err()
+            .expect("read-only Vibe with writable template refused");
+    assert!(
+        error
+            .to_string()
+            .contains("argument template (--enabled-tools read_file)"),
+        "{error:#}"
+    );
+
+    let mut read_only_valid = read_only;
+    read_only_valid.model = Some("mistral-large-4-0".to_string());
+    read_only_valid.runtime_adapter =
+        Some(RuntimeAdapterConfig::defaults_for(AdapterId::Vibe).with_vibe_read_only_template());
+    let profile = ExternalProviderProfile::for_command(&read_only_valid, Default::default())
+        .expect("read-only Vibe with immutable read-only template admitted");
+    assert!(matches!(profile, ExternalProviderProfile::Codex(_)));
 
     let mut writable = vibe_command();
     writable.workspace_access = WorkspaceAccess::ReadWrite;
@@ -1588,4 +1611,176 @@ printf '%s\n' '{"outcome":"finished","usage":{"input_tokens":11,"output_tokens":
         assert_eq!(usage.total_tokens, 18);
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn captured_envelope_managed_parent_transport_and_env_isolation_for_claude_and_vibe() -> Result<()>
+{
+    use crate::selection::routing_policy::ControlTransport;
+
+    let mut vibe_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/opt/vibe-venv/bin/vibe",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("mistral-large-4-0".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::Vibe,
+        RuntimeAdapterConfig::defaults_for(AdapterId::Vibe).with_vibe_read_only_template(),
+    );
+    assert_eq!(
+        vibe_parent
+            .managed_parent_control_transport(SupervisorRuntime::Vibe)
+            .expect("vibe managed parent transport"),
+        ControlTransport::SupervisorCapturedEnvelope
+    );
+
+    let claude_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/claude",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("claude-sonnet-4-6".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::ClaudeCode,
+        RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode).with_claude_read_only_template(),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let error = claude_parent
+            .managed_parent_control_transport(SupervisorRuntime::ClaudeCode)
+            .expect_err("Linux Claude managed parent without frozen CAM binding must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("managed Claude parent requires an admitted CAM account binding"),
+            "{error:#}"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        claude_parent
+            .managed_parent_control_transport(SupervisorRuntime::ClaudeCode)
+            .expect("claude managed parent transport"),
+        ControlTransport::SupervisorCapturedEnvelope
+    );
+
+    let agy_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/agy",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("gemini-4-neon-high".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::Antigravity,
+        RuntimeAdapterConfig::defaults_for(AdapterId::Antigravity),
+    );
+    assert!(agy_parent
+        .managed_parent_control_transport(SupervisorRuntime::Antigravity)
+        .is_err());
+
+    // Captured-envelope managed parents must never receive loopback IPC env vars.
+    let server = crate::messaging::transport::AssignmentMessagingServer::start(
+        "run-1",
+        "child-orch-1",
+        |_| Ok(serde_json::json!({})),
+    )?;
+    let messaging_launch = server.launch();
+    vibe_parent = vibe_parent.with_assignment_messaging(messaging_launch.clone());
+    assert!(vibe_parent.is_captured_envelope_managed_parent());
+    assert!(
+        assignment_messaging_launch_environment_overlay(&vibe_parent)?.is_empty(),
+        "Vibe captured-envelope managed parent must not receive loopback IPC env vars"
+    );
+    let claude_parent = claude_parent.with_assignment_messaging(messaging_launch);
+    assert!(claude_parent.is_captured_envelope_managed_parent());
+    assert!(
+        assignment_messaging_launch_environment_overlay(&claude_parent)?.is_empty(),
+        "Claude captured-envelope managed parent must not receive loopback IPC env vars"
+    );
+
+    // Claude read-only broker binding succeeds without a writable Worker reservation
+    // and refuses drifted/writable templates.
+    let (binding_id, auth_mode) = claude_parent
+        .claude_read_only_broker_binding()
+        .expect("read-only Claude broker binding");
+    assert_ne!(binding_id, 0);
+    assert_eq!(auth_mode, ClaudeAuthMode::ManagedOAuth);
+    let drifted_claude = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/claude",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_agent_lifecycle("/registry", "auditor", "run-1", "auditor-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::ClaudeCode,
+        RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode),
+    );
+    assert!(drifted_claude.claude_read_only_broker_binding().is_err());
+
+    // Captured-envelope continuation rejects initial marker and passes clean continuation prompt.
+    let temp = tempfile::tempdir()?;
+    let cont_prompt = temp.path().join("continuation.md");
+    fs::write(
+        &cont_prompt,
+        "Continuation turn: review worker outputs and produce final report.\n",
+    )?;
+    let continuation_cmd = ExternalAgentCommand::codex_read_only_consultant(
+        "/opt/vibe-venv/bin/vibe",
+        "/workspace",
+        &cont_prompt,
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_captured_envelope_continuation();
+    continuation_cmd.verify_assignment_messaging_protocol_instructions()?;
+
+    let bad_cont_prompt = temp.path().join("bad-continuation.md");
+    fs::write(
+        &bad_cont_prompt,
+        "This transport has no dynamic worker-request tool and provides no acknowledgment during this turn.\n",
+    )?;
+    let bad_continuation_cmd = ExternalAgentCommand::codex_read_only_consultant(
+        "/opt/vibe-venv/bin/vibe",
+        "/workspace",
+        &bad_cont_prompt,
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_captured_envelope_continuation();
+    assert!(bad_continuation_cmd
+        .verify_assignment_messaging_protocol_instructions()
+        .is_err());
+    Ok(())
 }
