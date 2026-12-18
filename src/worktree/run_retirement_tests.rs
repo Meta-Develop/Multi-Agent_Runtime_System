@@ -2763,3 +2763,244 @@ fn create_prepared_recovery_leaves_staging_intact_on_rejected_proof_and_succeeds
     assert!(!staging.path().exists());
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staged_gitlink_update_is_preserved_by_retirement_full_gc_and_pending_recovery() -> Result<()> {
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (record, incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "staged-gitlink-lane".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    // Stage a gitlink addition in the worktree index with an empty/unpopulated directory
+    // (suppressed by `--ignore-submodules=all` in bounded Git status).
+    let wt_repo = crate::git_repository::open(&record.path)?;
+    let mut index = wt_repo.index()?;
+    let gitlink_entry = git2::IndexEntry {
+        ctime: git2::IndexTime::new(0, 0),
+        mtime: git2::IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode: u32::from(git2::FileMode::Commit),
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id: head_oid,
+        flags: 0,
+        flags_extended: 0,
+        path: b"submod-empty".to_vec(),
+    };
+    index.add(&gitlink_entry)?;
+    index.write()?;
+    fs::create_dir_all(record.path.join("submod-empty"))?;
+
+    // 1. Run retirement preserves the lane.
+    let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+        incarnation,
+        integration_ref: None,
+    })?;
+    assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+    assert_eq!(
+        outcome.reason,
+        Some(RunLanePreservationReason::PopulatedSubmodule)
+    );
+    assert!(record.path.exists());
+
+    // 2. Full GC (max_count = Some(0)) preserves the lane.
+    let _report = manager.gc(WorktreeGcOptions {
+        worktree_root: None,
+        dry_run: false,
+        remove_targets: false,
+        targets_only: false,
+        retention: WorktreeRetentionPolicy {
+            max_age: None,
+            max_count: Some(0),
+            max_total_bytes: None,
+        },
+        allowed_untracked_paths: Vec::new(),
+        exclude_agent_id: None,
+        candidate_agent_ids: None,
+        merged_into_reference: None,
+        superseded_by_agent_id: BTreeMap::new(),
+        machine_global_retention: None,
+    })?;
+    assert!(
+        record.path.exists(),
+        "full GC must preserve lane with staged gitlink change"
+    );
+
+    // 3. Pending RunRetirement RemovePrepared recovery aborts and preserves the lane.
+    let (store, _binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+        &repo,
+        "staged-gitlink-lane",
+        RunRetirementBranchEligibility::ZeroCommit {
+            base_oid: head_oid.to_string(),
+        },
+        head_oid,
+    )?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+        assert!(!registry.operations.contains_key("staged-gitlink-lane"));
+        assert!(registry.records.contains_key("staged-gitlink-lane"));
+    }
+    assert!(record.path.exists());
+
+    // 4. Pending GarbageCollection RemovePrepared recovery fails closed and preserves the lane.
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get("staged-gitlink-lane")
+            .cloned()
+            .expect("binding");
+        let wt_q = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let meta_q = deterministic_remove_quarantine_path(
+            &store.repository.common_dir.join("worktrees"),
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+        registry.operations.insert(
+            binding.name.clone(),
+            ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::RemovePrepared,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+                binding: Some(binding),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: Some(head_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                    dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                    target: ManagedGcTargetSnapshot::Absent,
+                }),
+                worktree_quarantine_path: Some(wt_q),
+                worktree_quarantine_identity: None,
+                metadata_quarantine_path: Some(meta_q),
+                metadata_quarantine_identity: None,
+            },
+        );
+        store.save(&lock, &mut registry)?;
+    }
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+            .expect_err("pending GC recovery must preserve staged gitlink change");
+        assert!(
+            format!("{err:#}").contains("staged gitlink"),
+            "unexpected error: {err:#}"
+        );
+    }
+    assert!(record.path.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retrying_interrupted_run_retirement_returns_retired_instead_of_preserved() -> Result<()> {
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (record, incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "interrupted-retire-retry".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    let _ = prepare_run_retirement_operation(
+        &repo,
+        "interrupted-retire-retry",
+        RunRetirementBranchEligibility::ZeroCommit {
+            base_oid: head_oid.to_string(),
+        },
+        head_oid,
+    )?;
+    let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+        incarnation,
+        integration_ref: None,
+    })?;
+    assert_eq!(
+        outcome.status,
+        RunLaneRetirementStatus::Retired,
+        "retrying an interrupted retirement that completes during recovery must report Retired"
+    );
+    assert!(!record.path.exists());
+    assert!(repo
+        .find_reference(&format!("refs/heads/{}", record.branch))
+        .is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dry_run_gc_does_not_initialize_missing_durable_claims_state() -> Result<()> {
+    let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (_record, _incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "dry-run-no-claims-init".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    // Confirm claims state is initially absent.
+    assert!(
+        SyncStore::open_existing_without_init(&repo_path)?
+            .try_lock_authenticated_snapshot()
+            .is_err(),
+        "claims state should start uninitialized"
+    );
+    let report = manager.gc(WorktreeGcOptions {
+        worktree_root: None,
+        dry_run: true,
+        remove_targets: false,
+        targets_only: false,
+        retention: WorktreeRetentionPolicy::default(),
+        allowed_untracked_paths: Vec::new(),
+        exclude_agent_id: None,
+        candidate_agent_ids: None,
+        merged_into_reference: None,
+        superseded_by_agent_id: BTreeMap::new(),
+        machine_global_retention: None,
+    })?;
+    assert!(report.dry_run);
+    assert!(
+        SyncStore::open_existing_without_init(&repo_path)?
+            .try_lock_authenticated_snapshot()
+            .is_err(),
+        "dry-run GC must not initialize durable claims state when absent"
+    );
+    let _ = repo;
+    Ok(())
+}

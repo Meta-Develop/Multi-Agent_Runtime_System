@@ -2658,8 +2658,17 @@ fn inspect_nested_repositories_and_submodules(
             worktree_path.display()
         )
     })?;
+    let mut index_gitlinks: BTreeMap<Vec<u8>, Oid> = BTreeMap::new();
     for entry in index.iter() {
         if entry.mode == u32::from(git2::FileMode::Commit) {
+            let stage = (entry.flags & 0x3000) >> 12;
+            if stage != 0 {
+                return Ok(Some(
+                    "managed worktree index contains unresolved gitlink conflict; preserving lane"
+                        .to_string(),
+                ));
+            }
+            index_gitlinks.insert(entry.path.clone(), entry.id);
             let rel = std::str::from_utf8(&entry.path).with_context(|| {
                 format!(
                     "non-UTF-8 gitlink path in {} during submodule inspection",
@@ -2668,6 +2677,47 @@ fn inspect_nested_repositories_and_submodules(
             })?;
             gitlink_paths.insert(PathBuf::from(rel));
         }
+    }
+    // Bounded Git status uses `--ignore-submodules=all`, which also suppresses
+    // staged gitlink additions, deletions, and OID updates relative to HEAD.
+    // Compare index gitlinks directly against HEAD's tree so staged submodule
+    // changes cannot be silently discarded.
+    let head_tree = wt_repo
+        .head()
+        .with_context(|| {
+            format!(
+                "failed to inspect HEAD in {} for gitlink comparison",
+                worktree_path.display()
+            )
+        })?
+        .peel_to_tree()
+        .with_context(|| {
+            format!(
+                "failed to peel HEAD tree in {} for gitlink comparison",
+                worktree_path.display()
+            )
+        })?;
+    let mut head_gitlinks: BTreeMap<Vec<u8>, Oid> = BTreeMap::new();
+    head_tree
+        .walk(git2::TreeWalkMode::PreOrder, |root, entry| {
+            if entry.filemode() == i32::from(git2::FileMode::Commit) {
+                let mut full_path = root.as_bytes().to_vec();
+                full_path.extend_from_slice(entry.name_bytes());
+                head_gitlinks.insert(full_path, entry.id());
+            }
+            git2::TreeWalkResult::Ok
+        })
+        .with_context(|| {
+            format!(
+                "failed to walk HEAD tree in {} for gitlink comparison",
+                worktree_path.display()
+            )
+        })?;
+    if index_gitlinks != head_gitlinks {
+        return Ok(Some(
+            "managed worktree has staged gitlink addition, deletion, or OID change relative to HEAD; preserving lane"
+                .to_string(),
+        ));
     }
     if let Ok(submodules) = wt_repo.submodules() {
         for sub in submodules {

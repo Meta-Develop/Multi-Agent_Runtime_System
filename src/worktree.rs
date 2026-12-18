@@ -3730,6 +3730,19 @@ impl WorktreeManager {
             let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
             let registry_lock = registry_store.lock()?;
             let mut registry = registry_store.load(&registry_lock)?;
+            let matching_pending_retirement = registry.operations.get(&name).is_some_and(|op| {
+                matches!(
+                    op.removal_safety.as_ref(),
+                    Some(ManagedRemovalSafety::RunRetirement { .. })
+                ) && op.owned_branch_oid.as_deref()
+                    == Some(request.incarnation.created_branch_oid.as_str())
+            }) && registry_store
+                .active_incarnation(&registry_lock, &name)
+                .is_ok_and(|inc| {
+                    inc.active
+                        && inc.generation == request.incarnation.generation
+                        && inc.nonce == request.incarnation.nonce
+                });
             recover_pending_operations_with_claims(
                 &repo,
                 &registry_store,
@@ -3738,6 +3751,12 @@ impl WorktreeManager {
                 Some(&claim_lock),
             )?;
 
+            if matching_pending_retirement
+                && !registry.operations.contains_key(&name)
+                && !registry.records.contains_key(&name)
+            {
+                return Ok(RunLaneRetirementOutcome::retired(name));
+            }
             if registry.operations.contains_key(&name) {
                 return Ok(RunLaneRetirementOutcome::preserved(
                     name,
@@ -4517,16 +4536,25 @@ impl WorktreeManager {
         let worktree_root = resolve_worktree_root(&repo, options.worktree_root.clone())?;
         let allowed_untracked_paths =
             normalize_gc_allowed_untracked_paths(&options.allowed_untracked_paths)?;
-        // Acquire the authenticated claims lock BEFORE the registry lock
-        // (canonical lock order: claims lock -> registry lock) and hold it
-        // across candidate inspection, recovery, and destructive quarantine.
-        let claim_lock = lock_run_retirement_claims(&repo)?;
+        // For destructive GC, acquire the authenticated claims lock BEFORE the
+        // registry lock (canonical lock order: claims lock -> registry lock)
+        // and hold it across candidate inspection, recovery, and quarantine.
+        // For dry-run preview, stay read-only without initializing missing
+        // durable claims state.
+        let claim_lock = if options.dry_run {
+            None
+        } else {
+            Some(lock_run_retirement_claims(&repo)?)
+        };
         let result = (|| -> Result<WorktreeGcReport> {
-            let active_claims: BTreeSet<String> = claim_lock
-                .claims()
-                .iter()
-                .map(|claim| claim.agent_id.clone())
-                .collect();
+            let active_claims: BTreeSet<String> = match claim_lock.as_ref() {
+                Some(lock) => lock
+                    .claims()
+                    .iter()
+                    .map(|claim| claim.agent_id.clone())
+                    .collect(),
+                None => active_claim_agent_ids(&repo)?,
+            };
             let exclude_agent_id = options
                 .exclude_agent_id
                 .as_deref()
@@ -4577,7 +4605,7 @@ impl WorktreeManager {
                     &registry_store,
                     &registry_lock,
                     &mut registry,
-                    Some(&claim_lock),
+                    claim_lock.as_ref(),
                 )?;
                 BTreeSet::new()
             } else {
@@ -4586,7 +4614,7 @@ impl WorktreeManager {
                     &registry_store,
                     &registry_lock,
                     &mut registry,
-                    Some(&claim_lock),
+                    claim_lock.as_ref(),
                 )?
             };
             validate_retry_supersession_authorities(
@@ -4672,33 +4700,6 @@ impl WorktreeManager {
                     &binding,
                     false,
                 )?;
-                if !options.targets_only
-                    && inspect_nested_repositories_and_submodules(
-                        &verified.path,
-                        &binding.metadata_dir,
-                    )?
-                    .is_some()
-                {
-                    report.protected_count = report
-                        .protected_count
-                        .checked_add(1)
-                        .context("worktree GC protected count overflowed")?;
-                    report.entries.push(WorktreeGcEntry {
-                        name: binding.name,
-                        branch: Some(binding.branch),
-                        path: verified.path,
-                        status: WorktreeGcStatus::Protected,
-                        reason: WorktreeGcReason::Dirty,
-                        target_path: None,
-                        target_liveness: None,
-                        apparent_worktree_bytes: None,
-                        apparent_target_bytes: None,
-                        untracked_paths: Vec::new(),
-                        gate_denial: None,
-                        retention_operation_id: None,
-                    });
-                    continue;
-                }
                 let branch_merged = match merge_target.as_ref() {
                     Some((_, trunk_oid)) => {
                         verified.branch_oid == *trunk_oid
@@ -4764,6 +4765,36 @@ impl WorktreeManager {
                         }
                     }
                 };
+                if !options.targets_only {
+                    let nested_protected = match inspect_nested_repositories_and_submodules(
+                        &verified.path,
+                        &binding.metadata_dir,
+                    ) {
+                        Ok(Some(_)) | Err(_) => true,
+                        Ok(None) => false,
+                    };
+                    if nested_protected {
+                        report.protected_count = report
+                            .protected_count
+                            .checked_add(1)
+                            .context("worktree GC protected count overflowed")?;
+                        report.entries.push(WorktreeGcEntry {
+                            name: binding.name,
+                            branch: Some(binding.branch),
+                            path: verified.path,
+                            status: WorktreeGcStatus::Protected,
+                            reason: WorktreeGcReason::Dirty,
+                            target_path: None,
+                            target_liveness: None,
+                            apparent_worktree_bytes: None,
+                            apparent_target_bytes: None,
+                            untracked_paths: Vec::new(),
+                            gate_denial: None,
+                            retention_operation_id: None,
+                        });
+                        continue;
+                    }
+                }
                 let size = match gc_worktree_size_estimate(&verified.path) {
                     Ok(size) => size,
                     Err(_) => {
@@ -5046,7 +5077,7 @@ impl WorktreeManager {
                         WorktreeGcRemovalChecks {
                             allowed_untracked_paths: &allowed_untracked_paths,
                             target_liveness: &target_liveness,
-                            held_claims: Some(&claim_lock),
+                            held_claims: claim_lock.as_ref(),
                         },
                     )?;
                     let removed_untracked_paths = match removal {
@@ -5290,7 +5321,11 @@ impl WorktreeManager {
             }
             Ok(report)
         })();
-        finish_with_neutral_claim_lock_verification(result, claim_lock.verify())
+        if let Some(lock) = claim_lock {
+            finish_with_neutral_claim_lock_verification(result, lock.verify())
+        } else {
+            result
+        }
     }
 
     /// Resolves one execution-facing worktree through the durable MARS
