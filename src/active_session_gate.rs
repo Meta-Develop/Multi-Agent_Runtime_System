@@ -1,7 +1,7 @@
 //! Opt-in observation of protected sessions before and during worker execution.
 //!
 //! `MARS_ACTIVE_SESSION_CHECK_CMD` accepts a JSON argv array such as
-//! `["python","/path/to/scripts/gameplay-gate","--check"]`, or a single executable
+//! `["/path/to/check-active-session","--check"]`, or a single executable
 //! path without arguments. No shell parses the value. Configure a trusted,
 //! noninteractive hook that stays in its assigned process group or Job Object.
 //! `MARS_ACTIVE_SESSION_PATTERNS` instead accepts comma-separated process
