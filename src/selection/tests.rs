@@ -3265,8 +3265,18 @@ fn reset_aware_scarcity_scales_bounded_pools_and_never_discounts_exhausted() {
         5_000
     );
 
+    // Explicitly exhausted legacy pool (exhausted=true with remaining > 0) is NEVER discounted
+    p.entitlement_remaining_units = 50;
+    p.exhausted = true;
+    p.reset_remaining_basis_points = Some(0);
+    assert_eq!(
+        super::selector::effective_entitlement_scarcity_bp(&p).expect("explicitly exhausted"),
+        5_000
+    );
+
     // Exhausted pool (0 remaining units) is NEVER discounted even with Some(0)
     p.entitlement_remaining_units = 0;
+    p.exhausted = true;
     p.reset_remaining_basis_points = Some(0);
     assert_eq!(
         super::selector::effective_entitlement_scarcity_bp(&p).expect("exhausted"),
