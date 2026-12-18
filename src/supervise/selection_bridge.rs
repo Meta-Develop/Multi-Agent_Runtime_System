@@ -738,6 +738,17 @@ pub(crate) struct ExecutableReviewAuditorSelection {
     pub(crate) provenance: SelectionProvenance,
 }
 
+impl RuntimeModelCatalog {
+    /// Select one executable `ReviewAuditor` directly from this runtime catalog.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn select_executable_review_auditor(
+        &self,
+        runtime: SupervisorRuntime,
+    ) -> Result<ExecutableReviewAuditorSelection> {
+        select_executable_review_auditor_from_catalogs(&[(runtime, self.clone())])
+    }
+}
+
 impl CodexRuntimeModelCatalog {
     /// Invoke the shared bridge without importing its private module path.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -748,37 +759,39 @@ impl CodexRuntimeModelCatalog {
     }
 }
 
-/// Select one executable `ReviewAuditor` directly from a live Codex catalog.
+/// Select one executable `ReviewAuditor` across one or more live runtime catalogs.
 ///
-/// This is deliberately independent of supervisor-plan authority: it admits a
-/// single read-only auditor, requests only `ReviewAuditor` authority, and never
-/// constructs a supervisor or delegating role binding. Unknown, unavailable,
-/// measured-ineligible, below-`CriticalJudgment`, and below-xhigh candidates
-/// all fail closed before an executable selection is returned.
+/// This is deliberately independent of supervisor-plan authority and runtime
+/// vendor: it admits a single read-only auditor across any supplied runtime
+/// catalogs, requests only `ReviewAuditor` authority, and never constructs a
+/// supervisor or delegating role binding. Empty or duplicate runtime sets,
+/// unknown, unavailable, measured-ineligible, below-`CriticalJudgment`, and
+/// below-xhigh candidates all fail closed before an executable selection is
+/// returned.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn select_executable_review_auditor(
-    catalog: &CodexRuntimeModelCatalog,
+pub(crate) fn select_executable_review_auditor_from_catalogs(
+    catalogs: &[(SupervisorRuntime, RuntimeModelCatalog)],
 ) -> Result<ExecutableReviewAuditorSelection> {
+    if catalogs.is_empty() {
+        bail!("critical ReviewAuditor selector requires at least one live runtime catalog");
+    }
     let task = task_profile_for_role(AgentRole::Auditor);
     let priors = selector_priors_with_terminal_worker_economics()?;
-    let runtime_catalog = runtime_catalog_from_priors(
-        runtime_name(SupervisorRuntime::Codex),
-        &RuntimeModelCatalog::Codex(catalog.clone()),
-        &task,
-        &priors,
-    )?;
-    let catalog_revision = runtime_catalog.revision.clone();
-    let (calibration_name, calibration_version) = priors
-        .objective_profiles
-        .first()
-        .map(|calibration| (calibration.name.clone(), calibration.version))
-        .context("built-in selector data has no objective profile")?;
-    let mut input = SelectionInput {
-        task,
-        assignment_shape_identity: None,
-        catalogs: vec![runtime_catalog],
-        pools: vec![RuntimePoolState {
-            runtime: runtime_name(SupervisorRuntime::Codex).to_string(),
+    let mut runtime_catalogs = Vec::with_capacity(catalogs.len());
+    let mut pools = Vec::with_capacity(catalogs.len());
+    let mut allowed_runtimes = BTreeSet::new();
+    for (runtime, catalog) in catalogs {
+        let runtime_id = runtime_name(*runtime);
+        if !allowed_runtimes.insert(runtime_id.to_string()) {
+            bail!(
+                "critical ReviewAuditor selector received duplicate runtime catalog '{runtime_id}'"
+            );
+        }
+        let runtime_catalog = runtime_catalog_from_priors(runtime_id, catalog, &task, &priors)?;
+        let catalog_revision = runtime_catalog.revision.clone();
+        runtime_catalogs.push(runtime_catalog);
+        pools.push(RuntimePoolState {
+            runtime: runtime_id.to_string(),
             admission_open: true,
             pool_reference: None,
             pool_kind: None,
@@ -798,12 +811,21 @@ pub(crate) fn select_executable_review_auditor(
                 "crate-internal launch adapter admits one non-delegating read-only review auditor"
                     .to_string(),
             failover_provenance: None,
-        }],
+        });
+    }
+    let (calibration_name, calibration_version) = priors
+        .objective_profiles
+        .first()
+        .map(|calibration| (calibration.name.clone(), calibration.version))
+        .context("built-in selector data has no objective profile")?;
+    let mut input = SelectionInput {
+        task,
+        assignment_shape_identity: None,
+        catalogs: runtime_catalogs,
+        pools,
         quota_source: None,
         constraints: OperatorConstraints {
-            allowed_runtimes: [runtime_name(SupervisorRuntime::Codex).to_string()]
-                .into_iter()
-                .collect(),
+            allowed_runtimes,
             allowed_models: BTreeSet::new(),
             forbidden_runtimes: BTreeSet::new(),
             forbidden_models: BTreeSet::new(),
@@ -848,8 +870,23 @@ pub(crate) fn select_executable_review_auditor(
         .choice
         .as_ref()
         .context("critical ReviewAuditor selector reported selected status without a choice")?;
-    if choice.candidate.runtime != runtime_name(SupervisorRuntime::Codex)
-        || !catalog.contains(&choice.candidate.model)
+    let chosen_runtime = runtime_from_name(&choice.candidate.runtime).with_context(|| {
+        format!(
+            "critical ReviewAuditor selector returned unknown runtime '{}'",
+            choice.candidate.runtime
+        )
+    })?;
+    let Some((_, chosen_catalog)) = catalogs
+        .iter()
+        .find(|(runtime, _)| *runtime == chosen_runtime)
+    else {
+        bail!(
+            "critical ReviewAuditor selector returned runtime '{}' absent from the supplied live catalogs",
+            choice.candidate.runtime
+        );
+    };
+    if chosen_catalog.availability(Some(&choice.candidate.model), chosen_runtime)?
+        != RoleModelAvailability::Available
     {
         bail!(
             "critical ReviewAuditor selector returned a runtime/model pair absent from the supplied live catalog"
@@ -892,6 +929,18 @@ pub(crate) fn select_executable_review_auditor(
         authority,
         provenance,
     })
+}
+
+/// Compatibility wrapper for selecting one executable `ReviewAuditor` directly
+/// from a live Codex catalog. Prefer [`select_executable_review_auditor_from_catalogs`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn select_executable_review_auditor(
+    catalog: &CodexRuntimeModelCatalog,
+) -> Result<ExecutableReviewAuditorSelection> {
+    select_executable_review_auditor_from_catalogs(&[(
+        SupervisorRuntime::Codex,
+        RuntimeModelCatalog::Codex(catalog.clone()),
+    )])
 }
 
 #[cfg(test)]
@@ -6825,6 +6874,63 @@ pub(super) mod tests {
                             .contains(&AuthorityRole::ReviewAuditor)
                 })
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn executable_review_auditor_selects_non_codex_runtime_catalogs() -> Result<()> {
+        let claude = RuntimeModelCatalog::OperatorDeclared
+            .select_executable_review_auditor(SupervisorRuntime::ClaudeCode)?;
+        assert_eq!(claude.candidate.runtime, "claude-code");
+        assert!(
+            matches!(
+                claude.candidate.model.as_str(),
+                "claude-opus-4-6" | "claude-sonnet-4-6"
+            ),
+            "unexpected Claude auditor model: {}",
+            claude.candidate.model
+        );
+        assert!(claude.candidate.effort >= SelectorEffort::Xhigh);
+        assert_eq!(
+            claude.authority.selected_capability,
+            ModelCapabilityClass::CriticalJudgment
+        );
+
+        let vibe = RuntimeModelCatalog::OperatorDeclared
+            .select_executable_review_auditor(SupervisorRuntime::Vibe)?;
+        assert_eq!(vibe.candidate.runtime, "vibe");
+        assert_eq!(vibe.candidate.model, "mistral-large-4-0");
+        assert!(vibe.candidate.effort >= SelectorEffort::Xhigh);
+
+        let multi = select_executable_review_auditor_from_catalogs(&[
+            (
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+            (
+                SupervisorRuntime::Vibe,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+        ])?;
+        assert!(
+            matches!(multi.candidate.runtime.as_str(), "claude-code" | "vibe"),
+            "unexpected multi-runtime auditor: {}",
+            multi.candidate.runtime
+        );
+        assert!(multi.candidate.effort >= SelectorEffort::Xhigh);
+
+        assert!(select_executable_review_auditor_from_catalogs(&[]).is_err());
+        assert!(select_executable_review_auditor_from_catalogs(&[
+            (
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+            (
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+        ])
+        .is_err());
         Ok(())
     }
 

@@ -308,6 +308,8 @@ mod scheduler;
 pub use scheduler::*;
 
 mod selection_bridge;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use selection_bridge::select_executable_review_auditor_from_catalogs;
 #[cfg(test)]
 #[path = "supervise/selection_preflight_tests.rs"]
 mod selection_preflight_tests;
@@ -1436,7 +1438,7 @@ pub enum RoleModelAvailability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RuntimeModelCatalog {
+pub(crate) enum RuntimeModelCatalog {
     Codex(CodexRuntimeModelCatalog),
     OperatorDeclared,
     LocalDeterministicFake,
