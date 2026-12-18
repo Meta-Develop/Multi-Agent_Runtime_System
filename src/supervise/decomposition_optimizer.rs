@@ -106,28 +106,39 @@ fn is_writable_execution_assignment(assignment: &OrchestratorAssignment) -> bool
     assignment.phase == AssignmentPhase::Execution && assignment.role != AgentRole::Researcher
 }
 
+/// Single unified eligibility & grouping predicate for coalescing sibling
+/// execution assignments. Returns `None` when an assignment is ineligible.
+fn coalesce_key(
+    assignment: &OrchestratorAssignment,
+    parent_assignment_id: Option<&str>,
+) -> Option<CoalesceKey> {
+    if !is_writable_execution_assignment(assignment)
+        || assignment.licensed_breakage.is_some()
+        || !assignment.worker_assignments.is_empty()
+    {
+        return None;
+    }
+    Some(CoalesceKey {
+        parent_assignment_id: parent_assignment_id.map(str::to_string),
+        role: assignment.role,
+        runtime: assignment.runtime.map(|r| format!("{r:?}")),
+        role_category: assignment.role_category,
+    })
+}
+
 fn can_coalesce(
     left: &OrchestratorAssignment,
     right: &OrchestratorAssignment,
     left_parent: Option<&str>,
     right_parent: Option<&str>,
 ) -> bool {
-    is_writable_execution_assignment(left)
-        && is_writable_execution_assignment(right)
-        && left.role == right.role
-        && left.runtime == right.runtime
-        && left.role_category == right.role_category
-        && left.licensed_breakage.is_none()
-        && right.licensed_breakage.is_none()
-        && left.worker_assignments.is_empty()
-        && right.worker_assignments.is_empty()
-        && left_parent == right_parent
-}
-
-fn is_coalesce_eligible(assignment: &OrchestratorAssignment) -> bool {
-    is_writable_execution_assignment(assignment)
-        && assignment.licensed_breakage.is_none()
-        && assignment.worker_assignments.is_empty()
+    matches!(
+        (
+            coalesce_key(left, left_parent),
+            coalesce_key(right, right_parent),
+        ),
+        (Some(lk), Some(rk)) if lk == rk
+    )
 }
 
 fn effective_write_scope(assignment: &OrchestratorAssignment) -> Result<EffectiveWriteScope> {
@@ -384,18 +395,12 @@ pub(crate) fn analyze_plan_decomposition(
         }
     }
 
-    // Group compatible sibling assignments for over-fragmentation analysis.
+    // Group compatible sibling assignments using the unified coalescing predicate.
     let mut sibling_groups: BTreeMap<CoalesceKey, Vec<&AssignmentScheduleEntry>> = BTreeMap::new();
     for entry in &ordered_entries {
         let assignment = assignments_by_id[entry.assignment_id.as_str()];
-        if !is_coalesce_eligible(assignment) {
+        let Some(key) = coalesce_key(assignment, entry.parent_assignment_id.as_deref()) else {
             continue;
-        }
-        let key = CoalesceKey {
-            parent_assignment_id: entry.parent_assignment_id.clone(),
-            role: assignment.role,
-            runtime: assignment.runtime.map(|r| format!("{r:?}")),
-            role_category: assignment.role_category,
         };
         sibling_groups.entry(key).or_default().push(entry);
     }
@@ -451,7 +456,7 @@ pub(crate) fn analyze_plan_decomposition(
             .ok_or_else(|| anyhow::anyhow!("overhead ratio threshold overflow"))?;
 
         if lhs > rhs {
-            let ratio_bp = u16::try_from(lhs / total_cost_u128).unwrap_or(MAX_BASIS_POINTS);
+            let ratio_bp = u16::try_from(lhs.div_ceil(total_cost_u128)).unwrap_or(MAX_BASIS_POINTS);
             coalesce_group_set.insert(assignment_ids.clone());
             over_fragmented_groups.push(GranularityWarning {
                 assignment_ids,
@@ -727,6 +732,24 @@ mod tests {
             warned.over_fragmented_groups[0].assignment_ids,
             vec!["a".to_string(), "b".to_string()]
         );
+
+        // Fractional ratio strictly above threshold (e.g. 6000.5 bp vs 6000 bp) must
+        // round up in reported basis points so warning text never contradicts the threshold.
+        let fractional_policy = DecompositionPolicy {
+            fixed_overhead_cost_microunits: 12_001,
+            estimated_marginal_path_cost_microunits: 7_999,
+            max_overhead_ratio_basis_points: 6_000,
+        };
+        let fractional =
+            analyze_plan_decomposition(&two_siblings, None, &fractional_policy).unwrap();
+        assert_eq!(fractional.over_fragmented_groups.len(), 1);
+        assert_eq!(
+            fractional.over_fragmented_groups[0].overhead_ratio_basis_points,
+            6_001
+        );
+        assert!(fractional.over_fragmented_groups[0]
+            .reason
+            .contains("6001 bp (> 6000 bp threshold)"));
 
         // Zero costs must not divide by zero or warn
         let zero_policy = DecompositionPolicy {
