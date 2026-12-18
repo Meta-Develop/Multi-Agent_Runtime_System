@@ -316,8 +316,7 @@ def check_arguments(arguments, repo, state_dir):
                 require(operand in ('.', repo),
                         'Forwarded --repo must be . or the declared Linux repository')
             elif name in ('--machine-global-config', '--config', worktree_option):
-                linux_private_path(operand, 'Forwarded ' + name,
-                                   persistent=(name == worktree_option))
+                linux_private_path(operand, 'Forwarded ' + name, persistent=True)
             else:
                 require(bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', operand))
                         and operand not in ('.', '..'),
@@ -335,6 +334,12 @@ def check_arguments(arguments, repo, state_dir):
     else:
         require(has_config == has_runtime_root_id,
                 'Forward --machine-global-config and --machine-global-runtime-root-id together')
+    if mg_subcommand and not is_strict_help_invocation(arguments):
+        require('--config' in authority,
+                'machine-global subcommands require explicit --config')
+        if arguments[:2] == ['machine-global', 'claim']:
+            require('--root-id' in authority,
+                    'machine-global claim requires explicit --root-id')
     worktree = authority.get(worktree_option)
     check_separation(state_dir, repo, '--state-dir must be separate from the repository')
     check_separation(worktree, repo, '--worktree-root must be separate from the repository')
@@ -555,6 +560,8 @@ def verify_guest_paths_and_separation(vm, repo, state_dir, authority, run):
         paths.append(('state_dir', state_dir))
     if '--machine-global-config' in authority:
         paths.append(('machine_global_config', authority['--machine-global-config']))
+    if '--config' in authority:
+        paths.append(('machine_global_config', authority['--config']))
     if '--worktree-root' in authority:
         paths.append(('worktree_root', authority['--worktree-root']))
 
