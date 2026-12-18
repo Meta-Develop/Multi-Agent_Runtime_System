@@ -2071,36 +2071,91 @@ fn recover_pending_target_quarantines(
         } else {
             None
         };
-        // Check target liveness against the actual quarantined payload before deletion.
-        if path_entry_exists(&record.quarantine_path)? {
-            let canonical_path = fs::canonicalize(&record.quarantine_path).with_context(|| {
-                format!(
-                    "failed to resolve quarantined target {}",
-                    record.quarantine_path.display()
-                )
-            })?;
-            let lane_canonical_path =
-                fs::canonicalize(&record.worktree_path).with_context(|| {
+        // Check target liveness against every remaining actual payload
+        // (direct quarantine, container-backed `<quarantine>/payload`, and
+        // deterministic cleanup coordinate) before deletion.
+        let mut target_live_or_unknown = false;
+        let quarantine_name = record
+            .quarantine_path
+            .file_name()
+            .context("target quarantine path lacks a final component")?;
+        let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+            quarantine_name,
+            &record.target_identity,
+        )?;
+        let lane_canonical_path = fs::canonicalize(&record.worktree_path).with_context(|| {
+            format!(
+                "failed to resolve managed worktree {}",
+                record.worktree_path.display()
+            )
+        })?;
+        let lane_identity = identity_for_path(&record.worktree_path)?;
+        #[cfg(target_os = "linux")]
+        {
+            let root = SafeRoot::open_existing(&record.worktree_path)?;
+            for candidate_name in [quarantine_name, cleanup_name.as_os_str()] {
+                if !root.direct_child_exists(candidate_name)? {
+                    continue;
+                }
+                if let Some(payload_root) = crate::safe_state::quarantined_payload_root(
+                    &root,
+                    candidate_name,
+                    &record.target_identity,
+                )? {
+                    let payload_path = payload_root.path().to_path_buf();
+                    let canonical_path = fs::canonicalize(&payload_path).with_context(|| {
+                        format!(
+                            "failed to resolve quarantined target payload {}",
+                            payload_path.display()
+                        )
+                    })?;
+                    let liveness_target = WorktreeGcTarget {
+                        path: payload_path,
+                        canonical_path,
+                        identity: record.target_identity.clone(),
+                        lane_canonical_path: lane_canonical_path.clone(),
+                        lane_identity: lane_identity.clone(),
+                    };
+                    match target_liveness(&liveness_target) {
+                        WorktreeTargetLiveness::Clear => {}
+                        WorktreeTargetLiveness::Live(_) | WorktreeTargetLiveness::Unknown(_) => {
+                            target_live_or_unknown = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let cleanup_path = record.worktree_path.join(&cleanup_name);
+            for candidate in [record.quarantine_path.as_path(), cleanup_path.as_path()] {
+                if !path_entry_exists(candidate)? {
+                    continue;
+                }
+                let canonical_path = fs::canonicalize(candidate).with_context(|| {
                     format!(
-                        "failed to resolve managed worktree {}",
-                        record.worktree_path.display()
+                        "failed to resolve quarantined target {}",
+                        candidate.display()
                     )
                 })?;
-            let lane_identity = identity_for_path(&record.worktree_path)?;
-            let liveness_target = WorktreeGcTarget {
-                path: record.quarantine_path.clone(),
-                canonical_path,
-                identity: record.target_identity.clone(),
-                lane_canonical_path,
-                lane_identity,
-            };
-            match target_liveness(&liveness_target) {
-                #[cfg(target_os = "linux")]
-                WorktreeTargetLiveness::Clear => {}
-                #[cfg(target_os = "linux")]
-                WorktreeTargetLiveness::Live(_) => continue,
-                WorktreeTargetLiveness::Unknown(_) => continue,
+                let liveness_target = WorktreeGcTarget {
+                    path: candidate.to_path_buf(),
+                    canonical_path,
+                    identity: record.target_identity.clone(),
+                    lane_canonical_path: lane_canonical_path.clone(),
+                    lane_identity: lane_identity.clone(),
+                };
+                match target_liveness(&liveness_target) {
+                    WorktreeTargetLiveness::Unknown(_) => {
+                        target_live_or_unknown = true;
+                        break;
+                    }
+                }
             }
+        }
+        if target_live_or_unknown {
+            continue;
         }
         match inspect_and_remove_quarantined_target(
             &record.worktree_path,
@@ -5251,7 +5306,12 @@ fn recover_remove_operation(
                     active
                 };
                 if claim_active {
-                    let outcome = abort_prepared_run_retirement(
+                    // Verify and release locally acquired `claims.lock` BEFORE
+                    // non-destructive abort registry bookkeeping.
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        snapshot.verify()?;
+                    }
+                    return abort_prepared_run_retirement(
                         repo,
                         store,
                         lock,
@@ -5265,13 +5325,6 @@ fn recover_remove_operation(
                                 .to_string(),
                         ),
                     );
-                    if let Some(snapshot) = _recovery_claims_guard.take() {
-                        return finish_with_neutral_claim_lock_verification(
-                            outcome,
-                            snapshot.verify(),
-                        );
-                    }
-                    return outcome;
                 }
                 // Final fast target identity recheck right at the quarantine boundary.
                 let boundary_target = gc_target_if_present(&verified.path)?;
@@ -5280,7 +5333,10 @@ fn recover_remove_operation(
                     &target,
                     boundary_target.as_ref(),
                 ) {
-                    let outcome = abort_prepared_run_retirement(
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        snapshot.verify()?;
+                    }
+                    return abort_prepared_run_retirement(
                         repo,
                         store,
                         lock,
@@ -5293,13 +5349,6 @@ fn recover_remove_operation(
                             error.to_string(),
                         ),
                     );
-                    if let Some(snapshot) = _recovery_claims_guard.take() {
-                        return finish_with_neutral_claim_lock_verification(
-                            outcome,
-                            snapshot.verify(),
-                        );
-                    }
-                    return outcome;
                 }
             }
         } else {
@@ -5423,7 +5472,10 @@ fn recover_remove_operation(
                             active
                         };
                         if claim_active {
-                            let outcome = if defer_gc_preservation {
+                            if let Some(snapshot) = _recovery_claims_guard.take() {
+                                snapshot.verify()?;
+                            }
+                            if defer_gc_preservation {
                                 let _ = abort_prepared_run_retirement(
                                     repo,
                                     store,
@@ -5440,25 +5492,17 @@ fn recover_remove_operation(
                                         ),
                                     ),
                                 )?;
-                                Ok(RemoveRecoveryOutcome::DeferredPreserved {
+                                return Ok(RemoveRecoveryOutcome::DeferredPreserved {
                                     detail: format!(
                                         "pending GC removal '{}' aborted because lane or retry owner holds an active durable path claim",
                                         operation.name
                                     ),
-                                })
-                            } else {
-                                Err(anyhow::anyhow!(
-                                    "pending GC removal '{}' refused because lane or retry owner holds an active durable path claim",
-                                    operation.name
-                                ))
-                            };
-                            if let Some(snapshot) = _recovery_claims_guard.take() {
-                                return finish_with_neutral_claim_lock_verification(
-                                    outcome,
-                                    snapshot.verify(),
-                                );
+                                });
                             }
-                            return outcome;
+                            bail!(
+                                "pending GC removal '{}' refused because lane or retry owner holds an active durable path claim",
+                                operation.name
+                            );
                         }
                     }
                     Some(ManagedRemovalSafety::Explicit) if operation.force => {}
