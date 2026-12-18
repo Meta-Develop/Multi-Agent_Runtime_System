@@ -73,6 +73,7 @@ fn pool(runtime: &str, pressure: u16) -> RuntimePoolState {
         entitlement_capacity_units: 100,
         entitlement_remaining_units: 100,
         pool_pressure_basis_points: pressure,
+        reset_remaining_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -3228,6 +3229,112 @@ fn malformed_pool_pressure_is_rejected() {
         select(&input),
         Err(SelectionError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn reset_remaining_basis_points_out_of_range_is_rejected() {
+    let mut input = base_input();
+    input.pools[0].reset_remaining_basis_points = Some(10_001);
+    assert!(matches!(
+        select(&input),
+        Err(SelectionError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn reset_aware_scarcity_scales_bounded_pools_and_never_discounts_exhausted() {
+    let mut p = pool("codex", 0);
+    p.entitlement_capacity_units = 100;
+    p.entitlement_remaining_units = 50; // 50% used -> raw scarcity = 5000 bp
+    assert_eq!(
+        super::selector::effective_entitlement_scarcity_bp(&p).expect("unadjusted"),
+        5_000
+    );
+
+    // Imminent reset (10% window remaining) lowers effective scarcity so quota is used before expiring
+    p.reset_remaining_basis_points = Some(1_000);
+    assert_eq!(
+        super::selector::effective_entitlement_scarcity_bp(&p).expect("near reset"),
+        500
+    );
+
+    // Full window remaining (100%) preserves full scarcity
+    p.reset_remaining_basis_points = Some(10_000);
+    assert_eq!(
+        super::selector::effective_entitlement_scarcity_bp(&p).expect("full window"),
+        5_000
+    );
+
+    // Explicitly exhausted legacy pool (exhausted=true with remaining > 0) is NEVER discounted
+    p.entitlement_remaining_units = 50;
+    p.exhausted = true;
+    p.reset_remaining_basis_points = Some(0);
+    assert_eq!(
+        super::selector::effective_entitlement_scarcity_bp(&p).expect("explicitly exhausted"),
+        5_000
+    );
+
+    // Exhausted pool (0 remaining units) is NEVER discounted even with Some(0)
+    p.entitlement_remaining_units = 0;
+    p.exhausted = true;
+    p.reset_remaining_basis_points = Some(0);
+    assert_eq!(
+        super::selector::effective_entitlement_scarcity_bp(&p).expect("exhausted"),
+        10_000
+    );
+}
+
+#[test]
+fn selector_prefers_pool_closer_to_reset_and_keeps_exhausted_ineligible() {
+    // Baseline vs None equivalence
+    let mut baseline = base_input();
+    for p in &mut baseline.pools {
+        p.entitlement_capacity_units = 100;
+        p.entitlement_remaining_units = 40;
+    }
+    let baseline_res = select(&baseline).expect("baseline selection");
+    let baseline_choice = baseline_res.choice.as_ref().expect("baseline choice");
+
+    // Give two identical pools different reset timings: pool closer to reset gets lower scarcity cost
+    let mut near_reset_input = baseline.clone();
+    near_reset_input
+        .pools
+        .iter_mut()
+        .find(|p| p.runtime == baseline_choice.candidate.runtime)
+        .expect("chosen pool")
+        .reset_remaining_basis_points = Some(1_000);
+    let near_reset_res = select(&near_reset_input).expect("near-reset selection");
+    let near_choice = near_reset_res.choice.as_ref().expect("near choice");
+    let baseline_score = baseline_res
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == baseline_choice.candidate)
+        .and_then(|eval| eval.score.as_ref())
+        .expect("baseline candidate score");
+    let near_score = near_reset_res
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == near_choice.candidate)
+        .and_then(|eval| eval.score.as_ref())
+        .expect("near candidate score");
+    assert!(
+        near_score.entitlement_scarcity_cost_microunits
+            < baseline_score.entitlement_scarcity_cost_microunits,
+        "pool closer to reset must receive strictly lower entitlement scarcity cost"
+    );
+
+    // Exhausted pool remains ineligible even when reset_remaining_basis_points == Some(0)
+    let mut exhausted_input = baseline.clone();
+    for p in &mut exhausted_input.pools {
+        p.entitlement_remaining_units = 0;
+        p.exhausted = true;
+        p.reset_remaining_basis_points = Some(0);
+    }
+    let exhausted_res = select(&exhausted_input).expect("exhausted selection");
+    assert!(
+        exhausted_res.choice.is_none(),
+        "exhausted pools must remain ineligible regardless of reset_remaining_basis_points"
+    );
 }
 
 #[test]

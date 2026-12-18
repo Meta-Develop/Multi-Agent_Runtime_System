@@ -264,6 +264,10 @@ pub struct RuntimePoolState {
     pub entitlement_capacity_units: u64,
     pub entitlement_remaining_units: u64,
     pub pool_pressure_basis_points: u16,
+    /// Fraction of the current reset window remaining in basis points (0 = imminent reset,
+    /// 10_000 = full window remaining). `None` preserves unadjusted scarcity scoring.
+    #[serde(default)]
+    pub reset_remaining_basis_points: Option<u16>,
     pub observed_consumption_units: u64,
     pub marginal_cost_microunits: u64,
     /// Explicit exhaustion observation. Unbounded metered pools remain false.
