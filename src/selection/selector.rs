@@ -2533,7 +2533,7 @@ pub(super) fn effective_entitlement_scarcity_bp(
         ((u128::from(used) * 10_000) / u128::from(pool.entitlement_capacity_units)).min(10_000)
             as u16;
     Ok(match pool.reset_remaining_basis_points {
-        Some(reset_remaining_bp) if pool.entitlement_remaining_units > 0 => {
+        Some(reset_remaining_bp) if !pool.exhausted && pool.entitlement_remaining_units > 0 => {
             ((u128::from(raw_scarcity_bp) * u128::from(reset_remaining_bp)) / 10_000).min(10_000)
                 as u16
         }
