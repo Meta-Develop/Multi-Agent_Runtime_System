@@ -154,8 +154,15 @@ def is_plan_command(arguments):
 
 
 def is_run_command(arguments):
-    return (arguments[:2] == ['supervise', 'run'] or
-            (arguments[:1] == ['run'] and not is_plan_command(arguments)))
+    if '--help' in arguments or '-h' in arguments:
+        return False
+    if is_plan_command(arguments):
+        return False
+    if arguments[:2] in (['supervise', 'run'], ['supervise', 're-audit'], ['inbox', 'run']):
+        return True
+    if arguments[:2] == ['autopilot', 'status']:
+        return False
+    return arguments[:1] in (['run'], ['resume'], ['re-audit'], ['autopilot'], ['orchestrate'])
 
 
 def _parse_repo_json_help(args, repo):
@@ -231,46 +238,8 @@ def is_managed_low_load_command(arguments, repo):
             return False
         return _parse_repo_json_help(flag_tokens, repo)
     if arguments[:2] == ['machine-global', 'status']:
-        rest = arguments[2:]
-        if rest == ['--help']:
-            return True
-        seen_config = False
-        seen_json = False
-        seen_help = False
-        index = 0
-        while index < len(rest):
-            token = rest[index]
-            if token == '--json':
-                if seen_json:
-                    return False
-                seen_json = True
-                index += 1
-            elif token == '--help':
-                if seen_help:
-                    return False
-                seen_help = True
-                index += 1
-            elif token == '--config':
-                if seen_config or index + 1 >= len(rest):
-                    return False
-                try:
-                    linux_private_path(rest[index + 1], 'Forwarded --config')
-                except Refusal:
-                    return False
-                seen_config = True
-                index += 2
-            elif token.startswith('--config='):
-                if seen_config:
-                    return False
-                try:
-                    linux_private_path(token.partition('=')[2], 'Forwarded --config')
-                except Refusal:
-                    return False
-                seen_config = True
-                index += 1
-            else:
-                return False
-        return seen_config or seen_help
+        # Only --help is purely stateless; live `machine-global status` acquires a state lock file.
+        return arguments[2:] == ['--help']
     if arguments[:2] == ['worktree', 'list']:
         return _parse_repo_json_help(arguments[2:], repo)
     if arguments[:2] == ['sync', 'status']:
@@ -329,6 +298,10 @@ def check_arguments(arguments, repo, state_dir):
     if plan:
         require(not has_runtime_root_id or has_config,
                 'Forward --machine-global-config when using --machine-global-runtime-root-id')
+    elif is_run_command(arguments):
+        require(has_config and has_runtime_root_id,
+                'Executable MARS runs require explicit --machine-global-config and '
+                '--machine-global-runtime-root-id so runtime identity can be verified')
     else:
         require(has_config == has_runtime_root_id,
                 'Forward --machine-global-config and --machine-global-runtime-root-id together')
@@ -696,9 +669,11 @@ def verify_vm_ownership(lock_dir, vm, run):
     require(fields.get('name') == vm,
             f'Refusing to execute in VM {vm!r}: ownership record name mismatch')
     recorded_id = fields.get('machine_id', '')
-    require(clean_text(recorded_id) and len(recorded_id) >= 16,
+    require(bool(re.fullmatch(r'[0-9a-f]{32}', recorded_id)) and recorded_id != '0' * 32,
             f'VM ownership record has invalid machine_id for {vm!r}')
     live_id = probe_output(run, lima_shell_prefix(vm, '/') + ['/bin/cat', '/etc/machine-id']).strip()
+    require(bool(re.fullmatch(r'[0-9a-f]{32}', live_id)) and live_id != '0' * 32,
+            f'VM {vm!r} live /etc/machine-id is invalid')
     require(live_id == recorded_id,
             f'VM {vm!r} live /etc/machine-id does not match recorded ownership file')
 
@@ -845,9 +820,10 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
         with lock_manager(lock_dir, vm, exclusive=not read_only_low_load):
             creating_marker = vm_creating_path(lock_dir, vm)
             active_marker = vm_active_path(lock_dir, vm)
+            stateless_help = arguments in (['--version'], ['--help'])
             require(not os.path.lexists(creating_marker),
                     f'Refusing execution: interrupted VM creation marker exists ({creating_marker})')
-            if not read_only_low_load:
+            if not stateless_help:
                 require(not os.path.lexists(active_marker),
                         f'Refusing execution: unresolved active execution marker exists ({active_marker})')
 
@@ -869,11 +845,13 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                                  macos=native_ver_raw, guest=guest_ver_raw)
             check_guest_command(vm, guest_mars, arguments[0], run)
 
+            if not stateless_help:
+                verify_guest_paths_and_separation(vm, repo, state_dir, authority, run)
+
             if read_only_low_load:
                 return run(launch_command(vm, repo, guest_mars, arguments,
                                           state_dir=state_dir, scope_unit=scope_unit)).returncode
 
-            verify_guest_paths_and_separation(vm, repo, state_dir, authority, run)
             if '--machine-global-config' in authority and '--machine-global-runtime-root-id' in authority:
                 verify_guest_runtime_identity(
                     vm,
