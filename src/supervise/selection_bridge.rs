@@ -3853,12 +3853,9 @@ fn append_antigravity_catalog(
 /// consistent with launch enforcement.
 fn enforce_source_input_capable_researcher_selection(input: &mut SelectionInput) {
     let supports = |runtime: &str| {
-        runtime_from_name(runtime)
-            .is_ok_and(SupervisorRuntime::supports_researcher_source_inputs)
+        runtime_from_name(runtime).is_ok_and(SupervisorRuntime::supports_researcher_source_inputs)
     };
-    input
-        .catalogs
-        .retain(|catalog| supports(&catalog.runtime));
+    input.catalogs.retain(|catalog| supports(&catalog.runtime));
     input.pools.retain(|pool| supports(&pool.runtime));
     input
         .constraints
@@ -4096,6 +4093,12 @@ fn catalog_model_from_observed(
     let mut supported_efforts = Vec::new();
     if let Some(raw_efforts) = &observed.supported_efforts {
         for effort in raw_efforts {
+            // Vendor CLIs (e.g. codex-cli >= 0.179.0) may advertise long-running
+            // `persistent` mode alongside standard selector efforts; skip it so
+            // the remaining standard efforts stay selectable.
+            if effort == "persistent" {
+                continue;
+            }
             let Some(effort) = selector_effort_from_str(effort) else {
                 return Ok(None);
             };
