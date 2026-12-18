@@ -2996,6 +2996,18 @@ pub(crate) const WRITABLE_VIBE_CONFINEMENT_PROOF_STALE: &str =
     "writable_vibe_confinement_proof_stale";
 pub(crate) const WRITABLE_VIBE_CONFINEMENT_UNVERIFIED: &str =
     "writable_vibe_confinement_unverified";
+pub(crate) const WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED: &str =
+    "writable_antigravity_terminal_worker_required";
+pub(crate) const WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING: &str =
+    "writable_antigravity_selection_evidence_missing";
+pub(crate) const WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE: &str =
+    "writable_antigravity_selection_evidence_stale";
+pub(crate) const WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED: &str =
+    "writable_antigravity_adapter_configuration_unverified";
+pub(crate) const WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_MISSING: &str =
+    "writable_antigravity_confinement_proof_missing";
+pub(crate) const WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_STALE: &str =
+    "writable_antigravity_confinement_proof_stale";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WritableRuntimeSelectionEvidence {
@@ -4314,6 +4326,7 @@ impl ExternalAgentCommand {
                 | RuntimeId::GeminiCli
                 | RuntimeId::Cursor
                 | RuntimeId::Vibe
+                | RuntimeId::Antigravity
         ) || !non_delegating_terminal_worker
         {
             let reason = if runtime == RuntimeId::ClaudeCode {
@@ -4322,6 +4335,8 @@ impl ExternalAgentCommand {
                 WRITABLE_GEMINI_TERMINAL_WORKER_REQUIRED
             } else if runtime == RuntimeId::Vibe {
                 WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+            } else if runtime == RuntimeId::Antigravity {
+                WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
             } else {
                 WRITABLE_GROK_TERMINAL_WORKER_REQUIRED
             };
@@ -4335,6 +4350,7 @@ impl ExternalAgentCommand {
             RuntimeId::GeminiCli => ExternalAgentInvocation::GeminiCli,
             RuntimeId::Cursor => ExternalAgentInvocation::Cursor,
             RuntimeId::Vibe => ExternalAgentInvocation::Vibe,
+            RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
             _ => unreachable!("filtered above"),
         };
         if self.invocation != expected_invocation {
@@ -4344,22 +4360,33 @@ impl ExternalAgentCommand {
                 WRITABLE_GEMINI_SELECTION_EVIDENCE_STALE
             } else if runtime == RuntimeId::Vibe {
                 WRITABLE_VIBE_SELECTION_EVIDENCE_STALE
+            } else if runtime == RuntimeId::Antigravity {
+                WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE
             } else {
                 WRITABLE_GROK_SELECTION_EVIDENCE_STALE
             };
             bail!("{reason}: selected native runtime does not match the executable invocation");
         }
-        if runtime == RuntimeId::Vibe {
-            // Vibe is admitted only for the writable execution-phase terminal
-            // Worker: the exact Worker lifecycle role and the AssignmentChild
-            // process kind, never a ParentAuditor or any other phase.
+        if matches!(runtime, RuntimeId::Vibe | RuntimeId::Antigravity) {
+            let reason = if runtime == RuntimeId::Vibe {
+                WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+            } else {
+                WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
+            };
+            let label = if runtime == RuntimeId::Vibe {
+                "Vibe"
+            } else {
+                "Antigravity"
+            };
+            // Writable Vibe and Antigravity are admitted only for the writable
+            // execution-phase terminal Worker: the exact Worker lifecycle role
+            // and the AssignmentChild process kind, never a ParentAuditor or
+            // any other phase.
             let identity = self.agent_lifecycle.as_ref().with_context(|| {
-                format!("{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the exact Worker lifecycle binding")
+                format!("{reason}: writable {label} requires the exact Worker lifecycle binding")
             })?;
             if identity.role != "worker" {
-                bail!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the Worker lifecycle role"
-                );
+                bail!("{reason}: writable {label} requires the Worker lifecycle role");
             }
             // Selection precedes issuance of the assignment process grant.
             // The execution boundary requires AssignmentChild once the grant
@@ -4368,9 +4395,7 @@ impl ExternalAgentCommand {
                 .assignment_process_launch_kind
                 .is_some_and(|kind| kind != AssignmentProcessLaunchKind::AssignmentChild)
             {
-                bail!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the AssignmentChild process kind"
-                );
+                bail!("{reason}: writable {label} requires the AssignmentChild process kind");
             }
         }
         self.writable_runtime_selection = Some(WritableRuntimeSelectionEvidence::from_command(
@@ -4687,6 +4712,41 @@ impl ExternalAgentCommand {
                 .vibe_launch_contract(&context)
                 .with_context(|| WRITABLE_VIBE_ADAPTER_CONFIGURATION_UNVERIFIED.to_string());
         }
+        if runtime == RuntimeId::Antigravity {
+            if self.invocation != ExternalAgentInvocation::Antigravity
+                || self.workspace_access != WorkspaceAccess::ReadWrite
+                || self.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
+            {
+                bail!("writable Antigravity requires an admitted managed-child worktree launch");
+            }
+            let selected = self
+                .writable_runtime_selection
+                .as_ref()
+                .with_context(|| WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING.to_string())?;
+            if !selected.matches_command(self, RuntimeId::Antigravity)
+                || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
+            {
+                bail!("{WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE}: writable Antigravity selection evidence is missing or stale");
+            }
+            let config = self.runtime_adapter.as_ref().with_context(|| {
+                format!("{WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED}: writable Antigravity requires the immutable adapter configuration")
+            })?;
+            if config.binary_path() != self.program {
+                bail!("{WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED}: Antigravity executable differs from its adapter");
+            }
+            let context = LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            };
+            return config
+                .antigravity_writable_launch_contract(&context)
+                .with_context(|| {
+                    WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED.to_string()
+                });
+        }
         let capabilities = match runtime {
             RuntimeId::Grok => self.current_grok_writable_contract()?.capabilities(),
             RuntimeId::ClaudeCode => self.current_claude_writable_contract()?.capabilities(),
@@ -4751,11 +4811,13 @@ impl ExternalAgentCommand {
                 | RuntimeId::GeminiCli
                 | RuntimeId::Cursor
                 | RuntimeId::Vibe
+                | RuntimeId::Antigravity
         ) {
             return Ok(capabilities);
         }
         let gemini = runtime == RuntimeId::GeminiCli;
         let vibe = runtime == RuntimeId::Vibe;
+        let antigravity = runtime == RuntimeId::Antigravity;
         let selected = self.writable_runtime_selection.as_ref().with_context(|| {
             if runtime == RuntimeId::ClaudeCode {
                 format!("{WRITABLE_CLAUDE_SELECTION_EVIDENCE_MISSING}: writable Claude selection evidence disappeared before confinement verification")
@@ -4763,6 +4825,8 @@ impl ExternalAgentCommand {
                 format!("{WRITABLE_GEMINI_SELECTION_EVIDENCE_MISSING}: writable Gemini selection evidence disappeared before confinement verification")
             } else if vibe {
                 format!("{WRITABLE_VIBE_SELECTION_EVIDENCE_MISSING}: writable Vibe selection evidence disappeared before confinement verification")
+            } else if antigravity {
+                format!("{WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING}: writable Antigravity selection evidence disappeared before confinement verification")
             } else {
                 format!("{WRITABLE_GROK_SELECTION_EVIDENCE_MISSING}: writable Grok selection evidence disappeared before confinement verification")
             }
@@ -4774,6 +4838,8 @@ impl ExternalAgentCommand {
                 format!("{WRITABLE_GEMINI_CONFINEMENT_PROOF_MISSING}: writable Gemini has no MARS-owned managed-worktree confinement proof")
             } else if vibe {
                 format!("{WRITABLE_VIBE_CONFINEMENT_PROOF_MISSING}: writable Vibe has no MARS-owned managed-worktree confinement proof")
+            } else if antigravity {
+                format!("{WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_MISSING}: writable Antigravity has no MARS-owned managed-worktree confinement proof")
             } else {
                 format!("{WRITABLE_GROK_CONFINEMENT_PROOF_MISSING}: writable Grok has no MARS-owned managed-worktree confinement proof")
             }
@@ -4793,6 +4859,8 @@ impl ExternalAgentCommand {
                 WRITABLE_GEMINI_CONFINEMENT_PROOF_STALE
             } else if vibe {
                 WRITABLE_VIBE_CONFINEMENT_PROOF_STALE
+            } else if antigravity {
+                WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_STALE
             } else {
                 WRITABLE_GROK_CONFINEMENT_PROOF_STALE
             };
@@ -5971,7 +6039,7 @@ impl ExternalAgentRun {
             .runtime_adapter
             .as_ref()
             .context("Antigravity researcher requires an Antigravity adapter binding")?;
-        adapter.validate_immutable_antigravity_descriptor()?;
+        adapter.validate_immutable_antigravity_read_only_descriptor()?;
         let parsed = crate::runtime_adapter::antigravity::parse_event_stream(
             self.stdout_bytes(),
             spec.model.as_deref(),
@@ -6005,6 +6073,137 @@ impl ExternalAgentRun {
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn antigravity_writable_mutation_paths(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<Vec<PathBuf>> {
+        if spec.invocation != ExternalAgentInvocation::Antigravity
+            || spec.workspace_access != WorkspaceAccess::ReadWrite
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Antigravity writable worker requires complete successful captured stream");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Antigravity writable worker requires an Antigravity adapter binding")?;
+        adapter.validate_immutable_antigravity_writable_descriptor()?;
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            self.stdout_bytes(),
+            spec.model.as_deref(),
+            crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree,
+        )?;
+        let canonical_spec_cwd = std::fs::canonicalize(&spec.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity writable spec cwd {}",
+                spec.cwd.display()
+            )
+        })?;
+        let canonical_init_cwd = std::fs::canonicalize(&parsed.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity writable init cwd {}",
+                parsed.cwd.display()
+            )
+        })?;
+        if !parsed.completed
+            || parsed.model_contradicted
+            || canonical_init_cwd != canonical_spec_cwd
+            || parsed.final_text.as_deref().map(str::as_bytes) != self.output_last_message()
+        {
+            bail!(
+                "Antigravity writable completed report or workspace differs from its held stream"
+            );
+        }
+        parsed
+            .mutated_paths
+            .iter()
+            .map(|path| {
+                let target = if path.exists() {
+                    crate::runtime_adapter::antigravity::verify_contained_source_path(
+                        path,
+                        &canonical_spec_cwd,
+                    )?
+                } else {
+                    let parent = path.parent().with_context(|| {
+                        format!(
+                            "Antigravity mutated path {} has no parent directory",
+                            path.display()
+                        )
+                    })?;
+                    let canonical_parent =
+                        crate::runtime_adapter::antigravity::verify_contained_source_path(
+                            parent,
+                            &canonical_spec_cwd,
+                        )?;
+                    let file_name = path.file_name().with_context(|| {
+                        format!(
+                            "Antigravity mutated path {} has no file name",
+                            path.display()
+                        )
+                    })?;
+                    canonical_parent.join(file_name)
+                };
+                if !target.starts_with(&canonical_spec_cwd) {
+                    bail!(
+                        "Antigravity mutated path {} resolves outside workspace {}",
+                        path.display(),
+                        canonical_spec_cwd.display()
+                    );
+                }
+                Ok(target)
+            })
+            .collect()
+    }
+
+    pub(crate) fn antigravity_usage(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Option<crate::runtime_adapter::antigravity::AntigravityStreamUsage> {
+        if spec.invocation != ExternalAgentInvocation::Antigravity
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || self.stdout.raw_capture_truncated()
+        {
+            return None;
+        }
+        let adapter = spec.runtime_adapter.as_ref()?;
+        let mode = match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                adapter
+                    .validate_immutable_antigravity_read_only_descriptor()
+                    .ok()?;
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+            }
+            WorkspaceAccess::ReadWrite => {
+                adapter
+                    .validate_immutable_antigravity_writable_descriptor()
+                    .ok()?;
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+            }
+        };
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            self.stdout_bytes(),
+            spec.model.as_deref(),
+            mode,
+        )
+        .ok()?;
+        if !parsed.completed || parsed.model_contradicted {
+            return None;
+        }
+        parsed.usage
     }
 
     pub(crate) fn output_last_message(&self) -> Option<&[u8]> {
@@ -8273,6 +8472,7 @@ fn run_external_agent_runtime_inner(
                 AdapterId::Cursor => Some(RuntimeId::Cursor),
                 AdapterId::Vibe => Some(RuntimeId::Vibe),
                 AdapterId::DeepSeek => Some(RuntimeId::DeepSeek),
+                AdapterId::Antigravity => Some(RuntimeId::Antigravity),
                 _ => None,
             };
             let capabilities =
@@ -13111,10 +13311,19 @@ fn runtime_adapter_captured_output_with_claude_evidence(
         if !target_completed_successfully {
             return Ok(RuntimeAdapterCapturedOutput::Unavailable);
         }
+        let mode = match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+            }
+            WorkspaceAccess::ReadWrite => {
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+            }
+        };
         return Ok(RuntimeAdapterCapturedOutput::Captured(
-            crate::runtime_adapter::antigravity::capture_report_text(
+            crate::runtime_adapter::antigravity::capture_report_text_with_mode(
                 stdout,
                 spec.model.as_deref(),
+                mode,
             )?,
         ));
     }

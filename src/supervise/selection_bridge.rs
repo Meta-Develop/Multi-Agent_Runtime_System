@@ -1272,7 +1272,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     &input.task,
                     &input.priors,
                 )?;
-                append_antigravity_research_catalog(
+                append_antigravity_catalog(
                     &mut input.catalogs,
                     role,
                     input.debug_override.as_ref(),
@@ -1814,13 +1814,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         };
         let constructed_count = constructed.len();
         append_vibe_worker_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
-        append_antigravity_research_catalog(
-            &mut constructed,
-            role,
-            None,
-            &input.task,
-            &input.priors,
-        )?;
+        append_antigravity_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
         if constructed.len() != constructed_count {
             let primary_pool = input
                 .pools
@@ -2190,7 +2184,11 @@ impl SelectedReviewLens {
                 bail!("review lens launch differs from its selector decision");
             }
             ReviewLensAuthority::LocalAuth { run_id } => {
-                require_local_auth_review(run_id)?;
+                if candidate.runtime == runtime_name(SupervisorRuntime::Antigravity) {
+                    require_antigravity_local_review()?;
+                } else {
+                    require_local_auth_review(run_id)?;
+                }
             }
             ReviewLensAuthority::Selected(_) => {}
         }
@@ -2230,14 +2228,15 @@ pub(super) fn frozen_review_account_binding(
                 .map(|binding| binding.to_selected_binding()),
             SupervisorRuntime::Cursor => authority::cursor_run_account_binding(run)
                 .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::DeepSeek
-            | SupervisorRuntime::Vibe
-            | SupervisorRuntime::Antigravity
-            | SupervisorRuntime::Fake => None,
+            SupervisorRuntime::Antigravity => {
+                require_antigravity_local_review()?;
+                return Ok(None);
+            }
+            SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
         };
     binding
         .map(Some)
-        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex binding")
+        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex/Antigravity binding")
 }
 
 #[cfg(target_os = "linux")]
@@ -2248,6 +2247,14 @@ fn require_local_auth_review(run_id: &str) -> Result<()> {
     {
         bail!("local-auth review requires CAM unconfigured and the run's frozen LocalAuth Codex binding");
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_antigravity_local_review() -> Result<()> {
+    let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity)
+        .context("Antigravity review lens requires a frozen executable binding")?;
+    super::runtime_executables::validate_executable(&program)?;
     Ok(())
 }
 
@@ -2275,10 +2282,13 @@ pub(super) fn select_authored_review_lens(
             Some(*observation)
         }
         ReviewLensAccount::LocalAuth { run_id } => {
-            if runtime != SupervisorRuntime::Codex {
-                bail!("local-auth review is supported only for Codex");
+            if runtime == SupervisorRuntime::Codex {
+                require_local_auth_review(run_id)?;
+            } else if runtime == SupervisorRuntime::Antigravity {
+                require_antigravity_local_review()?;
+            } else {
+                bail!("local-auth review is supported only for Codex or Antigravity");
             }
-            require_local_auth_review(run_id)?;
             None
         }
     };
@@ -2317,11 +2327,16 @@ pub(super) fn select_authored_review_lens(
         if input
             .catalogs
             .iter()
+            .filter(|catalog| catalog.runtime == runtime.as_str())
             .any(|catalog| catalog.models.iter().any(|model| model.access.is_some()))
-            || input.pools.iter().any(|pool| {
-                pool.observation_revision
-                    .starts_with("account-observe-sha256:")
-            })
+            || input
+                .pools
+                .iter()
+                .filter(|pool| pool.runtime == runtime.as_str())
+                .any(|pool| {
+                    pool.observation_revision
+                        .starts_with("account-observe-sha256:")
+                })
         {
             bail!("local-auth review cannot reuse CAM account observations");
         }
@@ -3205,13 +3220,7 @@ fn selection_input_for_role_with_assessment(
             &task,
             &priors,
         )?;
-        append_antigravity_research_catalog(
-            &mut catalogs,
-            role,
-            debug_override.as_ref(),
-            &task,
-            &priors,
-        )?;
+        append_antigravity_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
     }
     let profile = priors
         .objective_profiles
@@ -3327,7 +3336,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
     let mut input = combined.context("account catalog set is empty")?;
     let account_catalog_count = input.catalogs.len();
     append_deepseek_research_catalog(&mut input.catalogs, args.role, &input.task, &input.priors)?;
-    append_antigravity_research_catalog(
+    append_antigravity_catalog(
         &mut input.catalogs,
         args.role,
         args.debug_override.as_ref(),
@@ -3715,21 +3724,34 @@ fn append_vibe_worker_catalog(
     Ok(())
 }
 
-/// Antigravity (`agy`) has no writable workspace support and is exposed
-/// exclusively to the read-only Researcher selection profile when a bound
-/// frozen executable and prior rows are present (verified via parent-held
-/// `stream-json` read-only custody at acceptance).
-fn append_antigravity_research_catalog(
+/// Antigravity (`agy`) is exposed to managed-worktree terminal Workers and
+/// read-only Researcher, Auditor, and GateClassifier selection profiles when a
+/// bound frozen executable and prior rows are present. Coordinator / delegating
+/// roles (`Supervisor`, `ChildOrchestrator`) and prohibited authorities
+/// (`Delegating`, `AcceptanceGate`, `ConflictResolution`, `GitPublication`)
+/// remain excluded so selection matches launch and acceptance enforcement.
+fn append_antigravity_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<()> {
-    if role != AgentRole::Researcher
+    let role_admitted = matches!(
+        role,
+        AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+    );
+    let authority_admitted = !matches!(
+        task.authority_role,
+        AuthorityRole::Delegating
+            | AuthorityRole::AcceptanceGate
+            | AuthorityRole::ConflictResolution
+            | AuthorityRole::GitPublication
+            | AuthorityRole::UnknownJudgment
+    );
+    if !role_admitted
+        || !authority_admitted
         || debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
-        || task.authority_role != AuthorityRole::TerminalLeaf
-        || task.task_class != JUDGMENT_SELECTION_TASK_CLASS
         || catalogs
             .iter()
             .any(|catalog| catalog.runtime == "antigravity")

@@ -8641,7 +8641,14 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
         })
     });
     if spec.invocation == ExternalAgentInvocation::Antigravity {
-        config.validate_immutable_antigravity_descriptor()?;
+        match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                config.validate_immutable_antigravity_read_only_descriptor()?
+            }
+            WorkspaceAccess::ReadWrite => {
+                config.validate_immutable_antigravity_writable_descriptor()?
+            }
+        }
     }
     // Vibe renders its private export directory through the immutable
     // {vibe_output_dir} placeholder: the renderer derives it from the staged

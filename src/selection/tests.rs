@@ -1449,7 +1449,7 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-12-18.1");
+    assert_eq!(priors.revision, "2026-12-18.2");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
     assert_eq!(priors.models.len(), 16);

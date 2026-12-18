@@ -790,6 +790,47 @@ fn collect_child_report_from_source(
             });
         }
     }
+    if runtime == SupervisorRuntime::Antigravity
+        && external_command.workspace_access == WorkspaceAccess::ReadOnly
+        && assignment.role != AgentRole::Researcher
+    {
+        if let Err(error) = verify_antigravity_read_only_evidence(
+            external_run,
+            external_command,
+            !report.commands_run.is_empty()
+                || report
+                    .validation_results
+                    .iter()
+                    .any(|v| !v.command.is_empty()),
+        ) {
+            let message = format!("Antigravity read-only review custody rejected: {error:#}");
+            report_shape_problems.push(message.clone());
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::Antigravity
+        && external_command.workspace_access == WorkspaceAccess::ReadWrite
+    {
+        if let Err(error) = verify_antigravity_writable_evidence(external_run, external_command) {
+            let message = format!("Antigravity writable worker custody rejected: {error:#}");
+            report_shape_problems.push(message.clone());
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
     validate_worker_report_evidence(assignment, assignment_metadata, report_path, &mut report);
     validate_assignment_report_plumbing(assignment, assignment_metadata, report_path, &mut report);
     if let Some(source) = evidence_only_source {
@@ -1407,6 +1448,26 @@ pub(super) fn collect_parent_auditor_report(
             report.findings.push(Finding {
                 severity: FindingSeverity::Error,
                 message: format!("Gemini native auditor custody rejected: {error:#}"),
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::Antigravity {
+        if let Err(error) = verify_antigravity_read_only_evidence(
+            external_run,
+            external_command,
+            !report.commands_run.is_empty()
+                || report
+                    .validation_results
+                    .iter()
+                    .any(|v| !v.command.is_empty()),
+        ) {
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!("Antigravity native auditor custody rejected: {error:#}"),
                 paths: vec![report_path.to_path_buf()],
             });
         }
@@ -3901,6 +3962,26 @@ fn verify_antigravity_research_evidence(
     Ok(())
 }
 
+fn verify_antigravity_read_only_evidence(
+    external_run: &ExternalAgentRun,
+    external_command: &ExternalAgentCommand,
+    has_command_attestations: bool,
+) -> Result<()> {
+    let _paths = external_run.antigravity_research_paths(external_command)?;
+    if has_command_attestations {
+        bail!("Antigravity read-only review cannot attest shell or check commands");
+    }
+    Ok(())
+}
+
+fn verify_antigravity_writable_evidence(
+    external_run: &ExternalAgentRun,
+    external_command: &ExternalAgentCommand,
+) -> Result<()> {
+    let _mutated_paths = external_run.antigravity_writable_mutation_paths(external_command)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod antigravity_research_acceptance_tests {
     use super::*;
@@ -4122,6 +4203,272 @@ mod antigravity_research_acceptance_tests {
             verify_antigravity_research_evidence(&run, &mutated, &assignment, &parsed.report)
                 .is_err()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_writable_worker_and_parent_auditor_custody_enforce_containment_and_read_only(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo)?;
+        let target = repo.join("README.md");
+        std::fs::write(&target, "before\n")?;
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, "secret\n")?;
+
+        let report_json = json!({
+            "assignment_id": "agy-worker-1",
+            "status": "succeeded",
+            "accepted": true,
+            "rejected": false,
+            "summary": "updated README.md",
+            "changed_paths": ["README.md"],
+            "commands_run": [],
+            "validation_results": [],
+            "findings": [],
+            "remaining_risk": "",
+            "next_safe_action": ""
+        })
+        .to_string();
+
+        let make_writable_command = || {
+            ExternalAgentCommand::codex(
+                "/usr/local/bin/agy",
+                &repo,
+                "prompt.md",
+                "events.jsonl",
+                "report.json",
+                Duration::from_secs(30),
+            )
+            .with_workspace_access(WorkspaceAccess::ReadWrite)
+            .with_runtime_adapter(
+                RuntimeId::Antigravity,
+                crate::runtime_adapter::RuntimeAdapterConfig::defaults(RuntimeId::Antigravity)
+                    .with_antigravity_writable_template(),
+            )
+            .with_model_selection(
+                Some("gemini-4-carbon-medium".to_string()),
+                Some("medium".to_string()),
+            )
+        };
+
+        let make_run_with_stream =
+            |command: &ExternalAgentCommand, stream: String, output: &str| {
+                sample_antigravity_run(
+                    &command.cwd,
+                    stream.into_bytes(),
+                    Some(output.as_bytes().to_vec()),
+                )
+            };
+
+        // 1. Valid confined writable worker stream passes acceptance custody.
+        let writable_cmd = make_writable_command();
+        let valid_stream = [
+            json!({
+                "event": "init",
+                "conversation_id": "conv-w-ok",
+                "init": {
+                    "model": "gemini-4-carbon-medium",
+                    "cwd": repo.display().to_string(),
+                    "tools": ["replace_file_content"]
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-w-ok",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "replace_file_content",
+                    "tool_info": {
+                        "name": "replace_file_content",
+                        "parameters": { "TargetFile": target.display().to_string() },
+                        "output": "updated"
+                    }
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-w-ok",
+                    "status": "SUCCESS",
+                    "response": report_json
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let valid_run = make_run_with_stream(&writable_cmd, valid_stream, &report_json);
+        verify_antigravity_writable_evidence(&valid_run, &writable_cmd)?;
+
+        // 2. Out-of-worktree write path fails closed.
+        let escape_stream = [
+            json!({
+                "event": "init",
+                "conversation_id": "conv-w-esc",
+                "init": {
+                    "model": "gemini-4-carbon-medium",
+                    "cwd": repo.display().to_string(),
+                    "tools": ["write_file"]
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-w-esc",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "write_file",
+                    "tool_info": {
+                        "name": "write_file",
+                        "parameters": { "Path": outside.display().to_string() },
+                        "output": "written"
+                    }
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-w-esc",
+                    "status": "SUCCESS",
+                    "response": report_json
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let escape_run = make_run_with_stream(&writable_cmd, escape_stream, &report_json);
+        assert!(verify_antigravity_writable_evidence(&escape_run, &writable_cmd).is_err());
+
+        // 3. Missing stream fails closed.
+        let missing_stream_run = make_run_with_stream(&writable_cmd, String::new(), &report_json);
+        assert!(verify_antigravity_writable_evidence(&missing_stream_run, &writable_cmd).is_err());
+
+        // 4. Parent auditor (collect_parent_auditor_report) enforces Antigravity read-only custody.
+        let ro_cmd = sample_antigravity_command(&repo, WorkspaceAccess::ReadOnly)
+            .with_model_selection(
+                Some("gemini-4-neon-high".to_string()),
+                Some("xhigh".to_string()),
+            );
+        let auditor_report_json = json!({
+            "id": "parent-auditor-1",
+            "role": "auditor",
+            "read_only": true,
+            "status": "succeeded",
+            "accepted": true,
+            "rejected": false,
+            "summary": "audited cleanly",
+            "reviewed_worker_ids": [],
+            "reviewed_paths": ["README.md"],
+            "commands_run": [],
+            "validation_results": [],
+            "findings": [],
+            "remaining_risk": "",
+            "next_safe_action": ""
+        })
+        .to_string();
+        let ro_stream = [
+            json!({
+                "event": "init",
+                "conversation_id": "conv-aud-1",
+                "init": {
+                    "model": "gemini-4-neon-high",
+                    "cwd": repo.display().to_string(),
+                    "tools": ["read_file"]
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-aud-1",
+                    "status": "SUCCESS",
+                    "response": auditor_report_json
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let ro_run = make_run_with_stream(&ro_cmd, ro_stream, &auditor_report_json);
+        let collected = collect_parent_auditor_report(
+            "parent-auditor-1",
+            &repo.join("report.json"),
+            &ro_run,
+            &ro_cmd,
+            SupervisorRuntime::Antigravity,
+        );
+        assert_eq!(collected.status, ReviewStatus::Succeeded);
+        assert!(collected.accepted);
+
+        // Parent auditor attesting a shell command must be rejected fail-closed.
+        let bad_auditor_json = json!({
+            "id": "parent-auditor-1",
+            "role": "auditor",
+            "read_only": true,
+            "status": "succeeded",
+            "accepted": true,
+            "rejected": false,
+            "summary": "ran shell",
+            "reviewed_worker_ids": [],
+            "reviewed_paths": ["README.md"],
+            "commands_run": [{
+                "command": ["git", "status"],
+                "cwd": ".",
+                "exit_code": 0,
+                "status": "succeeded",
+                "timeout_seconds": 10,
+                "duration_ms": 1,
+                "timed_out": false
+            }],
+            "validation_results": [],
+            "findings": [],
+            "remaining_risk": "",
+            "next_safe_action": ""
+        })
+        .to_string();
+        let bad_ro_stream = [
+            json!({
+                "event": "init",
+                "conversation_id": "conv-aud-2",
+                "init": {
+                    "model": "gemini-4-neon-high",
+                    "cwd": repo.display().to_string(),
+                    "tools": ["read_file"]
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-aud-2",
+                    "status": "SUCCESS",
+                    "response": bad_auditor_json
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let bad_ro_run = make_run_with_stream(&ro_cmd, bad_ro_stream, &bad_auditor_json);
+        let rejected = collect_parent_auditor_report(
+            "parent-auditor-1",
+            &repo.join("report.json"),
+            &bad_ro_run,
+            &ro_cmd,
+            SupervisorRuntime::Antigravity,
+        );
+        assert_eq!(rejected.status, ReviewStatus::Failed);
+        assert!(rejected.rejected);
+        assert!(rejected.findings.iter().any(|f| f
+            .message
+            .contains("Antigravity native auditor custody rejected")));
 
         Ok(())
     }

@@ -103,11 +103,7 @@ fn worker_selects_exact_cheapest_winner_across_vibe_claude_and_codex() -> Result
     {
         let _binding = bind_multi_runtime_programs(
             &repo,
-            &[
-                SupervisorRuntime::Vibe,
-                SupervisorRuntime::ClaudeCode,
-                SupervisorRuntime::Antigravity,
-            ],
+            &[SupervisorRuntime::Vibe, SupervisorRuntime::ClaudeCode],
         )?;
         let mut plan = bounded_worker_plan()?;
         let resolution = resolve_for_plan(&mut plan)?;
@@ -239,19 +235,27 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
     assert_eq!(choice.candidate.runtime, "antigravity");
     assert_eq!(choice.candidate.model, "gemini-4-carbon-medium");
 
-    // Authority roles must remain Codex and never offer Antigravity, Claude Code, or Vibe.
-    for authority_role in [
-        AgentRole::Supervisor,
-        AgentRole::GateClassifier,
-        AgentRole::Auditor,
-    ] {
-        let decision = decision_for(&resolution, authority_role)?;
-        let authority_choice = decision.choice.as_ref().context("authority choice")?;
-        assert_eq!(authority_choice.candidate.runtime, "codex");
-        assert!(decision.candidate_set.iter().all(|c| !matches!(
-            c.candidate.runtime.as_str(),
-            "antigravity" | "claude-code" | "vibe"
-        )));
+    // Evidence-first and stronger-fallback precedence keep Codex as the winner for
+    // authority roles when Codex is present; Vibe and Claude Code remain excluded
+    // from all authority roles, and Antigravity remains excluded from Supervisor.
+    let supervisor_decision = decision_for(&resolution, AgentRole::Supervisor)?;
+    let supervisor_choice = supervisor_decision
+        .choice
+        .as_ref()
+        .context("Supervisor choice")?;
+    assert_eq!(supervisor_choice.candidate.runtime, "codex");
+    assert!(supervisor_decision.candidate_set.iter().all(|c| !matches!(
+        c.candidate.runtime.as_str(),
+        "antigravity" | "claude-code" | "vibe"
+    )));
+    for judgment_role in [AgentRole::GateClassifier, AgentRole::Auditor] {
+        let decision = decision_for(&resolution, judgment_role)?;
+        let judgment_choice = decision.choice.as_ref().context("judgment choice")?;
+        assert_eq!(judgment_choice.candidate.runtime, "codex");
+        assert!(decision
+            .candidate_set
+            .iter()
+            .all(|c| !matches!(c.candidate.runtime.as_str(), "claude-code" | "vibe")));
     }
 
     // When gemini-4-neon-high is strictly cheaper than carbon-medium, neon-high wins automatically.
@@ -280,30 +284,13 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
 }
 
 #[test]
-fn antigravity_is_excluded_from_worker_across_initial_and_reselection() -> Result<()> {
+fn antigravity_selects_worker_and_judgment_fallback_while_blocking_prohibited_authorities(
+) -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let (_temporary, repo) = crate::supervise::tests::injected_repository();
     let _binding = bind_multi_runtime_programs(&repo, &[SupervisorRuntime::Antigravity])?;
 
-    // Even if an operator prior artificially adds a ultra-cheap localized_code_change row for Antigravity,
-    // the explicit Researcher-only allowlist keeps Antigravity out of Worker in initial selection and reselection.
-    let mut fake_worker_agy = selection::built_in_prior_dataset()?
-        .models
-        .into_iter()
-        .find(|m| m.runtime == "antigravity" && m.model == "gemini-4-carbon-medium")
-        .context("built-in antigravity prior")?;
-    fake_worker_agy.class_fit.push(selection::ClassFitPrior {
-        task_class: AUTOMATIC_SELECTION_TASK_CLASS.to_string(),
-        effort: SelectorEffort::High,
-        quality_basis_points: 9900,
-        sample_size: 100,
-        execution_cost_microunits: 1,
-        review_cost_microunits: 1,
-        rework_cost_microunits: 1,
-        rereview_cost_microunits: 1,
-    });
-    let _priors = bind_custom_prior_models(&repo, vec![fake_worker_agy])?;
-
+    // 1. Bound Antigravity wins bounded Worker automatically across initial selection & reselection.
     let mut plan = bounded_worker_plan()?;
     let resolution = resolve_for_plan(&mut plan)?;
     assert!(
@@ -312,19 +299,9 @@ fn antigravity_is_excluded_from_worker_across_initial_and_reselection() -> Resul
         resolution.selection_preflight_failure
     );
     let worker = decision_for(&resolution, AgentRole::Worker)?;
-    assert!(worker
-        .candidate_set
-        .iter()
-        .all(|c| c.candidate.runtime != "antigravity"));
-    assert_eq!(
-        worker
-            .choice
-            .as_ref()
-            .context("Worker choice")?
-            .candidate
-            .runtime,
-        "codex"
-    );
+    let worker_choice = worker.choice.as_ref().context("Worker choice")?;
+    assert_eq!(worker_choice.candidate.runtime, "antigravity");
+    assert_eq!(worker_choice.candidate.model, "gemini-4-carbon-medium");
 
     let mut state = resolution
         .automatic_state
@@ -345,19 +322,141 @@ fn antigravity_is_excluded_from_worker_across_initial_and_reselection() -> Resul
         .iter()
         .find(|(role, _)| *role == AgentRole::Worker)
         .context("reselected Worker decision")?;
-    assert!(reselected_worker
-        .candidate_set
-        .iter()
-        .all(|c| c.candidate.runtime != "antigravity"));
-    assert_eq!(
-        reselected_worker
-            .choice
-            .as_ref()
-            .context("reselected Worker choice")?
-            .candidate
-            .runtime,
-        "codex"
-    );
+    let reselected_choice = reselected_worker
+        .choice
+        .as_ref()
+        .context("reselected Worker choice")?;
+    assert_eq!(reselected_choice.candidate.runtime, "antigravity");
+    assert_eq!(reselected_choice.candidate.model, "gemini-4-carbon-medium");
+
+    // 2. Competing strong-gate fallback precedence: when a higher strength_rank fallback
+    //    (codex/gpt-5.6-sol, rank 100) is present alongside gemini-4-neon-high (rank 45),
+    //    the higher strength_rank candidate wins; when stronger candidates are excluded,
+    //    antigravity/gemini-4-neon-high (xhigh) wins Auditor & GateClassifier via fallback.
+    let priors = selection::built_in_prior_dataset()?;
+    let profile = priors
+        .objective_profiles
+        .first()
+        .context("objective profile")?;
+    let make_judgment_input =
+        |authority: AuthorityRole, include_stronger_codex: bool| -> Result<SelectionInput> {
+            let task = TaskProfile {
+                task_class: JUDGMENT_SELECTION_TASK_CLASS.to_string(),
+                risk: RiskLevel::Critical,
+                boundedness: Boundedness::CrossCutting,
+                context: ContextSize::Long,
+                horizon: TaskHorizon::Long,
+                authority_role: authority,
+            };
+            let mut catalogs = Vec::new();
+            let mut pools = Vec::new();
+            let mut allowed_runtimes = BTreeSet::new();
+            if include_stronger_codex {
+                let mut codex_fallback_catalog =
+                    runtime_catalog_from_priors("codex", &codex_catalog()?, &task, &priors)?;
+                codex_fallback_catalog
+                    .models
+                    .retain(|model| model.model == "gpt-5.6-sol");
+                catalogs.push(codex_fallback_catalog);
+                pools.push(primary_pool_for_selection(
+                    "codex",
+                    &test_admission(),
+                    None,
+                )?);
+                allowed_runtimes.insert("codex".to_string());
+            }
+            let agy_catalog = runtime_catalog_from_priors(
+                "antigravity",
+                &RuntimeModelCatalog::OperatorDeclared,
+                &task,
+                &priors,
+            )?;
+            catalogs.push(agy_catalog);
+            pools.push(primary_pool_for_selection(
+                "antigravity",
+                &test_admission(),
+                None,
+            )?);
+            allowed_runtimes.insert("antigravity".to_string());
+            Ok(SelectionInput {
+                task,
+                assignment_shape_identity: None,
+                catalogs,
+                pools,
+                quota_source: None,
+                constraints: OperatorConstraints {
+                    allowed_runtimes,
+                    allowed_models: BTreeSet::new(),
+                    forbidden_runtimes: BTreeSet::new(),
+                    forbidden_models: BTreeSet::new(),
+                    forbidden_candidates: BTreeSet::new(),
+                    allow_debug_override: false,
+                },
+                priors: priors.clone(),
+                objective_profile: ObjectiveProfileRef {
+                    name: profile.name.clone(),
+                    version: profile.version,
+                    expected_digest: None,
+                },
+                resolved_objective_profile: default_resolved_profile(),
+                outcomes: Vec::new(),
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: None,
+                operational_observations: None,
+            })
+        };
+
+    for authority in [
+        AuthorityRole::ReviewAuditor,
+        AuthorityRole::FailureClassification,
+    ] {
+        // Stronger rank-100 fallback outranks rank-45 Neon.
+        let competing = selection::select(&make_judgment_input(authority, true)?)?;
+        let competing_choice = competing.choice.as_ref().context("competing fallback")?;
+        assert_eq!(competing_choice.candidate.runtime, "codex");
+        assert_eq!(competing_choice.candidate.model, "gpt-5.6-sol");
+        assert_eq!(
+            competing_choice.reason,
+            selection::ChoiceReason::StrongestNoEvidenceJudgmentFallback
+        );
+
+        // When stronger fallbacks and exact-evidence candidates are absent, Neon xhigh wins.
+        let neon_fallback = selection::select(&make_judgment_input(authority, false)?)?;
+        let neon_choice = neon_fallback.choice.as_ref().context("neon fallback")?;
+        assert_eq!(neon_choice.candidate.runtime, "antigravity");
+        assert_eq!(neon_choice.candidate.model, "gemini-4-neon-high");
+        assert_eq!(neon_choice.candidate.effort, SelectorEffort::Xhigh);
+        assert_eq!(
+            neon_choice.reason,
+            selection::ChoiceReason::StrongestNoEvidenceJudgmentFallback
+        );
+    }
+
+    // 3. Prohibited authorities must fail closed even when Codex is completely absent.
+    for prohibited in [
+        AuthorityRole::GitPublication,
+        AuthorityRole::ConflictResolution,
+        AuthorityRole::Delegating,
+        AuthorityRole::AcceptanceGate,
+    ] {
+        let decision = selection::select(&make_judgment_input(prohibited, false)?)?;
+        assert_eq!(
+            decision.status,
+            selection::DecisionStatus::FailClosed,
+            "antigravity must never be selected for {:?}",
+            prohibited
+        );
+        assert!(decision.choice.is_none());
+    }
+
     Ok(())
 }
 
@@ -500,15 +599,23 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         models: Vec::new(),
     };
     let mut catalogs = vec![existing];
-    append_antigravity_research_catalog(
-        &mut catalogs,
-        AgentRole::Researcher,
-        None,
-        &task,
-        &priors,
-    )?;
+    append_antigravity_catalog(&mut catalogs, AgentRole::Researcher, None, &task, &priors)?;
     assert_eq!(catalogs.len(), 1);
     assert_eq!(catalogs[0].revision, "existing-fixture");
+
+    // Coordinator roles (Supervisor, ChildOrchestrator) must remain excluded.
+    for excluded_role in [AgentRole::Supervisor, AgentRole::ChildOrchestrator] {
+        let mut excluded_catalogs = Vec::new();
+        let excluded_task = task_profile_for_role(excluded_role);
+        append_antigravity_catalog(
+            &mut excluded_catalogs,
+            excluded_role,
+            None,
+            &excluded_task,
+            &priors,
+        )?;
+        assert!(excluded_catalogs.is_empty());
+    }
 
     // Debug override pinning codex must suppress antigravity operator-declared catalog.
     let override_codex = DebugOverride {
@@ -521,7 +628,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         requested_by: "test".to_string(),
     };
     let mut overridden = Vec::new();
-    append_antigravity_research_catalog(
+    append_antigravity_catalog(
         &mut overridden,
         AgentRole::Researcher,
         Some(&override_codex),
@@ -529,6 +636,435 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         &priors,
     )?;
     assert!(overridden.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_rework() -> Result<()>
+{
+    let _policy = bind_fixture_routing_policy()?;
+    let (_temporary, repo) = crate::supervise::tests::injected_repository();
+    let _binding = bind_multi_runtime_programs(
+        &repo,
+        &[SupervisorRuntime::Vibe, SupervisorRuntime::Antigravity],
+    )?;
+
+    // 1. Built-in priors (sample_size=1) select candidate A (antigravity/gemini-4-carbon-medium).
+    let mut plan = bounded_worker_plan()?;
+    let resolution = resolve_for_plan(&mut plan)?;
+    assert!(
+        resolution.selection_preflight_failure.is_none(),
+        "{:?}",
+        resolution.selection_preflight_failure
+    );
+    let initial_worker = decision_for(&resolution, AgentRole::Worker)?;
+    let candidate_a = initial_worker
+        .choice
+        .as_ref()
+        .context("initial Worker choice")?
+        .candidate
+        .clone();
+    assert_eq!(candidate_a.runtime, "antigravity");
+    assert_eq!(candidate_a.model, "gemini-4-carbon-medium");
+    let baseline_posterior = initial_worker
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == candidate_a)
+        .and_then(|eval| eval.posterior_quality_basis_points)
+        .context("baseline posterior quality")?;
+    let worker_task = initial_worker.normalized_input.task.clone();
+    let frozen_catalogs = initial_worker.normalized_input.catalogs.clone();
+
+    let state = resolution
+        .automatic_state
+        .context("automatic selection state")?;
+    let catalog = codex_catalog()?;
+    let run_dir = tempfile::tempdir()?;
+    let attempts_dir = run_dir
+        .path()
+        .join(super::super::outcome_history::ATTEMPT_EVIDENCE_DIR);
+    std::fs::create_dir_all(&attempts_dir)?;
+
+    let write_attempt_outcome = |file_name: &str,
+                                 assignment_id: &str,
+                                 attempt: usize,
+                                 task: TaskProfile,
+                                 result: selection::OutcomeResult,
+                                 failure_class: Option<selection::FailureClass>,
+                                 rework_cost_microunits: u64|
+     -> Result<()> {
+        // Drive the real production parent_attempt_observation() on an Antigravity stream-json capture.
+        let stream_bytes = [
+            serde_json::json!({
+                "event": "init",
+                "conversation_id": format!("conv-{assignment_id}-{attempt}"),
+                "init": {
+                    "model": candidate_a.model,
+                    "cwd": repo.display().to_string(),
+                    "tools": ["replace_file_content"]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": format!("conv-{assignment_id}-{attempt}"),
+                    "status": "SUCCESS",
+                    "response": "{\"status\":\"succeeded\"}",
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "output_tokens": 10_000,
+                        "total_tokens": 60_000
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+        .into_bytes();
+        let mut stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &crate::process_runner::CapturedBytes::from_bytes_for_test(stream_bytes),
+        );
+        stdout.target_launch_attempted = true;
+        let run = crate::external_agent::ExternalAgentRun {
+            command: vec!["/usr/local/bin/agy".to_string()],
+            cwd: repo.clone(),
+            timeout_seconds: 30,
+            exit_code: Some(0),
+            duration_ms: 100,
+            timed_out: false,
+            process_tree: Some(crate::process_runner::ProcessTreeEvidence::VerifiedEmpty(
+                crate::process_runner::ContainmentBackend::SystemdUserService,
+            )),
+            side_effects: Some(
+                crate::process_runner::SideEffectConfinementEvidence::Verified(
+                    crate::process_runner::SideEffectConfinementProfileKind::ExternalCodex,
+                ),
+            ),
+            publishable: true,
+            program_trust: crate::external_agent::ExternalProgramTrust::ExplicitCustom,
+            codex_permissions: None,
+            stdout,
+            stderr: crate::external_agent::CapturedOutput::default(),
+            error: None,
+            output_last_message: Some(b"{\"status\":\"succeeded\"}".to_vec()),
+            grok_stream_usage_evidence: None,
+            grok_acp_parent_evidence: None,
+            cursor_managed_parent_evidence: None,
+            codex_parent_evidence: None,
+        };
+        let frozen_catalogs = frozen_catalogs.as_slice();
+        // Without dated operator pricing, observed candidate is derived and cost stays honestly None.
+        let (unpriced_obs, unpriced_cost) =
+            super::super::outcome_history::parent_attempt_observation(
+                Some(&run),
+                AgentRole::Worker,
+                &candidate_a.runtime,
+                Some(&candidate_a.model),
+                Some(selector_effort_as_str(candidate_a.effort)),
+                Some(frozen_catalogs),
+                &BTreeMap::new(),
+            );
+        assert_eq!(unpriced_obs.as_ref(), Some(&candidate_a));
+        assert_eq!(unpriced_cost, None);
+
+        // With dated operator pricing, production observation computes attributable microunits.
+        let mut dated_pricing = BTreeMap::new();
+        dated_pricing.insert(
+            candidate_a.model.clone(),
+            crate::supervise::ModelPricing {
+                input_usd_per_million_tokens: 0.75,
+                output_usd_per_million_tokens: 3.0,
+            },
+        );
+        let (observed_candidate, observed_exec_cost) =
+            super::super::outcome_history::parent_attempt_observation(
+                Some(&run),
+                AgentRole::Worker,
+                &candidate_a.runtime,
+                Some(&candidate_a.model),
+                Some(selector_effort_as_str(candidate_a.effort)),
+                Some(frozen_catalogs),
+                &dated_pricing,
+            );
+        assert_eq!(observed_candidate.as_ref(), Some(&candidate_a));
+        let execution_cost_microunits = observed_exec_cost.context("derived antigravity cost")?;
+
+        let evidence = super::super::outcome_history::AttemptOutcomeEvidence {
+            pricing: Vec::new(),
+            version: super::super::outcome_history::ATTEMPT_EVIDENCE_VERSION,
+            run_id: "calibration-e2e-run".to_string(),
+            assignment_id: assignment_id.to_string(),
+            attempt,
+            verified_execution: true,
+            selection: Some(super::super::outcome_history::AttemptSelectionBinding {
+                role: AgentRole::Worker,
+                event_assignment_id: None,
+                event_attempt: 0,
+                normalized_input_sha256: "calibration-digest".to_string(),
+                task,
+                assignment_shape_identity: None,
+                requested_candidate: candidate_a.clone(),
+            }),
+            requested_runtime: candidate_a.runtime.clone(),
+            requested_model: Some(candidate_a.model.clone()),
+            requested_effort: Some(selector_effort_as_str(candidate_a.effort).to_string()),
+            model_basis: None,
+            effort_basis: None,
+            observed_candidate,
+            parent_result: None,
+            parent_cause: None,
+            failure_class: None,
+            costs: super::super::outcome_history::AttemptAttributableCosts {
+                execution_cost_microunits: Some(execution_cost_microunits),
+                review_cost_microunits: Some(25_000),
+                rework_cost_microunits: Some(rework_cost_microunits),
+                rereview_cost_microunits: Some(if rework_cost_microunits > 0 {
+                    10_000
+                } else {
+                    0
+                }),
+                environment_cost_microunits: Some(0),
+            },
+            parent_phase_continuation: None,
+        };
+        let stamped = super::super::outcome_history::apply_parent_terminal_assignment_result(
+            &evidence,
+            result,
+            failure_class,
+        )?;
+        std::fs::write(attempts_dir.join(file_name), serde_json::to_vec(&stamped)?)?;
+        Ok(())
+    };
+
+    // 2. Parent-confirmed accepted outcome improves A's posterior and keeps A selected.
+    write_attempt_outcome(
+        "a1.attempt-1.json",
+        "a1",
+        1,
+        worker_task.clone(),
+        selection::OutcomeResult::Accepted,
+        None,
+        0,
+    )?;
+    let accepted_load =
+        super::super::outcome_history::load_this_run_outcome_records(run_dir.path())?;
+    assert_eq!(accepted_load.records.len(), 1);
+    let mut accepted_state = state.clone();
+    accepted_state.set_this_run_outcomes(accepted_load.records, accepted_load.exclusions);
+    let accepted_reselect = reselect_roles_from_supplied_catalog_snapshot(
+        &mut accepted_state,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &[AgentRole::Worker],
+        1,
+        BudgetSignal::Continue,
+        &[],
+    )?;
+    let accepted_decision = &accepted_reselect.decisions[0].1;
+    let accepted_posterior = accepted_decision
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == candidate_a)
+        .and_then(|eval| eval.posterior_quality_basis_points)
+        .context("accepted posterior quality")?;
+    assert!(
+        accepted_posterior > baseline_posterior,
+        "accepted outcome must improve posterior quality ({accepted_posterior} <= {baseline_posterior})"
+    );
+    assert_eq!(
+        accepted_decision
+            .choice
+            .as_ref()
+            .context("choice")?
+            .candidate,
+        candidate_a
+    );
+
+    // 3 & 4. Persisted failures & measured rework costs degrade A's posterior; reloading the
+    //        ledger and reselecting under unchanged catalog/task/budget shifts to candidate B.
+    for idx in 1..=3 {
+        write_attempt_outcome(
+            &format!("fail-{idx}.attempt-1.json"),
+            &format!("fail-{idx}"),
+            1,
+            worker_task.clone(),
+            selection::OutcomeResult::Rejected,
+            Some(selection::FailureClass::ModelQuality),
+            200_000,
+        )?;
+    }
+    let failed_load = super::super::outcome_history::load_this_run_outcome_records(run_dir.path())?;
+    assert_eq!(failed_load.records.len(), 4);
+    let mut degraded_state = state.clone();
+    degraded_state.set_this_run_outcomes(failed_load.records, failed_load.exclusions);
+    let degraded_reselect = reselect_roles_from_supplied_catalog_snapshot(
+        &mut degraded_state,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &[AgentRole::Worker],
+        2,
+        BudgetSignal::Continue,
+        &[],
+    )?;
+    let degraded_decision = &degraded_reselect.decisions[0].1;
+    let degraded_posterior = degraded_decision
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == candidate_a)
+        .and_then(|eval| eval.posterior_quality_basis_points)
+        .context("degraded posterior quality")?;
+    assert!(
+        degraded_posterior < baseline_posterior,
+        "persisted failures must degrade posterior quality ({degraded_posterior} >= {baseline_posterior})"
+    );
+    let candidate_b = degraded_decision
+        .choice
+        .as_ref()
+        .context("shifted Worker choice")?
+        .candidate
+        .clone();
+    assert_ne!(
+        candidate_b, candidate_a,
+        "reselection must shift away from degraded candidate A"
+    );
+    assert_eq!(candidate_b.runtime, "vibe");
+    assert_eq!(candidate_b.model, "mistral-large-4-0");
+
+    // 5. Duplicate attempt records and unrelated task shapes do not alter the decision.
+    write_attempt_outcome(
+        "a1.attempt-1.duplicate.json",
+        "a1",
+        1,
+        worker_task.clone(),
+        selection::OutcomeResult::Accepted,
+        None,
+        0,
+    )?;
+    let unrelated_task = TaskProfile {
+        task_class: JUDGMENT_SELECTION_TASK_CLASS.to_string(),
+        ..worker_task
+    };
+    write_attempt_outcome(
+        "unrelated.attempt-1.json",
+        "unrelated",
+        1,
+        unrelated_task,
+        selection::OutcomeResult::Accepted,
+        None,
+        0,
+    )?;
+    let noisy_load = super::super::outcome_history::load_this_run_outcome_records(run_dir.path())?;
+    let mut noisy_state = state;
+    noisy_state.set_this_run_outcomes(noisy_load.records, noisy_load.exclusions);
+    let noisy_reselect = reselect_roles_from_supplied_catalog_snapshot(
+        &mut noisy_state,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &[AgentRole::Worker],
+        2,
+        BudgetSignal::Continue,
+        &[],
+    )?;
+    let noisy_decision = &noisy_reselect.decisions[0].1;
+    assert_eq!(
+        noisy_decision
+            .choice
+            .as_ref()
+            .context("noisy choice")?
+            .candidate,
+        candidate_b
+    );
+    assert_eq!(
+        noisy_decision
+            .candidate_set
+            .iter()
+            .find(|eval| eval.candidate == candidate_a)
+            .and_then(|eval| eval.posterior_quality_basis_points),
+        Some(degraded_posterior)
+    );
+    Ok(())
+}
+
+#[test]
+fn antigravity_parent_auditor_review_lens_selection_and_bind_follow_frozen_executable() -> Result<()>
+{
+    let _policy = bind_fixture_routing_policy()?;
+    let (_temporary, repo) = crate::supervise::tests::injected_repository();
+    let binding = bind_multi_runtime_programs(&repo, &[SupervisorRuntime::Antigravity])?;
+
+    let mut plan = bounded_worker_plan()?;
+    let resolution = resolve_for_plan(&mut plan)?;
+    assert!(
+        resolution.selection_preflight_failure.is_none(),
+        "{:?}",
+        resolution.selection_preflight_failure
+    );
+    let auditor_baseline = decision_for(&resolution, AgentRole::Auditor)?;
+    assert!(
+        super::super::frozen_review_account_binding(
+            SupervisorRuntime::Antigravity,
+            "run-agy-auditor",
+        )?
+        .is_none(),
+        "Antigravity uses frozen-executable local-auth review without CAM account binding"
+    );
+
+    let lens: crate::supervise::ReviewLensConfig = serde_json::from_value(serde_json::json!({
+        "id": "agy-auditor-lens",
+        "kind": "adversarial_reviewer",
+        "required": true,
+        "backend": {
+            "kind": "model",
+            "model": "gemini-4-neon-high",
+            "reasoning_effort": "xhigh"
+        }
+    }))?;
+    let auditor_launch_catalog =
+        super::super::assignment_execution::runtime_model_catalog_for_launch(
+            &codex_catalog()?,
+            SupervisorRuntime::Codex,
+            SupervisorRuntime::Antigravity,
+        )?;
+    let selected = super::super::select_authored_review_lens(
+        &lens,
+        "xhigh",
+        SupervisorRuntime::Antigravity,
+        &auditor_launch_catalog,
+        auditor_baseline,
+        super::super::ReviewLensAccount::LocalAuth {
+            run_id: "run-agy-auditor",
+        },
+        SupervisorQuotaSelectionInput::default(),
+    )?;
+    let (_guard, decision) = selected.bind()?;
+    let choice = decision.choice.as_ref().context("bound lens choice")?;
+    assert_eq!(choice.candidate.runtime, "antigravity");
+    assert_eq!(choice.candidate.model, "gemini-4-neon-high");
+    assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
+
+    // Dropping the frozen Antigravity executable binding must refuse both
+    // frozen_review_account_binding and select_authored_review_lens fail-closed.
+    drop(binding);
+    let _empty_binding = bind_multi_runtime_programs(&repo, &[])?;
+    assert!(super::super::frozen_review_account_binding(
+        SupervisorRuntime::Antigravity,
+        "run-agy-auditor",
+    )
+    .is_err());
+    assert!(super::super::select_authored_review_lens(
+        &lens,
+        "xhigh",
+        SupervisorRuntime::Antigravity,
+        &RuntimeModelCatalog::OperatorDeclared,
+        auditor_baseline,
+        super::super::ReviewLensAccount::LocalAuth {
+            run_id: "run-agy-auditor",
+        },
+        SupervisorQuotaSelectionInput::default(),
+    )
+    .is_err());
 
     Ok(())
 }

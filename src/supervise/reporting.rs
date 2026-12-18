@@ -2657,6 +2657,22 @@ pub(super) fn external_usage_for_runtime(
             output_tokens,
             total_tokens,
         })
+    } else if runtime == SupervisorRuntime::Antigravity {
+        // Only validated terminal `result.usage` from a complete non-truncated
+        // Antigravity `stream-json` capture is spend evidence; never fall
+        // through to Codex usage parsing.
+        let captured = run.antigravity_usage(command)?;
+        let input_tokens = usize::try_from(captured.input_tokens).ok()?;
+        let output_tokens = usize::try_from(captured.output_tokens).ok()?;
+        let total_tokens = usize::try_from(captured.total_tokens).ok()?;
+        if input_tokens.checked_add(output_tokens) != Some(total_tokens) {
+            return None;
+        }
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        })
     } else {
         complete_external_codex_usage(run, command)
     }
@@ -2733,6 +2749,166 @@ fn deepseek_completion_usage_and_identity_follow_the_headless_stream() -> Result
         &run,
         SupervisorRuntime::DeepSeek
     ));
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn antigravity_completion_usage_follows_validated_stream_and_refuses_incomplete() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cwd = temp.path();
+    let command = ExternalAgentCommand::codex(
+        "/usr/local/bin/agy",
+        cwd,
+        cwd.join("prompt.txt"),
+        cwd.join("log.jsonl"),
+        cwd.join("report.json"),
+        std::time::Duration::from_secs(30),
+    )
+    .with_workspace_access(WorkspaceAccess::ReadWrite)
+    .with_runtime_adapter(
+        RuntimeId::Antigravity,
+        crate::runtime_adapter::RuntimeAdapterConfig::defaults(RuntimeId::Antigravity)
+            .with_antigravity_writable_template(),
+    )
+    .with_model_selection(
+        Some("gemini-4-carbon-medium".to_string()),
+        Some("medium".to_string()),
+    );
+
+    let make_run = |bytes: Vec<u8>, truncated: bool| {
+        let captured = crate::process_runner::CapturedBytes::from_bytes_with_truncation_for_test(
+            bytes, truncated,
+        );
+        let mut stdout =
+            crate::external_agent::CapturedOutput::from_captured_bytes_for_test(&captured);
+        stdout.target_launch_attempted = true;
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.publishable = true;
+        run.program_trust = ExternalProgramTrust::ExplicitCustom;
+        run.stdout = stdout;
+        run.process_tree = Some(crate::process_runner::ProcessTreeEvidence::VerifiedEmpty(
+            crate::process_runner::ContainmentBackend::SystemdUserService,
+        ));
+        run.side_effects = Some(
+            crate::process_runner::SideEffectConfinementEvidence::Verified(
+                crate::process_runner::SideEffectConfinementProfileKind::ExternalCodex,
+            ),
+        );
+        run
+    };
+
+    let complete_stream = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "conv-u1",
+            "init": {
+                "model": "gemini-4-carbon-medium",
+                "cwd": cwd.display().to_string(),
+                "tools": ["replace_file_content"]
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-u1",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}",
+                "usage": {
+                    "input_tokens": 16026,
+                    "output_tokens": 1762,
+                    "total_tokens": 17788
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let run = make_run(complete_stream.clone().into_bytes(), false);
+    assert!(external_process_completed(
+        &run,
+        SupervisorRuntime::Antigravity
+    ));
+    assert_eq!(
+        external_usage_for_runtime(&run, &command, SupervisorRuntime::Antigravity),
+        Some(Usage {
+            input_tokens: 16026,
+            output_tokens: 1762,
+            total_tokens: 17788,
+        })
+    );
+
+    // Truncated stream must refuse usage settlement.
+    let truncated_run = make_run(complete_stream.into_bytes(), true);
+    assert!(
+        external_usage_for_runtime(&truncated_run, &command, SupervisorRuntime::Antigravity)
+            .is_none()
+    );
+
+    // Missing usage field returns None rather than falling through to Codex parsing.
+    let missing_usage = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "conv-u2",
+            "init": {
+                "model": "gemini-4-carbon-medium",
+                "cwd": cwd.display().to_string(),
+                "tools": []
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-u2",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}"
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let missing_run = make_run(missing_usage.into_bytes(), false);
+    assert!(
+        external_usage_for_runtime(&missing_run, &command, SupervisorRuntime::Antigravity)
+            .is_none()
+    );
+
+    // Malformed usage (sum mismatch) returns None.
+    let malformed_usage = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "conv-u3",
+            "init": {
+                "model": "gemini-4-carbon-medium",
+                "cwd": cwd.display().to_string(),
+                "tools": []
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-u3",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}",
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 25,
+                    "total_tokens": 999
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let malformed_run = make_run(malformed_usage.into_bytes(), false);
+    assert!(
+        external_usage_for_runtime(&malformed_run, &command, SupervisorRuntime::Antigravity)
+            .is_none()
+    );
     Ok(())
 }
 

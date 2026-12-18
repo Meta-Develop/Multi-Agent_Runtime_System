@@ -851,6 +851,30 @@ impl RuntimeAdapterConfig {
         ]
     }
 
+    pub(crate) fn antigravity_writable_argument_template() -> Vec<String> {
+        vec![
+            "--mode".into(),
+            "accept-edits".into(),
+            "--sandbox".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--no-server".into(),
+            "--model".into(),
+            "{model}".into(),
+            "--print".into(),
+            "{prompt_text}".into(),
+        ]
+    }
+
+    pub(crate) fn with_antigravity_writable_template(mut self) -> Self {
+        self.argument_template = Self::antigravity_writable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+        self
+    }
+
     fn restore_immutable_antigravity_descriptor(&mut self) {
         self.argument_template = Self::antigravity_immutable_argument_template();
         self.env_passthrough.clear();
@@ -861,17 +885,59 @@ impl RuntimeAdapterConfig {
 
     /// Verify that an Antigravity launch config still matches the immutable
     /// read-only plan/sandbox contract (only the executable path may differ).
-    pub(crate) fn validate_immutable_antigravity_descriptor(&self) -> Result<()> {
+    pub(crate) fn validate_immutable_antigravity_read_only_descriptor(&self) -> Result<()> {
         let mut expected = Self::defaults_for(AdapterId::Antigravity);
         expected.binary = self.binary.clone();
         if self != &expected {
             bail!(
                 "Antigravity launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
                  argument template (--mode plan --sandbox), environment passthrough, stdin prompt, \
-                 cwd flag, and output capture must stay at the immutable Antigravity defaults"
+                 cwd flag, and output capture must stay at the immutable read-only Antigravity defaults"
             );
         }
         Ok(())
+    }
+
+    /// Verify that an Antigravity launch config still matches the immutable
+    /// writable accept-edits/sandbox contract (only the executable path may differ).
+    pub(crate) fn validate_immutable_antigravity_writable_descriptor(&self) -> Result<()> {
+        let mut expected =
+            Self::defaults_for(AdapterId::Antigravity).with_antigravity_writable_template();
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "Antigravity writable launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
+                 argument template (--mode accept-edits --sandbox), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable writable Antigravity defaults"
+            );
+        }
+        Ok(())
+    }
+
+    /// Backwards-compatible alias for read-only descriptor validation.
+    pub(crate) fn validate_immutable_antigravity_descriptor(&self) -> Result<()> {
+        self.validate_immutable_antigravity_read_only_descriptor()
+    }
+
+    /// Prove the exact immutable writable Antigravity launch contract for one
+    /// concrete managed child worktree launch. Elevation is per-launch only;
+    /// the static [`RuntimeCapabilities::ANTIGRAVITY`] row stays fail-closed
+    /// and primary-worktree writes remain refused.
+    pub(crate) fn antigravity_writable_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_antigravity_writable_descriptor()?;
+        antigravity::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!(
+                "Antigravity writable launch contract refused: workspace must be an absolute path"
+            );
+        }
+        Ok(RuntimeCapabilities {
+            side_effect_confinement: SideEffectConfinement::Verified,
+            ..RuntimeCapabilities::ANTIGRAVITY
+        })
     }
 
     fn replace_operator_argument_template(&mut self, adapter: AdapterId, args: &str) {
@@ -2918,7 +2984,7 @@ mod tests {
                 Some("blocking_pre_action_callback != All"),
                 "{id} writable gate must be capability-derived, not vendor-named"
             );
-            let expected = if matches!(id, AdapterId::Fake | AdapterId::Antigravity) {
+            let expected = if matches!(id, AdapterId::Fake) {
                 "writable_workspace == unsupported"
             } else {
                 "side_effect_confinement != verified"
@@ -3226,7 +3292,16 @@ mod tests {
         assert_eq!(loaded.working_dir_flag, None);
         assert_eq!(loaded.output_capture, OutputCaptureMode::Stdout);
         assert!(!loaded.feed_prompt_on_stdin);
-        loaded.validate_immutable_antigravity_descriptor()?;
+        loaded.validate_immutable_antigravity_read_only_descriptor()?;
+        assert!(loaded
+            .validate_immutable_antigravity_writable_descriptor()
+            .is_err());
+
+        let writable = loaded.clone().with_antigravity_writable_template();
+        writable.validate_immutable_antigravity_writable_descriptor()?;
+        assert!(writable
+            .validate_immutable_antigravity_read_only_descriptor()
+            .is_err());
 
         // Mutating argument template to strip --mode plan or --sandbox must fail closed
         let mut tampered = loaded.clone();
@@ -3234,12 +3309,42 @@ mod tests {
         assert!(tampered
             .validate_immutable_antigravity_descriptor()
             .is_err());
+        assert!(tampered
+            .validate_immutable_antigravity_writable_descriptor()
+            .is_err());
 
         // Rendering valid prompt fixture expands expected immutable argv
         let workspace = tempfile::tempdir()?;
         let prompt = workspace.path().join("prompt.txt");
         std::fs::write(&prompt, "check status")?;
         let output = workspace.path().join("out.txt");
+        let writable_caps = writable.antigravity_writable_launch_contract(&launch_context(
+            &prompt,
+            Some("gemini-4-carbon-medium"),
+            None,
+            workspace.path(),
+            &output,
+        ))?;
+        assert!(writable_caps.admits_worktree_writable());
+        assert!(!writable_caps.admits_writable_release());
+        assert!(loaded
+            .antigravity_writable_launch_contract(&launch_context(
+                &prompt,
+                Some("gemini-4-carbon-medium"),
+                None,
+                workspace.path(),
+                &output,
+            ))
+            .is_err());
+        assert!(writable
+            .antigravity_writable_launch_contract(&launch_context(
+                &prompt,
+                None,
+                None,
+                workspace.path(),
+                &output,
+            ))
+            .is_err());
         let spec = loaded.render(&launch_context(
             &prompt,
             Some("gemini-4-neon-medium"),

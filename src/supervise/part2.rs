@@ -478,6 +478,9 @@ impl DispatchBudgetReservation<'_> {
             // Vibe's held export attests token counters only. The served model
             // stays unknown; the requested model is never promoted to served.
             SupervisorRuntime::Vibe => None,
+            // Antigravity stream-json attests token counters; keep served model
+            // bound only when usage was validated on the matching stream.
+            SupervisorRuntime::Antigravity => usage.and(command.model.clone()),
             _ => command.model.clone(),
         };
         let pricing = match launch_runtime {
@@ -485,9 +488,9 @@ impl DispatchBudgetReservation<'_> {
             // Neither native stream attests provider pricing. Reservation estimates do not
             // establish actual money spent.
             SupervisorRuntime::Grok | SupervisorRuntime::ClaudeCode => None,
-            // Vibe cost is always unknown: the export carries no attributable
-            // price, and configured operator rates are never actual spend.
-            SupervisorRuntime::Vibe => None,
+            // Vibe and Antigravity cost is always unknown from the stream:
+            // neither carries attributable provider pricing.
+            SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity => None,
             _ => model.as_deref().and_then(|model| {
                 self.ledger
                     .operator_pricing
