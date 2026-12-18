@@ -1281,7 +1281,10 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                     'installed_revision': expected_revision,
                 }
             else:
-                require(not args.no_build,
+                if args.no_build:
+                    check_two_manager_clearance(vm, run)
+                    os.unlink(active_marker)
+                    raise Refusal(
                         'Guest /usr/local/bin/mars is missing or stale and --no-build was set')
                 mars_install_result = build_and_install_guest_mars(
                     vm, args.mars_source, expected_revision, toolchain_channel,

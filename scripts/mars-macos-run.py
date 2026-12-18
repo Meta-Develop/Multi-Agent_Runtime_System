@@ -287,6 +287,9 @@ def check_arguments(arguments, repo, state_dir):
     worktree_option = '--worktree-root'
     options = ('--repo', '--machine-global-config', '--machine-global-runtime-root-id',
                worktree_option)
+    mg_subcommand = arguments[:1] == ['machine-global']
+    if mg_subcommand:
+        options = options + ('--config', '--root-id')
     plan = is_plan_command(arguments)
     index = 0
     while index < len(arguments):
@@ -312,13 +315,13 @@ def check_arguments(arguments, repo, state_dir):
             if name == '--repo':
                 require(operand in ('.', repo),
                         'Forwarded --repo must be . or the declared Linux repository')
-            elif name in ('--machine-global-config', worktree_option):
+            elif name in ('--machine-global-config', '--config', worktree_option):
                 linux_private_path(operand, 'Forwarded ' + name,
                                    persistent=(name == worktree_option))
             else:
                 require(bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', operand))
                         and operand not in ('.', '..'),
-                        'Forwarded --machine-global-runtime-root-id is invalid')
+                        f'Forwarded {name} is invalid')
         index += 1
     has_config = '--machine-global-config' in authority
     has_runtime_root_id = '--machine-global-runtime-root-id' in authority
@@ -894,6 +897,8 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                     authority['--machine-global-runtime-root-id'],
                     run,
                 )
+            elif arguments[:1] == ['machine-global'] and '--config' in authority:
+                verify_guest_runtime_identity(vm, authority['--config'], 'runtime', run)
             check_two_manager_clearance(vm, run)
 
             create_marker_exclusive(active_marker, {

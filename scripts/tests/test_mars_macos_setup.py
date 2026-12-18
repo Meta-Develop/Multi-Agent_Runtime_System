@@ -232,6 +232,7 @@ class MarsMacosSetupTests(unittest.TestCase):
         calls = []
         rustup_bootstrapped = {'done': False}
         mars_installed = {'done': False}
+        vm_created = {'done': False}
         mid = 'abcdef0123456789abcdef0123456789'
 
         def fake_run(argv, capture=False, timeout=None, input_bytes=None):
@@ -243,8 +244,9 @@ class MarsMacosSetupTests(unittest.TestCase):
             if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
                 return FakeResult(0, b'FAKE-BUNDLE-BYTES')
             if argv == ['limactl', 'list', '-q']:
-                return FakeResult(0, '')
+                return FakeResult(0, 'mars-linux\n' if vm_created['done'] else '')
             if argv[:4] == ['limactl', 'start', '--name=mars-linux', '--mount-none']:
+                vm_created['done'] = True
                 self.assertTrue(os.path.exists(MOD.vm_creating_path(self.home_dir, 'mars-linux')))
                 with open(argv[-1], 'r', encoding='utf-8') as stream:
                     yaml_body = stream.read()
@@ -344,6 +346,17 @@ class MarsMacosSetupTests(unittest.TestCase):
         apt_idx = next(i for i, a in enumerate(calls) if 'apt-get' in ' '.join(a))
         pre_apt_systemctl = [a for a in calls[:apt_idx] if '/usr/bin/systemctl' in a]
         self.assertEqual(len(pre_apt_systemctl), 2)
+
+        # Controlled --no-build refusal on stale binary must clear .active after final two-manager check
+        mars_installed['done'] = False
+        rc, _out, err = self._run_cli(
+            ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--mars-source', '/repo',
+             '--no-build', '--apply'],
+            runner=fake_run,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn('--no-build', err)
+        self.assertFalse(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
 
     def test_system_only_rustup_uses_rustup_run_without_home_cargo_proxy(self):
         build_argvs = []
