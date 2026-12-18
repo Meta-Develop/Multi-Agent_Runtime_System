@@ -1,5 +1,6 @@
 use super::*;
 use git2::Signature;
+#[cfg(target_os = "linux")]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -22,6 +23,7 @@ fn init_test_repo() -> Result<(TempDir, PathBuf, Repository, Oid)> {
     Ok((temp, repo_path, repo, head_oid))
 }
 
+#[cfg(target_os = "linux")]
 fn commit_in_worktree(worktree_path: &Path, file: &str, content: &str, msg: &str) -> Result<Oid> {
     let wt_repo = crate::git_repository::open(worktree_path)?;
     let sig = Signature::now("Test Author", "test@example.com")?;
@@ -36,6 +38,7 @@ fn commit_in_worktree(worktree_path: &Path, file: &str, content: &str, msg: &str
     Ok(oid)
 }
 
+#[cfg(target_os = "linux")]
 fn prepare_run_retirement_operation(
     repo: &Repository,
     name: &str,
@@ -106,6 +109,7 @@ fn prepare_run_retirement_operation(
     Ok((store, binding, worktree_quarantine, metadata_quarantine))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_retires_created_by_mars_zero_commit_lane_and_branch() -> Result<()> {
     let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
@@ -135,6 +139,7 @@ fn run_retirement_retires_created_by_mars_zero_commit_lane_and_branch() -> Resul
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_retires_merged_lane_and_holds_integration_lock_across_commit() -> Result<()> {
     let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
@@ -183,6 +188,7 @@ fn run_retirement_retires_merged_lane_and_holds_integration_lock_across_commit()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_preserves_preexisting_and_unknown_branch_ownership() -> Result<()> {
     let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
@@ -276,6 +282,7 @@ fn run_retirement_preserves_preexisting_and_unknown_branch_ownership() -> Result
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_preserves_zero_diff_working_tree_with_unique_unmerged_commits() -> Result<()> {
     let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
@@ -306,6 +313,7 @@ fn run_retirement_preserves_zero_diff_working_tree_with_unique_unmerged_commits(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_rejects_self_ref_rewound_and_deleted_integration_ref() -> Result<()> {
     let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
@@ -457,6 +465,7 @@ fn run_retirement_rejects_same_oid_symbolic_ref_substitution_on_both_refs() -> R
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_rejects_incarnation_mismatch_and_missing_proof() -> Result<()> {
     let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
@@ -515,6 +524,7 @@ fn run_retirement_rejects_incarnation_mismatch_and_missing_proof() -> Result<()>
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_preserves_active_claim_active_lease_and_aborts_on_post_prepare_changes(
 ) -> Result<()> {
@@ -602,6 +612,7 @@ fn run_retirement_preserves_active_claim_active_lease_and_aborts_on_post_prepare
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_retirement_recovers_across_interruption_windows_including_quarantine_and_post_branch_delete(
 ) -> Result<()> {
@@ -868,6 +879,167 @@ fn run_retirement_handles_prepared_empty_container_abort_and_container_backed_re
         assert!(repo
             .find_reference(&format!("refs/heads/{}", record.branch))
             .is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> Result<()> {
+    let (_temp, _repo_path, repo, head_oid) = init_test_repo()?;
+    let head_commit = repo.find_commit(head_oid)?;
+    repo.branch("checked-out-retiring", &head_commit, false)?;
+    repo.set_head("refs/heads/checked-out-retiring")?;
+
+    let err = compare_and_delete_run_retirement_branch(
+        &repo,
+        "checked-out-retiring",
+        head_oid,
+        &RunRetirementBranchEligibility::ZeroCommit {
+            base_oid: head_oid.to_string(),
+        },
+        false,
+        "test checked-out primary branch",
+    )
+    .expect_err("checked-out branch in primary worktree must not be deleted");
+    assert!(err.to_string().contains("currently checked out"));
+    assert!(repo
+        .find_reference("refs/heads/checked-out-retiring")
+        .is_ok());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_retirement_handles_foreign_lock_abandoned_create_and_neutral_arbitration_claims_lock(
+) -> Result<()> {
+    // 1. Foreign Git worktree lock preserves the lane without leaving a blocking pending operation,
+    //    and unrelated worktree operations continue to succeed.
+    {
+        let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "foreign-locked-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        repo.find_worktree("foreign-locked-lane")?
+            .lock(Some("external operator lock"))?;
+
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::ForeignWorktreeLock)
+        );
+        assert!(record.path.exists());
+        // Unrelated managed worktree operations must NOT be blocked by a stuck pending operation.
+        let listed = manager.list()?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "foreign-locked-lane");
+    }
+
+    // 2. Unrelated abandoned create operation fails closed in retire_run_lane (never recovered
+    //    without a capability-bound cleanliness input).
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (_record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "retire-with-abandoned-create".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let existing = registry
+                .records
+                .get("retire-with-abandoned-create")
+                .cloned()
+                .context("expected binding")?;
+            registry.operations.insert(
+                "abandoned-create-lane".to_string(),
+                ManagedWorktreeOperation {
+                    kind: ManagedWorktreeOperationKind::Create,
+                    relative_paths: false,
+                    phase: ManagedWorktreeOperationPhase::CreateIntent,
+                    name: "abandoned-create-lane".to_string(),
+                    root: existing.root.clone(),
+                    root_identity: existing.root_identity.clone(),
+                    path: existing.root.join("abandoned-create-lane"),
+                    prepared_path_identity: None,
+                    staging_root: None,
+                    staging_root_identity: None,
+                    staging_path: None,
+                    staged_path_identity: None,
+                    staged_metadata: None,
+                    branch: "agent/abandoned-create-lane".to_string(),
+                    base_oid: head_oid.to_string(),
+                    branch_preexisting_oid: None,
+                    branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                    owned_branch_oid: None,
+                    binding: None,
+                    delete_branch: false,
+                    force: false,
+                    expected_branch_oid: None,
+                    gc_dirtiness_checksum: None,
+                    removal_safety: None,
+                    worktree_quarantine_path: None,
+                    worktree_quarantine_identity: None,
+                    metadata_quarantine_path: None,
+                    metadata_quarantine_identity: None,
+                },
+            );
+            store.save(&lock, &mut registry)?;
+        }
+        let err = manager
+            .retire_run_lane(RunLaneRetirementRequest {
+                incarnation,
+                integration_ref: None,
+            })
+            .expect_err("retire_run_lane must fail closed on unrelated abandoned create");
+        assert!(err
+            .to_string()
+            .contains("capability-bound repository cleanliness"));
+    }
+
+    // 3. Neutral arbitration creation with an unrelated intact pending RunRetirement reuses
+    //    NeutralClaimBoundary's held claims lock without self-contention timeout.
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (_record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "pending-retire-before-neutral".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let sync_store = SyncStore::open(&repo_path)?;
+        let claim = sync_store.claim_paths("other-agent", ["README.md"])?;
+        let _ = prepare_run_retirement_operation(
+            &repo,
+            "pending-retire-before-neutral",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        let neutral = manager.create_neutral_for_test(NeutralWorktreeCreateOptions {
+            arbiter_agent_id: "neutral-arbiter".to_string(),
+            source_agent_ids: ["source-a".to_string(), "source-b".to_string()],
+            base_oid: head_oid,
+            worktree_root: None,
+        })?;
+        assert!(neutral.path.exists());
+        sync_store.release(claim.token)?;
     }
     Ok(())
 }
