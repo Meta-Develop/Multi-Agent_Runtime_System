@@ -2651,7 +2651,10 @@ class Service:
                 row["qualified"] is False and row["outcome"] is None for row in evidence["independent_review"]),
                 "invalid_status", "Simulated review cannot supply independent review evidence.")
             success = final.get("success") if isinstance(final, dict) and runtime not in (None, "fake") else None
-            telemetry = run_telemetry(final, runtime)
+            try:
+                telemetry = run_telemetry(final, runtime)
+            except Refusal:
+                telemetry = None
             return {"available": True, "lifecycle": lifecycle,
                     "resume_gate_denial": denial,
                     "supported_next_action": (denial["next_safe_operation"] if denial else {
