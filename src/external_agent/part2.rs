@@ -2183,7 +2183,10 @@ fn executable_ancestor_permission_decision(
     }
 }
 
-fn validate_external_program_identity(path: &Path, _require_root_owned: bool) -> Result<()> {
+pub(crate) fn validate_external_program_identity(
+    path: &Path,
+    _require_root_owned: bool,
+) -> Result<()> {
     validate_packaged_runtime_visibility(path)?;
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;

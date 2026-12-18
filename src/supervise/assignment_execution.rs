@@ -217,8 +217,13 @@ pub(super) fn configured_runtime_program(
                 program_override.as_deref(),
             )
         }
+        SupervisorRuntime::ClaudeCode => {
+            let program_override = std::env::var_os("MARS_CLAUDE_BIN");
+            crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                program_override.as_deref(),
+            )
+        }
         SupervisorRuntime::Cursor
-        | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::Vibe
         | SupervisorRuntime::Antigravity => Ok(
@@ -3733,7 +3738,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         )
     })?;
 
-    let mut command = ExternalAgentCommand::codex(
+    let mut command = ExternalAgentCommand::for_supervised_launch(
         &options.codex_bin,
         &worktree.path,
         &attempt_artifacts.prompt_path,
@@ -8161,7 +8166,7 @@ fn prepare_parent_auditor<'a>(
         scope_workspace.path(),
         launch_runtime,
     )?;
-    let mut auditor_command = ExternalAgentCommand::codex(
+    let mut auditor_command = ExternalAgentCommand::for_supervised_launch(
         &options.codex_bin,
         scope_workspace.path(),
         &auditor_prompt_path,

@@ -48,9 +48,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const CLAUDE_NATIVE_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
 pub(crate) const CLAUDE_READ_ONLY_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
-pub(crate) const CLAUDE_NATIVE_VERSION: &str = "2.1.137";
+#[cfg(all(test, not(windows)))]
 pub(crate) const CLAUDE_NATIVE_EXECUTABLE: &str =
     "/nix/store/325qy6bkl1lrwrhz6s1mzzqpdswzvz7g-claude-code-2.1.137/bin/.claude-wrapped";
+#[cfg(all(test, windows))]
+pub(crate) const CLAUDE_NATIVE_EXECUTABLE: &str =
+    r"C:\mars-test\claude-code-2.1.137\bin\claude.exe";
+#[cfg(test)]
 pub(crate) const CLAUDE_NATIVE_SHA256: &str =
     "404ef447ddea09867ba29f6c5aecccafd3951b6fd6021f118a49295bbae90238";
 const MAX_NATIVE_STREAM_BYTES: usize = 8 * 1024 * 1024;
@@ -68,8 +72,95 @@ const LOCAL_HEAD_RESPONSE: &[u8] =
 #[cfg(target_os = "linux")]
 const HELPER_REGISTRATION_PREFIX: &str = "MARS-CLAUDE-HELPER-V1";
 
+/// Validates that a Claude model identifier is syntactically safe for argv
+/// and broker binding without hardcoding a single model slug. Rejects
+/// surrounding whitespace so argv and broker model identity match byte-for-byte.
+pub(crate) fn validate_claude_model_id(model: Option<&str>) -> Option<&str> {
+    let model = model?;
+    if model.is_empty() || model.len() > 128 {
+        return None;
+    }
+    let bytes = model.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some(model)
+}
+
+/// Resolves the configured Claude Code executable to a canonical absolute path
+/// when installed on the host (via `MARS_CLAUDE_BIN` or `PATH`), returning a
+/// `NotFound` error when no candidate exists in `PATH`.
+pub(crate) fn resolve_configured_claude_executable(
+    program_override: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    resolve_configured_claude_executable_with_path(program_override, path_var.as_deref())
+}
+
+fn resolve_configured_claude_executable_with_path(
+    program_override: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(override_path) = program_override.filter(|value| !value.is_empty()) {
+        let path = std::path::PathBuf::from(override_path);
+        return Ok(std::fs::canonicalize(&path).unwrap_or(path));
+    }
+    #[cfg(windows)]
+    const CLAUDE_PATH_CANDIDATES: &[&str] = &["claude.exe", "claude.cmd", "claude.bat", "claude"];
+    #[cfg(not(windows))]
+    const CLAUDE_PATH_CANDIDATES: &[&str] = &["claude"];
+
+    let mut first_rejected = None;
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            for binary_name in CLAUDE_PATH_CANDIDATES {
+                let candidate = dir.join(binary_name);
+                if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+                    if crate::external_agent::validate_external_program_identity(&canonical, false)
+                        .is_ok()
+                    {
+                        return Ok(canonical);
+                    }
+                    if first_rejected.is_none() {
+                        first_rejected = Some(canonical);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rejected) = first_rejected {
+        return Ok(rejected);
+    }
+    Err(anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!(
+            "executable '{}' not found in PATH",
+            AdapterId::ClaudeCode.default_binary()
+        ),
+    )))
+}
+
+/// Validates portable Claude Code executable identity: canonical absolute path
+/// without traversal components and a well-formed lowercase SHA-256 hex digest.
+/// Exact byte identity is bound per-launch in `WritableRuntimeSelectionEvidence`
+/// and re-verified before confinement release rather than pinning one Nix path.
 pub(crate) fn admitted_native_executable(path: &Path, sha256: &str) -> bool {
-    path == Path::new(CLAUDE_NATIVE_EXECUTABLE) && sha256 == CLAUDE_NATIVE_SHA256
+    let valid_sha256 = sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    let valid_path = path.is_absolute()
+        && path.file_name().is_some()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+    valid_path && valid_sha256
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +248,7 @@ pub(crate) fn prove_read_only_launch(
     context: &LaunchContext<'_>,
 ) -> Option<RuntimeCapabilities> {
     if !context.cwd.is_absolute()
-        || context.model != Some(CLAUDE_MANAGED_PRIMARY_MODEL)
+        || validate_claude_model_id(context.model).is_none()
         || !matches!(
             context.effort,
             Some("low" | "medium" | "high" | "xhigh" | "max")
@@ -185,7 +276,7 @@ pub(crate) fn prove_managed_launch(
     context: &LaunchContext<'_>,
 ) -> Option<ClaudeManagedLaunchContract> {
     if !context.cwd.is_absolute()
-        || context.model != Some(CLAUDE_MANAGED_PRIMARY_MODEL)
+        || validate_claude_model_id(context.model).is_none()
         || !matches!(
             context.effort,
             Some("low" | "medium" | "high" | "xhigh" | "max")
@@ -195,11 +286,12 @@ pub(crate) fn prove_managed_launch(
         || config.output_capture != OutputCaptureMode::Stdout
         || !config.feed_prompt_on_stdin
         || config.argument_template != immutable_argument_template()
-        || config.binary.as_deref() != Some(Path::new(CLAUDE_NATIVE_EXECUTABLE))
+        || config.binary.is_none()
     {
         return None;
     }
-    let expected = RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode);
+    let mut expected = RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode);
+    expected.binary = config.binary.clone();
     (config.render(context).ok()? == expected.render(context).ok()?).then_some(
         ClaudeManagedLaunchContract {
             auth_mode: ClaudeAuthMode::BareApiKey,
@@ -488,6 +580,7 @@ pub(crate) struct ClaudeBrokerBinding {
     deadline_unix_millis: u64,
     auth_mode: ClaudeTransportAuthMode,
     read_only_tools_only: bool,
+    requested_model: String,
 }
 
 impl fmt::Debug for ClaudeBrokerBinding {
@@ -501,6 +594,7 @@ impl fmt::Debug for ClaudeBrokerBinding {
             .field("deadline_unix_millis", &self.deadline_unix_millis)
             .field("auth_mode", &self.auth_mode)
             .field("read_only_tools_only", &self.read_only_tools_only)
+            .field("requested_model", &self.requested_model)
             .finish()
     }
 }
@@ -531,12 +625,24 @@ impl ClaudeBrokerBinding {
             deadline_unix_millis,
             auth_mode,
             read_only_tools_only: false,
+            requested_model: CLAUDE_MANAGED_PRIMARY_MODEL.to_string(),
         })
     }
 
     pub(crate) fn with_read_only_tools(mut self) -> Self {
         self.read_only_tools_only = true;
         self
+    }
+
+    pub(crate) fn with_requested_model(mut self, model: impl AsRef<str>) -> Result<Self, String> {
+        let valid = validate_claude_model_id(Some(model.as_ref()))
+            .ok_or_else(|| "Claude broker binding received an invalid model id".to_string())?;
+        self.requested_model = valid.to_string();
+        Ok(self)
+    }
+
+    pub(crate) fn requested_model(&self) -> &str {
+        &self.requested_model
     }
 
     pub(crate) fn allowed_tools(&self) -> &'static [&'static str] {
@@ -756,12 +862,14 @@ impl ClaudeParentBroker {
             return Err("Claude broker refused an unauthenticated local request".to_string());
         }
         let allowed_tools = self.grant.binding().allowed_tools();
-        let known_primary = request.model.as_deref() == Some(CLAUDE_MANAGED_PRIMARY_MODEL)
+        let primary_model = self.grant.binding().requested_model();
+        let known_primary = request.model.as_deref() == Some(primary_model)
             && request
                 .declared_tools
                 .iter()
                 .all(|tool| allowed_tools.contains(&tool.as_str()));
-        let known_auxiliary = request.model.as_deref() == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
+        let known_auxiliary = primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL
+            && request.model.as_deref() == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
             && request.declared_tools.is_empty();
         if !known_primary && !known_auxiliary {
             self.captures.push(ClaudeBrokerCapture {
@@ -2111,8 +2219,10 @@ impl ClaudeWholeCallWitness {
                 continue;
             }
             let requested_model = capture.request.model.as_deref();
-            let known_primary = requested_model == Some(CLAUDE_MANAGED_PRIMARY_MODEL);
-            let known_auxiliary = requested_model == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
+            let primary_model = self.binding.requested_model();
+            let known_primary = requested_model == Some(primary_model);
+            let known_auxiliary = primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL
+                && requested_model == Some(CLAUDE_MANAGED_AUXILIARY_MODEL)
                 && capture.request.declared_tools.is_empty();
             let allowed_tools = self.binding.allowed_tools();
             if known_primary {
@@ -2445,15 +2555,14 @@ impl ClaudeNativeEvidence {
             self.failures
                 .insert(ClaudeCoverageFailure::BrokerResponseCoverage);
         }
-        let admitted_models = [
-            CLAUDE_MANAGED_PRIMARY_MODEL.to_string(),
-            CLAUDE_MANAGED_AUXILIARY_MODEL.to_string(),
-        ]
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+        let primary_model = expected_binding.requested_model();
+        let mut admitted_models = BTreeSet::from([primary_model.to_string()]);
+        if primary_model != CLAUDE_MANAGED_AUXILIARY_MODEL {
+            admitted_models.insert(CLAUDE_MANAGED_AUXILIARY_MODEL.to_string());
+        }
         if summary.models.is_empty()
             || !summary.models.is_subset(&admitted_models)
-            || !summary.models.contains(CLAUDE_MANAGED_PRIMARY_MODEL)
+            || !summary.models.contains(primary_model)
             || self.reported_models.as_ref() != Some(&summary.models)
         {
             self.failures
@@ -4258,41 +4367,122 @@ mod tests {
 
     #[test]
     fn managed_launch_contract_is_exact_and_primary_capability_stays_refused() {
+        let cwd = std::env::current_dir().unwrap();
         let config = RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode);
-        assert_eq!(
-            config.binary.as_deref(),
-            Some(Path::new(CLAUDE_NATIVE_EXECUTABLE))
-        );
+        assert_eq!(config.binary.as_deref(), Some(Path::new("claude")));
+        let portable_exec = cwd.join("bin").join("claude");
+        assert!(admitted_native_executable(
+            &portable_exec,
+            CLAUDE_NATIVE_SHA256
+        ));
         assert!(admitted_native_executable(
             Path::new(CLAUDE_NATIVE_EXECUTABLE),
             CLAUDE_NATIVE_SHA256
         ));
         assert!(!admitted_native_executable(
-            Path::new("/tmp/operator-claude"),
+            Path::new("relative/claude"),
             CLAUDE_NATIVE_SHA256
         ));
         assert!(!admitted_native_executable(
-            Path::new(CLAUDE_NATIVE_EXECUTABLE),
+            &cwd.join("bin").join("..").join("claude"),
+            CLAUDE_NATIVE_SHA256
+        ));
+        assert!(!admitted_native_executable(
+            &portable_exec,
             "operator-supplied-digest"
         ));
-        let cwd = std::env::current_dir().unwrap();
-        let context = LaunchContext {
+        for model in [
+            CLAUDE_MANAGED_PRIMARY_MODEL,
+            "claude-opus-4-6",
+            "claude-next-9-0",
+        ] {
+            let context = LaunchContext {
+                prompt: std::path::Path::new("prompt"),
+                model: Some(model),
+                effort: Some("high"),
+                cwd: &cwd,
+                output: std::path::Path::new("output"),
+            };
+            let contract = prove_managed_launch(&config, &context).expect("exact contract");
+            assert_eq!(contract.auth_mode(), ClaudeAuthMode::BareApiKey);
+            assert!(contract.capabilities().admits_worktree_writable());
+            assert_eq!(
+                contract.capabilities().writable_refusal(),
+                Some("blocking_pre_action_callback != All")
+            );
+            let binding = broker_binding()
+                .with_requested_model(model)
+                .expect("valid dynamic model binding");
+            assert_eq!(binding.requested_model(), model);
+        }
+        assert!(broker_binding()
+            .with_requested_model("--injected-flag")
+            .is_err());
+        assert!(broker_binding().with_requested_model("bad model").is_err());
+        assert!(broker_binding()
+            .with_requested_model(" claude-opus-4-6 ")
+            .is_err());
+        let invalid_context = LaunchContext {
             prompt: std::path::Path::new("prompt"),
-            model: Some(CLAUDE_MANAGED_PRIMARY_MODEL),
+            model: Some("--bad-flag"),
             effort: Some("high"),
             cwd: &cwd,
             output: std::path::Path::new("output"),
         };
-        let contract = prove_managed_launch(&config, &context).expect("exact contract");
-        assert_eq!(contract.auth_mode(), ClaudeAuthMode::BareApiKey);
-        assert!(contract.capabilities().admits_worktree_writable());
-        assert_eq!(
-            contract.capabilities().writable_refusal(),
-            Some("blocking_pre_action_callback != All")
-        );
+        assert!(prove_managed_launch(&config, &invalid_context).is_none());
         let mut drifted = config;
         drifted.argument_template.push("--add-dir".to_string());
+        let context = LaunchContext {
+            prompt: std::path::Path::new("prompt"),
+            model: Some("claude-opus-4-6"),
+            effort: Some("high"),
+            cwd: &cwd,
+            output: std::path::Path::new("output"),
+        };
         assert!(prove_managed_launch(&drifted, &context).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir().unwrap();
+            let dir1 = temp.path().join("first");
+            let dir_writable = temp.path().join("writable-dir");
+            let dir2 = temp.path().join("second");
+            std::fs::create_dir_all(&dir1).unwrap();
+            std::fs::create_dir_all(&dir_writable).unwrap();
+            std::fs::create_dir_all(&dir2).unwrap();
+            let non_exec = dir1.join("claude");
+            std::fs::write(&non_exec, "#!/bin/sh\necho not-exec\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let writable_dir_exec = dir_writable.join("claude");
+            std::fs::write(&writable_dir_exec, "#!/bin/sh\necho writable-dir\n").unwrap();
+            std::fs::set_permissions(&writable_dir_exec, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&dir_writable, std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            let valid_exec = dir2.join("claude");
+            std::fs::write(&valid_exec, "#!/bin/sh\necho ok\n").unwrap();
+            std::fs::set_permissions(&valid_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let joined_path = std::env::join_paths([&dir1, &dir_writable, &dir2]).unwrap();
+            let resolved =
+                resolve_configured_claude_executable_with_path(None, Some(joined_path.as_os_str()))
+                    .unwrap();
+            assert_eq!(resolved, std::fs::canonicalize(&valid_exec).unwrap());
+
+            let empty_dir = temp.path().join("empty");
+            std::fs::create_dir_all(&empty_dir).unwrap();
+            let missing_err =
+                resolve_configured_claude_executable_with_path(None, Some(empty_dir.as_os_str()))
+                    .unwrap_err();
+            assert!(
+                missing_err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                }),
+                "absent claude executable must preserve NotFound: {missing_err:#}"
+            );
+        }
     }
 
     #[test]

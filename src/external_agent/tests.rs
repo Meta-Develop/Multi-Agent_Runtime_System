@@ -10912,11 +10912,20 @@ fn writable_claude_qualification_is_invocation_bound_and_refuses_drift_and_prima
         Some("claude-sonnet-4-6".to_string()),
         Some("high".to_string()),
     );
-    assert!(arbitrary
-        .with_writable_runtime_selection("claude-worker", RuntimeId::ClaudeCode, true)
+    // Portable Claude executables outside Nix store are admitted once canonicalized
+    // and bound by SHA-256, and any post-selection byte drift fails closed.
+    let portable_selected = arbitrary
+        .with_writable_runtime_selection("claude-worker", RuntimeId::ClaudeCode, true)?
+        .with_worktree_writable_confinement(writable_claude_confinement());
+    assert!(portable_selected
+        .verified_writable_capabilities(RuntimeId::ClaudeCode)?
+        .admits_worktree_writable());
+    fs::write(&arbitrary_program, "#!/bin/sh\necho drifted\n")?;
+    assert!(portable_selected
+        .verified_writable_capabilities(RuntimeId::ClaudeCode)
         .unwrap_err()
         .to_string()
-        .contains(WRITABLE_CLAUDE_ADAPTER_CONFIGURATION_UNVERIFIED));
+        .contains(WRITABLE_CLAUDE_SELECTION_EVIDENCE_STALE));
 
     let _identity = inject_admitted_claude_identity_for_test();
     let selected = selected_writable_claude_command(temp.path())?;

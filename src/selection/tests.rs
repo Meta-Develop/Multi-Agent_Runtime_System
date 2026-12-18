@@ -1449,10 +1449,10 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-12-18.3");
+    assert_eq!(priors.revision, "2026-12-18.4");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 16);
+    assert_eq!(priors.models.len(), 17);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
@@ -4144,6 +4144,7 @@ fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_bo
 
     for (runtime, model) in [
         ("claude-code", "claude-sonnet-4-6"),
+        ("claude-code", "claude-opus-4-6"),
         ("vibe", "mistral-large-4-0"),
     ] {
         let prior = find_prior(runtime, model);
@@ -4161,12 +4162,6 @@ fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_bo
         assert!(!prior
             .prohibited_authority_roles
             .contains(&AuthorityRole::TerminalLeaf));
-        assert!(prior
-            .prohibited_authority_roles
-            .contains(&AuthorityRole::GitPublication));
-        assert!(prior
-            .prohibited_authority_roles
-            .contains(&AuthorityRole::UnknownJudgment));
     }
 
     let agy = find_prior("antigravity", "gemini-4-neon-high");

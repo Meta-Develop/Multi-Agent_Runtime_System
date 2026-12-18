@@ -3112,10 +3112,7 @@ impl WritableRuntimeSelectionEvidence {
                 resolve_claude_native_program_identity(&command.program, &command.cwd)?;
             if !claude::admitted_native_executable(&resolved, &digest) {
                 bail!(
-                    "{WRITABLE_CLAUDE_ADAPTER_CONFIGURATION_UNVERIFIED}: writable Claude requires admitted native {} executable {} with SHA-256 {}",
-                    claude::CLAUDE_NATIVE_VERSION,
-                    claude::CLAUDE_NATIVE_EXECUTABLE,
-                    claude::CLAUDE_NATIVE_SHA256
+                    "{WRITABLE_CLAUDE_ADAPTER_CONFIGURATION_UNVERIFIED}: writable Claude requires a canonical executable path with a valid SHA-256 digest"
                 );
             }
             Some(digest)
@@ -4061,7 +4058,9 @@ fn canonicalize_sandbox_denials(
 }
 
 impl ExternalAgentCommand {
-    pub fn codex(
+    /// Runtime-agnostic constructor for a supervised child or worker launch.
+    /// Call `.with_runtime_adapter(runtime, config)` to bind any non-Codex CLI adapter.
+    pub fn for_supervised_launch(
         program: impl Into<PathBuf>,
         cwd: impl Into<PathBuf>,
         prompt: impl Into<PathBuf>,
@@ -4119,7 +4118,21 @@ impl ExternalAgentCommand {
         }
     }
 
-    pub fn codex_read_only_consultant(
+    /// Backwards-compatible alias for [`Self::for_supervised_launch`].
+    pub fn codex(
+        program: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+        prompt: impl Into<PathBuf>,
+        json_log: impl Into<PathBuf>,
+        output_last_message: impl Into<PathBuf>,
+        timeout: Duration,
+    ) -> Self {
+        Self::for_supervised_launch(program, cwd, prompt, json_log, output_last_message, timeout)
+    }
+
+    /// Runtime-agnostic constructor for a read-only consultant launch.
+    /// Preserves consultant invocation semantics distinct from supervised turns.
+    pub fn for_read_only_consultant(
         program: impl Into<PathBuf>,
         cwd: impl Into<PathBuf>,
         prompt: impl Into<PathBuf>,
@@ -4175,6 +4188,18 @@ impl ExternalAgentCommand {
             gemini_run_account_binding: None,
             cursor_run_account_binding: None,
         }
+    }
+
+    /// Backwards-compatible alias for [`Self::for_read_only_consultant`].
+    pub fn codex_read_only_consultant(
+        program: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+        prompt: impl Into<PathBuf>,
+        json_log: impl Into<PathBuf>,
+        output_last_message: impl Into<PathBuf>,
+        timeout: Duration,
+    ) -> Self {
+        Self::for_read_only_consultant(program, cwd, prompt, json_log, output_last_message, timeout)
     }
 
     pub fn claude_consultant(
@@ -10677,6 +10702,18 @@ fn run_external_agent_runtime_inner(
                 record_external_error(&mut report, error);
                 return report;
             }
+        };
+        let binding = if let Some(model) = target_spec.model.as_deref() {
+            match binding.with_requested_model(model) {
+                Ok(bound) => bound,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_external_error(&mut report, error);
+                    return report;
+                }
+            }
+        } else {
+            binding
         };
         let binding = if target_spec.uses_live_claude_read_only_managed_oauth() {
             binding.with_read_only_tools()
