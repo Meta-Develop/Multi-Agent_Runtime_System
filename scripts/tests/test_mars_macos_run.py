@@ -456,7 +456,7 @@ class MarsMacosRunTests(unittest.TestCase):
             rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + valid_cmd)
             self.assertEqual(rc, 0, f'expected success for {valid_cmd}: {err}')
 
-        # Plan JSON redacts retention purge bearer tokens (--token VALUE and --token=VALUE)
+        # Plan JSON redacts retention purge bearer tokens AND positional `machine-global release` bearer tokens
         for token_args in (['--token', 'secret-tok-1'], ['--token=secret-tok-2']):
             rc, out, err = self._run_cli([
                 '--repo', '/home/user/repo', '--plan', '--',
@@ -465,6 +465,14 @@ class MarsMacosRunTests(unittest.TestCase):
             ] + token_args)
             self.assertEqual(rc, 0, err)
             self.assertNotIn('secret-tok-', out)
+            self.assertIn('<redacted>', out)
+        for release_cmd in (
+            ['machine-global', 'release', 'worker', 'secret-release-tok-1', '--config', '/home/user/cfg/mg.json'],
+            ['machine-global', 'release', 'worker', '--json', 'secret-release-tok-2', '--config', '/home/user/cfg/mg.json'],
+        ):
+            rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + release_cmd)
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn('secret-release-tok-', out)
             self.assertIn('<redacted>', out)
 
         # `machine-global claim` missing --config, missing --root-id, or using transient /run config must fail closed
