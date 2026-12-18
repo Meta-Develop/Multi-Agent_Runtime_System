@@ -820,18 +820,25 @@ def redact_plan_argv(argv, arguments):
         else:
             redacted.append(tok)
     if arguments[:2] == ['machine-global', 'release']:
-        # Redact the 2nd positional operand (`<token>`) after `machine-global release <owner> <token>`.
+        # Redact the 2nd positional operand (`<token>`) after `machine-global release <owner> <token>`,
+        # recognizing `--` and distinguishing real options from hyphen-leading owners like `-` or `-worker`.
         start = len(redacted) - len(arguments)
         pos_count = 0
+        after_dd = False
         idx = start + 2
         while idx < len(redacted):
             tok = redacted[idx]
-            if tok == '--config':
-                idx += 2
-                continue
-            if tok.startswith('-'):
-                idx += 1
-                continue
+            if not after_dd:
+                if tok == '--':
+                    after_dd = True
+                    idx += 1
+                    continue
+                if tok == '--config':
+                    idx += 2
+                    continue
+                if tok.startswith('--config=') or tok in ('--json', '--help', '-h'):
+                    idx += 1
+                    continue
             pos_count += 1
             if pos_count >= 2:
                 redacted[idx] = '<redacted>'
