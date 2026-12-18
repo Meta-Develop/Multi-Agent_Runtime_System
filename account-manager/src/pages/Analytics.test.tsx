@@ -419,7 +419,9 @@ describe('Analytics page', () => {
     expect(screen.getByText('$0.42')).toBeInTheDocument()
     expect(screen.getByText('1,250')).toBeInTheDocument()
     expect(
-      screen.getByText(/Usage completeness: 1 complete, 0 incomplete, 1 unknown\./i),
+      screen.getByText(
+        /Usage completeness: 1 complete, 0 incomplete, 1 unknown\./i,
+      ),
     ).toBeInTheDocument()
     expect(screen.getByText('worker')).toBeInTheDocument()
     expect(screen.getByText('auditor')).toBeInTheDocument()
@@ -481,7 +483,9 @@ describe('Analytics page', () => {
     expect(screen.getByText('Unavailable')).toBeInTheDocument()
     expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
     expect(
-      screen.getByText(/Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i),
+      screen.getByText(
+        /Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i,
+      ),
     ).toBeInTheDocument()
   })
 
@@ -531,7 +535,9 @@ describe('Analytics page', () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText(/Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i),
+        screen.getByText(
+          /Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i,
+        ),
       ).toBeInTheDocument()
     })
     expect(screen.getAllByText('Unavailable')).toHaveLength(2)

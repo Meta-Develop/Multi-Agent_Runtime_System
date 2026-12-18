@@ -311,8 +311,7 @@ export function computeCostAndTokenSummary(
     completeUsageRuns,
     incompleteUsageRuns,
     unknownCompletenessRuns,
-    totalCostUsd:
-      observedCostRuns > 0 ? Math.round(costSum * 1e6) / 1e6 : null,
+    totalCostUsd: observedCostRuns > 0 ? Math.round(costSum * 1e6) / 1e6 : null,
     totalTokens: observedTokenRuns > 0 ? tokenSum : null,
     roleBreakdown,
   }
