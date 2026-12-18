@@ -114,7 +114,10 @@ describe('Analytics page', () => {
         screen.getByRole('img', { name: 'Runtime selection share donut chart' }),
       ).toBeInTheDocument()
     })
-    expect(screen.getByText(/older runs are uncounted/i)).toBeInTheDocument()
+    const scopeRegion = screen.getByLabelText('Observation scope')
+    expect(scopeRegion).toHaveTextContent(
+      /Observed 2 runs on the first page from Local Linux; additional runs beyond this page are excluded\./i,
+    )
     expect(screen.getByText('Unobserved runtime')).toBeInTheDocument()
     expect(
       screen.getByText(/had truncated operator evidence/i),
@@ -162,5 +165,86 @@ describe('Analytics page', () => {
       ).toBeInTheDocument()
     })
     expect(screen.getByText('Saved Overview Route')).toBeInTheDocument()
+  })
+
+  it('suppresses zero-valued metrics while loading and when session discovery fails without fallback', async () => {
+    let rejectDiscovery!: (reason: unknown) => void
+    vi.mocked(sessions.discoverSessionRoutes).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDiscovery = reject
+        }),
+    )
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    // During loading, zero-valued outcome tiles and run count badge must not render
+    expect(
+      screen.getByText(/Loading runtime observations/i),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/0 runs/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Runs \(0\)/i)).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Independent Reviews \(0\)/i),
+    ).not.toBeInTheDocument()
+
+    await waitFor(() => {
+      expect(sessions.discoverSessionRoutes).toHaveBeenCalled()
+    })
+    rejectDiscovery(new Error('IPC unavailable'))
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Runtime selection share is unavailable/i),
+      ).toBeInTheDocument()
+    })
+    expect(
+      screen.getByText(/Run and independent-review outcomes are unavailable/i),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/0 runs/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Runs \(0\)/i)).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Independent Reviews \(0\)/i),
+    ).not.toBeInTheDocument()
+  })
+
+  it('renders numeric zeroes only when a session route is successfully observed with zero runs', async () => {
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(/No observed runs yet/i)).toBeInTheDocument()
+    })
+    expect(screen.getByText('0 runs')).toBeInTheDocument()
+    expect(screen.getByText('Runs (0)')).toBeInTheDocument()
+    expect(screen.getByText('Independent Reviews (0)')).toBeInTheDocument()
   })
 })
