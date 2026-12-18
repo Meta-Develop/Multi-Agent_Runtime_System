@@ -236,18 +236,18 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
     assert_eq!(choice.candidate.model, "gemini-4-carbon-medium");
 
     // Evidence-first and stronger-fallback precedence keep Codex as the winner for
-    // authority roles when Codex is present; Vibe and Claude Code remain excluded
-    // from all authority roles, and Antigravity remains excluded from Supervisor.
+    // authority roles when Codex is present, while Antigravity and Vibe remain
+    // eligible candidates rather than being hardcoded out of authority roles.
     let supervisor_decision = decision_for(&resolution, AgentRole::Supervisor)?;
     let supervisor_choice = supervisor_decision
         .choice
         .as_ref()
         .context("Supervisor choice")?;
     assert_eq!(supervisor_choice.candidate.runtime, "codex");
-    assert!(supervisor_decision.candidate_set.iter().all(|c| !matches!(
-        c.candidate.runtime.as_str(),
-        "antigravity" | "claude-code" | "vibe"
-    )));
+    assert!(supervisor_decision
+        .candidate_set
+        .iter()
+        .any(|c| c.candidate.runtime == "antigravity"));
     for judgment_role in [AgentRole::GateClassifier, AgentRole::Auditor] {
         let decision = decision_for(&resolution, judgment_role)?;
         let judgment_choice = decision.choice.as_ref().context("judgment choice")?;
@@ -255,7 +255,7 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
         assert!(decision
             .candidate_set
             .iter()
-            .all(|c| !matches!(c.candidate.runtime.as_str(), "claude-code" | "vibe")));
+            .any(|c| c.candidate.runtime == "antigravity"));
     }
 
     // When gemini-4-neon-high is strictly cheaper than carbon-medium, neon-high wins automatically.
@@ -417,6 +417,7 @@ fn antigravity_selects_worker_and_judgment_fallback_while_blocking_prohibited_au
     for authority in [
         AuthorityRole::ReviewAuditor,
         AuthorityRole::FailureClassification,
+        AuthorityRole::AcceptanceGate,
     ] {
         // Stronger rank-100 fallback outranks rank-45 Neon.
         let competing = selection::select(&make_judgment_input(authority, true)?)?;
@@ -445,7 +446,7 @@ fn antigravity_selects_worker_and_judgment_fallback_while_blocking_prohibited_au
         AuthorityRole::GitPublication,
         AuthorityRole::ConflictResolution,
         AuthorityRole::Delegating,
-        AuthorityRole::AcceptanceGate,
+        AuthorityRole::UnknownJudgment,
     ] {
         let decision = selection::select(&make_judgment_input(prohibited, false)?)?;
         assert_eq!(
@@ -603,19 +604,30 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
     assert_eq!(catalogs.len(), 1);
     assert_eq!(catalogs[0].revision, "existing-fixture");
 
-    // Coordinator roles (Supervisor, ChildOrchestrator) must remain excluded.
-    for excluded_role in [AgentRole::Supervisor, AgentRole::ChildOrchestrator] {
-        let mut excluded_catalogs = Vec::new();
-        let excluded_task = task_profile_for_role(excluded_role);
-        append_antigravity_catalog(
-            &mut excluded_catalogs,
-            excluded_role,
-            None,
-            &excluded_task,
-            &priors,
-        )?;
-        assert!(excluded_catalogs.is_empty());
-    }
+    // Supervisor (AcceptanceGate) is admitted, while ChildOrchestrator (Delegating)
+    // remains excluded because live `agy` lacks preventive CLI subagent disablement.
+    let mut supervisor_catalogs = Vec::new();
+    let supervisor_task = task_profile_for_role(AgentRole::Supervisor);
+    append_antigravity_catalog(
+        &mut supervisor_catalogs,
+        AgentRole::Supervisor,
+        None,
+        &supervisor_task,
+        &priors,
+    )?;
+    assert_eq!(supervisor_catalogs.len(), 1);
+    assert_eq!(supervisor_catalogs[0].runtime, "antigravity");
+
+    let mut excluded_catalogs = Vec::new();
+    let excluded_task = task_profile_for_role(AgentRole::ChildOrchestrator);
+    append_antigravity_catalog(
+        &mut excluded_catalogs,
+        AgentRole::ChildOrchestrator,
+        None,
+        &excluded_task,
+        &priors,
+    )?;
+    assert!(excluded_catalogs.is_empty());
 
     // Debug override pinning codex must suppress antigravity operator-declared catalog.
     let override_codex = DebugOverride {

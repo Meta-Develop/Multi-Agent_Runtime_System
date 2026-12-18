@@ -434,6 +434,9 @@ pub struct ExternalAgentCommand {
     /// Sealed opt-in for the verified managed read-only Codex parent app-server.
     /// Ordinary children, researchers, and workers stay off this route.
     codex_managed_readonly_route: CodexManagedReadonlyRoute,
+    /// Sealed opt-in for a non-Codex captured-envelope managed parent continuation.
+    /// Carries no inbox endpoint and no initial worker-request contract.
+    captured_envelope_continuation: bool,
     /// Selector-issued private admission; never reconstructed from report flags.
     selected_merge_arbiter: Option<std::sync::Arc<SelectedMergeArbiterAdmission>>,
 }
@@ -1917,6 +1920,38 @@ impl ExternalAgentCommand {
             && self.writable_launch_target == WritableLaunchTarget::ManagedChildWorktree
     }
 
+    /// Separate read-only CAM OAuth path for Claude Code Researcher, Auditor,
+    /// GateClassifier, and read-only ChildOrchestrator launches (never relaxes
+    /// writable-worker reservation or confinement invariants).
+    pub(crate) fn uses_live_claude_read_only_managed_oauth(&self) -> bool {
+        self.invocation == ExternalAgentInvocation::ClaudeCode
+            && self.workspace_access == WorkspaceAccess::ReadOnly
+            && self.runtime_adapter.as_ref().is_some_and(|adapter| {
+                adapter.argument_template
+                    == crate::runtime_adapter::claude::read_only_argument_template()
+            })
+    }
+
+    /// True for any live Claude Code launch backed by CAM Managed OAuth
+    /// (either writable terminal Worker or read-only Researcher/Auditor/
+    /// GateClassifier/ChildOrchestrator).
+    pub(crate) fn uses_live_claude_managed_oauth(&self) -> bool {
+        self.uses_live_claude_managed_worker_budget()
+            || self.uses_live_claude_read_only_managed_oauth()
+    }
+
+    /// True when this command is a non-Codex read-only managed `ChildOrchestrator`
+    /// using `ControlTransport::SupervisorCapturedEnvelope` (keeps supervisor-held
+    /// frozen-inbox binding without exposing loopback IPC env vars to the child).
+    pub(crate) fn is_captured_envelope_managed_parent(&self) -> bool {
+        self.invocation != ExternalAgentInvocation::CodexSupervisor
+            && self.workspace_access == WorkspaceAccess::ReadOnly
+            && self
+                .agent_lifecycle
+                .as_ref()
+                .is_some_and(|identity| identity.role == AgentRole::ChildOrchestrator.as_str())
+    }
+
     pub(crate) fn uses_gemini_bridge(&self) -> bool {
         self.invocation == ExternalAgentInvocation::GeminiCli
     }
@@ -2206,6 +2241,47 @@ impl ExternalAgentCommand {
             "Claude managed-Worker reservation identity binding is missing".to_string()
         })?;
         Ok((bound.reservation_id, bound.claude_managed_launch.auth_mode))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn claude_read_only_broker_binding(&self) -> Result<(u64, ClaudeAuthMode), String> {
+        if !self.uses_live_claude_read_only_managed_oauth() {
+            return Err(
+                "Claude read-only broker binding requires the immutable read-only OAuth contract"
+                    .to_string(),
+            );
+        }
+        let adapter = self
+            .runtime_adapter
+            .as_ref()
+            .ok_or_else(|| "Claude read-only launch has no adapter binding".to_string())?;
+        adapter
+            .claude_read_only_launch_contract(&LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            })
+            .ok_or_else(|| {
+                "Claude read-only launch failed immutable --tools Read,Glob,Grep contract check"
+                    .to_string()
+            })?;
+        let lifecycle = self.agent_lifecycle.as_ref().ok_or_else(|| {
+            "Claude read-only managed OAuth launch requires a bound agent lifecycle".to_string()
+        })?;
+        let digest = sha256_hex(
+            format!(
+                "claude-read-only-oauth\n{}\n{}\n{}\n{}",
+                lifecycle.run_id,
+                lifecycle.task_id,
+                lifecycle.role,
+                self.cwd.display()
+            )
+            .as_bytes(),
+        );
+        let binding_id = u64::from_str_radix(&digest[..16], 16).unwrap_or(1).max(1);
+        Ok((binding_id, ClaudeAuthMode::ManagedOAuth))
     }
 }
 
@@ -4035,6 +4111,7 @@ impl ExternalAgentCommand {
             codex_development_network_enabled: false,
             read_only_target_executable_pin: None,
             codex_managed_readonly_route: CodexManagedReadonlyRoute::Off,
+            captured_envelope_continuation: false,
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
@@ -4092,6 +4169,7 @@ impl ExternalAgentCommand {
             codex_development_network_enabled: false,
             read_only_target_executable_pin: None,
             codex_managed_readonly_route: CodexManagedReadonlyRoute::Off,
+            captured_envelope_continuation: false,
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
@@ -4149,6 +4227,7 @@ impl ExternalAgentCommand {
             codex_development_network_enabled: false,
             read_only_target_executable_pin: None,
             codex_managed_readonly_route: CodexManagedReadonlyRoute::Off,
+            captured_envelope_continuation: false,
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
@@ -5167,6 +5246,59 @@ impl ExternalAgentCommand {
                     )?;
                 (contract.capabilities(), contract.subagents_disabled())
             }
+            AdapterId::ClaudeCode => {
+                if self.invocation != ExternalAgentInvocation::ClaudeCode {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                #[cfg(target_os = "linux")]
+                if crate::account_authority::claude_run_account_binding(&lifecycle.run_id).is_none()
+                {
+                    bail!("managed Claude parent requires an admitted CAM account binding");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed Claude parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed Claude parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .claude_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed Claude parent requires the immutable read-only --tools Read,Glob,Grep contract",
+                    )?;
+                (capabilities, true)
+            }
+            AdapterId::Vibe => {
+                if self.invocation != ExternalAgentInvocation::Vibe {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed Vibe parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed Vibe parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .vibe_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed Vibe parent requires the immutable read-only --enabled-tools read_file contract",
+                    )?;
+                (capabilities, true)
+            }
             _ => bail!("managed parent lacks a verified account-bound native-off adapter contract"),
         };
         adapter
@@ -5195,6 +5327,17 @@ impl ExternalAgentCommand {
 
     pub(crate) fn codex_managed_readonly_continuation_enabled(&self) -> bool {
         self.codex_managed_readonly_route == CodexManagedReadonlyRoute::Continuation
+    }
+
+    /// Opt a non-Codex captured-envelope managed parent into continuation mode.
+    /// Carries no inbox endpoint and forbids initial worker-request instructions.
+    pub(crate) fn with_captured_envelope_continuation(mut self) -> Self {
+        self.captured_envelope_continuation = true;
+        self
+    }
+
+    pub(crate) fn captured_envelope_continuation_enabled(&self) -> bool {
+        self.captured_envelope_continuation
     }
 
     fn codex_managed_readonly_route_active(&self) -> bool {
@@ -5308,10 +5451,53 @@ impl ExternalAgentCommand {
     pub(crate) fn verify_assignment_messaging_protocol_instructions(&self) -> Result<()> {
         match self.codex_managed_readonly_route {
             CodexManagedReadonlyRoute::Off => {
+                const CAPTURED_ENVELOPE_MARKER: &[u8] =
+                    b"This transport has no dynamic worker-request tool and provides no acknowledgment during this turn.";
+                if self.captured_envelope_continuation {
+                    if self.assignment_messaging_launch.is_some() {
+                        bail!(
+                            "captured-envelope continuation must not bind an inbox endpoint at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    let existing = self.read_manifested_launch_prompt()?;
+                    if prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                        || prompt_includes_managed_worker_request_tool_appendix(&existing)
+                        || existing
+                            .windows(CAPTURED_ENVELOPE_MARKER.len())
+                            .any(|window| window == CAPTURED_ENVELOPE_MARKER)
+                    {
+                        bail!(
+                            "captured-envelope continuation prompt must not grant worker-request or loopback messaging instructions at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    return Ok(());
+                }
                 if self.assignment_messaging_launch.is_none() {
                     return Ok(());
                 }
                 let existing = self.read_manifested_launch_prompt()?;
+                if self.is_captured_envelope_managed_parent() {
+                    if prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                        || prompt_includes_managed_worker_request_tool_appendix(&existing)
+                    {
+                        bail!(
+                            "captured-envelope managed parent prompt must not include Codex IPC or dynamic-tool appendices at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    if existing
+                        .windows(CAPTURED_ENVELOPE_MARKER.len())
+                        .any(|window| window == CAPTURED_ENVELOPE_MARKER)
+                    {
+                        return Ok(());
+                    }
+                    bail!(
+                        "captured-envelope managed parent prompt is missing its captured-envelope contract at {}",
+                        self.prompt.display()
+                    );
+                }
                 if prompt_includes_assignment_messaging_protocol_appendix(&existing) {
                     return Ok(());
                 }
@@ -6204,6 +6390,82 @@ impl ExternalAgentRun {
             return None;
         }
         parsed.usage
+    }
+
+    pub(crate) fn verify_claude_read_only_evidence(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<()> {
+        if spec.invocation != ExternalAgentInvocation::ClaudeCode
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Claude read-only custody requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Claude read-only custody requires a Claude adapter binding")?;
+        adapter
+            .claude_read_only_launch_contract(&LaunchContext {
+                prompt: &spec.prompt,
+                model: spec.model.as_deref(),
+                effort: spec.reasoning_effort.as_deref(),
+                cwd: &spec.cwd,
+                output: &spec.output_last_message,
+            })
+            .context(
+                "Claude read-only custody requires the immutable --tools Read,Glob,Grep contract",
+            )?;
+        let evidence = self
+            .authenticated_claude_native_evidence()
+            .context("Claude read-only custody requires authenticated native stream evidence")?;
+        if !evidence.complete() {
+            bail!(
+                "Claude read-only stream custody rejected: {:?}",
+                evidence.failures
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_vibe_read_only_evidence(&self, spec: &ExternalAgentCommand) -> Result<()> {
+        if spec.invocation != ExternalAgentInvocation::Vibe
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Vibe read-only custody requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Vibe read-only custody requires a Vibe adapter binding")?;
+        adapter.vibe_read_only_launch_contract(&LaunchContext {
+            prompt: &spec.prompt,
+            model: spec.model.as_deref(),
+            effort: spec.reasoning_effort.as_deref(),
+            cwd: &spec.cwd,
+            output: &spec.output_last_message,
+        })?;
+        let text = crate::runtime_adapter::vibe::verify_read_only_stream(self.stdout_bytes())?;
+        if self.output_last_message() != Some(text.as_bytes()) {
+            bail!("Vibe read-only final report differs from its held stream");
+        }
+        Ok(())
     }
 
     pub(crate) fn output_last_message(&self) -> Option<&[u8]> {
@@ -8099,9 +8361,11 @@ fn assignment_process_launch_kind_allowed_for_invocation(
         AssignmentProcessLaunchKind::AssignmentChild
         | AssignmentProcessLaunchKind::ParentAuditor => {
             if spec.invocation == ExternalAgentInvocation::Vibe {
-                // Vibe is admitted only for the execution-phase AssignmentChild;
-                // a ParentAuditor process kind is never a Vibe launch phase.
+                // Writable Vibe is admitted only for execution-phase AssignmentChild;
+                // read-only Vibe (--enabled-tools read_file) is also admitted for ParentAuditor.
                 kind == AssignmentProcessLaunchKind::AssignmentChild
+                    || (kind == AssignmentProcessLaunchKind::ParentAuditor
+                        && spec.workspace_access == WorkspaceAccess::ReadOnly)
             } else {
                 match spec.invocation {
                     ExternalAgentInvocation::CodexSupervisor
@@ -8434,33 +8698,50 @@ fn run_external_agent_runtime_inner(
         );
     }
     if spec.invocation == ExternalAgentInvocation::Vibe {
-        // Vibe is admitted only for the writable execution-phase non-delegating
-        // terminal Worker. Every other role or phase is refused at this boundary.
-        if spec.workspace_access != WorkspaceAccess::ReadWrite {
-            return failed_external_run(
-                spec,
-                started,
-                command_display(&spec.program, &[]),
-                false,
-                format!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: Vibe execution is admitted only for the writable execution-phase non-delegating terminal Worker"
-                ),
-            );
-        }
-        let identity = spec.agent_lifecycle.as_ref();
-        if identity.is_none_or(|identity| identity.role != "worker")
-            || spec.assignment_process_launch_kind
-                != Some(AssignmentProcessLaunchKind::AssignmentChild)
-        {
-            return failed_external_run(
-                spec,
-                started,
-                command_display(&spec.program, &[]),
-                false,
-                format!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the Worker lifecycle role and the AssignmentChild process kind"
-                ),
-            );
+        if spec.workspace_access == WorkspaceAccess::ReadWrite {
+            let identity = spec.agent_lifecycle.as_ref();
+            if identity.is_none_or(|identity| identity.role != "worker")
+                || spec.assignment_process_launch_kind
+                    != Some(AssignmentProcessLaunchKind::AssignmentChild)
+            {
+                return failed_external_run(
+                    spec,
+                    started,
+                    command_display(&spec.program, &[]),
+                    false,
+                    format!(
+                        "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the Worker lifecycle role and the AssignmentChild process kind"
+                    ),
+                );
+            }
+        } else {
+            // Read-only Vibe requires the exact immutable --enabled-tools read_file contract.
+            let adapter_ok = spec.runtime_adapter.as_ref().is_some_and(|config| {
+                config
+                    .vibe_read_only_launch_contract(&LaunchContext {
+                        prompt: &spec.prompt,
+                        model: spec.model.as_deref(),
+                        effort: spec.reasoning_effort.as_deref(),
+                        cwd: &spec.cwd,
+                        output: &spec.output_last_message,
+                    })
+                    .is_ok()
+            });
+            let role_ok = spec.agent_lifecycle.as_ref().is_some_and(|identity| {
+                matches!(
+                    identity.role.as_str(),
+                    "researcher" | "auditor" | "gate_classifier" | "child_orchestrator"
+                )
+            });
+            if !adapter_ok || !role_ok {
+                return failed_external_run(
+                    spec,
+                    started,
+                    command_display(&spec.program, &[]),
+                    false,
+                    "read-only Vibe requires the immutable --enabled-tools read_file contract and a read-only role".to_string(),
+                );
+            }
         }
     }
     if spec.workspace_access == WorkspaceAccess::ReadWrite {
@@ -9287,36 +9568,35 @@ fn run_external_agent_runtime_inner(
     let grok_credentials: Option<&AdmittedGrokCredentials> = None;
 
     #[cfg(target_os = "linux")]
-    let mut claude_session = if runtime == ExternalExecutionRuntime::Verified
-        && spec.uses_live_claude_managed_worker_budget()
-    {
-        match prepare_verified_claude_account_session(
-            spec,
-            spec.timeout.saturating_sub(started.elapsed()),
-            started.checked_add(spec.timeout).unwrap_or(started),
-            &mut report.stdout.run_metadata.launch_lifecycle_handle,
-        ) {
-            Ok(session) => Some(session),
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_environment_failure(
-                    &mut report,
-                    EnvironmentFailureCategory::MissingCredential,
-                    Some(EnvironmentRequirement::credential(
-                        EnvironmentCredential::ClaudeManagedOAuth,
-                    )),
-                    format!("managed Claude OAuth authority failed closed: {error:#}"),
-                );
-                return report;
+    let mut claude_session =
+        if runtime == ExternalExecutionRuntime::Verified && spec.uses_live_claude_managed_oauth() {
+            match prepare_verified_claude_account_session(
+                spec,
+                spec.timeout.saturating_sub(started.elapsed()),
+                started.checked_add(spec.timeout).unwrap_or(started),
+                &mut report.stdout.run_metadata.launch_lifecycle_handle,
+            ) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        Some(EnvironmentRequirement::credential(
+                            EnvironmentCredential::ClaudeManagedOAuth,
+                        )),
+                        format!("managed Claude OAuth authority failed closed: {error:#}"),
+                    );
+                    return report;
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     #[cfg(not(target_os = "linux"))]
     let claude_session: Option<()> = None;
     if runtime == ExternalExecutionRuntime::Verified
-        && spec.uses_live_claude_managed_worker_budget()
+        && spec.uses_live_claude_managed_oauth()
         && !cfg!(target_os = "linux")
     {
         report.duration_ms = duration_millis(started.elapsed());
@@ -9871,7 +10151,7 @@ fn run_external_agent_runtime_inner(
         }
     };
     if runtime == ExternalExecutionRuntime::Verified
-        && spec.uses_live_claude_managed_worker_budget()
+        && spec.uses_live_claude_managed_oauth()
         && claude_session.is_none()
     {
         report.duration_ms = duration_millis(started.elapsed());
@@ -10338,12 +10618,24 @@ fn run_external_agent_runtime_inner(
     };
     #[cfg(target_os = "linux")]
     let mut claude_relay = if let Some(session) = claude_session.as_mut() {
-        let (reservation_id, auth_mode) = match target_spec.claude_managed_binding() {
-            Ok(binding) => binding,
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_external_error(&mut report, error);
-                return report;
+        let (reservation_id, auth_mode) = if target_spec.uses_live_claude_read_only_managed_oauth()
+        {
+            match target_spec.claude_read_only_broker_binding() {
+                Ok(binding) => binding,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_external_error(&mut report, error);
+                    return report;
+                }
+            }
+        } else {
+            match target_spec.claude_managed_binding() {
+                Ok(binding) => binding,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_external_error(&mut report, error);
+                    return report;
+                }
             }
         };
         if auth_mode != ClaudeAuthMode::ManagedOAuth {
@@ -10385,6 +10677,11 @@ fn run_external_agent_runtime_inner(
                 record_external_error(&mut report, error);
                 return report;
             }
+        };
+        let binding = if target_spec.uses_live_claude_read_only_managed_oauth() {
+            binding.with_read_only_tools()
+        } else {
+            binding
         };
         let upstream_oauth_grant = match session.authority.take_oauth_grant() {
             Ok(grant) => grant,
@@ -10960,7 +11257,7 @@ fn run_external_agent_runtime_inner(
             }
             Err(error) => Err(error),
         }
-    } else if target_spec.uses_live_claude_managed_worker_budget() {
+    } else if target_spec.uses_live_claude_managed_oauth() {
         #[cfg(target_os = "linux")]
         let output = if let Some(session) = claude_session.as_ref() {
             run_managed_batch_process(
@@ -13632,10 +13929,18 @@ fn record_completed_target(
             || !output.stdout.is_truncated());
     let mut claude_native_evidence =
         (context.spec.invocation == ExternalAgentInvocation::ClaudeCode).then(|| {
-            crate::runtime_adapter::claude::collect_native_stream(
-                output.stdout.as_bytes(),
-                output.stdout.is_truncated(),
-            )
+            if context.spec.uses_live_claude_read_only_managed_oauth() {
+                crate::runtime_adapter::claude::collect_native_stream_with_tools(
+                    output.stdout.as_bytes(),
+                    output.stdout.is_truncated(),
+                    &crate::runtime_adapter::claude::CLAUDE_READ_ONLY_TOOLS,
+                )
+            } else {
+                crate::runtime_adapter::claude::collect_native_stream(
+                    output.stdout.as_bytes(),
+                    output.stdout.is_truncated(),
+                )
+            }
         });
     if let (Some(evidence), Some((witness, binding))) =
         (&mut claude_native_evidence, context.claude_broker_witness)
@@ -13686,7 +13991,7 @@ fn record_completed_target(
     report.stdout.target_launch_attempted = true;
     report.stdout.run_metadata.claude_native_evidence = claude_native_evidence.clone();
     report.stdout.run_metadata.claude_managed_identity_required =
-        context.spec.uses_live_claude_managed_worker_budget();
+        context.spec.uses_live_claude_managed_oauth();
     report.stdout.run_metadata.claude_requested_effort = context.spec.reasoning_effort.clone();
     report.stdout.run_metadata.sandbox_denials = sandbox_denials;
     report.stderr = summarize_redacted_output(&output.stderr, credential_redactor);

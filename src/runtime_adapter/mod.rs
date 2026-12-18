@@ -977,6 +977,62 @@ impl RuntimeAdapterConfig {
         self.feed_prompt_on_stdin = true;
     }
 
+    /// Switch a Claude Code adapter descriptor to the immutable read-only
+    /// template (`--tools Read,Glob,Grep --allowedTools Read,Glob,Grep`).
+    pub(crate) fn with_claude_read_only_template(mut self) -> Self {
+        self.argument_template = claude::read_only_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = true;
+        self
+    }
+
+    /// Prove one exact read-only Claude Code launch contract.
+    pub(crate) fn claude_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Option<RuntimeCapabilities> {
+        claude::prove_read_only_launch(self, context)
+    }
+
+    /// Switch a Vibe adapter descriptor to the immutable read-only template
+    /// (`--enabled-tools read_file`, disabling `bash`, `write_file`, `edit`,
+    /// and all subagent tools in headless mode).
+    pub(crate) fn with_vibe_read_only_template(mut self) -> Self {
+        self.argument_template = vibe::read_only_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+        self
+    }
+
+    /// Prove the exact immutable read-only Vibe launch contract for one launch.
+    pub(crate) fn vibe_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        let mut expected = Self::defaults_for(AdapterId::Vibe).with_vibe_read_only_template();
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "Vibe read-only launch contract refused: only MARS_VIBE_BIN may override the adapter; \
+                 argument template (--enabled-tools read_file), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable read-only Vibe defaults"
+            );
+        }
+        vibe::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!("Vibe read-only launch contract refused: workspace must be an absolute path");
+        }
+        Ok(RuntimeCapabilities {
+            writable_workspace: WorkspaceWritability::Unsupported,
+            side_effect_confinement: SideEffectConfinement::Verified,
+            ..RuntimeCapabilities::VIBE
+        })
+    }
+
     /// Prove one exact fresh bare Claude managed-Worker invocation. This does
     /// not alter the static Claude capability row or admit primary writes.
     pub(crate) fn claude_managed_launch_contract(
@@ -1213,7 +1269,9 @@ impl RuntimeAdapterConfig {
             .iter()
             .any(|token| token == "{vibe_output_dir}")
         {
-            self.vibe_launch_contract(context)?;
+            if self.vibe_launch_contract(context).is_err() {
+                self.vibe_read_only_launch_contract(context)?;
+            }
         }
         let values = BTreeMap::from([
             ("prompt", context.prompt.display().to_string()),

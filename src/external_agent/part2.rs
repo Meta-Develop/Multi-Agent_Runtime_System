@@ -626,7 +626,7 @@ pub(crate) fn extend_common_runtime_environment_with_assignment_messaging(
     let pairs = launch
         .environment_for(&identity.run_id, &identity.task_id)
         .context("assignment messaging launch binding refused for lifecycle identity")?;
-    if spec.codex_managed_readonly_route_active() {
+    if spec.codex_managed_readonly_route_active() || spec.is_captured_envelope_managed_parent() {
         return Ok(());
     }
     for (key, value) in pairs {
@@ -656,7 +656,7 @@ pub(crate) fn assignment_messaging_launch_environment_overlay(
     let pairs = launch
         .environment_for(&identity.run_id, &identity.task_id)
         .context("assignment messaging launch binding refused for lifecycle identity")?;
-    if spec.codex_managed_readonly_route_active() {
+    if spec.codex_managed_readonly_route_active() || spec.is_captured_envelope_managed_parent() {
         return Ok(BTreeMap::new());
     }
     let mut overlay = BTreeMap::new();
@@ -7121,7 +7121,7 @@ impl ExternalProviderProfile {
                     Self::Grok(ExternalGrokProfile::read_write(&spec.cwd))
                 }
                 (ExternalAgentInvocation::ClaudeCode, WorkspaceAccess::ReadOnly, _)
-                    if spec.uses_live_claude_managed_worker_budget() =>
+                    if spec.uses_live_claude_managed_oauth() =>
                 {
                     Self::Claude(ExternalClaudeProfile::read_only(
                         &spec.cwd,
@@ -7167,9 +7167,18 @@ impl ExternalProviderProfile {
                     Self::Cursor(ExternalCursorProfile::read_write(&spec.cwd))
                 }
                 (ExternalAgentInvocation::Vibe, WorkspaceAccess::ReadOnly, _) => {
-                    bail!(
-                        "Vibe execution is admitted only for the writable execution-phase non-delegating terminal Worker"
-                    );
+                    let config = spec
+                        .runtime_adapter
+                        .as_ref()
+                        .context("read-only Vibe requires an adapter configuration")?;
+                    config.vibe_read_only_launch_contract(&LaunchContext {
+                        prompt: &spec.prompt,
+                        model: spec.model.as_deref(),
+                        effort: spec.reasoning_effort.as_deref(),
+                        cwd: &spec.cwd,
+                        output: &spec.output_last_message,
+                    })?;
+                    Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
                 }
                 (ExternalAgentInvocation::Vibe, WorkspaceAccess::ReadWrite, None) => {
                     bail!(
@@ -7557,7 +7566,7 @@ fn external_side_effect_profile_with_claude_relay(
                 for root in CLAUDE_NATIVE_POLICY_HIDDEN_ROOTS {
                     profile = profile.with_hidden_root(root);
                 }
-                if spec.uses_live_claude_managed_worker_budget() {
+                if spec.uses_live_claude_managed_oauth() {
                     let child_config_home = claude
                         .child_config_home
                         .context("managed Claude OAuth launch has no isolated child config home")?;
@@ -8685,12 +8694,13 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
     } else {
         let mut argv = config.render_os_argv(&context)?;
         if spec.invocation == ExternalAgentInvocation::ClaudeCode
-            && spec
+            && (spec
                 .claude_reservation_binding
                 .as_ref()
                 .is_some_and(|bound| {
                     bound.claude_managed_launch.auth_mode == ClaudeAuthMode::ManagedOAuth
                 })
+                || spec.uses_live_claude_read_only_managed_oauth())
         {
             let bare = argv
                 .iter()
@@ -9289,7 +9299,7 @@ fn external_environment_for_command(
         spec.codex_run_account_binding.as_ref(),
         Some(CodexRunAccountBinding::Selected(_))
     );
-    let allow_claude_bare_api_key = !spec.uses_live_claude_managed_worker_budget();
+    let allow_claude_bare_api_key = !spec.uses_live_claude_managed_oauth();
     let mut environment = if selected_codex {
         allowed_env_with_selected_codex(
             spec.invocation,

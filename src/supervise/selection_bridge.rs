@@ -1258,7 +1258,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     )?
                 };
                 let rebuilt_count = input.catalogs.len();
-                append_vibe_worker_catalog(
+                append_vibe_catalog(
                     &mut input.catalogs,
                     role,
                     input.debug_override.as_ref(),
@@ -1813,7 +1813,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             )?
         };
         let constructed_count = constructed.len();
-        append_vibe_worker_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        append_vibe_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
         append_antigravity_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
         if constructed.len() != constructed_count {
             let primary_pool = input
@@ -2186,6 +2186,8 @@ impl SelectedReviewLens {
             ReviewLensAuthority::LocalAuth { run_id } => {
                 if candidate.runtime == runtime_name(SupervisorRuntime::Antigravity) {
                     require_antigravity_local_review()?;
+                } else if candidate.runtime == runtime_name(SupervisorRuntime::Vibe) {
+                    require_vibe_local_review()?;
                 } else {
                     require_local_auth_review(run_id)?;
                 }
@@ -2232,11 +2234,15 @@ pub(super) fn frozen_review_account_binding(
                 require_antigravity_local_review()?;
                 return Ok(None);
             }
-            SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
+            SupervisorRuntime::Vibe => {
+                require_vibe_local_review()?;
+                return Ok(None);
+            }
+            SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
         };
     binding
         .map(Some)
-        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex/Antigravity binding")
+        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex/Antigravity/Vibe binding")
 }
 
 #[cfg(target_os = "linux")]
@@ -2254,6 +2260,14 @@ fn require_local_auth_review(run_id: &str) -> Result<()> {
 fn require_antigravity_local_review() -> Result<()> {
     let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity)
         .context("Antigravity review lens requires a frozen executable binding")?;
+    super::runtime_executables::validate_executable(&program)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_vibe_local_review() -> Result<()> {
+    let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe)
+        .context("Vibe review lens requires a frozen executable binding")?;
     super::runtime_executables::validate_executable(&program)?;
     Ok(())
 }
@@ -2286,8 +2300,10 @@ pub(super) fn select_authored_review_lens(
                 require_local_auth_review(run_id)?;
             } else if runtime == SupervisorRuntime::Antigravity {
                 require_antigravity_local_review()?;
+            } else if runtime == SupervisorRuntime::Vibe {
+                require_vibe_local_review()?;
             } else {
-                bail!("local-auth review is supported only for Codex or Antigravity");
+                bail!("local-auth review is supported only for Codex, Antigravity, or Vibe");
             }
             None
         }
@@ -3212,7 +3228,7 @@ fn selection_input_for_role_with_assessment(
     )?;
     // Account catalogs are combined before adding operator-declared lanes.
     if account_observation.is_none() {
-        append_vibe_worker_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
+        append_vibe_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
         append_deepseek_worker_catalog(
             &mut catalogs,
             role,
@@ -3350,7 +3366,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         &input.task,
         &input.priors,
     )?;
-    append_vibe_worker_catalog(
+    append_vibe_catalog(
         &mut input.catalogs,
         args.role,
         args.debug_override.as_ref(),
@@ -3687,20 +3703,34 @@ fn append_deepseek_worker_catalog(
     Ok(())
 }
 
-/// Vibe is a non-delegating terminal Worker lane. Its operator-declared menu
-/// requires a frozen bound executable and operator prior rows. With both, its
-/// models are automatic Worker candidates ranked by the ordinary selector; an
-/// explicit Worker override for another runtime keeps Vibe out.
-fn append_vibe_worker_catalog(
+/// Vibe (`vibe`) is exposed across managed-worktree terminal Workers, read-only
+/// Researcher/Auditor/GateClassifier profiles, Supervisor acceptance selection,
+/// and read-only captured-envelope ChildOrchestrator delegation when a frozen
+/// bound executable and operator prior rows are present. GitPublication and
+/// UnknownJudgment remain excluded fail-closed.
+fn append_vibe_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<()> {
-    if role != AgentRole::Worker
+    let role_admitted = matches!(
+        role,
+        AgentRole::Worker
+            | AgentRole::Researcher
+            | AgentRole::Auditor
+            | AgentRole::GateClassifier
+            | AgentRole::Supervisor
+            | AgentRole::ChildOrchestrator
+    );
+    let authority_admitted = !matches!(
+        task.authority_role,
+        AuthorityRole::GitPublication | AuthorityRole::UnknownJudgment
+    );
+    if !role_admitted
+        || !authority_admitted
         || debug_override.is_some_and(|request| request.candidate.runtime != "vibe")
-        || task.authority_role != AuthorityRole::TerminalLeaf
         || catalogs.iter().any(|catalog| catalog.runtime == "vibe")
     {
         return Ok(());
@@ -3724,12 +3754,13 @@ fn append_vibe_worker_catalog(
     Ok(())
 }
 
-/// Antigravity (`agy`) is exposed to managed-worktree terminal Workers and
-/// read-only Researcher, Auditor, and GateClassifier selection profiles when a
-/// bound frozen executable and prior rows are present. Coordinator / delegating
-/// roles (`Supervisor`, `ChildOrchestrator`) and prohibited authorities
-/// (`Delegating`, `AcceptanceGate`, `ConflictResolution`, `GitPublication`)
-/// remain excluded so selection matches launch and acceptance enforcement.
+/// Antigravity (`agy`) is exposed to managed-worktree terminal Workers,
+/// read-only Researcher, Auditor, and GateClassifier selection profiles, and
+/// Supervisor (`AcceptanceGate`) selection when a bound frozen executable and
+/// prior rows are present. Delegating coordinator roles (`ChildOrchestrator`,
+/// `Delegating`) and prohibited authorities (`ConflictResolution`,
+/// `GitPublication`, `UnknownJudgment`) remain excluded because live `agy`
+/// lacks preventive CLI subagent disablement.
 fn append_antigravity_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
@@ -3739,12 +3770,15 @@ fn append_antigravity_catalog(
 ) -> Result<()> {
     let role_admitted = matches!(
         role,
-        AgentRole::Worker | AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        AgentRole::Worker
+            | AgentRole::Researcher
+            | AgentRole::Auditor
+            | AgentRole::GateClassifier
+            | AgentRole::Supervisor
     );
     let authority_admitted = !matches!(
         task.authority_role,
         AuthorityRole::Delegating
-            | AuthorityRole::AcceptanceGate
             | AuthorityRole::ConflictResolution
             | AuthorityRole::GitPublication
             | AuthorityRole::UnknownJudgment

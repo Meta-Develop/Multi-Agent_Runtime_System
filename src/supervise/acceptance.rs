@@ -446,7 +446,10 @@ fn managed_parent_continuation_admitted(
 ) -> bool {
     assignment.role == AgentRole::ChildOrchestrator
         && !assignment.worker_assignments.is_empty()
-        && runtime == SupervisorRuntime::Codex
+        && matches!(
+            runtime,
+            SupervisorRuntime::Codex | SupervisorRuntime::ClaudeCode | SupervisorRuntime::Vibe
+        )
         && !evidence_only
 }
 
@@ -516,6 +519,8 @@ fn collect_child_report_from_source(
                     && external_command.uses_gemini_bridge())
                     || runtime == SupervisorRuntime::DeepSeek
                     || runtime == SupervisorRuntime::Antigravity
+                    || runtime == SupervisorRuntime::ClaudeCode
+                    || runtime == SupervisorRuntime::Vibe
                 {
                     read_researcher_native_report(external_run.output_last_message(), report_path)
                 } else {
@@ -739,6 +744,63 @@ fn collect_child_report_from_source(
                 assignment,
                 &report,
             )
+        } else if runtime == SupervisorRuntime::ClaudeCode {
+            external_run
+                .verify_claude_read_only_evidence(external_command)
+                .and_then(|_| {
+                    if !report.commands_run.is_empty() || !report.validation_results.is_empty() {
+                        bail!("Claude read-only researcher cannot attest shell or check commands");
+                    }
+                    if report.status == ReviewStatus::Succeeded {
+                        let paths =
+                            crate::runtime_adapter::claude::extract_read_only_inspected_paths(
+                                external_run.stdout_bytes(),
+                                &external_command.cwd,
+                            );
+                        for assigned in &assignment.assigned_paths {
+                            let display = assigned.display().to_string();
+                            let expected =
+                                crate::runtime_adapter::antigravity::verify_contained_source_path(
+                                    assigned,
+                                    &external_command.cwd,
+                                )?;
+                            if !paths.contains(&expected) {
+                                bail!(
+                                    "Claude read-only research has no matching successful Read of assigned path {display}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+        } else if runtime == SupervisorRuntime::Vibe {
+            external_run
+                .verify_vibe_read_only_evidence(external_command)
+                .and_then(|_| {
+                    if !report.commands_run.is_empty() || !report.validation_results.is_empty() {
+                        bail!("Vibe read-only researcher cannot attest shell or check commands");
+                    }
+                    if report.status == ReviewStatus::Succeeded {
+                        let paths = crate::runtime_adapter::vibe::extract_read_only_inspected_paths(
+                            external_run.stdout_bytes(),
+                            &external_command.cwd,
+                        );
+                        for assigned in &assignment.assigned_paths {
+                            let display = assigned.display().to_string();
+                            let expected =
+                                crate::runtime_adapter::antigravity::verify_contained_source_path(
+                                    assigned,
+                                    &external_command.cwd,
+                                )?;
+                            if !paths.contains(&expected) {
+                                bail!(
+                                    "Vibe read-only research has no matching successful read_file of assigned path {display}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                })
         } else {
             Err(anyhow!(
                 "researcher command evidence requires a trusted read-only Codex launch"
@@ -820,6 +882,66 @@ fn collect_child_report_from_source(
     {
         if let Err(error) = verify_antigravity_writable_evidence(external_run, external_command) {
             let message = format!("Antigravity writable worker custody rejected: {error:#}");
+            report_shape_problems.push(message.clone());
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::ClaudeCode
+        && external_command.workspace_access == WorkspaceAccess::ReadOnly
+        && assignment.role != AgentRole::Researcher
+    {
+        let native = external_run
+            .verify_claude_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("Claude read-only review cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            let message = format!("Claude read-only review custody rejected: {error:#}");
+            report_shape_problems.push(message.clone());
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message,
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::Vibe
+        && external_command.workspace_access == WorkspaceAccess::ReadOnly
+        && assignment.role != AgentRole::Researcher
+    {
+        let native = external_run
+            .verify_vibe_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("Vibe read-only review cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            let message = format!("Vibe read-only review custody rejected: {error:#}");
             report_shape_problems.push(message.clone());
             report.status = ReviewStatus::Failed;
             report.accepted = false;
@@ -1468,6 +1590,56 @@ pub(super) fn collect_parent_auditor_report(
             report.findings.push(Finding {
                 severity: FindingSeverity::Error,
                 message: format!("Antigravity native auditor custody rejected: {error:#}"),
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::ClaudeCode {
+        let native = external_run
+            .verify_claude_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("Claude native auditor cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!("Claude native auditor custody rejected: {error:#}"),
+                paths: vec![report_path.to_path_buf()],
+            });
+        }
+    }
+    if runtime == SupervisorRuntime::Vibe {
+        let native = external_run
+            .verify_vibe_read_only_evidence(external_command)
+            .and_then(|_| {
+                if !report.commands_run.is_empty()
+                    || report
+                        .validation_results
+                        .iter()
+                        .any(|v| !v.command.is_empty())
+                {
+                    bail!("Vibe native auditor cannot attest shell or check commands");
+                }
+                Ok(())
+            });
+        if let Err(error) = native {
+            report.status = ReviewStatus::Failed;
+            report.accepted = false;
+            report.rejected = true;
+            report.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!("Vibe native auditor custody rejected: {error:#}"),
                 paths: vec![report_path.to_path_buf()],
             });
         }
