@@ -2010,6 +2010,8 @@ fn remove_gc_candidate(
         owned_branch_oid: binding
             .branch_created_by_mars
             .then(|| binding.created_branch_oid.clone()),
+        created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+        created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
         binding: Some(binding.clone()),
         delete_branch: false,
         force: true,

@@ -92,6 +92,8 @@ fn prepare_run_retirement_operation(
         branch_preexisting_oid: None,
         branch_ownership: ManagedBranchOwnership::CreatedByMars,
         owned_branch_oid: Some(binding.created_branch_oid.clone()),
+        created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+        created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
         binding: Some(binding.clone()),
         delete_branch: true,
         force: true,
@@ -263,6 +265,8 @@ fn run_retirement_preserves_preexisting_and_unknown_branch_ownership() -> Result
         branch_preexisting_oid: None,
         branch_ownership: ManagedBranchOwnership::Unknown,
         owned_branch_oid: Some(binding.created_branch_oid.clone()),
+        created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+        created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
         binding: Some(binding.clone()),
         delete_branch: true,
         force: true,
@@ -930,7 +934,13 @@ fn run_retirement_refuses_deleting_branch_checked_out_in_primary_worktree() -> R
     repo.set_head("refs/heads/checked-out-retiring")?;
 
     let branch_stamp = capture_loose_branch_ref_stamp(&repo, "checked-out-retiring")?;
-    let branch_reflog_first_line = capture_branch_reflog_first_line(&repo, "checked-out-retiring")?;
+    let branch_reflog_first_line = Some(write_mars_branch_creation_reflog(
+        &repo,
+        "checked-out-retiring",
+        head_oid,
+        1,
+        "test-checked-out-nonce",
+    )?);
     let dummy_identity = FileIdentity { device: 1, file: 1 };
     let test_binding = ManagedWorktreeBinding {
         name: "checked-out-retiring".to_string(),
@@ -1096,6 +1106,8 @@ fn run_retirement_handles_foreign_lock_abandoned_create_and_neutral_arbitration_
                     branch_preexisting_oid: None,
                     branch_ownership: ManagedBranchOwnership::CreatedByMars,
                     owned_branch_oid: None,
+                    created_branch_ref_stamp: None,
+                    created_branch_reflog_first_line: None,
                     binding: None,
                     delete_branch: false,
                     force: false,
@@ -1708,6 +1720,311 @@ fn run_retirement_guards_claims_contention_submodules_prequarantine_checkout_and
                 .is_ok(),
             "branch must remain preserved when metadata quarantine fails closed"
         );
+    }
+
+    // 11. Moved-tip branch (`MergedInto`) whose reflog chain was broken by delete+recreate
+    //     (even if a stale reflog with the original first line survived) -> preserved!
+    {
+        let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "moved-broken-reflog".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let lane_oid = commit_in_worktree(&record.path, "work.txt", "data\n", "lane commit")?;
+        repo.reference("refs/heads/trunk-merged", lane_oid, true, "merge lane")?;
+        // Simulate libgit2 leaving the old reflog behind while a user recreated the branch
+        // via `0000... -> lane_oid` (appending a reset entry that breaks the chain).
+        let reflog_path = loose_local_branch_reflog_path(&repo, &record.branch);
+        let existing_log = fs::read_to_string(&reflog_path)?;
+        let tampered_log = format!(
+            "{existing_log}0000000000000000000000000000000000000000 {lane_oid} User <user@example.com> 1700000000 +0000\tbranch: recreated\n"
+        );
+        fs::write(&reflog_path, tampered_log)?;
+
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: Some("refs/heads/trunk-merged".to_string()),
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::BranchNotOwnedByMars)
+        );
+        assert!(record.path.exists());
+        assert!(repo
+            .find_reference(&format!("refs/heads/{}", record.branch))
+            .is_ok());
+    }
+
+    // 12. Container-backed metadata quarantine (`<metadata_quarantine>/payload/refs/worktree/keep`)
+    //     in WorktreeQuarantined / WorktreeDeleted -> inspects `payload/` via quarantined_payload_root,
+    //     fails closed, and preserves the private ref!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "container-meta-private-ref".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let (store, binding, wt_q, meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "container-meta-private-ref",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        // Quarantine worktree normally, then quarantine metadata via container-backed move.
+        fs::rename(&binding.path, &wt_q)?;
+        let metadata_root_path = store.repository.common_dir.join("worktrees");
+        let meta_root = SafeRoot::open_existing(&metadata_root_path)?;
+        let meta_q_name = meta_q.file_name().expect("meta_q name");
+        let _quarantined = quarantine_bound_directory(
+            &metadata_root_path,
+            &binding.metadata_dir,
+            &meta_q,
+            &binding.metadata_dir_identity,
+        )?;
+        assert!(!binding.metadata_dir.exists());
+        // Add a worktree-private ref inside `payload/refs/worktree/keep`.
+        let payload_root = crate::safe_state::quarantined_payload_root(
+            &meta_root,
+            meta_q_name,
+            &binding.metadata_dir_identity,
+        )?
+        .expect("container payload root");
+        let private_ref = payload_root
+            .path()
+            .join("refs")
+            .join("worktree")
+            .join("keep");
+        fs::create_dir_all(private_ref.parent().expect("parent"))?;
+        fs::write(&private_ref, format!("{head_oid}\n"))?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let op = registry
+                .operations
+                .get_mut("container-meta-private-ref")
+                .expect("op");
+            op.phase = ManagedWorktreeOperationPhase::WorktreeQuarantined;
+            op.worktree_quarantine_identity = Some(binding.path_identity.clone());
+            store.save(&lock, &mut registry)?;
+        }
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+                .expect_err("container-backed metadata with private ref must fail closed");
+            assert!(
+                format!("{err:#}").contains("worktree-private Git references"),
+                "unexpected error: {err:#}"
+            );
+            assert!(private_ref.exists());
+        }
+        // Also verify WorktreeDeleted phase inspects container-backed payload before deletion!
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let op = registry
+                .operations
+                .get_mut("container-meta-private-ref")
+                .expect("op");
+            op.phase = ManagedWorktreeOperationPhase::WorktreeDeleted;
+            op.metadata_quarantine_identity = Some(binding.metadata_dir_identity.clone());
+            store.save(&lock, &mut registry)?;
+        }
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+                .expect_err("WorktreeDeleted container metadata with private ref must fail closed");
+            assert!(
+                format!("{err:#}").contains("worktree-private Git references"),
+                "unexpected error: {err:#}"
+            );
+            assert!(private_ref.exists());
+            assert!(repo
+                .find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok());
+        }
+    }
+
+    // 13. GC dry-run and targets-only modes MUST NOT execute pending RunRetirement operations!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "gc-dry-run-pending-retire".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let (_store, binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "gc-dry-run-pending-retire",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        let dry_report = manager.gc(WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: true,
+            remove_targets: false,
+            targets_only: false,
+            retention: WorktreeRetentionPolicy::default(),
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        })?;
+        assert!(dry_report.dry_run);
+        assert!(
+            binding.path.exists(),
+            "dry-run GC must not remove pending RunRetirement worktree"
+        );
+        assert!(
+            repo.find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok(),
+            "dry-run GC must not delete pending RunRetirement branch"
+        );
+        let targets_only_report = manager.gc(WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: false,
+            remove_targets: true,
+            targets_only: true,
+            retention: WorktreeRetentionPolicy::default(),
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        })?;
+        assert!(targets_only_report.targets_only);
+        assert!(
+            binding.path.exists(),
+            "targets-only GC must not remove pending RunRetirement worktree"
+        );
+        assert!(
+            repo.find_reference(&format!("refs/heads/{}", record.branch))
+                .is_ok(),
+            "targets-only GC must not delete pending RunRetirement branch"
+        );
+    }
+
+    // 14. Post-attempt crash (`branch_delete_attempted == true`) where retiring branch is already
+    //     absent AND a surviving `<retiring_ref>.lock` exists -> completes idempotently WITHOUT
+    //     deleting the surviving `.lock` file!
+    {
+        let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, _incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "absent-branch-surviving-lock".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        let (store, binding, _wt_q, _meta_q) = prepare_run_retirement_operation(
+            &repo,
+            "absent-branch-surviving-lock",
+            RunRetirementBranchEligibility::ZeroCommit {
+                base_oid: head_oid.to_string(),
+            },
+            head_oid,
+        )?;
+        fs::remove_dir_all(&binding.path)?;
+        fs::remove_dir_all(&binding.metadata_dir)?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let op = registry
+                .operations
+                .get_mut("absent-branch-surviving-lock")
+                .expect("op");
+            op.phase = ManagedWorktreeOperationPhase::MetadataDeleted;
+            if let Some(ManagedRemovalSafety::RunRetirement {
+                branch_delete_attempted,
+                ..
+            }) = op.removal_safety.as_mut()
+            {
+                *branch_delete_attempted = true;
+            }
+            store.save(&lock, &mut registry)?;
+        }
+        let ref_name = format!("refs/heads/{}", record.branch);
+        repo.find_reference(&ref_name)?.delete()?;
+        let retiring_lock_path = repo.commondir().join(format!("{ref_name}.lock"));
+        if let Some(parent) = retiring_lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&retiring_lock_path, b"foreign-or-residual-lock")?;
+
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        recover_pending_operations(&repo, &store, &lock, &mut registry)?;
+        assert!(!registry
+            .operations
+            .contains_key("absent-branch-surviving-lock"));
+        assert!(!registry
+            .records
+            .contains_key("absent-branch-surviving-lock"));
+        assert!(
+            retiring_lock_path.exists(),
+            "idempotent recovery must preserve foreign/residual lock file without deleting it"
+        );
+    }
+
+    // 15. Legacy binding lacking creation-time ownership proof (`created_branch_ref_stamp: None`)
+    //     is preserved by `retire_run_lane` AND legacy `CreateObserved` recovers cleanly!
+    {
+        let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+        let manager = WorktreeManager::new(&repo_path);
+        let (record, incarnation) =
+            manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+                agent_id: "legacy-binding-lane".to_string(),
+                branch: None,
+                base: None,
+                worktree_root: None,
+            })?;
+        // Strip creation-time proof fields to simulate a pre-upgrade registry record.
+        let store = ManagedWorktreeRegistryStore::open(&repo)?;
+        {
+            let lock = store.lock()?;
+            let mut registry = store.load(&lock)?;
+            let b = registry
+                .records
+                .get_mut("legacy-binding-lane")
+                .expect("binding");
+            b.created_branch_ref_stamp = None;
+            b.created_branch_reflog_first_line = None;
+            store.save(&lock, &mut registry)?;
+        }
+        let outcome = manager.retire_run_lane(RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        })?;
+        assert_eq!(outcome.status, RunLaneRetirementStatus::Preserved);
+        assert_eq!(
+            outcome.reason,
+            Some(RunLanePreservationReason::BranchNotOwnedByMars)
+        );
+        assert!(record.path.exists());
+        assert!(repo
+            .find_reference(&format!("refs/heads/{}", record.branch))
+            .is_ok());
     }
     Ok(())
 }

@@ -1534,6 +1534,10 @@ struct ManagedWorktreeOperation {
     branch_preexisting_oid: Option<String>,
     branch_ownership: ManagedBranchOwnership,
     owned_branch_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_branch_ref_stamp: Option<BranchRefStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_branch_reflog_first_line: Option<String>,
     binding: Option<ManagedWorktreeBinding>,
     delete_branch: bool,
     force: bool,
@@ -3268,6 +3272,8 @@ impl WorktreeManager {
                 branch_preexisting_oid,
                 branch_ownership,
                 owned_branch_oid: None,
+                created_branch_ref_stamp: None,
+                created_branch_reflog_first_line: None,
                 binding: None,
                 delete_branch: false,
                 force: cfg!(test),
@@ -3366,61 +3372,91 @@ impl WorktreeManager {
             return Err(error);
         }
 
-        let branch_oid =
-            match (|| -> Result<Oid> {
-                let (branch, created_by_mars) =
-                    ensure_branch_for_creation(&repo, &branch_name, &commit, creation_policy)?;
-                let branch_oid = branch.get().target().with_context(|| {
-                    format!("local branch '{branch_name}' has no direct target")
-                })?;
-                let preexisting_oid = registry
-                    .operations
-                    .get(&name)
-                    .and_then(|operation| operation.branch_preexisting_oid.as_deref())
-                    .map(Oid::from_str)
-                    .transpose()
-                    .context("create operation has malformed pre-existing branch OID")?;
-                match (created_by_mars, preexisting_oid) {
-                    (true, None) if branch_oid == commit.id() => {}
-                    (true, None) => {
-                        bail!("newly created branch changed before ownership was persisted")
-                    }
-                    (true, Some(_)) => {
-                        bail!("a pre-existing branch disappeared during worktree creation")
-                    }
-                    (false, Some(expected)) if branch_oid == expected => {}
-                    (false, Some(_)) => {
-                        bail!("pre-existing branch changed before worktree creation")
-                    }
-                    (false, None) => {
-                        bail!("branch appeared concurrently before worktree creation")
-                    }
+        let branch_oid = match (|| -> Result<Oid> {
+            let (branch, created_by_mars) =
+                ensure_branch_for_creation(&repo, &branch_name, &commit, creation_policy)?;
+            let branch_oid = branch
+                .get()
+                .target()
+                .with_context(|| format!("local branch '{branch_name}' has no direct target"))?;
+            let preexisting_oid = registry
+                .operations
+                .get(&name)
+                .and_then(|operation| operation.branch_preexisting_oid.as_deref())
+                .map(Oid::from_str)
+                .transpose()
+                .context("create operation has malformed pre-existing branch OID")?;
+            match (created_by_mars, preexisting_oid) {
+                (true, None) if branch_oid == commit.id() => {}
+                (true, None) => {
+                    bail!("newly created branch changed before ownership was persisted")
                 }
+                (true, Some(_)) => {
+                    bail!("a pre-existing branch disappeared during worktree creation")
+                }
+                (false, Some(expected)) if branch_oid == expected => {}
+                (false, Some(_)) => {
+                    bail!("pre-existing branch changed before worktree creation")
+                }
+                (false, None) => {
+                    bail!("branch appeared concurrently before worktree creation")
+                }
+            }
+            let (created_branch_ref_stamp, created_branch_reflog_first_line) = if created_by_mars {
+                let _branch_guard = lock_branch_reference(&repo, &branch_name)?;
+                let current_oid = local_branch_oid(&repo, &branch_name)?
+                    .with_context(|| format!("newly created branch '{branch_name}' disappeared"))?;
+                if current_oid != branch_oid {
+                    bail!(
+                                "newly created branch '{branch_name}' changed before ownership proof was captured"
+                            );
+                }
+                let active_incarnation =
+                    registry_store.active_incarnation(&registry_lock, &name)?;
+                let reflog_line = write_mars_branch_creation_reflog(
+                    &repo,
+                    &branch_name,
+                    branch_oid,
+                    active_incarnation.generation,
+                    &active_incarnation.nonce,
+                )?;
+                let stamp = capture_loose_branch_ref_stamp(&repo, &branch_name)?;
                 let operation = registry.operations.get_mut(&name).context(
                     "create operation disappeared before branch ownership was persisted",
                 )?;
-                operation.branch_ownership = if created_by_mars {
-                    ManagedBranchOwnership::CreatedByMars
-                } else {
-                    ManagedBranchOwnership::Preexisting
-                };
-                operation.owned_branch_oid = created_by_mars.then(|| branch_oid.to_string());
+                operation.branch_ownership = ManagedBranchOwnership::CreatedByMars;
+                operation.owned_branch_oid = Some(branch_oid.to_string());
+                operation.created_branch_ref_stamp = stamp.clone();
+                operation.created_branch_reflog_first_line = Some(reflog_line.clone());
                 registry_store.save(&registry_lock, &mut registry)?;
-                drop(branch);
-                Ok(branch_oid)
-            })() {
-                Ok(branch_oid) => branch_oid,
-                Err(error) => {
-                    return recover_failed_create(
-                        &repo,
-                        &registry_store,
-                        &registry_lock,
-                        &mut registry,
-                        cleanliness,
-                        error,
-                    );
-                }
+                (stamp, Some(reflog_line))
+            } else {
+                let operation = registry.operations.get_mut(&name).context(
+                    "create operation disappeared before branch ownership was persisted",
+                )?;
+                operation.branch_ownership = ManagedBranchOwnership::Preexisting;
+                operation.owned_branch_oid = None;
+                operation.created_branch_ref_stamp = None;
+                operation.created_branch_reflog_first_line = None;
+                registry_store.save(&registry_lock, &mut registry)?;
+                (None, None)
             };
+            let _ = (created_branch_ref_stamp, created_branch_reflog_first_line);
+            drop(branch);
+            Ok(branch_oid)
+        })() {
+            Ok(branch_oid) => branch_oid,
+            Err(error) => {
+                return recover_failed_create(
+                    &repo,
+                    &registry_store,
+                    &registry_lock,
+                    &mut registry,
+                    cleanliness,
+                    error,
+                );
+            }
+        };
         registry = registry_store.load(&registry_lock)?;
         let prepared_operation = match registry.operations.get(&name).cloned() {
             Some(operation) => operation,
@@ -3904,6 +3940,8 @@ impl WorktreeManager {
                 branch_preexisting_oid: None,
                 branch_ownership: ManagedBranchOwnership::CreatedByMars,
                 owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
                 binding: Some(binding.clone()),
                 delete_branch: true,
                 force: true,
@@ -4132,6 +4170,8 @@ impl WorktreeManager {
                 owned_branch_oid: binding
                     .branch_created_by_mars
                     .then(|| binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
                 binding: Some(binding.clone()),
                 delete_branch,
                 force,
@@ -4510,7 +4550,16 @@ impl WorktreeManager {
         let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
         let registry_lock = registry_store.lock()?;
         let mut registry = registry_store.load(&registry_lock)?;
-        recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
+        if options.dry_run || options.targets_only {
+            recover_pending_operations_skipping_run_retirement(
+                &repo,
+                &registry_store,
+                &registry_lock,
+                &mut registry,
+            )?;
+        } else {
+            recover_pending_operations(&repo, &registry_store, &registry_lock, &mut registry)?;
+        }
         validate_retry_supersession_authorities(
             &repo,
             &registry_store.repository,
