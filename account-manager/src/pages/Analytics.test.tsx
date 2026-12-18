@@ -111,7 +111,9 @@ describe('Analytics page', () => {
 
     await waitFor(() => {
       expect(
-        screen.getByRole('img', { name: 'Runtime selection share donut chart' }),
+        screen.getByRole('img', {
+          name: 'Runtime selection share donut chart',
+        }),
       ).toBeInTheDocument()
     })
     const scopeRegion = screen.getByLabelText('Observation scope')

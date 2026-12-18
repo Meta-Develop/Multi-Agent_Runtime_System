@@ -8,10 +8,7 @@ import {
 import type { SessionRun } from '@/lib/sessions'
 import type { ProviderQuotaList } from '@/types'
 
-function makeRun(
-  id: string,
-  overrides: Partial<SessionRun> = {},
-): SessionRun {
+function makeRun(id: string, overrides: Partial<SessionRun> = {}): SessionRun {
   return {
     run_id: id,
     kind: 'task',
@@ -132,17 +129,29 @@ describe('analytics pure helpers', () => {
       makeRun('failed-report', {
         state: 'exited',
         terminal: true,
-        mars: { available: true, runtime: 'codex', source_report_success: false },
+        mars: {
+          available: true,
+          runtime: 'codex',
+          source_report_success: false,
+        },
       }),
       makeRun('active', {
         state: 'running',
         terminal: false,
-        mars: { available: true, runtime: 'codex', source_report_success: null },
+        mars: {
+          available: true,
+          runtime: 'codex',
+          source_report_success: null,
+        },
       }),
       makeRun('stopped', {
         state: 'stopped',
         terminal: true,
-        mars: { available: true, runtime: 'codex', source_report_success: null },
+        mars: {
+          available: true,
+          runtime: 'codex',
+          source_report_success: null,
+        },
       }),
     ])
 
