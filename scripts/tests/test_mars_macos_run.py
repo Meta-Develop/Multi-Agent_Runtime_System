@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -59,6 +60,22 @@ class MarsMacosRunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.lock_dir = self.tmp.name
+        self.machine_id = 'abcdef0123456789abcdef0123456789'
+        self._write_record()
+
+    def _write_record(self, vm='mars-linux', created_by='mars-macos-setup',
+                      provider='lima', name='mars-linux', machine_id=None):
+        mid = self.machine_id if machine_id is None else machine_id
+        path = MOD.vm_record_path(self.lock_dir, vm)
+        with open(path, 'w', encoding='utf-8') as stream:
+            stream.write(
+                f'created_by={created_by}\n'
+                'created_at=2026-12-18T00:00:00Z\n'
+                f'provider={provider}\n'
+                f'name={name}\n'
+                f'machine_id={mid}\n'
+            )
+        return path
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -172,6 +189,8 @@ class MarsMacosRunTests(unittest.TestCase):
         dispatched = []
 
         def fake_run(argv, capture=False, timeout=None, input_data=None):
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
                 return FakeResult(0, 'ok\n')
             if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
@@ -216,6 +235,8 @@ class MarsMacosRunTests(unittest.TestCase):
 
         def fake_run(argv, capture=False, timeout=None, input_data=None):
             calls.append(argv)
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
                 return FakeResult(0, 'ok\n')
             if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
@@ -261,6 +282,8 @@ class MarsMacosRunTests(unittest.TestCase):
     def test_rejects_overlay_and_symlink_alias_overlap_on_execute(self):
         def make_runner(mount_entries):
             def fake_run(argv, capture=False, timeout=None, input_data=None):
+                if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                    return FakeResult(0, self.machine_id + '\n')
                 if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
                     return FakeResult(0, 'ok\n')
                 if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
@@ -303,6 +326,8 @@ class MarsMacosRunTests(unittest.TestCase):
     def test_leftover_system_unit_and_active_marker_block_readmission(self):
         # System manager reports leftover mars-macos-apt or mars-process unit
         def leftover_run(argv, capture=False, timeout=None, input_data=None):
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
                 return FakeResult(0, 'ok\n')
             if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
@@ -342,6 +367,8 @@ class MarsMacosRunTests(unittest.TestCase):
         def mismatch_run(argv, capture=False, timeout=None, input_data=None):
             if argv == ['/opt/local/mars', '--version']:
                 return FakeResult(0, OTHER_VERSION)
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, self.machine_id + '\n')
             if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
                 return FakeResult(0, 'ok\n')
             if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
@@ -370,6 +397,33 @@ class MarsMacosRunTests(unittest.TestCase):
         ], runner=mismatch_run)
         self.assertEqual(rc, 0)
         self.assertIn('version_mismatch_allowed', err)
+
+    def test_execute_refuses_runbook_vm_and_mismatched_machine_id(self):
+        # Manual qualification runbook VM must be rejected by mars-macos-run.py
+        self._write_record(created_by='mars-macos-interim-qualification-runbook')
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=lambda *a, **kw: FakeResult(0, self.machine_id + '\n'))
+        self.assertEqual(rc, 1)
+        self.assertIn('mars-macos-interim-qualification-runbook', err)
+
+        # Mismatched live machine-id must be rejected
+        self._write_record(created_by='mars-macos-setup')
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=lambda *a, **kw: FakeResult(0, '00000000000000000000000000000000\n'))
+        self.assertEqual(rc, 1)
+        self.assertIn('machine-id', err)
+
+    def test_real_command_helper_handles_text_input_without_stdin_conflict(self):
+        res = MOD.command([sys.executable, '-c', 'import sys; sys.stdout.write(sys.stdin.read())'],
+                          capture=True, input_data='hello-mars')
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, 'hello-mars')
 
 
 if __name__ == '__main__':

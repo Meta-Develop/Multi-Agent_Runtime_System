@@ -110,17 +110,18 @@ def check_separation(left, right, message):
 def command(argv, capture=False, timeout=None, input_data=None):
     """Shell-free host runner with close_fds=True."""
     options = {
-        'stdin': subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
         'close_fds': True,
         'check': False,
         'text': True,
         'encoding': 'utf-8',
         'timeout': timeout,
     }
-    if capture:
-        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if input_data is not None:
         options['input'] = input_data
+    else:
+        options['stdin'] = subprocess.DEVNULL
+    if capture:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return subprocess.run(argv, **options)
 
 
@@ -613,6 +614,42 @@ def probe_macos_version(macos_mars, run):
     return probe_output(run, [macos_mars, '--version'])
 
 
+def vm_record_path(lock_dir, vm):
+    return os.path.join(lock_dir, f'{vm}.vm-record')
+
+
+def verify_vm_ownership(lock_dir, vm, run):
+    """Verify existing VM matches mars-macos-setup ownership record and live /etc/machine-id."""
+    record_path = vm_record_path(lock_dir, vm)
+    require(os.path.lexists(record_path), f'VM ownership record missing: {record_path}')
+    info = os.lstat(record_path)
+    import stat as stat_mod
+    require(stat_mod.S_ISREG(info.st_mode),
+            f'VM ownership record must be a regular non-symlink file: {record_path}')
+    with open(record_path, 'r', encoding='utf-8') as stream:
+        lines = stream.read().splitlines()
+    fields = {}
+    for line in lines:
+        if '=' in line and not line.startswith('NAME'):
+            key, _, val = line.partition('=')
+            if key in ('created_by', 'created_at', 'provider', 'name', 'machine_id'):
+                require(key not in fields, f'Duplicate key {key!r} in VM record')
+                fields[key] = val
+    require(fields.get('created_by') == 'mars-macos-setup',
+            f'Refusing to execute in VM {vm!r}: ownership record created_by={fields.get("created_by")!r} '
+            '(expected \'mars-macos-setup\')')
+    require(fields.get('provider') == 'lima',
+            f'Refusing to execute in VM {vm!r}: ownership record provider is not lima')
+    require(fields.get('name') == vm,
+            f'Refusing to execute in VM {vm!r}: ownership record name mismatch')
+    recorded_id = fields.get('machine_id', '')
+    require(clean_text(recorded_id) and len(recorded_id) >= 16,
+            f'VM ownership record has invalid machine_id for {vm!r}')
+    live_id = probe_output(run, lima_shell_prefix(vm, '/') + ['/bin/cat', '/etc/machine-id']).strip()
+    require(live_id == recorded_id,
+            f'VM {vm!r} live /etc/machine-id does not match recorded ownership file')
+
+
 def vm_lock_path(lock_dir, vm):
     return os.path.join(lock_dir, f'.mars-macos-vm-{vm}.lock')
 
@@ -755,6 +792,7 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                 require(not os.path.lexists(active_marker),
                         f'Refusing execution: unresolved active execution marker exists ({active_marker})')
 
+            verify_vm_ownership(lock_dir, vm, run)
             verify_guest_isolation(vm, run)
             if guest_mars is None:
                 guest_mars = resolve_guest_mars(vm, repo, run)
