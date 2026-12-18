@@ -8122,6 +8122,36 @@ pub fn resume_supervisor_run(
     // Without Unix safe-root handles, let checkpoint opening produce the typed refusal.
     #[cfg(unix)]
     if let Some(report) = read_finalized_supervisor_report(&repo, &run_id)? {
+        if let Ok((mut checkpoint, snapshot)) =
+            open_supervisor_checkpoint_for_resume(&repo, &run_id)
+        {
+            if snapshot.finalized {
+                if let Some(plan) = snapshot.final_report.as_ref() {
+                    if plan.report == report && !plan.retirement_incarnations.is_empty() {
+                        let outstanding: Vec<_> = plan
+                            .retirement_incarnations
+                            .iter()
+                            .filter(|inc| {
+                                !snapshot.settled_retirement_incarnations.contains(&(
+                                    inc.name.clone(),
+                                    inc.generation,
+                                    inc.nonce.clone(),
+                                ))
+                            })
+                            .cloned()
+                            .collect();
+                        if !outstanding.is_empty() {
+                            super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                                &repo,
+                                &report,
+                                &outstanding,
+                                Some(&mut checkpoint),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         return Ok(SupervisorResumeReport {
             run_id,
             repo: PathBuf::from("."),
@@ -8331,6 +8361,28 @@ pub fn resume_supervisor_run(
         .context("resumed supervise finalization did not publish a verified final report")?;
     if report != plan.report {
         bail!("resumed finalized report differs from its authenticated checkpoint plan");
+    }
+    if !plan.retirement_incarnations.is_empty() {
+        let outstanding: Vec<_> = plan
+            .retirement_incarnations
+            .iter()
+            .filter(|inc| {
+                !snapshot.settled_retirement_incarnations.contains(&(
+                    inc.name.clone(),
+                    inc.generation,
+                    inc.nonce.clone(),
+                ))
+            })
+            .cloned()
+            .collect();
+        if !outstanding.is_empty() {
+            super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                &repo,
+                &report,
+                &outstanding,
+                Some(&mut checkpoint),
+            );
+        }
     }
     Ok(SupervisorResumeReport {
         run_id,

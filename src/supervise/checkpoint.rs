@@ -22,6 +22,7 @@ const PHASE_FINAL_REPORT_PLANNED: &str = "final_report_planned";
 const PHASE_FINAL_REPORT_COMMITTED: &str = "final_report_committed";
 const PHASE_FINALIZATION_STARTED: &str = "artifact_finalization_started";
 const PHASE_FINALIZED: &str = "artifact_finalized";
+const PHASE_RUN_LANE_RETIREMENT_DISPOSITION: &str = "run_lane_retirement_disposition";
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -136,6 +137,18 @@ struct FinalReportPlannedCheckpoint {
     budget: Option<RunBudgetReport>,
     report_json: String,
     publish_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retirement_incarnations: Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunLaneRetirementDispositionCheckpoint {
+    version: u32,
+    lane_name: String,
+    generation: u64,
+    nonce: String,
+    settled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +195,7 @@ pub(super) struct FinalReportResumePlan {
     pub(super) artifact: ArtifactRunResumeBinding,
     pub(super) artifact_committed: bool,
     pub(super) publish_requested: bool,
+    pub(super) retirement_incarnations: Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
 }
 
 #[derive(Debug)]
@@ -192,6 +206,7 @@ pub(super) struct SupervisorCheckpointSnapshot {
     pub(super) final_report: Option<FinalReportResumePlan>,
     pub(super) finalization_started: bool,
     pub(super) finalized: bool,
+    pub(super) settled_retirement_incarnations: BTreeSet<(String, u64, String)>,
     pub(super) run_budget: RunBudgetReport,
     live_reservations: BTreeMap<u64, BudgetReservation>,
     primary_base: Oid,
@@ -523,11 +538,22 @@ impl SupervisorCheckpointWriter {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn final_report_planned(
         &mut self,
         report: &SupervisorFinalReport,
         report_bytes: &[u8],
         artifact: ArtifactRunResumeBinding,
+    ) -> Result<()> {
+        self.final_report_planned_with_retirements(report, report_bytes, artifact, &[])
+    }
+
+    pub(super) fn final_report_planned_with_retirements(
+        &mut self,
+        report: &SupervisorFinalReport,
+        report_bytes: &[u8],
+        artifact: ArtifactRunResumeBinding,
+        retirement_incarnations: &[crate::worktree::ManagedWorktreeIncarnationBinding],
     ) -> Result<()> {
         let report_json = String::from_utf8(report_bytes.to_vec())
             .context("normalized supervisor final report is not UTF-8")?;
@@ -540,6 +566,7 @@ impl SupervisorCheckpointWriter {
                 budget: report.run_budget.clone(),
                 report_json,
                 publish_requested: report.publishable,
+                retirement_incarnations: retirement_incarnations.to_vec(),
             },
         )
     }
@@ -593,6 +620,24 @@ impl SupervisorCheckpointWriter {
                 report_sha256: crate::artifacts::state_auth::sha256_hex(report_bytes),
                 budget: report.run_budget.clone(),
                 publish_requested: report.publishable,
+            },
+        )
+    }
+
+    pub(super) fn record_run_lane_retirement_disposition(
+        &mut self,
+        incarnation: &crate::worktree::ManagedWorktreeIncarnationBinding,
+        settled: bool,
+    ) -> Result<()> {
+        self.append(
+            PHASE_RUN_LANE_RETIREMENT_DISPOSITION,
+            Some(&incarnation.name),
+            &RunLaneRetirementDispositionCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                lane_name: incarnation.name.clone(),
+                generation: incarnation.generation,
+                nonce: incarnation.nonce.clone(),
+                settled,
             },
         )
     }
@@ -1148,6 +1193,7 @@ fn analyze_checkpoint_records(
     let mut final_report_committed = false;
     let mut finalization_started = false;
     let mut finalized = false;
+    let mut settled_retirement_incarnations: BTreeSet<(String, u64, String)> = BTreeSet::new();
     for record in records.iter().skip(1) {
         match record.phase.as_str() {
             PHASE_ASSIGNMENT_STARTED => {
@@ -1386,6 +1432,7 @@ fn analyze_checkpoint_records(
                     artifact: payload.artifact,
                     artifact_committed: false,
                     publish_requested: payload.publish_requested,
+                    retirement_incarnations: payload.retirement_incarnations,
                 });
             }
             PHASE_FINAL_REPORT_COMMITTED => {
@@ -1437,6 +1484,38 @@ fn analyze_checkpoint_records(
                     finalized = true;
                 }
             }
+            PHASE_RUN_LANE_RETIREMENT_DISPOSITION => {
+                if !finalized {
+                    bail!(
+                        "checkpoint run lane retirement disposition recorded before finalization"
+                    );
+                }
+                let payload: RunLaneRetirementDispositionCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                if record.subject.as_deref() != Some(payload.lane_name.as_str()) {
+                    bail!(
+                        "checkpoint run lane retirement subject does not match payload lane_name"
+                    );
+                }
+                let plan = final_report
+                    .as_ref()
+                    .context("checkpoint run lane retirement disposition has no planned report")?;
+                let matches_planned = plan.retirement_incarnations.iter().any(|inc| {
+                    inc.name == payload.lane_name
+                        && inc.generation == payload.generation
+                        && inc.nonce == payload.nonce
+                });
+                if !matches_planned {
+                    bail!("checkpoint run lane retirement disposition does not match any planned incarnation");
+                }
+                if payload.settled {
+                    settled_retirement_incarnations.insert((
+                        payload.lane_name,
+                        payload.generation,
+                        payload.nonce,
+                    ));
+                }
+            }
             _ => bail!("authenticated supervise checkpoint contains an unknown transition"),
         }
     }
@@ -1465,6 +1544,7 @@ fn analyze_checkpoint_records(
         final_report,
         finalization_started,
         finalized,
+        settled_retirement_incarnations,
         run_budget,
         live_reservations,
         primary_base,

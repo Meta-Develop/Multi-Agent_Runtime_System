@@ -3312,3 +3312,324 @@ fn gc_recovery_fails_closed_when_claims_snapshot_exists_without_claims_lock() ->
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retire_run_lane_and_target_gc_preserve_nested_bare_git_repositories() -> Result<()> {
+    let (_temp, repo_path, _repo, _head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (record, incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "bare-repo-under-target".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    let bare_target = record.path.join("target").join("cache").join("project.git");
+    fs::create_dir_all(&bare_target)?;
+    Repository::init_bare(&bare_target)?;
+
+    // Target-only GC must preserve target/ containing a bare Git repository.
+    let gc_report = manager.gc_with_target_liveness(
+        WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: false,
+            remove_targets: true,
+            targets_only: true,
+            retention: WorktreeRetentionPolicy::default(),
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        },
+        |_| WorktreeTargetLiveness::Clear,
+    )?;
+    assert_eq!(gc_report.target_removed_count, 0);
+    assert!(
+        bare_target.join("HEAD").exists(),
+        "target-only GC must preserve nested bare Git repo under target/"
+    );
+
+    // Run retirement must also preserve the lane containing the bare repo under target/.
+    let outcome = manager.retire_run_lane_with_target_liveness(
+        RunLaneRetirementRequest {
+            incarnation: incarnation.clone(),
+            integration_ref: None,
+        },
+        &|_| WorktreeTargetLiveness::Clear,
+    )?;
+    assert_eq!(
+        outcome.status,
+        RunLaneRetirementStatus::Preserved,
+        "expected preservation for nested bare repo under target/, got {outcome:?}"
+    );
+    assert_eq!(
+        outcome.reason,
+        Some(RunLanePreservationReason::PopulatedSubmodule),
+        "expected PopulatedSubmodule preservation reason, got {outcome:?}"
+    );
+    assert!(bare_target.join("HEAD").exists());
+
+    // Now remove target/ and place a bare repo under excluded `.mars/cache/bare.git`.
+    fs::remove_dir_all(record.path.join("target"))?;
+    let bare_mars = record.path.join(".mars").join("cache").join("bare.git");
+    fs::create_dir_all(&bare_mars)?;
+    Repository::init_bare(&bare_mars)?;
+    let outcome2 = manager.retire_run_lane_with_target_liveness(
+        RunLaneRetirementRequest {
+            incarnation,
+            integration_ref: None,
+        },
+        &|_| WorktreeTargetLiveness::Clear,
+    )?;
+    assert_eq!(
+        outcome2.status,
+        RunLaneRetirementStatus::Preserved,
+        "expected preservation for nested bare repo under .mars/, got {outcome2:?}"
+    );
+    assert_eq!(
+        outcome2.reason,
+        Some(RunLanePreservationReason::PopulatedSubmodule),
+        "expected PopulatedSubmodule preservation reason, got {outcome2:?}"
+    );
+    assert!(bare_mars.join("HEAD").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_preserves_quarantined_worktree_when_nested_repo_appears_after_quarantine() -> Result<()>
+{
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (_record, _incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "post-quarantine-nested-repo".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    let (wt_q, meta_q) = {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get("post-quarantine-nested-repo")
+            .cloned()
+            .expect("binding");
+        let wt_q = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let meta_root = store.repository.common_dir.join("worktrees");
+        let meta_q = deterministic_remove_quarantine_path(
+            &meta_root,
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+        let wt_q_id = quarantine_bound_directory(
+            &binding.root,
+            &binding.path,
+            &wt_q,
+            &binding.path_identity,
+        )?;
+        let meta_q_id = quarantine_bound_directory(
+            &meta_root,
+            &binding.metadata_dir,
+            &meta_q,
+            &binding.metadata_dir_identity,
+        )?;
+        // Simulate a nested bare repo written into the quarantined worktree payload
+        // during an interruption before `MetadataQuarantined` deletion runs.
+        let safe_root = SafeRoot::open_existing(&binding.root)?;
+        let q_name = wt_q.file_name().expect("q_name");
+        let payload = crate::safe_state::quarantined_payload_root(&safe_root, q_name, &wt_q_id)?
+            .expect("payload root");
+        let late_bare = payload.path().join("target").join("late.git");
+        fs::create_dir_all(&late_bare)?;
+        Repository::init_bare(&late_bare)?;
+
+        registry.operations.insert(
+            binding.name.clone(),
+            ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::MetadataQuarantined,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+                binding: Some(binding),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: Some(head_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                    dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                    target: ManagedGcTargetSnapshot::Absent,
+                }),
+                worktree_quarantine_path: Some(wt_q.clone()),
+                worktree_quarantine_identity: Some(wt_q_id),
+                metadata_quarantine_path: Some(meta_q.clone()),
+                metadata_quarantine_identity: Some(meta_q_id),
+            },
+        );
+        store.save(&lock, &mut registry)?;
+        (wt_q, meta_q)
+    };
+
+    let lock = store.lock()?;
+    let mut registry = store.load(&lock)?;
+    let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+        .expect_err("recovery must fail closed when nested repo appears in quarantined worktree");
+    assert!(
+        format!("{err:#}").contains("nested bare Git repository"),
+        "unexpected error: {err:#}"
+    );
+    assert!(wt_q.exists(), "quarantined worktree must remain preserved");
+    assert!(
+        meta_q.exists(),
+        "quarantined metadata must remain preserved"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dry_run_gc_does_not_initialize_or_mutate_managed_registry_state() -> Result<()> {
+    let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    assert!(
+        ManagedWorktreeRegistryStore::open_existing(&repo)?.is_none(),
+        "managed registry state should start completely uninitialized"
+    );
+    let report = manager.gc(WorktreeGcOptions {
+        worktree_root: None,
+        dry_run: true,
+        remove_targets: false,
+        targets_only: false,
+        retention: WorktreeRetentionPolicy::default(),
+        allowed_untracked_paths: Vec::new(),
+        exclude_agent_id: None,
+        candidate_agent_ids: None,
+        merged_into_reference: None,
+        superseded_by_agent_id: BTreeMap::new(),
+        machine_global_retention: None,
+    })?;
+    assert!(report.dry_run);
+    assert_eq!(report.considered_count, 0);
+    assert!(
+        ManagedWorktreeRegistryStore::open_existing(&repo)?.is_none(),
+        "dry-run GC must not create or initialize managed registry state"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn target_only_gc_recovers_interrupted_target_quarantine_and_dry_run_preserves_it() -> Result<()> {
+    let (_temp, repo_path, repo, _head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (record, _incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "interrupted-target-gc".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    let target_dir = record.path.join("target");
+    fs::create_dir_all(&target_dir)?;
+    fs::write(target_dir.join("artifact.bin"), b"build-output")?;
+    let target_id = identity_for_path(&target_dir)?;
+    let target_q =
+        deterministic_remove_quarantine_path(&record.path, "target", "target", &target_id);
+    let quarantined_id =
+        quarantine_bound_directory(&record.path, &target_dir, &target_q, &target_id)?;
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        registry.target_quarantines.insert(
+            record.name.clone(),
+            ManagedTargetQuarantineRecord {
+                lane_name: record.name.clone(),
+                worktree_path: record.path.clone(),
+                target_path: target_dir.clone(),
+                quarantine_path: target_q.clone(),
+                target_identity: quarantined_id,
+            },
+        );
+        store.save(&lock, &mut registry)?;
+    }
+
+    // Dry-run GC must leave the quarantined target and journal record untouched.
+    let dry_report = manager.gc_with_target_liveness(
+        WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: true,
+            remove_targets: true,
+            targets_only: true,
+            retention: WorktreeRetentionPolicy::default(),
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        },
+        |_| WorktreeTargetLiveness::Clear,
+    )?;
+    assert!(dry_report.dry_run);
+    assert!(
+        target_q.exists(),
+        "dry-run GC must not delete quarantined target"
+    );
+
+    // Apply target-only GC must recover and delete the quarantined target and clear the journal.
+    let _apply_report = manager.gc_with_target_liveness(
+        WorktreeGcOptions {
+            worktree_root: None,
+            dry_run: false,
+            remove_targets: true,
+            targets_only: true,
+            retention: WorktreeRetentionPolicy::default(),
+            allowed_untracked_paths: Vec::new(),
+            exclude_agent_id: None,
+            candidate_agent_ids: None,
+            merged_into_reference: None,
+            superseded_by_agent_id: BTreeMap::new(),
+            machine_global_retention: None,
+        },
+        |_| WorktreeTargetLiveness::Clear,
+    )?;
+    assert!(
+        !target_q.exists(),
+        "apply target-only GC must recover and remove quarantined target"
+    );
+    let lock = store.lock()?;
+    let registry = store.load(&lock)?;
+    assert!(
+        registry.target_quarantines.is_empty(),
+        "target quarantine journal must be cleared after recovery"
+    );
+    Ok(())
+}

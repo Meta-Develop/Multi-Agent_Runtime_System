@@ -4251,10 +4251,11 @@ fn persist_supervisor_final_report(
     )
 }
 
-fn retire_finalized_run_lanes(
+pub(super) fn retire_finalized_run_lanes_with_checkpoint(
     repo: &Path,
     final_report: &SupervisorFinalReport,
     incarnations: &[ManagedWorktreeIncarnationBinding],
+    mut checkpoint: Option<&mut SupervisorCheckpointWriter>,
 ) {
     if !final_report.success
         || !final_report.accepted
@@ -4270,12 +4271,26 @@ fn retire_finalized_run_lanes(
             incarnation: incarnation.clone(),
             integration_ref: None,
         };
-        if let Err(error) = manager.retire_run_lane(request) {
-            tracing::warn!(
-                lane = %incarnation.name,
-                error = %error,
-                "post-finalization run lane retirement failed; partial cleanup or pending durable recovery may remain"
-            );
+        let settled = match manager.retire_run_lane(request) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    lane = %incarnation.name,
+                    error = %error,
+                    "post-finalization run lane retirement failed; partial cleanup or pending durable recovery may remain"
+                );
+                false
+            }
+        };
+        if let Some(cp) = checkpoint.as_deref_mut() {
+            if let Err(record_err) = cp.record_run_lane_retirement_disposition(incarnation, settled)
+            {
+                tracing::warn!(
+                    lane = %incarnation.name,
+                    error = %record_err,
+                    "failed to record run lane retirement disposition in supervise checkpoint"
+                );
+            }
         }
     }
 }
@@ -4359,8 +4374,16 @@ fn persist_supervisor_final_report_with_post_retirement(
         let artifact_binding = artifact_writer
             .resume_binding()
             .context("failed to establish a durable terminal supervisor report boundary")?;
+        let planned_retirements = post_retirement
+            .map(|(_, incarnations)| incarnations)
+            .unwrap_or(&[]);
         checkpoint
-            .final_report_planned(&final_report, &report_bytes, artifact_binding)
+            .final_report_planned_with_retirements(
+                &final_report,
+                &report_bytes,
+                artifact_binding,
+                planned_retirements,
+            )
             .context("failed to persist the terminal supervisor report plan")?;
     }
     release_after_terminal_record()
@@ -4385,7 +4408,7 @@ fn persist_supervisor_final_report_with_post_retirement(
         RunArtifactFamily::Supervise.final_report_relative_path(),
         final_report.publishable,
     )?;
-    let checkpoint_finalized = if let Some(checkpoint) = checkpoint_writer {
+    let checkpoint_finalized = if let Some(checkpoint) = checkpoint_writer.as_deref_mut() {
         checkpoint.finalized(&final_report, &report_bytes)?;
         true
     } else {
@@ -4393,7 +4416,12 @@ fn persist_supervisor_final_report_with_post_retirement(
     };
     if checkpoint_finalized {
         if let Some((repo, incarnations)) = post_retirement {
-            retire_finalized_run_lanes(repo, &final_report, incarnations);
+            retire_finalized_run_lanes_with_checkpoint(
+                repo,
+                &final_report,
+                incarnations,
+                checkpoint_writer,
+            );
         }
     }
     Ok(final_report)
