@@ -440,6 +440,7 @@ pub(crate) fn bind_injected_supervisor_parent_acceptance_for_test<'a>(
     })
 }
 
+pub(crate) mod decomposition_optimizer;
 mod plan_validation;
 use plan_validation::*;
 
