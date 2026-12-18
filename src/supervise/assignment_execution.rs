@@ -1949,6 +1949,9 @@ fn merge_isolated_worker_outcome(
     }
     outcome.budget_dispatch_stopped |= child.budget_dispatch_stopped;
     outcome.external_containment_failed |= child.external_containment_failed;
+    outcome
+        .escalation_proposals
+        .append(&mut child.escalation_proposals);
     if !child.assignment_failed && !child.authority_requires_quarantine() {
         outcome
             .created_worktree_incarnations
@@ -10466,6 +10469,29 @@ fn execute_supervisor_assignment_inner(
                     &mut completed_parent_review_cycles,
                 )?;
             }
+            // Preserve any escalation proposals emitted on this attempt BEFORE
+            // evaluating corrective retries so a subsequent passing retry can
+            // never silently erase an unresolved upward escalation.
+            outcome
+                .escalation_proposals
+                .extend(child_report.escalation_proposals.iter().cloned());
+            outcome.escalation_proposals.extend(
+                child_report
+                    .worker_reports
+                    .iter()
+                    .flat_map(|w| w.escalation_proposals.iter().cloned()),
+            );
+            outcome.escalation_proposals.extend(
+                child_report
+                    .audit_reports
+                    .iter()
+                    .flat_map(|a| a.escalation_proposals.iter().cloned()),
+            );
+            outcome.escalation_proposals.extend(
+                parent_auditor_reports
+                    .iter()
+                    .flat_map(|a| a.escalation_proposals.iter().cloned()),
+            );
             match decide_parent_auditor_gate(
                 context,
                 outcome,

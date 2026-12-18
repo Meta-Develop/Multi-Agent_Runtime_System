@@ -173,6 +173,24 @@ impl RunEscalationLedger {
         Ok(())
     }
 
+    /// Idempotently ingests an escalation proposal observed during run
+    /// execution or retries: an identical replay of an already-ingested
+    /// proposal preserves its existing O2 disposition, while an invalid
+    /// proposal or conflicting payload with the same `proposal_id` fails closed.
+    pub fn ingest_idempotent(&mut self, proposal: EscalationProposal) -> Result<()> {
+        proposal.validate()?;
+        if let Some(existing) = self.records.get(&proposal.proposal_id) {
+            if existing.proposal == proposal {
+                return Ok(());
+            }
+            bail!(
+                "conflicting escalation proposal payload for duplicate proposal_id '{}'",
+                proposal.proposal_id
+            );
+        }
+        self.submit(proposal)
+    }
+
     /// Transitions `Pending -> ApprovedReplan` (autonomous) or
     /// `AwaitingHuman -> ApprovedReplan` (only when explicit non-empty
     /// `human_approval_evidence` is supplied).

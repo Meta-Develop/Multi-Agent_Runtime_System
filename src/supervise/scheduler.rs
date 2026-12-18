@@ -1784,6 +1784,8 @@ struct CollectedAssignmentOutcomes {
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     orchestrator_reports: Vec<OrchestratorReviewReport>,
+    escalation_ledger: super::escalation::RunEscalationLedger,
+    plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     gate_denials: Vec<GateDenial>,
     pre_action_review_metrics: Vec<ReviewMetricSnapshot>,
     gate_correction_outcomes: Vec<GateCorrectionOutcomeRecord>,
@@ -1859,7 +1861,44 @@ fn collect_indexed_assignment_outcomes(
                 .candidate_inspections
                 .insert(report.id.clone(), inspection);
         }
+        for proposal in outcome.escalation_proposals {
+            if let Err(err) = collected.escalation_ledger.ingest_idempotent(proposal) {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!("invalid or conflicting escalation proposal: {err:#}"),
+                    paths: Vec::new(),
+                });
+                collected.assignment_execution_failed = true;
+            }
+        }
         if let Some(report) = outcome.report {
+            let report_proposals: Vec<_> = report
+                .escalation_proposals
+                .iter()
+                .chain(
+                    report
+                        .worker_reports
+                        .iter()
+                        .flat_map(|w| w.escalation_proposals.iter()),
+                )
+                .chain(
+                    report
+                        .audit_reports
+                        .iter()
+                        .flat_map(|a| a.escalation_proposals.iter()),
+                )
+                .cloned()
+                .collect();
+            for proposal in report_proposals {
+                if let Err(err) = collected.escalation_ledger.ingest_idempotent(proposal) {
+                    collected.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: format!("invalid or conflicting escalation proposal: {err:#}"),
+                        paths: Vec::new(),
+                    });
+                    collected.assignment_execution_failed = true;
+                }
+            }
             collected.orchestrator_reports.push(report);
         }
         if let Some(error) = outcome.fatal_error {
@@ -1879,10 +1918,50 @@ pub(super) fn select_ready_nonoverlapping_assignment<I>(
 where
     I: Iterator<Item = usize> + Clone,
 {
+    select_ready_nonoverlapping_assignment_with_revisions(
+        pending,
+        assignment_schedule,
+        indexed_outcomes,
+        plan,
+        active_indices,
+        &[],
+    )
+}
+
+/// Selects the next ready, non-overlapping assignment while also enforcing
+/// explicit `(dependent_id, prerequisite_id)` serialization edges recorded in
+/// O2-authorized [`super::dynamic_replan::PlanRevision`]s.
+pub(super) fn select_ready_nonoverlapping_assignment_with_revisions<I>(
+    pending: &BTreeSet<usize>,
+    assignment_schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    active_indices: I,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+) -> Result<Option<usize>>
+where
+    I: Iterator<Item = usize> + Clone,
+{
     for candidate in pending.iter().copied() {
         if assignment_admission_state(candidate, assignment_schedule, indexed_outcomes)?
             != AssignmentAdmissionState::Ready
         {
+            continue;
+        }
+        let candidate_id = plan.assignments[candidate].id.as_str();
+        let revision_prereqs_met = plan_revisions
+            .iter()
+            .flat_map(|rev| rev.added_dependency_edges.iter())
+            .filter(|(dep, _)| dep == candidate_id)
+            .all(|(_, prereq_id)| {
+                plan.assignments
+                    .iter()
+                    .position(|a| a.id == *prereq_id)
+                    .and_then(|idx| indexed_outcomes.get(idx))
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|outcome| !outcome.assignment_failed)
+            });
+        if !revision_prereqs_met {
             continue;
         }
         if active_indices.clone().all(|active_index| {
@@ -3743,7 +3822,7 @@ fn build_supervisor_final_report(
     let escalation_records =
         super::escalation::collect_escalation_records_from_orchestrator_reports(
             &collected.orchestrator_reports,
-            None,
+            Some(&collected.escalation_ledger),
         );
     let unresolved_escalations = super::escalation::unresolved_escalation_ids(&escalation_records);
     let mut success = success;
@@ -3979,7 +4058,7 @@ fn build_supervisor_final_report(
         decomposition_candidates,
         generated_follow_up_tasks,
         escalation_records,
-        plan_revisions: Vec::new(),
+        plan_revisions: collected.plan_revisions,
         assignment_traceability,
         coverage_gaps: coverage_gaps.clone(),
         breaker_trip: supervisor_breaker_trip,
