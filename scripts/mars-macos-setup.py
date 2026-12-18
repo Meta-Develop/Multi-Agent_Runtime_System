@@ -478,9 +478,20 @@ def physical_ancestors(path):
     return ids
 
 
-def check_physical_separation(paths):
+def check_physical_separation(paths, mount_targets=None):
     existing = []
-    for p in paths:
+    dev_mounts = []
+    for idx, p in enumerate(paths):
+        cur = p
+        while cur and not os.path.lexists(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if cur and os.path.lexists(cur):
+            dev = os.lstat(cur).st_dev
+            if mount_targets is not None:
+                dev_mounts.append((p, dev, mount_targets[idx]))
         if os.path.lexists(p):
             st = os.lstat(p)
             existing.append((p, (st.st_dev, st.st_ino)))
@@ -494,6 +505,13 @@ def check_physical_separation(paths):
         for other_p, other_fid in existing:
             if other_p != p and other_fid in anc:
                 raise RuntimeError(f'persistent directory physically nested under another: {p} under {other_p}')
+    for i in range(len(dev_mounts)):
+        for j in range(i + 1, len(dev_mounts)):
+            p_a, dev_a, tgt_a = dev_mounts[i]
+            p_b, dev_b, tgt_b = dev_mounts[j]
+            if dev_a == dev_b and tgt_a != tgt_b:
+                raise RuntimeError(
+                    f'ambiguous same-device different-mount relationship: {p_a} ({tgt_a}) vs {p_b} ({tgt_b})')
 
 
 create_mode = sys.argv[1] == '--create'
@@ -513,7 +531,7 @@ for path in targets:
         raise RuntimeError(f'persistent path is aliased: {path} -> {resolved_before}')
     pre_checked.append((path, resolved_before, fstype_before, target_before))
 check_all_disjoint([item[1] for item in pre_checked])
-check_physical_separation([item[1] for item in pre_checked])
+check_physical_separation([item[1] for item in pre_checked], [item[3] for item in pre_checked])
 
 results = []
 for path, resolved_before, fstype_before, target_before in pre_checked:
@@ -541,7 +559,7 @@ for path, resolved_before, fstype_before, target_before in pre_checked:
             'target': target_before,
         })
 check_all_disjoint([item['resolved'] for item in results])
-check_physical_separation([item['resolved'] for item in results])
+check_physical_separation([item['resolved'] for item in results], [item['target'] for item in results])
 print(json.dumps(results))
 '''
 

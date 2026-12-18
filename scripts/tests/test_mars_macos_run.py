@@ -172,20 +172,23 @@ class MarsMacosRunTests(unittest.TestCase):
         for bad_cmd in (
             ['run', '--literal-goal', 'ship it'],
             ['run', '--literal-goal', '--help', '--runtime', 'fake'],
+            ['run', '--literal-goal', '--machine-global-config=/home/u/checked.json',
+             '--machine-global-runtime-root-id', 'runtime', '--runtime', 'fake'],
             ['supervise', 're-audit', 'run-1', 'a1', '--runtime', 'fake'],
         ):
             rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + bad_cmd)
             self.assertEqual(rc, 1, f'expected refusal for {bad_cmd}')
             self.assertIn('require explicit --machine-global-config', err)
 
-        # resume does NOT accept machine-global flags in Rust, yet still gets a delegated scope
-        rc, out, err = self._run_cli([
-            '--repo', '/home/user/repo', '--plan', '--',
-            'resume', 'run-1', '--repo', '.',
-        ])
-        self.assertEqual(rc, 0, err)
-        doc = json.loads(out)
-        self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
+        # Both flat `resume` and `supervise resume` do NOT accept machine-global flags, yet get a delegated scope
+        for resume_cmd in (
+            ['resume', 'run-1', '--repo', '.'],
+            ['supervise', 'resume', 'run-1', '--repo', '.'],
+        ):
+            rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + resume_cmd)
+            self.assertEqual(rc, 0, err)
+            doc = json.loads(out)
+            self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
 
         # supervise re-audit WITH machine-global options gets delegated scope and verifies hidden supervise subcommand
         rc, out, err = self._run_cli([
@@ -437,7 +440,7 @@ class MarsMacosRunTests(unittest.TestCase):
             json.dump({'version': 1, 'boot_id': 'boot-uuid-1', 'canonical_path': rt_root,
                        'device': rt_stat.st_dev, 'inode': rt_stat.st_ino}, stream)
 
-        script = MOD.GUEST_RUNTIME_IDENTITY_VERIFY.replace('/proc/sys/kernel/random/boot_id', fake_boot)
+        script = MOD.GUEST_RUNTIME_IDENTITY_VERIFY.replace("'/proc/sys/kernel/random/boot_id'", repr(fake_boot))
         res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, 'runtime'],
                              capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr)

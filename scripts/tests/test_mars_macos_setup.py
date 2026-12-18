@@ -66,7 +66,7 @@ class MarsMacosSetupTests(unittest.TestCase):
             run=runner,
             which=which or (lambda name: f'/opt/homebrew/bin/{name}'),
             lock_manager=lock_manager,
-            env={} if env is None else env,
+            env={'HOME': self.home_dir} if env is None else env,
             stdout=out,
             stderr=err,
         )
@@ -464,7 +464,7 @@ class MarsMacosSetupTests(unittest.TestCase):
             stream.write('boot-uuid-1\n')
 
         script = MOD.GUEST_RUNTIME_IDENTITY_SCRIPT.replace(
-            '/proc/sys/kernel/random/boot_id', fake_boot)
+            "'/proc/sys/kernel/random/boot_id'", repr(fake_boot))
 
         # Initial creation succeeds
         res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
