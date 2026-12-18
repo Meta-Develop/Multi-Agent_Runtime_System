@@ -4788,35 +4788,32 @@ impl WorktreeManager {
                         }
                     }
                 };
-                if !options.targets_only {
-                    let nested_protected = match inspect_nested_repositories_and_submodules(
+                if !options.targets_only
+                    && inspect_nested_repositories_and_submodules(
                         &verified.path,
                         &binding.metadata_dir,
-                    ) {
-                        Ok(Some(_)) | Err(_) => true,
-                        Ok(None) => false,
-                    };
-                    if nested_protected {
-                        report.protected_count = report
-                            .protected_count
-                            .checked_add(1)
-                            .context("worktree GC protected count overflowed")?;
-                        report.entries.push(WorktreeGcEntry {
-                            name: binding.name,
-                            branch: Some(binding.branch),
-                            path: verified.path,
-                            status: WorktreeGcStatus::Protected,
-                            reason: WorktreeGcReason::Dirty,
-                            target_path: None,
-                            target_liveness: None,
-                            apparent_worktree_bytes: None,
-                            apparent_target_bytes: None,
-                            untracked_paths: Vec::new(),
-                            gate_denial: None,
-                            retention_operation_id: None,
-                        });
-                        continue;
-                    }
+                    )?
+                    .is_some()
+                {
+                    report.protected_count = report
+                        .protected_count
+                        .checked_add(1)
+                        .context("worktree GC protected count overflowed")?;
+                    report.entries.push(WorktreeGcEntry {
+                        name: binding.name,
+                        branch: Some(binding.branch),
+                        path: verified.path,
+                        status: WorktreeGcStatus::Protected,
+                        reason: WorktreeGcReason::Dirty,
+                        target_path: None,
+                        target_liveness: None,
+                        apparent_worktree_bytes: None,
+                        apparent_target_bytes: None,
+                        untracked_paths: Vec::new(),
+                        gate_denial: None,
+                        retention_operation_id: None,
+                    });
+                    continue;
                 }
                 let size = match gc_worktree_size_estimate(&verified.path) {
                     Ok(size) => size,
@@ -5247,15 +5244,51 @@ impl WorktreeManager {
                                     continue;
                                 }
                             }
-                            if !worktree_gc_target_identity_is_current(&boundary_target)
-                                || matches!(
+                            // Acquire a short-lived non-blocking claims guard right before
+                            // destructive target deletion (after slow dirtiness checks) so
+                            // a claim acquired on this lane or its retry owner after discovery
+                            // cannot have its build directory deleted.
+                            let target_claim_guard = try_lock_gc_claims_or_absent_guard(&repo)?;
+                            let target_retry_owner = candidate
+                                .binding
+                                .name
+                                .rsplit_once(".attempt-")
+                                .map(|(owner, _)| owner);
+                            let target_claim_active =
+                                target_claim_guard.claims().iter().any(|claim| {
+                                    claim.agent_id == candidate.binding.name
+                                        || target_retry_owner
+                                            .is_some_and(|owner| claim.agent_id == owner)
+                                });
+                            if target_claim_active {
+                                target_claim_guard.verify()?;
+                                add_gc_candidate_protection(
+                                    &mut report,
+                                    &candidate,
+                                    WorktreeGcReason::ActiveClaim,
+                                    Some(boundary_target.path.clone()),
+                                    None,
+                                    candidate.untracked_paths.clone(),
+                                )?;
+                                continue;
+                            }
+                            let target_removal = (|| -> Result<bool> {
+                                if !worktree_gc_target_identity_is_current(&boundary_target) {
+                                    return Ok(false);
+                                }
+                                Ok(!matches!(
                                     remove_worktree_target_dir(
                                         &candidate.binding.path,
                                         &boundary_target,
                                     )?,
                                     WorktreeTargetRemovalOutcome::IdentityChanged
-                                )
-                            {
+                                ))
+                            })();
+                            let target_removed = finish_with_neutral_claim_lock_verification(
+                                target_removal,
+                                target_claim_guard.verify(),
+                            )?;
+                            if !target_removed {
                                 add_gc_candidate_protection(
                                     &mut report,
                                     &candidate,
