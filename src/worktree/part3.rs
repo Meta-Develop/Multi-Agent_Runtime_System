@@ -2761,8 +2761,8 @@ fn inspect_nested_repositories_and_submodules(
     //    (excluding the worktree's own top-level `.git` file).
     let mut stack = vec![(worktree_path.to_path_buf(), 0usize)];
     let mut visited_entries = 0usize;
-    const MAX_NESTED_SCAN_DEPTH: usize = 32;
-    const MAX_NESTED_SCAN_ENTRIES: usize = 16_384;
+    const MAX_NESTED_SCAN_DEPTH: usize = 64;
+    const MAX_NESTED_SCAN_ENTRIES: usize = MAX_WORKTREE_GC_SIZE_ENTRIES;
     while let Some((dir, depth)) = stack.pop() {
         if depth > MAX_NESTED_SCAN_DEPTH {
             return Ok(Some(format!(
@@ -4701,17 +4701,10 @@ fn recover_remove_operation(
                         return outcome;
                     }
                 }
-                let nested_reason = match inspect_nested_repositories_and_submodules(
+                if let Some(submodule_detail) = inspect_nested_repositories_and_submodules(
                     &verified.path,
                     &binding.metadata_dir,
-                ) {
-                    Ok(Some(detail)) => Some(detail),
-                    Ok(None) => None,
-                    Err(error) => Some(format!(
-                        "failed to inspect nested repositories/submodules before quarantine: {error}"
-                    )),
-                };
-                if let Some(submodule_detail) = nested_reason {
+                )? {
                     let outcome = abort_prepared_run_retirement(
                         repo,
                         store,
@@ -4863,6 +4856,32 @@ fn recover_remove_operation(
                 }
                 match operation.removal_safety.as_ref() {
                     Some(ManagedRemovalSafety::GarbageCollection { dirtiness, .. }) => {
+                        // Run slow nested-repository and Git dirtiness scans BEFORE
+                        // acquiring the short-lived claims serialization lock so GC
+                        // never holds `claims.lock` across 60s status/scan operations.
+                        if let Some(detail) = inspect_nested_repositories_and_submodules(
+                            &verified.path,
+                            &binding.metadata_dir,
+                        )? {
+                            if defer_gc_preservation {
+                                return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+                            }
+                            bail!("{detail}");
+                        }
+                        let current = gc_worktree_dirtiness(&verified.path)?;
+                        let current_snapshot =
+                            managed_gc_dirtiness_snapshot(&current).with_context(|| {
+                                format!(
+                                    "pending GC removal '{}' observed tracked changes before quarantine",
+                                    operation.name
+                                )
+                            })?;
+                        if &current_snapshot != dirtiness {
+                            bail!(
+                                "pending GC removal '{}' dirtiness changed before quarantine",
+                                operation.name
+                            );
+                        }
                         let retry_owner = binding
                             .name
                             .rsplit_once(".attempt-")
@@ -4893,44 +4912,6 @@ fn recover_remove_operation(
                                 );
                             }
                             return err;
-                        }
-                        let nested_preservation = match inspect_nested_repositories_and_submodules(
-                            &verified.path,
-                            &binding.metadata_dir,
-                        ) {
-                            Ok(Some(detail)) => Some(detail),
-                            Ok(None) => None,
-                            Err(error) => Some(format!(
-                                "failed to inspect nested repositories/submodules before GC quarantine: {error}"
-                            )),
-                        };
-                        if let Some(detail) = nested_preservation {
-                            let outcome = if defer_gc_preservation {
-                                Ok(RemoveRecoveryOutcome::DeferredPreserved { detail })
-                            } else {
-                                Err(anyhow::anyhow!("{detail}"))
-                            };
-                            if let Some(snapshot) = _recovery_claims_guard.take() {
-                                return finish_with_neutral_claim_lock_verification(
-                                    outcome,
-                                    snapshot.verify(),
-                                );
-                            }
-                            return outcome;
-                        }
-                        let current = gc_worktree_dirtiness(&verified.path)?;
-                        let current_snapshot =
-                            managed_gc_dirtiness_snapshot(&current).with_context(|| {
-                                format!(
-                                    "pending GC removal '{}' observed tracked changes before quarantine",
-                                    operation.name
-                                )
-                            })?;
-                        if &current_snapshot != dirtiness {
-                            bail!(
-                                "pending GC removal '{}' dirtiness changed before quarantine",
-                                operation.name
-                            );
                         }
                     }
                     Some(ManagedRemovalSafety::Explicit) if operation.force => {}
@@ -5016,6 +4997,14 @@ fn recover_remove_operation(
                 if let Some(detail) =
                     inspect_worktree_metadata_private_state(&binding.metadata_dir)?
                 {
+                    if defer_gc_preservation
+                        && matches!(
+                            operation.removal_safety.as_ref(),
+                            Some(ManagedRemovalSafety::GarbageCollection { .. })
+                        )
+                    {
+                        return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+                    }
                     bail!("{detail}");
                 }
             }
@@ -5032,6 +5021,14 @@ fn recover_remove_operation(
                 &metadata_quarantine,
                 &binding.metadata_dir_identity,
             )? {
+                if defer_gc_preservation
+                    && matches!(
+                        operation.removal_safety.as_ref(),
+                        Some(ManagedRemovalSafety::GarbageCollection { .. })
+                    )
+                {
+                    return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+                }
                 bail!("{detail}");
             }
         }
@@ -5092,6 +5089,14 @@ fn recover_remove_operation(
                 &metadata_quarantine,
                 metadata_quarantine_identity,
             )? {
+                if defer_gc_preservation
+                    && matches!(
+                        operation.removal_safety.as_ref(),
+                        Some(ManagedRemovalSafety::GarbageCollection { .. })
+                    )
+                {
+                    return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
+                }
                 bail!("{detail}");
             }
         }
