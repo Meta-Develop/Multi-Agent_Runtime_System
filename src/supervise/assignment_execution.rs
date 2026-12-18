@@ -2161,6 +2161,11 @@ fn execute_isolated_worker_capture(
         capture.external_run.output_last_message(),
         &capture.attempt_artifacts.raw_report_relative,
     )?;
+    // Capture escalation proposals from validated worker output BEFORE sealing
+    // so a subsequent budget-stopped batch cannot discard an emitted escalation.
+    outcome
+        .escalation_proposals
+        .extend(parsed.report.escalation_proposals.iter().cloned());
     let changes = primary_integrity_changes(&candidate_before, &candidate_after);
     let lease = preflight
         .worktree_write_lease
