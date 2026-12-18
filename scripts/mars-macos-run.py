@@ -153,16 +153,36 @@ def is_plan_command(arguments):
              not arguments[1].startswith('-') and arguments[2] == '--dry-run'))
 
 
-def is_run_command(arguments):
-    if '--help' in arguments or '-h' in arguments:
+def is_strict_help_invocation(arguments):
+    """Recognize only exact 2- or 3-token help requests, never option-shaped literal goals."""
+    if not arguments:
         return False
-    if is_plan_command(arguments):
+    if len(arguments) == 2 and arguments[1] in ('--help', '-h'):
+        return True
+    if (len(arguments) == 3 and not arguments[1].startswith('-')
+            and arguments[2] in ('--help', '-h')):
+        return True
+    return False
+
+
+def is_run_command(arguments):
+    """Commands that spawn supervised/external workloads and require a delegated scope."""
+    if is_strict_help_invocation(arguments) or is_plan_command(arguments):
         return False
     if arguments[:2] in (['supervise', 'run'], ['supervise', 're-audit'], ['inbox', 'run']):
         return True
     if arguments[:2] == ['autopilot', 'status']:
         return False
     return arguments[:1] in (['run'], ['resume'], ['re-audit'], ['autopilot'], ['orchestrate'])
+
+
+def requires_machine_global_flags(arguments):
+    """Execution commands that accept and require explicit machine-global runtime verification."""
+    if is_strict_help_invocation(arguments) or is_plan_command(arguments):
+        return False
+    if arguments[:2] in (['supervise', 'run'], ['supervise', 're-audit']):
+        return True
+    return arguments[:1] in (['run'], ['re-audit'])
 
 
 def _parse_repo_json_help(args, repo):
@@ -298,7 +318,7 @@ def check_arguments(arguments, repo, state_dir):
     if plan:
         require(not has_runtime_root_id or has_config,
                 'Forward --machine-global-config when using --machine-global-runtime-root-id')
-    elif is_run_command(arguments):
+    elif requires_machine_global_flags(arguments):
         require(has_config and has_runtime_root_id,
                 'Executable MARS runs require explicit --machine-global-config and '
                 '--machine-global-runtime-root-id so runtime identity can be verified')
@@ -620,6 +640,13 @@ def version_identity(value):
 
 def check_guest_command(vm, guest_mars, name, run):
     if name in ('--version', '--help'):
+        return
+    if name == 'supervise':
+        # `supervise` is hidden from root `--help` in Rust; verify it directly via subcommand help.
+        res = run(lima_shell_prefix(vm, '/') + [guest_mars, 'supervise', '--help'],
+                  capture=True, timeout=15)
+        require(res.returncode == 0,
+                'Guest MARS does not support supervise; install a build with this command')
         return
     output = probe_output(run, lima_shell_prefix(vm, '/') + [guest_mars, '--help'])
     _, _, commands = ('\n' + output.replace('\r\n', '\n')).partition('\nCommands:\n')
