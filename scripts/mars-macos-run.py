@@ -169,7 +169,8 @@ def is_run_command(arguments):
     """Commands that spawn supervised/external workloads and require a delegated scope."""
     if is_strict_help_invocation(arguments) or is_plan_command(arguments):
         return False
-    if arguments[:2] in (['supervise', 'run'], ['supervise', 're-audit'], ['inbox', 'run']):
+    if arguments[:2] in (['supervise', 'run'], ['supervise', 're-audit'],
+                         ['supervise', 'resume'], ['inbox', 'run']):
         return True
     if arguments[:2] == ['autopilot', 'status']:
         return False
@@ -290,6 +291,10 @@ def check_arguments(arguments, repo, state_dir):
         value = arguments[index]
         if value == '--':
             break
+        if value == '--literal-goal':
+            require(index + 1 < len(arguments), 'Missing value for forwarded --literal-goal')
+            index += 2
+            continue
         name, equals, operand = value.partition('=')
         require(name != '--state-dir',
                 'Pass --state-dir once before the wrapper -- separator')
