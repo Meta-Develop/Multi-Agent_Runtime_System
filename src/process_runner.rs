@@ -1759,7 +1759,7 @@ pub(crate) struct ClaudeContainmentOwnerIdentity {
 #[derive(Clone, Default)]
 pub(crate) struct ClaudeContainmentOwnerBinding(Arc<OnceLock<ClaudeContainmentOwnerIdentity>>);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 impl ClaudeContainmentOwnerBinding {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -1929,9 +1929,19 @@ impl ExternalClaudeProfile {
         &self.helper_registration_nonce
     }
 
-    #[cfg(target_os = "linux")]
-    fn containment_owner(&self) -> &ClaudeContainmentOwnerBinding {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn containment_owner(&self) -> &ClaudeContainmentOwnerBinding {
         &self.containment_owner
+    }
+
+    pub(crate) fn with_fresh_containment_owner(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            parent_relay_socket: self.parent_relay_socket.clone(),
+            deadline_unix_millis: self.deadline_unix_millis,
+            helper_registration_nonce: self.helper_registration_nonce.clone(),
+            containment_owner: ClaudeContainmentOwnerBinding::default(),
+        }
     }
 }
 
@@ -2378,11 +2388,25 @@ impl SideEffectConfinementProfile {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn external_claude(&self) -> Option<&ExternalClaudeProfile> {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn external_claude(&self) -> Option<&ExternalClaudeProfile> {
         match self {
             Self::ExternalClaude(profile) => Some(profile),
             _ => None,
+        }
+    }
+
+    /// Clone this confinement profile for an independent read-only preflight probe.
+    ///
+    /// For `ExternalClaude`, allocates a fresh `ClaudeContainmentOwnerBinding` so
+    /// preflight probes (including multi-input source probes) never consume or
+    /// conflict with the target process's one-time containment owner binding.
+    pub(crate) fn clone_for_independent_probe(&self) -> Self {
+        match self {
+            Self::ExternalClaude(profile) => {
+                Self::ExternalClaude(profile.with_fresh_containment_owner())
+            }
+            other => other.clone(),
         }
     }
 }
@@ -4901,11 +4925,15 @@ fn validate_process_spec_bounds(spec: &ProcessSpec) -> std::io::Result<()> {
     }
     if !spec.read_only_input_snapshots.is_empty()
         && (spec.containment != ContainmentPolicy::Required
-            || spec.side_effects.kind() != SideEffectConfinementProfileKind::ExternalCodex)
+            || !matches!(
+                spec.side_effects.kind(),
+                SideEffectConfinementProfileKind::ExternalCodex
+                    | SideEffectConfinementProfileKind::ExternalClaude
+            ))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "source snapshots require verified ExternalCodex containment",
+            "source snapshots require verified ExternalCodex or ExternalClaude containment",
         ));
     }
     if spec.label.is_empty()

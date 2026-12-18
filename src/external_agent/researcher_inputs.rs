@@ -46,6 +46,7 @@ pub(crate) struct ResearcherInputReceipt {
 enum SourceInputCheck {
     #[default]
     NotAttempted,
+    NotApplicable,
     Passed {
         sha256: String,
         bytes: usize,
@@ -131,10 +132,23 @@ impl ResearcherInputReceipt {
             && self.expected_sha256 == input.sha256
     }
 
+    #[cfg(test)]
     pub(crate) fn proves_release(&self) -> bool {
+        self.proves_release_for_runtime(RuntimeId::Codex)
+    }
+
+    pub(crate) fn proves_release_for_runtime(&self, runtime: RuntimeId) -> bool {
+        if !runtime.supports_researcher_source_inputs() {
+            return false;
+        }
         let passed = SourceInputCheck::Passed {
             sha256: self.sha256.clone(),
             bytes: self.bytes,
+        };
+        let inner_ok = if runtime == RuntimeId::Codex {
+            self.inner_preflight == passed
+        } else {
+            self.inner_preflight == SourceInputCheck::NotApplicable
         };
         self.sha256 == self.expected_sha256
             && self.bytes > 0
@@ -144,7 +158,7 @@ impl ResearcherInputReceipt {
             && self.symlink == Some(false)
             && self.child_profile_visible
             && self.outer_preflight == passed
-            && self.inner_preflight == passed
+            && inner_ok
             && self.pre_provider_revalidation == passed
     }
 
@@ -289,13 +303,19 @@ pub(super) fn validate_command(spec: &ExternalAgentCommand) -> Result<Vec<Resear
         return Ok(Vec::new());
     }
     if spec.workspace_access != WorkspaceAccess::ReadOnly
-        || spec.invocation != ExternalAgentInvocation::CodexSupervisor
+        || !matches!(
+            spec.invocation,
+            ExternalAgentInvocation::CodexSupervisor
+                | ExternalAgentInvocation::ClaudeCode
+                | ExternalAgentInvocation::Vibe
+                | ExternalAgentInvocation::Antigravity
+        )
         || spec
             .agent_lifecycle
             .as_ref()
             .is_none_or(|lifecycle| lifecycle.role != "researcher")
     {
-        bail!("source inputs require a read-only Codex Researcher launch");
+        bail!("source inputs require a read-only Researcher launch on a source-input-capable runtime");
     }
     let receipts = validate_snapshot(&spec.cwd, &spec.researcher_source_inputs)?;
     for receipt in &receipts {
@@ -352,23 +372,31 @@ pub(super) fn prepare_source_inputs(
             &mut evidence,
             &mut receipts,
         )?;
-        // Mark setup refusals too, without retaining helper paths or diagnostics.
-        for receipt in &mut receipts {
-            receipt.inner_preflight = SourceInputCheck::Refused {
-                reason: SourceInputRefusal::PreparationFailed,
-                observed_sha256: None,
-                observed_bytes: None,
-            };
+        if spec.invocation == ExternalAgentInvocation::CodexSupervisor {
+            // Mark setup refusals too, without retaining helper paths or diagnostics.
+            for receipt in &mut receipts {
+                receipt.inner_preflight = SourceInputCheck::Refused {
+                    reason: SourceInputRefusal::PreparationFailed,
+                    observed_sha256: None,
+                    observed_bytes: None,
+                };
+            }
+            probe_source_inputs_in_inner_sandbox(
+                spec,
+                profile,
+                timeout.saturating_sub(started.elapsed()),
+                cancellation,
+                &mut receipts,
+                &snapshots,
+                &mut evidence,
+            )?;
+        } else {
+            // Non-Codex contained runtimes rely on MARS's verified outer confinement
+            // without a nested Codex inner sandbox.
+            for receipt in &mut receipts {
+                receipt.inner_preflight = SourceInputCheck::NotApplicable;
+            }
         }
-        probe_source_inputs_in_inner_sandbox(
-            spec,
-            profile,
-            timeout.saturating_sub(started.elapsed()),
-            cancellation,
-            &mut receipts,
-            &snapshots,
-            &mut evidence,
-        )?;
         Ok(snapshots)
     })();
     report.stdout.run_metadata.researcher_input_receipts = receipts;
@@ -484,7 +512,7 @@ fn probe_source_inputs_in_inner_sandbox(
         .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
         .with_private_runtime_home(true)
         .with_private_runtime_codex_home(true)
-        .with_side_effect_confinement(profile.clone())
+        .with_side_effect_confinement(profile.clone_for_independent_probe())
         .with_timeout(Some(timeout.saturating_sub(started.elapsed())));
         probe.read_only_input_snapshots = snapshots.to_vec();
         let output = match run_process_cancellable(probe, cancellation) {
@@ -593,7 +621,7 @@ fn probe_source_inputs(
         .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
         .with_private_runtime_home(true)
         .with_private_runtime_codex_home(true)
-        .with_side_effect_confinement(profile.clone())
+        .with_side_effect_confinement(profile.clone_for_independent_probe())
         .with_timeout(Some(timeout.saturating_sub(started.elapsed())));
         probe.read_only_input_snapshots = snapshots.clone();
         let output = match run_process_cancellable(probe, cancellation) {
@@ -1414,7 +1442,7 @@ pub(crate) mod tests {
             .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
             .with_private_runtime_home(true)
             .with_private_runtime_codex_home(true)
-            .with_side_effect_confinement(profile.clone())
+            .with_side_effect_confinement(profile.clone_for_independent_probe())
             .with_timeout(Some(Duration::from_secs(30)));
             let output = run_process_cancellable(probe, &ProcessCancellation::new())?;
             assert!(output.safety_evidence_verified());
@@ -1453,7 +1481,7 @@ pub(crate) mod tests {
         .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
         .with_private_runtime_home(true)
         .with_private_runtime_codex_home(true)
-        .with_side_effect_confinement(profile.clone())
+        .with_side_effect_confinement(profile.clone_for_independent_probe())
         .with_timeout(Some(Duration::from_secs(30)));
         target.read_only_input_snapshots = snapshots;
         let output = run_process_cancellable(target, &ProcessCancellation::new())?;
@@ -1607,7 +1635,7 @@ pub(crate) mod tests {
             .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
             .with_private_runtime_home(true)
             .with_private_runtime_codex_home(true)
-            .with_side_effect_confinement(profile.clone())
+            .with_side_effect_confinement(profile.clone_for_independent_probe())
             .with_timeout(Some(Duration::from_secs(30)));
             target.read_only_input_snapshots = snapshots.clone();
             let output = run_process_cancellable(target, &ProcessCancellation::new())?;
@@ -1664,6 +1692,121 @@ pub(crate) mod tests {
         ensure!(
             !command.json_log.exists(),
             "no provider run or report was created"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_codex_contained_researcher_source_inputs_validate_and_require_runtime_matched_inner_check(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let source = root.join("README.md");
+        let bytes = b"runtime-agnostic source input\n";
+        fs::write(&source, bytes)?;
+        let expected_sha = sha256_hex(bytes);
+        let input = ResearcherSourceInput {
+            path: "README.md".to_string(),
+            sha256: expected_sha.clone(),
+        };
+
+        for (runtime, invocation) in [
+            (RuntimeId::ClaudeCode, ExternalAgentInvocation::ClaudeCode),
+            (RuntimeId::Vibe, ExternalAgentInvocation::Vibe),
+            (RuntimeId::Antigravity, ExternalAgentInvocation::Antigravity),
+        ] {
+            let mut command = ExternalAgentCommand::for_supervised_launch(
+                PathBuf::from(runtime.as_str()),
+                root.clone(),
+                root.join("prompt.txt"),
+                root.join("output.json"),
+                root.join("events.jsonl"),
+                Duration::from_secs(30),
+            )
+            .with_workspace_access(WorkspaceAccess::ReadOnly)
+            .with_agent_lifecycle(&root, "researcher", "run-1", "research-1")
+            .with_read_only_input_file(source.clone());
+            command.invocation = invocation;
+            command.researcher_source_inputs = vec![input.clone()];
+
+            let mut receipts = validate_command(&command)?;
+            assert_eq!(receipts.len(), 1);
+            let receipt = &mut receipts[0];
+            receipt.child_profile_visible = true;
+            receipt.outer_preflight = receipt.passed();
+            receipt.inner_preflight = SourceInputCheck::NotApplicable;
+            receipt.pre_provider_revalidation = receipt.passed();
+
+            assert!(receipt.proves_release_for_runtime(runtime));
+            assert!(
+                !receipt.proves_release_for_runtime(RuntimeId::Codex),
+                "Codex must never accept NotApplicable inner_preflight"
+            );
+            assert!(!receipt.proves_release_for_runtime(RuntimeId::DeepSeek));
+        }
+
+        let mut unsupported = ExternalAgentCommand::for_supervised_launch(
+            PathBuf::from("deepseek"),
+            root.clone(),
+            root.join("prompt.txt"),
+            root.join("output.json"),
+            root.join("events.jsonl"),
+            Duration::from_secs(30),
+        )
+        .with_workspace_access(WorkspaceAccess::ReadOnly)
+        .with_agent_lifecycle(&root, "researcher", "run-1", "research-1")
+        .with_read_only_input_file(source);
+        unsupported.invocation = ExternalAgentInvocation::DeepSeek;
+        unsupported.researcher_source_inputs = vec![input];
+        assert!(validate_command(&unsupported).is_err());
+
+        // Independent probe profiles for ExternalClaude must never consume or
+        // conflict with the target's one-time containment owner binding, even
+        // across multiple source inputs followed by the target launch.
+        let target_owner = crate::process_runner::ClaudeContainmentOwnerBinding::new();
+        let target_profile = SideEffectConfinementProfile::ExternalClaude(
+            ExternalClaudeProfile::read_only(
+                root.clone(),
+                root.join("relay.sock"),
+                1_900_000_000_000,
+                "a".repeat(64),
+                target_owner.clone(),
+            ),
+        );
+        let probe1 = target_profile.clone_for_independent_probe();
+        let probe2 = target_profile.clone_for_independent_probe();
+        probe1
+            .external_claude()
+            .expect("probe1 claude profile")
+            .containment_owner()
+            .bind(crate::process_runner::ClaudeContainmentOwnerIdentity {
+                unit: "mars-probe-1.service".to_string(),
+                cgroup: "/user.slice/mars-probe-1".to_string(),
+            })?;
+        probe2
+            .external_claude()
+            .expect("probe2 claude profile")
+            .containment_owner()
+            .bind(crate::process_runner::ClaudeContainmentOwnerIdentity {
+                unit: "mars-probe-2.service".to_string(),
+                cgroup: "/user.slice/mars-probe-2".to_string(),
+            })?;
+        assert!(
+            target_owner.identity().is_none(),
+            "source probes must leave target Claude containment owner unbound"
+        );
+        target_profile
+            .external_claude()
+            .expect("target claude profile")
+            .containment_owner()
+            .bind(crate::process_runner::ClaudeContainmentOwnerIdentity {
+                unit: "mars-target.service".to_string(),
+                cgroup: "/user.slice/mars-target".to_string(),
+            })?;
+        assert_eq!(
+            target_owner.identity().map(|id| id.unit.as_str()),
+            Some("mars-target.service")
         );
         Ok(())
     }
