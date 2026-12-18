@@ -1,0 +1,430 @@
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'mars-macos-setup.py'
+SPEC = importlib.util.spec_from_file_location('mars_macos_setup', SCRIPT_PATH)
+MOD = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MOD)
+
+
+EXPECTED_REV = '1' * 40
+STALE_REV = '2' * 40
+VALID_TOOLCHAIN_TOML = '[toolchain]\nchannel = "1.94.1"\ncomponents = ["clippy"]\n'
+CLEAN_VERSION_EXPECTED = (
+    'mars 0.3.0\n'
+    'package_version=0.3.0\n'
+    f'source_revision={EXPECTED_REV}\n'
+    'source_state=clean\n'
+)
+CLEAN_VERSION_STALE = (
+    'mars 0.3.0\n'
+    'package_version=0.3.0\n'
+    f'source_revision={STALE_REV}\n'
+    'source_state=clean\n'
+)
+ROOT_HELP = (
+    'Usage: mars [COMMAND]\n\n'
+    'Commands:\n'
+    '  plan     Normalize a plan\n'
+    '  run      Execute a supervisor plan\n'
+    '  collect  Collect run output\n'
+)
+
+
+class FakeResult:
+    def __init__(self, returncode=0, stdout='', stderr=''):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class MarsMacosSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home_dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv, runner=None, which=None, env=None):
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = MOD.main(
+            argv,
+            run=runner,
+            which=which or (lambda name: f'/opt/homebrew/bin/{name}'),
+            env={} if env is None else env,
+            stdout=out,
+            stderr=err,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    def _write_record(self, vm='mars-linux', created_by='mars-macos-setup',
+                      provider='lima', name='mars-linux',
+                      machine_id='abcdef0123456789abcdef0123456789'):
+        path = MOD.vm_record_path(self.home_dir, vm)
+        with open(path, 'w', encoding='utf-8') as stream:
+            stream.write(
+                f'created_by={created_by}\n'
+                'created_at=2026-12-18T00:00:00Z\n'
+                f'provider={provider}\n'
+                f'name={name}\n'
+                f'machine_id={machine_id}\n'
+                'NAME STATUS\n'
+            )
+        return path
+
+    def test_plan_is_offline_and_enforces_isolated_lima_yaml(self):
+        rc, out, err = self._run_cli(
+            ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--plan'],
+            runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError('no probes in --plan')),
+        )
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc['mode'], 'plan')
+        self.assertIn('mounts: []', doc['lima_yaml'])
+        self.assertIn('forwardAgent: false', doc['lima_yaml'])
+        self.assertEqual(doc['persistent_fstypes'], ['btrfs', 'ext4', 'xfs'])
+
+    def test_managed_mode_unconditionally_refuses_apply(self):
+        for env_key in ('MARS_MANAGED_EXECUTION', 'MARS_REQUIRE_ADMISSION_GATE'):
+            rc, _out, err = self._run_cli(
+                ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--apply'],
+                runner=lambda *a, **kw: FakeResult(0),
+                env={env_key: '1'},
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn('Managed execution mode unconditionally refuses', err)
+
+    def test_vm_ownership_rejects_runbook_missing_symlink_and_mismatched_machine_id(self):
+        mid = 'abcdef0123456789abcdef0123456789'
+
+        # 1. Manual qualification runbook VM must be rejected
+        self._write_record(created_by='mars-macos-interim-qualification-runbook', machine_id=mid)
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.verify_vm_ownership(self.home_dir, 'mars-linux',
+                                    lambda *a, **kw: FakeResult(0, mid + '\n'))
+        self.assertIn('mars-macos-interim-qualification-runbook', str(ctx.exception))
+
+        # 2. Mismatched live /etc/machine-id rejected
+        os.unlink(MOD.vm_record_path(self.home_dir, 'mars-linux'))
+        self._write_record(machine_id=mid)
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.verify_vm_ownership(self.home_dir, 'mars-linux',
+                                    lambda *a, **kw: FakeResult(0, '99999999999999999999999999999999\n'))
+        self.assertIn('machine-id', str(ctx.exception))
+
+        # 3. Symlink record rejected
+        rec = MOD.vm_record_path(self.home_dir, 'mars-linux')
+        os.unlink(rec)
+        real_target = os.path.join(self.home_dir, 'real-rec')
+        with open(real_target, 'w', encoding='utf-8') as stream:
+            stream.write(f'created_by=mars-macos-setup\nprovider=lima\nname=mars-linux\nmachine_id={mid}\n')
+        os.symlink(real_target, rec)
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.verify_vm_ownership(self.home_dir, 'mars-linux',
+                                    lambda *a, **kw: FakeResult(0, mid + '\n'))
+        self.assertIn('regular non-symlink', str(ctx.exception))
+
+    def test_new_vm_creation_refuses_stale_record_or_dangling_symlink(self):
+        rec = MOD.vm_record_path(self.home_dir, 'mars-linux')
+        os.symlink('/nonexistent/dangling-target', rec)
+
+        def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+            if argv[:3] == ['git', '-C', '/repo'] and argv[3] == 'rev-parse':
+                return FakeResult(0, EXPECTED_REV + '\n')
+            if argv[:3] == ['git', '-C', '/repo'] and argv[3] == 'show':
+                return FakeResult(0, VALID_TOOLCHAIN_TOML)
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, '')
+            raise AssertionError(f'unexpected call after dangling record refusal: {argv}')
+
+        rc, _out, err = self._run_cli(
+            ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--mars-source', '/repo', '--apply'],
+            runner=fake_run,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn('ownership record path already exists', err)
+
+    def test_committed_toolchain_ignores_uncommitted_working_tree_edits(self):
+        # Create a real temporary git repo with committed 1.94.1 and dirty working tree 1.0.0
+        repo_dir = os.path.join(self.home_dir, 'git-repo')
+        os.makedirs(repo_dir)
+        subprocess.run(['git', 'init', '-q', repo_dir], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'config', 'user.name', 'Test'], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'config', 'user.email', 'test@example.com'], check=True)
+        tc_file = os.path.join(repo_dir, 'rust-toolchain.toml')
+        with open(tc_file, 'w', encoding='utf-8') as stream:
+            stream.write(VALID_TOOLCHAIN_TOML)
+        subprocess.run(['git', '-C', repo_dir, 'add', 'rust-toolchain.toml'], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'commit', '-q', '-m', 'init'], check=True)
+        # Mutate working tree without committing
+        with open(tc_file, 'w', encoding='utf-8') as stream:
+            stream.write('[toolchain]\nchannel = "nightly-dirty"\n')
+
+        rev, channel = MOD.resolve_source_revision_and_toolchain(repo_dir, MOD.command)
+        self.assertEqual(len(rev), 40)
+        self.assertEqual(channel, '1.94.1')
+
+    def test_fresh_vm_full_apply_flow_linger_rustup_bootstrap_and_two_manager_clearance(self):
+        calls = []
+        rustup_bootstrapped = {'done': False}
+        mars_installed = {'done': False}
+        mid = 'abcdef0123456789abcdef0123456789'
+
+        def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+            calls.append(argv)
+            if argv == ['git', '-C', '/repo', 'rev-parse', 'HEAD']:
+                return FakeResult(0, EXPECTED_REV + '\n')
+            if argv == ['git', '-C', '/repo', 'show', f'{EXPECTED_REV}:rust-toolchain.toml']:
+                return FakeResult(0, VALID_TOOLCHAIN_TOML)
+            if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
+                return FakeResult(0, b'FAKE-BUNDLE-BYTES')
+            if argv == ['limactl', 'list', '-q']:
+                return FakeResult(0, '')
+            if argv[:3] == ['limactl', 'start', '--name=mars-linux']:
+                self.assertTrue(os.path.exists(MOD.vm_creating_path(self.home_dir, 'mars-linux')))
+                with open(argv[-1], 'r', encoding='utf-8') as stream:
+                    yaml_body = stream.read()
+                self.assertIn('mounts: []', yaml_body)
+                self.assertIn('forwardAgent: false', yaml_body)
+                return FakeResult(0, '')
+            if argv == ['limactl', 'list', 'mars-linux']:
+                return FakeResult(0, 'NAME STATUS\nmars-linux Running\n')
+            if argv[-2:] == ['/bin/cat', '/etc/machine-id']:
+                return FakeResult(0, mid + '\n')
+            if '/bin/sh' in argv and 'sudo -n true' in argv[-1]:
+                return FakeResult(0, 'alice 501 /home/alice\n')
+            if 'enable-linger' in argv:
+                self.assertEqual(argv[-3:], ['enable-linger', '--', 'alice'])
+                return FakeResult(0, '')
+            if 'show-user' in argv:
+                self.assertEqual(argv[-4:], ['show-user', '501', '-p', 'Linger', '--value'][-4:])
+                return FakeResult(0, 'yes\n')
+            if '/bin/sh' in argv and 'missing_runtime_dir' in argv[-3]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/systemctl' in argv:
+                self.assertIn('--all', argv)
+                self.assertIn('--no-legend', argv)
+                self.assertIn('--no-pager', argv)
+                self.assertIn('--plain', argv)
+                self.assertIn('mars-macos-*', argv)
+                self.assertIn('mars-process-*', argv)
+                return FakeResult(0, '')
+            if 'systemd-run' in ' '.join(argv) and 'apt-get' in argv[-1]:
+                self.assertTrue(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+                return FakeResult(0, '')
+            if '/usr/bin/python3' in argv and '--create' in argv:
+                paths = argv[argv.index('--create') + 1:]
+                return FakeResult(0, json.dumps([
+                    {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'} for p in paths
+                ]))
+            if '/usr/bin/python3' in argv and 'boot_id' in argv[argv.index('-c') + 1]:
+                return FakeResult(0, json.dumps({'status': 'created', 'boot_id': 'b1'}))
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION_EXPECTED if mars_installed['done'] else CLEAN_VERSION_STALE)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            if argv[-3:] == ['/usr/bin/test', '-x', '/home/alice/.cargo/bin/rustup']:
+                return FakeResult(0 if rustup_bootstrapped['done'] else 1)
+            if argv[-3:] == ['/usr/bin/test', '-x', '/usr/bin/rustup']:
+                return FakeResult(1)
+            if 'sh.rustup.rs' in ' '.join(argv):
+                self.assertTrue(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+                rustup_bootstrapped['done'] = True
+                return FakeResult(0, '')
+            if 'toolchain install' in ' '.join(argv):
+                self.assertTrue(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+                return FakeResult(0, '')
+            if 'cat > "$1"' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'list-heads' in argv:
+                return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+            if 'checkout --quiet --detach' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'rev-parse' in argv and 'HEAD' in argv:
+                return FakeResult(0, EXPECTED_REV + '\n')
+            if '--porcelain' in argv:
+                return FakeResult(0, '')
+            if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                self.assertIn('env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION', ' '.join(argv))
+                self.assertIn('run "$5" cargo build', ' '.join(argv))
+                return FakeResult(0, '')
+            if '/usr/bin/install' in argv:
+                mars_installed['done'] = True
+                return FakeResult(0, '')
+            raise AssertionError(f'unexpected argv: {argv}')
+
+        rc, out, err = self._run_cli(
+            ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--mars-source', '/repo', '--apply'],
+            runner=fake_run,
+        )
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc['created_now'])
+        self.assertEqual(doc['mars_install']['status'], 'built_and_installed')
+        self.assertEqual(doc['mars_install']['rustup_bin'], '/home/alice/.cargo/bin/rustup')
+        self.assertFalse(os.path.exists(MOD.vm_creating_path(self.home_dir, 'mars-linux')))
+        self.assertFalse(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+        # Verify two-manager check happened BEFORE apt-get
+        apt_idx = next(i for i, a in enumerate(calls) if 'apt-get' in ' '.join(a))
+        pre_apt_systemctl = [a for a in calls[:apt_idx] if '/usr/bin/systemctl' in a]
+        self.assertEqual(len(pre_apt_systemctl), 2)
+
+    def test_system_only_rustup_uses_rustup_run_without_home_cargo_proxy(self):
+        build_argvs = []
+
+        def fake_run(argv, capture=False, timeout=None, input_bytes=None):
+            if argv == ['git', '-C', '/repo', 'bundle', 'create', '-', 'HEAD']:
+                return FakeResult(0, b'BUNDLE')
+            if 'cat > "$1"' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'list-heads' in argv:
+                return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+            if 'checkout --quiet --detach' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'rev-parse' in argv:
+                return FakeResult(0, EXPECTED_REV + '\n')
+            if '--porcelain' in argv:
+                return FakeResult(0, '')
+            if argv[-3:] == ['/usr/bin/test', '-x', '/home/alice/.cargo/bin/rustup']:
+                return FakeResult(1)  # absent
+            if argv[-3:] == ['/usr/bin/test', '-x', '/usr/bin/rustup']:
+                return FakeResult(0)  # system-only rustup present
+            if 'toolchain install' in ' '.join(argv):
+                self.assertEqual(argv[-2], '/usr/bin/rustup')
+                return FakeResult(0, '')
+            if 'cargo build --locked --release --bin mars' in ' '.join(argv):
+                build_argvs.append(argv)
+                return FakeResult(0, '')
+            if '/usr/bin/install' in argv:
+                return FakeResult(0, '')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION_EXPECTED)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            raise AssertionError(f'unexpected argv: {argv}')
+
+        info = MOD.build_and_install_guest_mars(
+            'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+            '/home/alice', 501, '/home/alice/mars-src', fake_run,
+        )
+        self.assertEqual(info['rustup_bin'], '/usr/bin/rustup')
+        self.assertEqual(len(build_argvs), 1)
+        self.assertEqual(build_argvs[0][-2], '/usr/bin/rustup')
+        self.assertNotIn('/home/alice/.cargo/bin/cargo', ' '.join(build_argvs[0]))
+
+    def test_build_refuses_bundle_mismatch_checkout_race_and_dirty_guest_checkout(self):
+        # 1. Bundled HEAD mismatch
+        def bad_bundle_run(argv, capture=False, timeout=None, input_bytes=None):
+            if 'bundle' in argv and 'create' in argv:
+                return FakeResult(0, b'BUNDLE')
+            if 'cat > "$1"' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'list-heads' in argv:
+                return FakeResult(0, f'{STALE_REV} HEAD\n')
+            raise AssertionError(f'should stop on bundle head mismatch: {argv}')
+
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.build_and_install_guest_mars(
+                'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+                '/home/alice', 501, '/home/alice/mars-src', bad_bundle_run,
+            )
+        self.assertIn('Bundled HEAD', str(ctx.exception))
+
+        # 2. Dirty guest checkout refused before build
+        def dirty_checkout_run(argv, capture=False, timeout=None, input_bytes=None):
+            if 'bundle' in argv and 'create' in argv:
+                return FakeResult(0, b'BUNDLE')
+            if 'cat > "$1"' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'list-heads' in argv:
+                return FakeResult(0, f'{EXPECTED_REV} HEAD\n')
+            if 'checkout --quiet --detach' in ' '.join(argv):
+                return FakeResult(0, '')
+            if 'rev-parse' in argv:
+                return FakeResult(0, EXPECTED_REV + '\n')
+            if '--porcelain' in argv:
+                return FakeResult(0, '?? stray.txt\n')
+            raise AssertionError(f'should stop before build on dirty guest checkout: {argv}')
+
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.build_and_install_guest_mars(
+                'mars-linux', '/repo', EXPECTED_REV, '1.94.1',
+                '/home/alice', 501, '/home/alice/mars-src', dirty_checkout_run,
+            )
+        self.assertIn('not clean before build', str(ctx.exception))
+
+    def test_linger_refuses_root_and_linger_no(self):
+        with self.assertRaises(MOD.Refusal):
+            MOD.ensure_nonroot_linger_and_user_session('mars-linux', 'root', 0, lambda *a, **kw: FakeResult(0))
+
+        def linger_no_run(argv, capture=False, timeout=None):
+            if 'enable-linger' in argv:
+                return FakeResult(0, '')
+            if 'show-user' in argv:
+                return FakeResult(0, 'no\n')
+            return FakeResult(0, '')
+
+        with self.assertRaises(MOD.Refusal) as ctx:
+            MOD.ensure_nonroot_linger_and_user_session('mars-linux', 'alice', 501, linger_no_run)
+        self.assertIn('Linger=yes', str(ctx.exception))
+
+    def test_runtime_identity_sidecar_detects_reboot_and_replacement_without_state_file(self):
+        # Exercise GUEST_RUNTIME_IDENTITY_SCRIPT logic directly with a patched boot_id
+        state_root = os.path.join(self.home_dir, 'state')
+        cfg_dir = os.path.join(self.home_dir, 'cfg')
+        rt_root = os.path.join(self.home_dir, 'rt')
+        os.makedirs(state_root, mode=0o700)
+        os.makedirs(cfg_dir, mode=0o700)
+        cfg_path = os.path.join(cfg_dir, 'machine-global.json')
+        id_path = os.path.join(cfg_dir, 'machine-global-runtime-identity.json')
+        fake_boot = os.path.join(self.home_dir, 'boot_id')
+        with open(fake_boot, 'w', encoding='utf-8') as stream:
+            stream.write('boot-uuid-1\n')
+
+        script = MOD.GUEST_RUNTIME_IDENTITY_SCRIPT.replace(
+            '/proc/sys/kernel/random/boot_id', fake_boot)
+
+        # Initial creation succeeds
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)['status'], 'created')
+
+        # Reapply with same boot_id and same runtime root succeeds (even with no machine-global-state-v1.json)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)['status'], 'verified_existing')
+
+        # Simulated guest reboot (boot_id changed, even with identical inode!) fails closed
+        with open(fake_boot, 'w', encoding='utf-8') as stream:
+            stream.write('boot-uuid-2\n')
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('identity changed', res.stderr)
+
+        # Restore boot_id, replace runtime root directory (new inode) -> fails closed
+        with open(fake_boot, 'w', encoding='utf-8') as stream:
+            stream.write('boot-uuid-1\n')
+        os.rmdir(rt_root)
+        os.makedirs(rt_root, mode=0o700)
+        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('identity changed', res.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

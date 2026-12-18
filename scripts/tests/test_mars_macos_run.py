@@ -1,0 +1,376 @@
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'mars-macos-run.py'
+SPEC = importlib.util.spec_from_file_location('mars_macos_run', SCRIPT_PATH)
+MOD = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MOD)
+
+
+CLEAN_REV = 'a' * 40
+OTHER_REV = 'b' * 40
+CLEAN_VERSION = (
+    'mars 0.3.0\n'
+    'package_version=0.3.0\n'
+    f'source_revision={CLEAN_REV}\n'
+    'source_state=clean\n'
+)
+OTHER_VERSION = (
+    'mars 0.3.0\n'
+    'package_version=0.3.0\n'
+    f'source_revision={OTHER_REV}\n'
+    'source_state=clean\n'
+)
+ROOT_HELP = (
+    'Usage: mars [COMMAND]\n\n'
+    'Commands:\n'
+    '  run             Execute a supervisor plan\n'
+    '  plan            Normalize a plan\n'
+    '  status          Inspect a run\n'
+    '  collect         Collect run output\n'
+    '  doctor          Check host prerequisites\n'
+    '  machine-global  Machine-global claims\n'
+    '  worktree        Manage worktrees\n'
+    '  sync            Manage sync claims\n'
+    '  repo            Inspect repository\n'
+)
+
+
+class FakeResult:
+    def __init__(self, returncode=0, stdout='', stderr=''):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class MarsMacosRunTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.lock_dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv, runner=None, env=None):
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = MOD.main(
+            argv,
+            run=runner,
+            env={} if env is None else env,
+            stdout=out,
+            stderr=err,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_plan_is_offline_and_uses_explicit_workdir_and_scope(self):
+        called = []
+
+        def fail_runner(*_a, **_kw):
+            called.append(True)
+            raise AssertionError('plan must not run subprocesses')
+
+        rc, out, err = self._run_cli([
+            '--vm', 'mars-linux',
+            '--repo', '/home/user/repo',
+            '--state-dir', '/home/user/state',
+            '--plan', '--',
+            'run', '--repo', '.', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/machine-global.json',
+            '--machine-global-runtime-root-id', 'runtime',
+        ], runner=fail_runner)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(called, [])
+        doc = json.loads(out)
+        self.assertEqual(doc['mode'], 'plan')
+        self.assertEqual(doc['argv'][:6],
+                         ['limactl', 'shell', '--workdir', '/home/user/repo', 'mars-linux', '--'])
+        self.assertIn('systemd-run --user --scope --unit="$unit"', doc['argv'][8])
+        self.assertIn('unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT',
+                      doc['argv'][8])
+        self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
+
+    def test_rejects_macos_share_paths_and_transient_state_dir(self):
+        for bad_repo in ('/Users/alice/repo', '/mnt/mac/repo', '/Volumes/Data/repo', '/home/u/../repo'):
+            rc, _out, err = self._run_cli(['--repo', bad_repo, '--plan', '--', 'doctor', '--repo', '.'])
+            self.assertEqual(rc, 1)
+            self.assertIn('error', json.loads(err))
+
+        for bad_state in ('/run/user/501/state', '/tmp/state', '/home/user/repo/sub'):
+            rc, _out, _err = self._run_cli([
+                '--repo', '/home/user/repo',
+                '--state-dir', bad_state,
+                '--plan', '--', 'doctor', '--repo', '.',
+            ])
+            self.assertEqual(rc, 1)
+
+    def test_managed_mode_allowlist_and_strict_option_validation(self):
+        repo = '/home/user/repo'
+        # Valid low-load commands
+        for valid in (
+            ['--version'],
+            ['--help'],
+            ['doctor', '--repo', '.', '--json'],
+            ['status', 'run-01', '--repo', '.', '--json'],
+            ['status', '--help'],
+            ['machine-global', 'status', '--config', '/home/user/cfg/mg.json', '--json'],
+            ['machine-global', 'status', '--help'],
+            ['worktree', 'list', '--repo', '.', '--json'],
+            ['sync', 'status', '--repo', '.', '--json'],
+        ):
+            self.assertTrue(MOD.is_managed_low_load_command(valid, repo), f'should allow {valid}')
+
+        # Refused commands and invalid option shapes
+        for refused in (
+            ['run', '--repo', '.', '--runtime', 'fake'],
+            ['resume', 'run-01', '--repo', '.'],
+            ['inbox', 'run', '--repo', '.'],
+            ['autopilot', 'status'],
+            ['plan', '--from-goal', 'goal.md'],
+            ['repo', 'map', '--repo', '.'],
+            ['repo', 'map', '--semantic', '--repo', '.'],
+            ['status', '--repo', '.', '--json'],  # missing positional run_id
+            ['status', 'run-01', 'extra-pos', '--repo', '.'],  # extra positional
+            ['machine-global', 'status', '--json'],  # missing required --config
+            ['machine-global', 'status', '--config', '/Users/alice/mg.json'],
+            ['doctor', '--repo', '.', '--unknown-flag'],
+            ['doctor', '--repo', '.', '--repo', '.'],
+        ):
+            self.assertFalse(MOD.is_managed_low_load_command(refused, repo), f'should refuse {refused}')
+
+    def test_managed_mode_execute_refuses_non_low_load_and_semantic_map(self):
+        env = {'MARS_MANAGED_EXECUTION': '1'}
+        for cmd in (
+            ['run', '--repo', '.', '--runtime', 'fake'],
+            ['repo', 'map', '--semantic', '--repo', '.'],
+            ['resume', 'run-1'],
+            ['status', '--repo', '.'],
+            ['status', 'run-1', 'run-2'],
+        ):
+            rc, _out, err = self._run_cli(
+                ['--repo', '/home/user/repo', '--lock-dir', self.lock_dir, '--execute', '--'] + cmd,
+                runner=lambda *a, **kw: FakeResult(0),
+                env=env,
+            )
+            self.assertEqual(rc, 1, f'expected refusal for {cmd}')
+            self.assertIn('Managed execution mode refuses', err)
+
+    def test_managed_mode_verifies_binary_and_help_before_dispatch(self):
+        # Older binary missing 'status' in --help must be refused before dispatch
+        dispatched = []
+
+        def fake_run(argv, capture=False, timeout=None, input_data=None):
+            if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                return FakeResult(0, '/usr/local/bin/mars\n')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, 'Usage: mars\n\nCommands:\n  doctor  Check host\n')
+            dispatched.append(argv)
+            return FakeResult(0, '')
+
+        rc, _out, err = self._run_cli(
+            ['--repo', '/home/user/repo', '--lock-dir', self.lock_dir,
+             '--execute', '--', 'status', 'run-01', '--repo', '.', '--json'],
+            runner=fake_run,
+            env={'MARS_MANAGED_EXECUTION': '1'},
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn('does not advertise status', err)
+        self.assertEqual(dispatched, [])
+
+    @unittest.skipIf(fcntl is None, 'POSIX fcntl required')
+    def test_read_only_acquires_shared_lock_and_fails_when_exclusive_held(self):
+        lock_file = MOD.vm_lock_path(self.lock_dir, 'mars-linux')
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc, _out, err = self._run_cli(
+                ['--repo', '/home/user/repo', '--lock-dir', self.lock_dir,
+                 '--execute', '--', 'doctor', '--repo', '.', '--json'],
+                runner=lambda *a, **kw: FakeResult(0, 'ok\n'),
+                env={'MARS_MANAGED_EXECUTION': '1'},
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn('shared VM lock', err)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_heavy_execute_checks_mounts_separation_two_managers_and_active_marker(self):
+        calls = []
+
+        def fake_run(argv, capture=False, timeout=None, input_data=None):
+            calls.append(argv)
+            if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                return FakeResult(0, '/usr/local/bin/mars\n')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            if '/usr/bin/python3' in argv and 'findmnt' in argv[argv.index('-c') + 1]:
+                paths = argv[argv.index('-c') + 2:]
+                return FakeResult(0, json.dumps([
+                    {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'}
+                    for p in paths
+                ]))
+            if '/usr/bin/systemctl' in argv:
+                self.assertIn('--all', argv)
+                self.assertIn('--no-legend', argv)
+                self.assertIn('--no-pager', argv)
+                self.assertIn('--plain', argv)
+                self.assertIn('mars-macos-*', argv)
+                self.assertIn('mars-process-*', argv)
+                return FakeResult(0, '')
+            # Actual mars run invocation
+            self.assertTrue(os.path.exists(MOD.vm_active_path(self.lock_dir, 'mars-linux')))
+            return FakeResult(0, '')
+
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--state-dir', '/home/user/state',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--',
+            'run', '--repo', '.', '--runtime', 'fake',
+            '--machine-global-config', '/home/user/cfg/mg.json',
+            '--machine-global-runtime-root-id', 'runtime',
+        ], runner=fake_run)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(MOD.vm_active_path(self.lock_dir, 'mars-linux')))
+        # Every limactl call used explicit --workdir
+        for argv in calls:
+            if argv[0] == 'limactl':
+                self.assertEqual(argv[1:3], ['shell', '--workdir'])
+
+    def test_rejects_overlay_and_symlink_alias_overlap_on_execute(self):
+        def make_runner(mount_entries):
+            def fake_run(argv, capture=False, timeout=None, input_data=None):
+                if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                    return FakeResult(0, 'ok\n')
+                if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                    return FakeResult(0, '/usr/local/bin/mars\n')
+                if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                    return FakeResult(0, CLEAN_VERSION)
+                if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                    return FakeResult(0, ROOT_HELP)
+                if '/usr/bin/python3' in argv and 'findmnt' in argv[argv.index('-c') + 1]:
+                    return FakeResult(0, json.dumps(mount_entries))
+                return FakeResult(0, '')
+            return fake_run
+
+        # Reject overlay fstype
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--state-dir', '/home/user/state',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+        ], runner=make_runner([
+            {'input': '/home/user/repo', 'resolved': '/home/user/repo', 'fstype': 'ext4', 'target': '/'},
+            {'input': '/home/user/state', 'resolved': '/home/user/state', 'fstype': 'overlay', 'target': '/home/user/state'},
+        ]))
+        self.assertEqual(rc, 1)
+        self.assertIn('ext4/xfs/btrfs', err)
+
+        # Reject symlink alias resolving state_dir inside repo
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--state-dir', '/home/user/state-link',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+        ], runner=make_runner([
+            {'input': '/home/user/repo', 'resolved': '/home/user/repo', 'fstype': 'ext4', 'target': '/'},
+            {'input': '/home/user/state-link', 'resolved': '/home/user/repo/nested', 'fstype': 'ext4', 'target': '/'},
+        ]))
+        self.assertEqual(rc, 1)
+        self.assertIn('overlaps', err)
+
+    def test_leftover_system_unit_and_active_marker_block_readmission(self):
+        # System manager reports leftover mars-macos-apt or mars-process unit
+        def leftover_run(argv, capture=False, timeout=None, input_data=None):
+            if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                return FakeResult(0, '/usr/local/bin/mars\n')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            if '/usr/bin/python3' in argv and 'findmnt' in argv[argv.index('-c') + 1]:
+                paths = argv[argv.index('-c') + 2:]
+                return FakeResult(0, json.dumps([
+                    {'input': p, 'resolved': p, 'fstype': 'ext4', 'target': '/'} for p in paths
+                ]))
+            if '/usr/bin/systemctl' in argv and '--user' not in argv:
+                return FakeResult(0, 'mars-process-99-1.service loaded active running\n')
+            return FakeResult(0, '')
+
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+        ], runner=leftover_run)
+        self.assertEqual(rc, 1)
+        self.assertIn('Leftover MARS units detected in guest system systemd manager', err)
+
+        # Pre-existing .active marker blocks readmission
+        MOD.create_marker_exclusive(MOD.vm_active_path(self.lock_dir, 'mars-linux'), {'unit': 'old'})
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'run', '--repo', '.', '--runtime', 'fake',
+        ], runner=lambda *a, **kw: FakeResult(0, ''))
+        self.assertEqual(rc, 1)
+        self.assertIn('unresolved active execution marker', err)
+
+    def test_version_parity_mismatch_refused_unless_diagnostic_override(self):
+        def mismatch_run(argv, capture=False, timeout=None, input_data=None):
+            if argv == ['/opt/local/mars', '--version']:
+                return FakeResult(0, OTHER_VERSION)
+            if '/bin/sh' in argv and 'SSH_AUTH_SOCK' in argv[-1]:
+                return FakeResult(0, 'ok\n')
+            if '/usr/bin/python3' in argv and 'find_mars' in argv[-2]:
+                return FakeResult(0, '/usr/local/bin/mars\n')
+            if argv[-2:] == ['/usr/local/bin/mars', '--version']:
+                return FakeResult(0, CLEAN_VERSION)
+            if argv[-2:] == ['/usr/local/bin/mars', '--help']:
+                return FakeResult(0, ROOT_HELP)
+            return FakeResult(0, '')
+
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--macos-mars', '/opt/local/mars',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=mismatch_run)
+        self.assertEqual(rc, 1)
+        self.assertIn('versions differ', err)
+
+        rc, _out, err = self._run_cli([
+            '--repo', '/home/user/repo',
+            '--macos-mars', '/opt/local/mars',
+            '--allow-version-mismatch',
+            '--lock-dir', self.lock_dir,
+            '--execute', '--', 'doctor', '--repo', '.', '--json',
+        ], runner=mismatch_run)
+        self.assertEqual(rc, 0)
+        self.assertIn('version_mismatch_allowed', err)
+
+
+if __name__ == '__main__':
+    unittest.main()
