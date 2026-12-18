@@ -558,6 +558,8 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .arg("--collect")
         .arg("-p")
         .arg("Delegate=yes")
+        .arg("-p")
+        .arg("UMask=0022")
         .arg(format!("--working-directory={workdir}"))
         .arg(&guest_mars_bin)
         .args(&rewritten);
