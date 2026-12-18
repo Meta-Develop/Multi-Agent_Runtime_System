@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""Plan or launch MARS through an isolated Lima Linux VM on macOS; Python 3.9+, stdlib only.
+
+Plans perform no host probes. Execution, guest probes, and locking are injectable
+so offline callers and tests never need macOS, Lima, or MARS.
+"""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX hosts running offline tests
+    fcntl = None
+
+
+FLAT_COMMANDS = frozenset(('run', 'plan', 'status', 'collect', 'resume', 'feedback',
+                           're-audit', 'artifacts'))
+
+EXPLICIT_COMMANDS = FLAT_COMMANDS | frozenset((
+    'agent', 'agents', 'autopilot', 'consult', 'coord', 'doctor',
+    'eval-harness', 'evaluation', 'help', 'inbox', 'init', 'issue', 'live', 'llm',
+    'machine-global', 'merge', 'optimizer', 'orchestrate', 'peer', 'pr',
+    'refresh-codex-models', 'repo', 'review', 'scope', 'state', 'steer',
+    'supervise', 'sync', 'worktree', '--help', '--version',
+))
+
+GUEST_LOCAL_PERSISTENT_FSTYPES = frozenset(('ext4', 'xfs', 'btrfs'))
+FORBIDDEN_MACOS_SHARE_PREFIXES = ('/Users', '/mnt/mac', '/Volumes')
+FORBIDDEN_SHARE_FSTYPES = frozenset(('virtiofs', '9p', 'fuse.sshfs', 'vboxsf', 'cifs', 'nfs', 'nfs4'))
+TRANSIENT_ROOT_SEGMENTS = frozenset(('run', 'tmp', 'dev', 'proc', 'sys'))
+RUN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+VM_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+UNIT_PATTERNS = ('mars-macos-*', 'mars-process-*')
+SYSTEMCTL_LIST_FLAGS = ('--all', '--no-legend', '--no-pager', '--plain')
+
+
+class Refusal(ValueError):
+    """An unsafe input or an unverified launch prerequisite."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+
+def clean_text(value, empty=False):
+    return (isinstance(value, str) and (empty or bool(value)) and
+            len(value) <= 4096 and
+            not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
+
+
+def validate_vm_name(value):
+    require(clean_text(value) and bool(VM_NAME_RE.fullmatch(value)),
+            'An explicit, simple Lima VM name is required')
+    return value
+
+
+def is_macos_share_path(path):
+    for prefix in FORBIDDEN_MACOS_SHARE_PREFIXES:
+        if path == prefix or path.startswith(prefix + '/'):
+            return True
+    return False
+
+
+def linux_private_path(value, label, persistent=False):
+    """Validate an absolute guest-private Linux path lexically."""
+    require(clean_text(value) and value.startswith('/') and '\\' not in value,
+            label + ' must be an absolute Linux path')
+    require(not value.startswith('//'), label + ' must not use UNC/double-slash prefixes')
+    parts = value.split('/')[1:]
+    require(bool(parts) and all(part and part not in ('.', '..') and part == part.strip()
+                                for part in parts),
+            label + ' has an ambiguous or noncanonical spelling')
+    normalized = '/' + '/'.join(parts)
+    require(not is_macos_share_path(normalized),
+            label + ' must be guest-private, outside macOS host mounts (/Users, /mnt/mac, /Volumes)')
+    if persistent:
+        require(parts[0] not in TRANSIENT_ROOT_SEGMENTS,
+                label + ' requires persistent Linux storage, separate from transient runtime')
+    return normalized
+
+
+def executable(value, default='mars'):
+    if value is None:
+        return default
+    require(clean_text(value) and value.startswith('/') and '\\' not in value,
+            'Executable override must use an absolute path')
+    parts = value.split('/')[1:]
+    require(bool(parts) and all(part and part not in ('.', '..') for part in parts),
+            'Executable override has traversal or empty components')
+    return '/' + '/'.join(parts)
+
+
+def check_separation(left, right, message):
+    if left is not None and right is not None:
+        left_norm = left.rstrip('/') or '/'
+        right_norm = right.rstrip('/') or '/'
+        require(not (left_norm == right_norm or
+                     left_norm.startswith(right_norm.rstrip('/') + '/') or
+                     right_norm.startswith(left_norm.rstrip('/') + '/')), message)
+
+
+def command(argv, capture=False, timeout=None, input_data=None):
+    """Shell-free host runner with close_fds=True."""
+    options = {
+        'stdin': subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        'close_fds': True,
+        'check': False,
+        'text': True,
+        'encoding': 'utf-8',
+        'timeout': timeout,
+    }
+    if capture:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if input_data is not None:
+        options['input'] = input_data
+    return subprocess.run(argv, **options)
+
+
+def probe_output(run, argv, timeout=15):
+    result = run(argv, capture=True, timeout=timeout)
+    require(result.returncode == 0, 'Probe failed: ' + json.dumps(argv))
+    require(isinstance(result.stdout, str), 'Probe returned no text')
+    return result.stdout
+
+
+def lima_shell_prefix(vm, workdir):
+    return ['limactl', 'shell', '--workdir', workdir, vm, '--']
+
+
+def make_scope_unit(role='run'):
+    return f'mars-macos-{role}-{os.getpid()}-{secrets.token_hex(4)}.scope'
+
+
+def is_managed_mode(env=None):
+    source = os.environ if env is None else env
+    return (source.get('MARS_MANAGED_EXECUTION') == '1' or
+            source.get('MARS_REQUIRE_ADMISSION_GATE') == '1')
+
+
+def is_plan_command(arguments):
+    return (arguments[:1] == ['plan'] or
+            arguments[:2] in (['run', '--dry-run'], ['supervise', 'plan']) or
+            (len(arguments) >= 3 and arguments[0] == 'run' and
+             not arguments[1].startswith('-') and arguments[2] == '--dry-run'))
+
+
+def is_run_command(arguments):
+    return (arguments[:2] == ['supervise', 'run'] or
+            (arguments[:1] == ['run'] and not is_plan_command(arguments)))
+
+
+def _parse_repo_json_help(args, repo):
+    """Validate strictly --repo <repo>, --json, --help with no extra tokens or duplicates."""
+    seen_repo = False
+    seen_json = False
+    seen_help = False
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == '--json':
+            if seen_json:
+                return False
+            seen_json = True
+            index += 1
+        elif token == '--help':
+            if seen_help:
+                return False
+            seen_help = True
+            index += 1
+        elif token == '--repo':
+            if seen_repo or index + 1 >= len(args):
+                return False
+            val = args[index + 1]
+            if val not in ('.', repo):
+                return False
+            seen_repo = True
+            index += 2
+        elif token.startswith('--repo='):
+            if seen_repo:
+                return False
+            val = token.partition('=')[2]
+            if val not in ('.', repo):
+                return False
+            seen_repo = True
+            index += 1
+        else:
+            return False
+    return True
+
+
+def is_managed_low_load_command(arguments, repo):
+    """Strict option-validated allowlist of verified low-load read-only commands."""
+    if not arguments:
+        return False
+    if arguments in (['--version'], ['--help']):
+        return True
+    if arguments[0] == 'doctor':
+        return _parse_repo_json_help(arguments[1:], repo)
+    if arguments[0] == 'status':
+        rest = arguments[1:]
+        if rest == ['--help']:
+            return True
+        positionals = []
+        flag_tokens = []
+        index = 0
+        while index < len(rest):
+            token = rest[index]
+            if token in ('--json', '--help') or token.startswith('--repo='):
+                flag_tokens.append(token)
+                index += 1
+            elif token == '--repo':
+                if index + 1 >= len(rest):
+                    return False
+                flag_tokens.extend((token, rest[index + 1]))
+                index += 2
+            elif token.startswith('-'):
+                return False
+            else:
+                positionals.append(token)
+                index += 1
+        if len(positionals) != 1 or not RUN_ID_RE.fullmatch(positionals[0]):
+            return False
+        return _parse_repo_json_help(flag_tokens, repo)
+    if arguments[:2] == ['machine-global', 'status']:
+        rest = arguments[2:]
+        if rest == ['--help']:
+            return True
+        seen_config = False
+        seen_json = False
+        seen_help = False
+        index = 0
+        while index < len(rest):
+            token = rest[index]
+            if token == '--json':
+                if seen_json:
+                    return False
+                seen_json = True
+                index += 1
+            elif token == '--help':
+                if seen_help:
+                    return False
+                seen_help = True
+                index += 1
+            elif token == '--config':
+                if seen_config or index + 1 >= len(rest):
+                    return False
+                try:
+                    linux_private_path(rest[index + 1], 'Forwarded --config')
+                except Refusal:
+                    return False
+                seen_config = True
+                index += 2
+            elif token.startswith('--config='):
+                if seen_config:
+                    return False
+                try:
+                    linux_private_path(token.partition('=')[2], 'Forwarded --config')
+                except Refusal:
+                    return False
+                seen_config = True
+                index += 1
+            else:
+                return False
+        return seen_config or seen_help
+    if arguments[:2] == ['worktree', 'list']:
+        return _parse_repo_json_help(arguments[2:], repo)
+    if arguments[:2] == ['sync', 'status']:
+        return _parse_repo_json_help(arguments[2:], repo)
+    return False
+
+
+def diagnostic_command(arguments, repo):
+    if arguments in (['--version'], ['--help']):
+        return True
+    if arguments and arguments[0] == 'doctor':
+        return _parse_repo_json_help(arguments[1:], repo)
+    return False
+
+
+def check_arguments(arguments, repo, state_dir):
+    require(bool(arguments) and arguments[0] in EXPLICIT_COMMANDS,
+            'Pass an explicit MARS command after --. For a goal, use mars run --from-goal FILE')
+    require(all(clean_text(value, empty=True) for value in arguments),
+            'Forwarded arguments contain controls or are too long')
+    authority = {}
+    worktree_option = '--worktree-root'
+    options = ('--repo', '--machine-global-config', '--machine-global-runtime-root-id',
+               worktree_option)
+    plan = is_plan_command(arguments)
+    index = 0
+    while index < len(arguments):
+        value = arguments[index]
+        if value == '--':
+            break
+        name, equals, operand = value.partition('=')
+        require(name != '--state-dir',
+                'Pass --state-dir once before the wrapper -- separator')
+        if name in options:
+            require(name not in authority, 'Duplicate forwarded ' + name + ' refused')
+            if not equals:
+                index += 1
+                require(index < len(arguments) and not arguments[index].startswith('--'),
+                        'Missing value for forwarded ' + name)
+                operand = arguments[index]
+            require(bool(operand), 'Missing value for forwarded ' + name)
+            authority[name] = operand
+            if name == '--repo':
+                require(operand in ('.', repo),
+                        'Forwarded --repo must be . or the declared Linux repository')
+            elif name in ('--machine-global-config', worktree_option):
+                linux_private_path(operand, 'Forwarded ' + name,
+                                   persistent=(name == worktree_option))
+            else:
+                require(bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', operand))
+                        and operand not in ('.', '..'),
+                        'Forwarded --machine-global-runtime-root-id is invalid')
+        index += 1
+    has_config = '--machine-global-config' in authority
+    has_runtime_root_id = '--machine-global-runtime-root-id' in authority
+    if plan:
+        require(not has_runtime_root_id or has_config,
+                'Forward --machine-global-config when using --machine-global-runtime-root-id')
+    else:
+        require(has_config == has_runtime_root_id,
+                'Forward --machine-global-config and --machine-global-runtime-root-id together')
+    worktree = authority.get(worktree_option)
+    check_separation(state_dir, repo, '--state-dir must be separate from the repository')
+    check_separation(worktree, repo, '--worktree-root must be separate from the repository')
+    check_separation(worktree, state_dir, '--worktree-root must be separate from --state-dir')
+    return authority
+
+
+GUEST_ISOLATION_PROBE = '''set -eu
+if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+    printf '%s\\n' 'ssh_agent_forwarded'
+    exit 1
+fi
+while IFS=' ' read -r _src target fstype _rest; do
+    case "$target" in
+        /Users|/Users/*|/mnt/mac|/mnt/mac/*|/Volumes|/Volumes/*)
+            printf 'forbidden_mount_target:%s\\n' "$target"
+            exit 1
+            ;;
+    esac
+    case "$fstype" in
+        virtiofs|9p|fuse.sshfs|vboxsf|cifs|nfs|nfs4)
+            printf 'forbidden_mount_fstype:%s:%s\\n' "$fstype" "$target"
+            exit 1
+            ;;
+    esac
+done < /proc/mounts
+printf 'ok\\n'
+'''
+
+GUEST_PATH_MOUNT_PROBE = r'''
+import json
+import os
+import subprocess
+import sys
+
+def resolve_with_ancestor(path):
+    cur = path
+    tail = []
+    while not os.path.lexists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        tail.append(os.path.basename(cur))
+        cur = parent
+    real_base = os.path.realpath(cur)
+    resolved = os.path.join(real_base, *reversed(tail)) if tail else real_base
+    probe_target = real_base
+    out = subprocess.run(
+        ['/usr/bin/findmnt', '-n', '-o', 'FSTYPE,TARGET', '-T', probe_target],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if out.returncode != 0 or not out.stdout.strip():
+        sys.exit(2)
+    parts = out.stdout.strip().splitlines()[0].split(None, 1)
+    if len(parts) != 2:
+        sys.exit(3)
+    return {'input': path, 'resolved': resolved, 'fstype': parts[0], 'target': parts[1]}
+
+results = [resolve_with_ancestor(arg) for arg in sys.argv[1:]]
+print(json.dumps(results))
+'''
+
+GUEST_MARS_LOOKUP = r'''
+from glob import glob
+import os
+import re
+import stat
+import sys
+
+
+def trusted_file(path, owners):
+    try:
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o6022
+                or info.st_uid not in owners or not os.access(path, os.X_OK)):
+            return False
+        while path != '/':
+            path = os.path.dirname(path)
+            info = os.lstat(path)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
+                return False
+            sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            if info.st_mode & 0o022 and not sticky:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def find_mars(repo, home, uid):
+    repo = os.path.realpath(repo)
+    if not os.path.isdir(repo):
+        return None
+    directory = repo
+    while True:
+        marker = os.path.join(directory, '.git')
+        if os.path.isdir(marker) or os.path.isfile(marker):
+            repo = directory
+            break
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            break
+        directory = parent
+    home = os.path.realpath(home)
+    user_installs = [os.path.join(home, suffix) for suffix in ('.local/bin/mars', '.cargo/bin/mars')]
+    system_installs = ['/usr/local/bin/mars', '/usr/bin/mars', '/bin/mars']
+    profiles = [os.path.join(home, suffix) for suffix in (
+        '.nix-profile/bin/mars', '.local/state/nix/profiles/profile/bin/mars')]
+    default_profile = '/nix/var/nix/profiles/default/bin/mars'
+    store = sorted(glob('/nix/store/*-mars-*/bin/mars'), reverse=True)
+    for candidate in user_installs + profiles + system_installs + [default_profile] + store:
+        physical = os.path.realpath(candidate)
+        if os.path.commonpath((repo, physical)) == repo:
+            continue
+        if physical in system_installs:
+            owners = {0}
+        elif (physical in user_installs or re.fullmatch(
+                r'/nix/store/[0-9a-z]{32}-mars-[A-Za-z0-9+._?=-]+/bin/mars', physical)):
+            owners = {0, uid}
+        else:
+            continue
+        if trusted_file(physical, owners):
+            return physical
+    return None
+
+
+if __name__ == '__main__':
+    import pwd
+
+    uid = os.getuid()
+    selected = find_mars(sys.argv[1], pwd.getpwuid(uid).pw_dir, uid)
+    if selected is None:
+        sys.exit(1)
+    print(selected)
+'''
+
+SCOPE_SCRIPT = '''set -eu
+umask 077
+uid=$(/usr/bin/id -u)
+if [ "$uid" -eq 0 ]; then
+    printf '%s\\n' 'mars run requires an ordinary non-root Linux user' >&2
+    exit 1
+fi
+unset MARS_CAM_AUTHORITY_SOCKET CODEX_HOME MARS_SUPERVISE_WORKTREE_ROOT
+export XDG_RUNTIME_DIR="/run/user/$uid"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+unit=$1
+repo=$2
+shift 2
+exec /usr/bin/systemd-run --user --scope --unit="$unit" --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
+'''
+
+
+def verify_guest_isolation(vm, run):
+    result = run(lima_shell_prefix(vm, '/') + ['/bin/sh', '-c', GUEST_ISOLATION_PROBE],
+                 capture=True, timeout=15)
+    require(result.returncode == 0 and isinstance(result.stdout, str) and
+            result.stdout.strip() == 'ok',
+            'Guest isolation check failed: ' + (result.stdout or result.stderr or 'unknown').strip())
+
+
+def verify_guest_paths_and_separation(vm, repo, state_dir, authority, run):
+    paths = [('repo', repo)]
+    if state_dir is not None:
+        paths.append(('state_dir', state_dir))
+    if '--machine-global-config' in authority:
+        paths.append(('machine_global_config', authority['--machine-global-config']))
+    if '--worktree-root' in authority:
+        paths.append(('worktree_root', authority['--worktree-root']))
+
+    output = probe_output(
+        run,
+        lima_shell_prefix(vm, '/') + ['/usr/bin/python3', '-I', '-c', GUEST_PATH_MOUNT_PROBE] +
+        [value for _, value in paths],
+    )
+    try:
+        entries = json.loads(output)
+    except ValueError as exc:
+        raise Refusal('Malformed guest path mount probe output') from exc
+    require(isinstance(entries, list) and len(entries) == len(paths),
+            'Unexpected guest path mount probe entry count')
+    resolved_map = {}
+    for (label, _raw), entry in zip(paths, entries):
+        require(isinstance(entry, dict), 'Invalid guest path mount entry')
+        resolved = entry.get('resolved')
+        fstype = entry.get('fstype')
+        target = entry.get('target')
+        require(clean_text(resolved) and resolved.startswith('/'),
+                f'Guest {label} resolved path is invalid')
+        require(not is_macos_share_path(resolved),
+                f'Guest {label} resolves into a macOS host share: {resolved}')
+        require(clean_text(target) and not is_macos_share_path(target),
+                f'Guest {label} mount target is a macOS host share: {target}')
+        require(fstype in GUEST_LOCAL_PERSISTENT_FSTYPES,
+                f'Guest {label} requires a local persistent filesystem '
+                f'(ext4/xfs/btrfs), observed {fstype!r}')
+        resolved_map[label] = resolved
+
+    check_separation(resolved_map.get('state_dir'), resolved_map.get('repo'),
+                     'Resolved --state-dir overlaps resolved --repo')
+    check_separation(resolved_map.get('worktree_root'), resolved_map.get('repo'),
+                     'Resolved --worktree-root overlaps resolved --repo')
+    check_separation(resolved_map.get('worktree_root'), resolved_map.get('state_dir'),
+                     'Resolved --worktree-root overlaps resolved --state-dir')
+    return resolved_map
+
+
+def check_two_manager_clearance(vm, run):
+    """Require both user and system systemd managers to succeed and report zero MARS units."""
+    user_argv = (lima_shell_prefix(vm, '/') +
+                 ['/usr/bin/systemctl', '--user', 'list-units'] +
+                 list(UNIT_PATTERNS) + list(SYSTEMCTL_LIST_FLAGS))
+    system_argv = (lima_shell_prefix(vm, '/') +
+                   ['/usr/bin/systemctl', 'list-units'] +
+                   list(UNIT_PATTERNS) + list(SYSTEMCTL_LIST_FLAGS))
+    for label, argv in (('user', user_argv), ('system', system_argv)):
+        result = run(argv, capture=True, timeout=15)
+        require(result.returncode == 0 and isinstance(result.stdout, str),
+                f'Failed to query guest {label} systemd manager for leftover units')
+        stripped = result.stdout.strip()
+        if stripped:
+            raise Refusal(
+                f'Leftover MARS units detected in guest {label} systemd manager: '
+                + stripped.splitlines()[0]
+            )
+
+
+def resolve_guest_mars(vm, repo, run):
+    result = run(lima_shell_prefix(vm, '/') +
+                 ['/usr/bin/python3', '-I', '-c', GUEST_MARS_LOOKUP, repo],
+                 capture=True, timeout=15)
+    require(result.returncode == 0 and isinstance(result.stdout, str),
+            'No trusted default guest MARS found; install MARS or pass --guest-mars')
+    return executable(re.sub(r'\r?\n\Z', '', result.stdout))
+
+
+def version_identity(value):
+    require(isinstance(value, str) and 0 < len(value) <= 4096,
+            'MARS version is missing or too long')
+    value = re.sub(r'\r?\n\Z', '', value).replace('\r\n', '\n')
+    lines = value.split('\n')
+    require(len(lines) == 4, 'MARS version requires a four-line structured build identity')
+    require(all(clean_text(line) for line in lines),
+            'MARS version is missing or contains controls')
+    semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
+              r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+              r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+    match = re.fullmatch(r'mars (' + semver + ')', lines[0])
+    require(match is not None, 'Unrecognized MARS version output')
+    header = match[1]
+    package = re.fullmatch(r'package_version=(' + semver + ')', lines[1])
+    revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
+    state = re.fullmatch(r'source_state=(clean)', lines[3])
+    require(package is not None and revision is not None and state is not None,
+            'MARS structured version requires valid identity fields, a known '
+            'source_revision and clean source_state')
+    require(header == package[1], 'MARS header and package_version differ')
+    return header, package[1], revision[1], state[1]
+
+
+def check_guest_command(vm, guest_mars, name, run):
+    if name in ('--version', '--help'):
+        return
+    output = probe_output(run, lima_shell_prefix(vm, '/') + [guest_mars, '--help'])
+    _, _, commands = ('\n' + output.replace('\r\n', '\n')).partition('\nCommands:\n')
+    row = re.compile(r'  ' + re.escape(name) + r'(?: {2,}.*)?')
+    for line in commands.split('\n'):
+        if not line.startswith('  '):
+            break
+        if row.fullmatch(line):
+            return
+    raise Refusal(f'Guest MARS root help does not advertise {name}; install a build with this command')
+
+
+def probe_guest_version(vm, guest_mars, run):
+    return probe_output(run, lima_shell_prefix(vm, '/') + [guest_mars, '--version'])
+
+
+def probe_macos_version(macos_mars, run):
+    return probe_output(run, [macos_mars, '--version'])
+
+
+def vm_lock_path(lock_dir, vm):
+    return os.path.join(lock_dir, f'.mars-macos-vm-{vm}.lock')
+
+
+def vm_creating_path(lock_dir, vm):
+    return os.path.join(lock_dir, f'.mars-macos-vm-{vm}.creating')
+
+
+def vm_active_path(lock_dir, vm):
+    return os.path.join(lock_dir, f'.mars-macos-vm-{vm}.active')
+
+
+@contextmanager
+def acquire_vm_lock(lock_dir, vm, exclusive=True):
+    require(fcntl is not None, 'POSIX fcntl locking is required for VM execution')
+    path = vm_lock_path(lock_dir, vm)
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+        try:
+            fcntl.flock(fd, mode)
+        except BlockingIOError as exc:
+            kind = 'exclusive' if exclusive else 'shared'
+            raise Refusal(f'Could not acquire {kind} VM lock for {vm}: another invocation is active') from exc
+        yield path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def create_marker_exclusive(path, payload):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise Refusal(f'Unresolved state marker already exists: {path}') from exc
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(json.dumps(payload, sort_keys=True) + '\n')
+
+
+def launch_command(vm, repo, mars, arguments, state_dir=None, scope_unit=None):
+    prefix = lima_shell_prefix(vm, repo)
+    global_arguments = [] if state_dir is None else ['--state-dir', state_dir]
+    if is_run_command(arguments):
+        unit = scope_unit or make_scope_unit('run')
+        return prefix + ['/bin/sh', '-c', SCOPE_SCRIPT, 'mars-macos-run',
+                         unit, repo, mars] + global_arguments + arguments
+    return prefix + [mars] + global_arguments + arguments
+
+
+def emit_warning(stderr, code, message, **fields):
+    print(json.dumps(dict(schema=1, level='warning', code=code,
+                          message=message, **fields), sort_keys=True), file=stderr)
+
+
+def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=None):
+    stdout = sys.stdout if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    run = command if run is None else run
+    lock_manager = acquire_vm_lock if lock_manager is None else lock_manager
+    env = os.environ if env is None else env
+    argv = list(sys.argv[1:] if argv is None else argv)
+    separator = argv.index('--') if '--' in argv else len(argv)
+    arguments = argv[separator + 1:]
+
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--vm', default='mars-linux',
+                        help='Explicit Lima VM name (default: mars-linux)')
+    parser.add_argument('--repo', required=True,
+                        help='Guest-private absolute Linux repository path')
+    parser.add_argument('--macos-mars',
+                        help='Optional local macOS mars binary for version parity check')
+    parser.add_argument('--guest-mars',
+                        help='Optional explicit guest mars binary path')
+    parser.add_argument('--state-dir', action='append', metavar='LINUX_STATE_ROOT',
+                        help='Persistent guest-private repository-state root')
+    parser.add_argument('--lock-dir',
+                        help='Host directory for per-VM lock and state markers (default: $HOME)')
+    parser.add_argument('--allow-version-mismatch', action='store_true',
+                        help='Diagnostic only: allow differing valid clean build identities')
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument('--plan', action='store_true')
+    modes.add_argument('--execute', action='store_true')
+    args = parser.parse_args(argv[:separator])
+
+    try:
+        vm = validate_vm_name(args.vm)
+        repo = linux_private_path(args.repo, '--repo', persistent=True)
+        macos_mars = executable(args.macos_mars) if args.macos_mars else None
+        guest_mars = executable(args.guest_mars) if args.guest_mars else None
+        require(args.state_dir is None or len(args.state_dir) == 1,
+                'Duplicate --state-dir refused')
+        state_dir = (linux_private_path(args.state_dir[0], '--state-dir', persistent=True)
+                     if args.state_dir else None)
+        require(not args.allow_version_mismatch or diagnostic_command(arguments, repo),
+                '--allow-version-mismatch is restricted to read-only diagnostics '
+                '(doctor, --version, --help)')
+        authority = check_arguments(arguments, repo, state_dir)
+        read_only_low_load = is_managed_low_load_command(arguments, repo)
+        scope_unit = make_scope_unit('run') if is_run_command(arguments) else None
+
+        if args.plan:
+            planned = launch_command(vm, repo, guest_mars or 'mars', arguments,
+                                     state_dir=state_dir, scope_unit=scope_unit)
+            print(json.dumps({
+                'schema': 1,
+                'mode': 'plan',
+                'vm': vm,
+                'repo': repo,
+                'state_dir': state_dir,
+                'scope_unit': scope_unit,
+                'read_only_low_load': read_only_low_load,
+                'argv': planned,
+                'version_parity': 'unchecked; execute probes before launch',
+            }, sort_keys=True), file=stdout)
+            return 0
+
+        if is_managed_mode(env) and not read_only_low_load:
+            raise Refusal(
+                'Managed execution mode refuses non-low-load commands without a qualified '
+                'external supervisor; only verified low-load diagnostics are permitted')
+
+        lock_dir = args.lock_dir or env.get('HOME') or os.path.expanduser('~')
+        require(clean_text(lock_dir) and os.path.isdir(lock_dir),
+                'Host lock directory must exist')
+
+        with lock_manager(lock_dir, vm, exclusive=not read_only_low_load):
+            creating_marker = vm_creating_path(lock_dir, vm)
+            active_marker = vm_active_path(lock_dir, vm)
+            require(not os.path.lexists(creating_marker),
+                    f'Refusing execution: interrupted VM creation marker exists ({creating_marker})')
+            if not read_only_low_load:
+                require(not os.path.lexists(active_marker),
+                        f'Refusing execution: unresolved active execution marker exists ({active_marker})')
+
+            verify_guest_isolation(vm, run)
+            if guest_mars is None:
+                guest_mars = resolve_guest_mars(vm, repo, run)
+            guest_ver_raw = probe_guest_version(vm, guest_mars, run)
+            guest_identity = version_identity(guest_ver_raw)
+            if macos_mars is not None:
+                native_ver_raw = probe_macos_version(macos_mars, run)
+                native_identity = version_identity(native_ver_raw)
+                matches = native_identity == guest_identity
+                require(matches or args.allow_version_mismatch,
+                        'Native macOS and guest MARS versions differ; install matching builds before launch')
+                if not matches:
+                    emit_warning(stderr, 'version_mismatch_allowed',
+                                 'Diagnostic version mismatch override is active',
+                                 macos=native_ver_raw, guest=guest_ver_raw)
+            check_guest_command(vm, guest_mars, arguments[0], run)
+
+            if read_only_low_load:
+                return run(launch_command(vm, repo, guest_mars, arguments,
+                                          state_dir=state_dir)).returncode
+
+            verify_guest_paths_and_separation(vm, repo, state_dir, authority, run)
+            check_two_manager_clearance(vm, run)
+
+            create_marker_exclusive(active_marker, {
+                'schema': 1,
+                'vm': vm,
+                'command': arguments[0],
+                'scope_unit': scope_unit,
+                'host_pid': os.getpid(),
+            })
+            result = run(launch_command(vm, repo, guest_mars, arguments,
+                                        state_dir=state_dir, scope_unit=scope_unit))
+            check_two_manager_clearance(vm, run)
+            os.unlink(active_marker)
+            return result.returncode
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
+        print(json.dumps({'schema': 1, 'level': 'error', 'error': str(error)},
+                         sort_keys=True), file=stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
