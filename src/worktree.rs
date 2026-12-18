@@ -4553,7 +4553,13 @@ impl WorktreeManager {
                     .iter()
                     .map(|claim| claim.agent_id.clone())
                     .collect(),
-                None => active_claim_agent_ids(&repo)?,
+                None => {
+                    let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+                    SyncStore::query_snapshot(repo_path)?
+                        .into_iter()
+                        .map(|claim| claim.agent_id)
+                        .collect()
+                }
             };
             let exclude_agent_id = options
                 .exclude_agent_id

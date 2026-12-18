@@ -3069,13 +3069,28 @@ impl SyncStore {
     /// preventing lock-order inversion with callers that lock claims before
     /// the registry.
     pub(crate) fn try_lock_authenticated_snapshot(&self) -> Result<LockedClaimsSnapshot> {
+        match self.try_lock_authenticated_snapshot_if_present()? {
+            Some(snapshot) => Ok(snapshot),
+            None => bail!("durable claims lock is missing during run-retirement recovery"),
+        }
+    }
+
+    /// Non-blocking claims lock variant that returns `Ok(None)` when durable
+    /// claims state has never been initialized (no lock file exists), allowing
+    /// pre-upgrade pending GC recovery to proceed without blocking unrelated
+    /// worktree operations while still enforcing claims whenever state exists.
+    pub(crate) fn try_lock_authenticated_snapshot_if_present(
+        &self,
+    ) -> Result<Option<LockedClaimsSnapshot>> {
         let lock = match self.state.lock_existing() {
             Ok(lock) => lock,
             Err(ExistingClaimRevalidationError::LockBusy) => {
-                bail!("durable claims lock is busy; deferring run-retirement recovery to avoid lock-order inversion");
+                bail!(
+                    "durable claims lock is busy; deferring recovery to avoid lock-order inversion"
+                );
             }
             Err(ExistingClaimRevalidationError::LockMissing) => {
-                bail!("durable claims lock is missing during run-retirement recovery");
+                return Ok(None);
             }
             Err(ExistingClaimRevalidationError::StateUnavailable { source }) => {
                 return Err(source)
@@ -3093,11 +3108,11 @@ impl SyncStore {
             })(),
             self.state.verify(&lock),
         )?;
-        Ok(LockedClaimsSnapshot {
+        Ok(Some(LockedClaimsSnapshot {
             state: self.state.clone(),
             lock,
             claims,
-        })
+        }))
     }
 
     fn with_locked_update<T>(

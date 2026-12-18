@@ -2202,6 +2202,13 @@ fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnaps
         .context("failed to acquire non-blocking claims lock for run retirement recovery")
 }
 
+fn try_lock_gc_claims_if_present(repo: &Repository) -> Result<Option<LockedClaimsSnapshot>> {
+    let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+    SyncStore::open_existing_without_init(repo_path)?
+        .try_lock_authenticated_snapshot_if_present()
+        .context("failed to acquire non-blocking claims lock for GC recovery")
+}
+
 fn loose_local_branch_ref_path(repo: &Repository, branch: &str) -> PathBuf {
     let mut path = repo.commondir().join("refs").join("heads");
     for component in branch.split('/') {
@@ -3042,6 +3049,7 @@ fn recover_pending_operations_without_creation_cleanliness_and_claims(
         held_removal_lease,
         held_claims,
         false,
+        false,
     )?;
     Ok(())
 }
@@ -3061,6 +3069,7 @@ fn recover_pending_operations_returning_preserved_with_claims(
         None,
         held_claims,
         false,
+        true,
     )
 }
 
@@ -3079,10 +3088,12 @@ fn recover_pending_operations_skipping_removals_with_claims(
         None,
         held_claims,
         true,
+        false,
     )?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_pending_operations_without_creation_cleanliness_inner(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
@@ -3091,6 +3102,7 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
     held_removal_lease: Option<&ManagedWorktreeRemovalLease>,
     held_claims: Option<&LockedClaimsSnapshot>,
     skip_removals: bool,
+    isolate_gc_recovery_errors: bool,
 ) -> Result<BTreeSet<String>> {
     let names = registry.operations.keys().cloned().collect::<Vec<_>>();
     for name in &names {
@@ -3157,20 +3169,30 @@ fn recover_pending_operations_without_creation_cleanliness_inner(
         if skip_removals {
             continue;
         }
-        if matches!(
-            recover_remove_operation_with_lease_and_claims(
-                repo,
-                store,
-                lock,
-                registry,
-                operation,
-                held_removal_lease,
-                held_claims,
-                &worktree_target_liveness,
-            )?,
-            RemoveRecoveryOutcome::AbortedPreserved { .. }
+        let is_gc_operation = matches!(
+            operation.removal_safety.as_ref(),
+            Some(ManagedRemovalSafety::GarbageCollection { .. })
+        );
+        match recover_remove_operation_with_lease_and_claims(
+            repo,
+            store,
+            lock,
+            registry,
+            operation,
+            held_removal_lease,
+            held_claims,
+            &worktree_target_liveness,
         ) {
-            preserved.insert(name);
+            Ok(RemoveRecoveryOutcome::Completed) => {}
+            Ok(RemoveRecoveryOutcome::AbortedPreserved { .. }) => {
+                preserved.insert(name);
+            }
+            Err(_) if isolate_gc_recovery_errors && is_gc_operation => {
+                // Keep the pending GC operation intact for the affected lane
+                // without aborting GC for unrelated eligible lanes.
+                preserved.insert(name);
+            }
+            Err(error) => return Err(error),
         }
     }
     store.verify_authenticated_registry(lock, registry)?;
@@ -4652,10 +4674,17 @@ fn recover_remove_operation(
                         return outcome;
                     }
                 }
-                if let Some(submodule_detail) = inspect_nested_repositories_and_submodules(
+                let nested_reason = match inspect_nested_repositories_and_submodules(
                     &verified.path,
                     &binding.metadata_dir,
-                )? {
+                ) {
+                    Ok(Some(detail)) => Some(detail),
+                    Ok(None) => None,
+                    Err(error) => Some(format!(
+                        "failed to inspect nested repositories/submodules before quarantine: {error}"
+                    )),
+                };
+                if let Some(submodule_detail) = nested_reason {
                     let outcome = abort_prepared_run_retirement(
                         repo,
                         store,
@@ -4819,11 +4848,12 @@ fn recover_remove_operation(
                         };
                         let claim_active = if let Some(snapshot) = held_claims {
                             claim_matches(snapshot.claims())
-                        } else {
-                            let snapshot = try_lock_run_retirement_claims(repo)?;
+                        } else if let Some(snapshot) = try_lock_gc_claims_if_present(repo)? {
                             let active = claim_matches(snapshot.claims());
                             _recovery_claims_guard = Some(snapshot);
                             active
+                        } else {
+                            false
                         };
                         if claim_active {
                             let err = Err(anyhow::anyhow!(

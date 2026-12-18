@@ -3004,3 +3004,213 @@ fn dry_run_gc_does_not_initialize_missing_durable_claims_state() -> Result<()> {
     let _ = repo;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_gc_nested_scan_error_does_not_abort_unrelated_gc_lanes() -> Result<()> {
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (lane_a, _) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "pending-gc-blocked-a".to_string(),
+        branch: None,
+        base: None,
+        worktree_root: None,
+    })?;
+    let (lane_b, _) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "eligible-gc-lane-b".to_string(),
+        branch: None,
+        base: None,
+        worktree_root: None,
+    })?;
+    // Persist a pending GarbageCollection RemovePrepared operation for lane A, then add
+    // a worktree-private ref so lane A's recovery fails closed.
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get("pending-gc-blocked-a")
+            .cloned()
+            .expect("binding");
+        let wt_q = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let meta_q = deterministic_remove_quarantine_path(
+            &store.repository.common_dir.join("worktrees"),
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+        let private_ref = binding
+            .metadata_dir
+            .join("refs")
+            .join("worktree")
+            .join("keep");
+        fs::create_dir_all(private_ref.parent().expect("parent"))?;
+        fs::write(&private_ref, format!("{head_oid}\n"))?;
+        registry.operations.insert(
+            binding.name.clone(),
+            ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::RemovePrepared,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+                binding: Some(binding),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: Some(head_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                    dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                    target: ManagedGcTargetSnapshot::Absent,
+                }),
+                worktree_quarantine_path: Some(wt_q),
+                worktree_quarantine_identity: None,
+                metadata_quarantine_path: Some(meta_q),
+                metadata_quarantine_identity: None,
+            },
+        );
+        store.save(&lock, &mut registry)?;
+    }
+
+    let report = manager.gc(WorktreeGcOptions {
+        worktree_root: None,
+        dry_run: false,
+        remove_targets: false,
+        targets_only: false,
+        retention: WorktreeRetentionPolicy {
+            max_age: None,
+            max_count: Some(0),
+            max_total_bytes: None,
+        },
+        allowed_untracked_paths: Vec::new(),
+        exclude_agent_id: None,
+        candidate_agent_ids: None,
+        merged_into_reference: None,
+        superseded_by_agent_id: BTreeMap::new(),
+        machine_global_retention: None,
+    })?;
+    assert!(
+        lane_a.path.exists(),
+        "blocked pending GC lane A must remain preserved"
+    );
+    assert!(
+        !lane_b.path.exists(),
+        "unrelated eligible lane B must still be processed by GC (removed_count={})",
+        report.removed_count
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pre_upgrade_pending_gc_operation_recovers_without_initialized_claims_store() -> Result<()> {
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (lane_a, _) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "pre-upgrade-gc-lane".to_string(),
+        branch: None,
+        base: None,
+        worktree_root: None,
+    })?;
+    let (lane_b, _) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "unrelated-lookup-lane".to_string(),
+        branch: None,
+        base: None,
+        worktree_root: None,
+    })?;
+    // Confirm claims store has NEVER been initialized in this repository.
+    assert!(SyncStore::open_existing_without_init(&repo_path)?
+        .try_lock_authenticated_snapshot_if_present()?
+        .is_none());
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get("pre-upgrade-gc-lane")
+            .cloned()
+            .expect("binding");
+        let wt_q = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let meta_q = deterministic_remove_quarantine_path(
+            &store.repository.common_dir.join("worktrees"),
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+        registry.operations.insert(
+            binding.name.clone(),
+            ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::RemovePrepared,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+                binding: Some(binding),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: Some(head_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                    dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                    target: ManagedGcTargetSnapshot::Absent,
+                }),
+                worktree_quarantine_path: Some(wt_q),
+                worktree_quarantine_identity: None,
+                metadata_quarantine_path: Some(meta_q),
+                metadata_quarantine_identity: None,
+            },
+        );
+        store.save(&lock, &mut registry)?;
+    }
+
+    // Unrelated worktree lookup must NOT be blocked by absent claims state!
+    let verified_b = manager.get_managed_verified("unrelated-lookup-lane")?;
+    assert_eq!(verified_b.path, lane_b.path);
+    assert!(
+        !lane_a.path.exists(),
+        "pre-upgrade pending GC operation should have recovered cleanly"
+    );
+    Ok(())
+}
