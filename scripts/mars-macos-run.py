@@ -169,12 +169,14 @@ def is_run_command(arguments):
     """Commands that spawn supervised/external workloads and require a delegated scope."""
     if is_strict_help_invocation(arguments) or is_plan_command(arguments):
         return False
+    if arguments[:3] in (['inbox', 'workspace', 'run'], ['inbox', 'workspace', 'watch']):
+        return True
     if arguments[:2] in (['supervise', 'run'], ['supervise', 're-audit'],
-                         ['supervise', 'resume'], ['inbox', 'run']):
+                         ['supervise', 'resume'], ['inbox', 'run'], ['inbox', 'watch']):
         return True
     if arguments[:2] == ['autopilot', 'status']:
         return False
-    return arguments[:1] in (['run'], ['resume'], ['re-audit'], ['autopilot'], ['orchestrate'])
+    return arguments[:1] in (['run'], ['resume'], ['re-audit'], ['autopilot'], ['orchestrate'], ['agent'])
 
 
 def requires_machine_global_flags(arguments):
@@ -646,12 +648,12 @@ def version_identity(value):
 def check_guest_command(vm, guest_mars, name, run):
     if name in ('--version', '--help'):
         return
-    if name == 'supervise':
-        # `supervise` is hidden from root `--help` in Rust; verify it directly via subcommand help.
-        res = run(lima_shell_prefix(vm, '/') + [guest_mars, 'supervise', '--help'],
+    if name in ('supervise', 'orchestrate', 'agent'):
+        # Hidden top-level commands in Rust are not listed in root `--help`; verify via subcommand help.
+        res = run(lima_shell_prefix(vm, '/') + [guest_mars, name, '--help'],
                   capture=True, timeout=15)
         require(res.returncode == 0,
-                'Guest MARS does not support supervise; install a build with this command')
+                f'Guest MARS does not support {name}; install a build with this command')
         return
     output = probe_output(run, lima_shell_prefix(vm, '/') + [guest_mars, '--help'])
     _, _, commands = ('\n' + output.replace('\r\n', '\n')).partition('\nCommands:\n')

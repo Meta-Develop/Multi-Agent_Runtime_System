@@ -180,17 +180,22 @@ class MarsMacosRunTests(unittest.TestCase):
             self.assertEqual(rc, 1, f'expected refusal for {bad_cmd}')
             self.assertIn('require explicit --machine-global-config', err)
 
-        # Both flat `resume` and `supervise resume` do NOT accept machine-global flags, yet get a delegated scope
-        for resume_cmd in (
+        # Effectful inbox commands and both resume forms get a delegated scope without requiring machine-global flags
+        for scoped_cmd in (
             ['resume', 'run-1', '--repo', '.'],
             ['supervise', 'resume', 'run-1', '--repo', '.'],
+            ['inbox', 'run', '--repo', '.'],
+            ['inbox', 'watch', '--repo', '.'],
+            ['inbox', 'workspace', 'run', '--config', '/home/user/ws.json'],
+            ['inbox', 'workspace', 'watch', '--config', '/home/user/ws.json'],
         ):
-            rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + resume_cmd)
-            self.assertEqual(rc, 0, err)
+            rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + scoped_cmd)
+            self.assertEqual(rc, 0, f'failed for {scoped_cmd}: {err}')
             doc = json.loads(out)
-            self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
+            self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'),
+                            f'expected delegated scope for {scoped_cmd}')
 
-        # supervise re-audit WITH machine-global options gets delegated scope and verifies hidden supervise subcommand
+        # supervise re-audit WITH machine-global options gets delegated scope and verifies hidden subcommands
         rc, out, err = self._run_cli([
             '--repo', '/home/user/repo', '--plan', '--',
             'supervise', 're-audit', 'run-1', 'a1', '--runtime', 'fake',
@@ -202,15 +207,16 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertTrue(doc['scope_unit'].startswith('mars-macos-run-'))
         self.assertIn('--expand-environment=no', doc['argv'][8])
 
-        # check_guest_command verifies hidden `supervise` via `supervise --help` rather than root `--help`
+        # check_guest_command verifies hidden Rust commands via `<cmd> --help` rather than root `--help`
         seen = []
 
-        def supervise_help_run(argv, capture=False, timeout=None, input_data=None):
+        def hidden_help_run(argv, capture=False, timeout=None, input_data=None):
             seen.append(argv[-2:])
-            return FakeResult(0, 'Usage: mars supervise <COMMAND>\n')
+            return FakeResult(0, 'Usage: mars <COMMAND>\n')
 
-        MOD.check_guest_command('mars-linux', '/usr/local/bin/mars', 'supervise', supervise_help_run)
-        self.assertEqual(seen, [['supervise', '--help']])
+        for hidden_cmd in ('supervise', 'orchestrate', 'agent'):
+            MOD.check_guest_command('mars-linux', '/usr/local/bin/mars', hidden_cmd, hidden_help_run)
+        self.assertEqual(seen, [['supervise', '--help'], ['orchestrate', '--help'], ['agent', '--help']])
 
     def test_rejects_macos_share_paths_and_transient_state_dir(self):
         for bad_repo in ('/Users/alice/repo', '/mnt/mac/repo', '/Volumes/Data/repo', '/home/u/../repo'):
