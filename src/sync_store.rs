@@ -1706,6 +1706,26 @@ impl SyncStore {
         Ok(store)
     }
 
+    /// Opens an existing durable claims store without running initialization
+    /// or acquiring any blocking lock. Callers must acquire a non-blocking
+    /// lock (such as [`Self::try_lock_authenticated_snapshot`]) before reading
+    /// or authenticating state.
+    pub(crate) fn open_existing_without_init(repo_path: impl AsRef<Path>) -> Result<Self> {
+        let repo = crate::git_repository::discover(repo_path.as_ref()).with_context(|| {
+            format!(
+                "failed to discover repository from {}",
+                repo_path.as_ref().display()
+            )
+        })?;
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let state = RepositoryStateRoot::open_existing(&repo, "claims.json", "claims.lock")?;
+        Ok(Self {
+            repo_path,
+            state,
+            remote: None,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn open_with_remote_coordination(
         repo_path: impl AsRef<Path>,
