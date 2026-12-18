@@ -102,6 +102,39 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertIn('--vm mars-linux', prereqs)
         self.assertNotIn('<guest-repo', prereqs)
 
+    def test_default_vm_memory_sizing_clamps_fallbacks_and_explicit_override(self):
+        page_size = 4096
+        for host_gib, expected in (
+            (8, '8GiB'),
+            (16, '8GiB'),
+            (32, '8GiB'),
+            (48, '12GiB'),
+            (64, '16GiB'),
+            (128, '16GiB'),
+        ):
+            pages = (host_gib * (1024 ** 3)) // page_size
+            got = MOD.default_vm_memory_gib(
+                lambda name, p=pages: p if name == 'SC_PHYS_PAGES' else page_size
+            )
+            self.assertEqual(got, expected, f'host_gib={host_gib}')
+
+        # Nonpositive and error sysconf values fall back deterministically to 8GiB
+        self.assertEqual(MOD.default_vm_memory_gib(lambda _name: 0), '8GiB')
+        self.assertEqual(MOD.default_vm_memory_gib(lambda _name: -1), '8GiB')
+
+        def fail_sysconf(_name):
+            raise OSError('unsupported')
+
+        self.assertEqual(MOD.default_vm_memory_gib(fail_sysconf), '8GiB')
+
+        # Explicit --memory overrides auto-sizing in --plan without subprocesses
+        rc, out, err = self._run_cli(
+            ['--vm', 'mars-linux', '--home-dir', self.home_dir, '--memory', '10GiB', '--plan'],
+            runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError('no probes in --plan')),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn('memory: "10GiB"', json.loads(out)['lima_yaml'])
+
     def test_managed_mode_unconditionally_refuses_apply(self):
         for env_key in ('MARS_MANAGED_EXECUTION', 'MARS_REQUIRE_ADMISSION_GATE'):
             rc, _out, err = self._run_cli(
