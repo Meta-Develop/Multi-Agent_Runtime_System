@@ -522,8 +522,8 @@ fn validate_schedule_for_optimization(
         bail!("supervisor plan contains duplicate assignment IDs");
     }
     let mut entries = match schedule {
-        Some(entries) if !entries.is_empty() => entries.to_vec(),
-        _ => plan
+        Some(entries) => entries.to_vec(),
+        None => plan
             .assignments
             .iter()
             .enumerate()
@@ -830,7 +830,7 @@ pub(crate) fn adapt_policy_for_outcome_history(
 }
 
 fn is_path_token_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-')
+    ch.is_alphanumeric() || matches!(ch, '/' | '\\' | '.' | '_' | '-')
 }
 
 fn contains_exact_path_token(text: &str, needle: &str) -> bool {
@@ -1262,6 +1262,10 @@ mod tests {
             optimized.analysis.recommended_serial_edges,
             vec![("p1".to_string(), "p2".to_string())]
         );
+        // Explicit empty schedule on a non-empty plan must fail closed (never synthesize flat schedule).
+        assert!(
+            optimize_plan_decomposition(&plan, Some(&[]), &DecompositionPolicy::default()).is_err()
+        );
     }
 
     #[test]
@@ -1302,6 +1306,12 @@ mod tests {
         assert_eq!(
             narrow_goal_paths(goal, &candidates),
             vec![PathBuf::from("src/foo.rs")]
+        );
+        // Unicode letters adjacent to a filename must not act as token delimiters
+        let unicode_candidates = vec![PathBuf::from("foo.rs"), PathBuf::from("bar.rs")];
+        assert_eq!(
+            narrow_goal_paths("更新foo.rs を確認", &unicode_candidates),
+            unicode_candidates
         );
         // When goal mentions no explicit candidate paths, return candidates unchanged
         assert_eq!(
