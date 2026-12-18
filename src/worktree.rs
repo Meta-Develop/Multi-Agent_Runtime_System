@@ -4572,7 +4572,7 @@ impl WorktreeManager {
             let registry_lock = registry_store.lock()?;
             let mut registry = registry_store.load(&registry_lock)?;
             let preserved_by_retirement = if options.dry_run || options.targets_only {
-                recover_pending_operations_skipping_run_retirement_with_claims(
+                recover_pending_operations_skipping_removals_with_claims(
                     &repo,
                     &registry_store,
                     &registry_lock,
@@ -4672,6 +4672,29 @@ impl WorktreeManager {
                     &binding,
                     false,
                 )?;
+                if !options.targets_only
+                    && inspect_worktree_metadata_private_state(&binding.metadata_dir)?.is_some()
+                {
+                    report.protected_count = report
+                        .protected_count
+                        .checked_add(1)
+                        .context("worktree GC protected count overflowed")?;
+                    report.entries.push(WorktreeGcEntry {
+                        name: binding.name,
+                        branch: Some(binding.branch),
+                        path: verified.path,
+                        status: WorktreeGcStatus::Protected,
+                        reason: WorktreeGcReason::Dirty,
+                        target_path: None,
+                        target_liveness: None,
+                        apparent_worktree_bytes: None,
+                        apparent_target_bytes: None,
+                        untracked_paths: Vec::new(),
+                        gate_denial: None,
+                        retention_operation_id: None,
+                    });
+                    continue;
+                }
                 let branch_merged = match merge_target.as_ref() {
                     Some((_, trunk_oid)) => {
                         verified.branch_oid == *trunk_oid

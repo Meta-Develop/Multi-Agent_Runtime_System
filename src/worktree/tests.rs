@@ -4980,6 +4980,7 @@ fn explicit_force_remove_recovery_still_refuses_live_or_unknown_target() {
     let manager = WorktreeManager::new(&repo_path);
     let created = create_gc_worktree(&manager, "recovery-live", &worktree_root);
     fs::create_dir_all(created.path.join("target/debug")).expect("target");
+    let _ = SyncStore::open(&repo_path).expect("sync store");
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
     let lock = store.lock().expect("lock");
     let mut registry = store.load(&lock).expect("registry");
@@ -5052,6 +5053,7 @@ fn remove_prepared_gc_recovery_refuses_changed_dirtiness_snapshot() {
     let manager = WorktreeManager::new(&repo_path);
     let created = create_gc_worktree(&manager, "recovery-dirty", &worktree_root);
     fs::create_dir_all(created.path.join("target/debug")).expect("target");
+    let _ = SyncStore::open(&repo_path).expect("sync store");
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
     let lock = store.lock().expect("lock");
     let mut registry = store.load(&lock).expect("registry");
@@ -5120,6 +5122,7 @@ fn gc_recovery_refuses_target_presence_and_identity_changes_before_liveness() {
         if replacement {
             fs::create_dir_all(created.path.join("target/debug")).expect("original target");
         }
+        let _ = SyncStore::open(&repo_path).expect("sync store");
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
         let lock = store.lock().expect("lock");
         let mut registry = store.load(&lock).expect("registry");
@@ -5448,6 +5451,7 @@ fn gc_dirtiness_snapshot_preserves_non_utf8_paths_and_detects_exact_change() {
         commit_readme(&repo).expect("initial commit");
         let manager = WorktreeManager::new(&repo_path);
         create_gc_worktree(&manager, "non-utf8-snapshot", &worktree_root);
+        let _ = SyncStore::open(&repo_path).expect("sync store");
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
         let lock = store.lock().expect("lock");
         let mut registry = store.load(&lock).expect("registry");
