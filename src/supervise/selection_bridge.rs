@@ -5461,6 +5461,7 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
         "gemini-cli" | "gemini" => Ok(SupervisorRuntime::GeminiCli),
         "deepseek" | "dsh" => Ok(SupervisorRuntime::DeepSeek),
         "vibe" => Ok(SupervisorRuntime::Vibe),
+        "antigravity" | "agy" => Ok(SupervisorRuntime::Antigravity),
         _ => bail!("selector runtime '{runtime}' is not executable by the supervisor"),
     }
 }
