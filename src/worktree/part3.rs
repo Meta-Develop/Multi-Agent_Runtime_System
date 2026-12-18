@@ -48,35 +48,6 @@ fn worktree_target_liveness(_target: &WorktreeGcTarget) -> WorktreeTargetLivenes
     ))
 }
 
-enum WorktreeTargetRemovalOutcome {
-    Removed,
-    IdentityChanged,
-}
-
-fn remove_worktree_target_dir(
-    worktree_path: &Path,
-    target: &WorktreeGcTarget,
-) -> Result<WorktreeTargetRemovalOutcome> {
-    let root = SafeRoot::open_existing(worktree_path)?;
-    match remove_direct_child_tree(
-        &root,
-        "target",
-        Some(&target.identity),
-        TreeLinkPolicy::UnlinkLinks,
-    ) {
-        Ok(()) => Ok(WorktreeTargetRemovalOutcome::Removed),
-        Err(_error)
-            if identity_for_path(&target.path)
-                .ok()
-                .as_ref()
-                .is_none_or(|identity| identity != &target.identity) =>
-        {
-            Ok(WorktreeTargetRemovalOutcome::IdentityChanged)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn prune_unregistered_worktree_directories(
     repo: &Repository,
     worktree_root: &Path,
@@ -2188,6 +2159,8 @@ fn validate_run_retirement_eligibility_metadata(
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot> {
     let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
     SyncStore::open(repo_path)?
@@ -2195,6 +2168,8 @@ fn lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot>
         .context("failed to lock authenticated claims for run retirement")
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn try_lock_run_retirement_claims(repo: &Repository) -> Result<LockedClaimsSnapshot> {
     let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
     SyncStore::open_existing_without_init(repo_path)?
@@ -2504,7 +2479,17 @@ fn inspect_worktree_metadata_private_state(metadata_dir: &Path) -> Result<Option
                 modules_dir.display()
             )
         })?;
-        if entries.next().is_some() {
+        if entries
+            .next()
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "failed to read entry in worktree metadata modules directory {}",
+                    modules_dir.display()
+                )
+            })?
+            .is_some()
+        {
             return Ok(Some(
                 "managed worktree metadata retains submodule Git directories under modules/; preserving lane"
                     .to_string(),
@@ -2642,7 +2627,17 @@ fn inspect_nested_repositories_and_submodules(
                     path.display()
                 )
             })?;
-            if sub.next().is_some() {
+            if sub
+                .next()
+                .transpose()
+                .with_context(|| {
+                    format!(
+                        "failed to read entry in ignored worktree-store directory {}",
+                        path.display()
+                    )
+                })?
+                .is_some()
+            {
                 return Ok(Some(format!(
                     "managed worktree contains populated worktree-store directory '{}'; preserving lane",
                     Path::new(&name).display()
@@ -2676,19 +2671,14 @@ fn inspect_nested_repositories_and_submodules(
                 ));
             }
             index_gitlinks.insert(entry.path.clone(), entry.id);
-            let rel = std::str::from_utf8(&entry.path).with_context(|| {
-                format!(
-                    "non-UTF-8 gitlink path in {} during submodule inspection",
-                    worktree_path.display()
-                )
-            })?;
-            gitlink_paths.insert(PathBuf::from(rel));
+            gitlink_paths.insert(git_path_bytes_to_path_buf(&entry.path)?);
         }
     }
     // Bounded Git status uses `--ignore-submodules=all`, which also suppresses
     // staged gitlink additions, deletions, and OID updates relative to HEAD.
-    // Compare index gitlinks directly against HEAD's tree so staged submodule
-    // changes cannot be silently discarded.
+    // Compare index gitlinks directly against HEAD's tree using byte-preserving
+    // traversal so non-UTF-8 paths work and staged submodule changes cannot be
+    // silently discarded.
     let head_tree = wt_repo
         .head()
         .with_context(|| {
@@ -2705,36 +2695,58 @@ fn inspect_nested_repositories_and_submodules(
             )
         })?;
     let mut head_gitlinks: BTreeMap<Vec<u8>, Oid> = BTreeMap::new();
-    head_tree
-        .walk(git2::TreeWalkMode::PreOrder, |root, entry| {
-            if entry.filemode() == i32::from(git2::FileMode::Commit) {
-                let mut full_path = root.as_bytes().to_vec();
-                full_path.extend_from_slice(entry.name_bytes());
-                head_gitlinks.insert(full_path, entry.id());
+    let mut tree_stack: Vec<(Vec<u8>, git2::Tree<'_>)> = vec![(Vec::new(), head_tree)];
+    while let Some((prefix, tree)) = tree_stack.pop() {
+        for entry in tree.iter() {
+            let mut full_path = prefix.clone();
+            if !full_path.is_empty() {
+                full_path.push(b'/');
             }
-            git2::TreeWalkResult::Ok
-        })
-        .with_context(|| {
-            format!(
-                "failed to walk HEAD tree in {} for gitlink comparison",
-                worktree_path.display()
-            )
-        })?;
+            full_path.extend_from_slice(entry.name_bytes());
+            if entry.filemode() == i32::from(git2::FileMode::Commit) {
+                head_gitlinks.insert(full_path, entry.id());
+            } else if entry.kind() == Some(ObjectType::Tree) {
+                let subtree = entry
+                    .to_object(&wt_repo)
+                    .and_then(|obj| obj.peel_to_tree())
+                    .with_context(|| {
+                        format!(
+                            "failed to open HEAD subtree in {} for gitlink comparison",
+                            worktree_path.display()
+                        )
+                    })?;
+                tree_stack.push((full_path, subtree));
+            }
+        }
+    }
     if index_gitlinks != head_gitlinks {
         return Ok(Some(
             "managed worktree has staged gitlink addition, deletion, or OID change relative to HEAD; preserving lane"
                 .to_string(),
         ));
     }
-    if let Ok(submodules) = wt_repo.submodules() {
-        for sub in submodules {
-            gitlink_paths.insert(sub.path().to_path_buf());
-        }
+    for sub in wt_repo.submodules().with_context(|| {
+        format!(
+            "failed to enumerate submodules in {}",
+            worktree_path.display()
+        )
+    })? {
+        gitlink_paths.insert(sub.path().to_path_buf());
     }
     for rel in gitlink_paths {
         let abs = worktree_path.join(&rel);
-        let Ok(meta) = fs::symlink_metadata(&abs) else {
-            continue;
+        let meta = match fs::symlink_metadata(&abs) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to inspect submodule path {} in {}",
+                        rel.display(),
+                        worktree_path.display()
+                    )
+                });
+            }
         };
         if !meta.file_type().is_dir() {
             return Ok(Some(format!(
@@ -2749,7 +2761,18 @@ fn inspect_nested_repositories_and_submodules(
                 worktree_path.display()
             )
         })?;
-        if entries.next().is_some() {
+        if entries
+            .next()
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "failed to read entry in submodule directory {} in {}",
+                    rel.display(),
+                    worktree_path.display()
+                )
+            })?
+            .is_some()
+        {
             return Ok(Some(format!(
                 "managed worktree contains populated submodule '{}'; preserving lane",
                 rel.display()
@@ -2759,7 +2782,28 @@ fn inspect_nested_repositories_and_submodules(
 
     // 4. Bounded walk for any independent nested `.git` repository boundary
     //    (excluding the worktree's own top-level `.git` file).
-    let mut stack = vec![(worktree_path.to_path_buf(), 0usize)];
+    inspect_nested_git_boundaries(worktree_path, true)
+}
+
+fn git_path_bytes_to_path_buf(bytes: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = std::str::from_utf8(bytes)
+            .context("non-UTF-8 gitlink path is unsupported on this platform")?;
+        Ok(PathBuf::from(text))
+    }
+}
+
+fn inspect_subtree_for_nested_repositories(root: &Path) -> Result<Option<String>> {
+    inspect_nested_git_boundaries(root, false)
+}
+
+fn inspect_nested_git_boundaries(root: &Path, skip_top_level_git: bool) -> Result<Option<String>> {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut visited_entries = 0usize;
     const MAX_NESTED_SCAN_DEPTH: usize = 64;
     const MAX_NESTED_SCAN_ENTRIES: usize = MAX_WORKTREE_GC_SIZE_ENTRIES;
@@ -2792,7 +2836,7 @@ fn inspect_nested_repositories_and_submodules(
             })?;
             let name = entry.file_name();
             if name == ".git" {
-                if depth > 0 {
+                if !skip_top_level_git || depth > 0 {
                     return Ok(Some(format!(
                         "managed worktree contains nested Git repository boundary at {}; preserving lane",
                         entry.path().display()
@@ -4488,50 +4532,6 @@ fn recover_remove_operation(
             // clear `RemovePrepared`; we continue quarantine recovery and
             // enforce branch eligibility fail-closed before `BranchDeleted`.
             if path_exists {
-                let claim_matches = |claims: &[crate::sync::PathClaim]| {
-                    claims.iter().any(|claim| {
-                        claim.agent_id == binding.name
-                            || claim_owner_agent_id
-                                .as_deref()
-                                .is_some_and(|owner| claim.agent_id == owner)
-                    })
-                };
-                let claim_active = if let Some(snapshot) = held_claims {
-                    claim_matches(snapshot.claims())
-                } else {
-                    let snapshot = try_lock_run_retirement_claims(repo)?;
-                    let active = claim_matches(snapshot.claims());
-                    // Retain the non-blocking claims lock across cleanliness,
-                    // eligibility, and quarantine so no concurrent claim can
-                    // be acquired before destructive quarantine begins, while
-                    // never blocking in reverse lock order under registry_lock.
-                    _recovery_claims_guard = Some(snapshot);
-                    active
-                };
-                if claim_active {
-                    let outcome = abort_prepared_run_retirement(
-                        repo,
-                        store,
-                        lock,
-                        registry,
-                        &binding,
-                        &worktree_quarantine,
-                        prepared_quarantine,
-                        (
-                            RunLanePreservationReason::ActiveClaim,
-                            "managed worktree lane acquired an active durable path claim before quarantine"
-                                .to_string(),
-                        ),
-                    );
-                    if let Some(snapshot) = _recovery_claims_guard.take() {
-                        return finish_with_neutral_claim_lock_verification(
-                            outcome,
-                            snapshot.verify(),
-                        );
-                    }
-                    return outcome;
-                }
-
                 let verified = verify_managed_worktree_binding(
                     repo,
                     &store.repository,
@@ -4809,6 +4809,48 @@ fn recover_remove_operation(
                         return outcome;
                     }
                 }
+                // Acquire the short-lived non-blocking claims lock AFTER all
+                // slow cleanliness, nested-repository, and eligibility checks
+                // so `claims.lock` is held only across physical quarantine.
+                let claim_matches = |claims: &[crate::sync::PathClaim]| {
+                    claims.iter().any(|claim| {
+                        claim.agent_id == binding.name
+                            || claim_owner_agent_id
+                                .as_deref()
+                                .is_some_and(|owner| claim.agent_id == owner)
+                    })
+                };
+                let claim_active = if let Some(snapshot) = held_claims {
+                    claim_matches(snapshot.claims())
+                } else {
+                    let snapshot = try_lock_gc_claims_or_absent_guard(repo)?;
+                    let active = claim_matches(snapshot.claims());
+                    _recovery_claims_guard = Some(snapshot);
+                    active
+                };
+                if claim_active {
+                    let outcome = abort_prepared_run_retirement(
+                        repo,
+                        store,
+                        lock,
+                        registry,
+                        &binding,
+                        &worktree_quarantine,
+                        prepared_quarantine,
+                        (
+                            RunLanePreservationReason::ActiveClaim,
+                            "managed worktree lane acquired an active durable path claim before quarantine"
+                                .to_string(),
+                        ),
+                    );
+                    if let Some(snapshot) = _recovery_claims_guard.take() {
+                        return finish_with_neutral_claim_lock_verification(
+                            outcome,
+                            snapshot.verify(),
+                        );
+                    }
+                    return outcome;
+                }
             }
         } else {
             verify_recovering_branch(
@@ -4901,17 +4943,42 @@ fn recover_remove_operation(
                             active
                         };
                         if claim_active {
-                            let err = Err(anyhow::anyhow!(
-                                "pending GC removal '{}' refused because lane or retry owner holds an active durable path claim",
-                                operation.name
-                            ));
+                            let outcome = if defer_gc_preservation {
+                                let _ = abort_prepared_run_retirement(
+                                    repo,
+                                    store,
+                                    lock,
+                                    registry,
+                                    &binding,
+                                    &worktree_quarantine,
+                                    prepared_quarantine,
+                                    (
+                                        RunLanePreservationReason::ActiveClaim,
+                                        format!(
+                                            "pending GC removal '{}' aborted because lane or retry owner holds an active durable path claim",
+                                            operation.name
+                                        ),
+                                    ),
+                                )?;
+                                Ok(RemoveRecoveryOutcome::DeferredPreserved {
+                                    detail: format!(
+                                        "pending GC removal '{}' aborted because lane or retry owner holds an active durable path claim",
+                                        operation.name
+                                    ),
+                                })
+                            } else {
+                                Err(anyhow::anyhow!(
+                                    "pending GC removal '{}' refused because lane or retry owner holds an active durable path claim",
+                                    operation.name
+                                ))
+                            };
                             if let Some(snapshot) = _recovery_claims_guard.take() {
                                 return finish_with_neutral_claim_lock_verification(
-                                    err,
+                                    outcome,
                                     snapshot.verify(),
                                 );
                             }
-                            return err;
+                            return outcome;
                         }
                     }
                     Some(ManagedRemovalSafety::Explicit) if operation.force => {}
@@ -4997,12 +5064,7 @@ fn recover_remove_operation(
                 if let Some(detail) =
                     inspect_worktree_metadata_private_state(&binding.metadata_dir)?
                 {
-                    if defer_gc_preservation
-                        && matches!(
-                            operation.removal_safety.as_ref(),
-                            Some(ManagedRemovalSafety::GarbageCollection { .. })
-                        )
-                    {
+                    if defer_gc_preservation {
                         return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
                     }
                     bail!("{detail}");
@@ -5021,12 +5083,7 @@ fn recover_remove_operation(
                 &metadata_quarantine,
                 &binding.metadata_dir_identity,
             )? {
-                if defer_gc_preservation
-                    && matches!(
-                        operation.removal_safety.as_ref(),
-                        Some(ManagedRemovalSafety::GarbageCollection { .. })
-                    )
-                {
+                if defer_gc_preservation {
                     return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
                 }
                 bail!("{detail}");
@@ -5089,12 +5146,7 @@ fn recover_remove_operation(
                 &metadata_quarantine,
                 metadata_quarantine_identity,
             )? {
-                if defer_gc_preservation
-                    && matches!(
-                        operation.removal_safety.as_ref(),
-                        Some(ManagedRemovalSafety::GarbageCollection { .. })
-                    )
-                {
+                if defer_gc_preservation {
                     return Ok(RemoveRecoveryOutcome::DeferredPreserved { detail });
                 }
                 bail!("{detail}");

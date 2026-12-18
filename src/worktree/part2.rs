@@ -2031,7 +2031,7 @@ fn remove_gc_candidate(
         .operations
         .insert(binding.name.clone(), operation.clone());
     registry_store.save(registry_lock, registry)?;
-    let _ = recover_remove_operation_with_lease_and_claims(
+    match recover_remove_operation_with_lease_and_claims_inner(
         repo,
         registry_store,
         registry_lock,
@@ -2040,10 +2040,19 @@ fn remove_gc_candidate(
         Some(removal_lease),
         checks.held_claims,
         checks.target_liveness,
-    )?;
-    Ok(WorktreeGcRemovalOutcome::Removed {
-        untracked_paths: final_untracked_paths,
-    })
+        true,
+    )? {
+        RemoveRecoveryOutcome::Completed => Ok(WorktreeGcRemovalOutcome::Removed {
+            untracked_paths: final_untracked_paths,
+        }),
+        RemoveRecoveryOutcome::AbortedPreserved { .. }
+        | RemoveRecoveryOutcome::DeferredPreserved { .. } => {
+            Ok(WorktreeGcRemovalOutcome::DirtinessChanged {
+                reason: WorktreeGcReason::ActiveClaim,
+                untracked_paths: final_untracked_paths,
+            })
+        }
+    }
 }
 
 fn resolve_worktree_root(repo: &Repository, requested_root: Option<PathBuf>) -> Result<PathBuf> {
