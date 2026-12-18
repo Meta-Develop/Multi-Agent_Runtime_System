@@ -481,8 +481,61 @@ export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unit=$1
 repo=$2
 shift 2
-exec /usr/bin/systemd-run --user --scope --unit="$unit" --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
+exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$unit" --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
 '''
+
+GUEST_RUNTIME_IDENTITY_VERIFY = r'''
+import json
+import os
+import stat
+import sys
+
+config_path, root_id = sys.argv[1:3]
+identity_path = os.path.join(os.path.dirname(config_path), 'machine-global-runtime-identity.json')
+if not os.path.lexists(config_path) or not stat.S_ISREG(os.lstat(config_path).st_mode):
+    sys.stderr.write('machine-global config is missing or not a regular file\n')
+    sys.exit(2)
+if not os.path.lexists(identity_path) or not stat.S_ISREG(os.lstat(identity_path).st_mode):
+    sys.stderr.write('machine-global runtime identity sidecar is missing or not a regular file\n')
+    sys.exit(2)
+with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8') as stream:
+    boot_id = stream.read().strip()
+with open(config_path, 'r', encoding='utf-8') as stream:
+    cfg = json.load(stream)
+roots = cfg.get('roots') if isinstance(cfg, dict) else None
+if not isinstance(roots, list):
+    sys.stderr.write('machine-global config has invalid roots\n')
+    sys.exit(2)
+matches = [r for r in roots if isinstance(r, dict) and r.get('id') == root_id]
+if len(matches) != 1 or not isinstance(matches[0].get('path'), str):
+    sys.stderr.write(f'machine-global config missing declared root {root_id!r}\n')
+    sys.exit(2)
+declared = matches[0]['path']
+with open(identity_path, 'r', encoding='utf-8') as stream:
+    recorded = json.load(stream)
+if not os.path.isdir(declared) or os.path.islink(declared):
+    sys.stderr.write('declared runtime root is missing or a symlink\n')
+    sys.exit(3)
+rt_real = os.path.realpath(declared)
+rt_stat = os.lstat(rt_real)
+if (declared != rt_real or
+        recorded.get('canonical_path') != rt_real or
+        recorded.get('boot_id') != boot_id or
+        recorded.get('device') != rt_stat.st_dev or
+        recorded.get('inode') != rt_stat.st_ino):
+    sys.stderr.write('declared runtime root identity changed (reboot or replacement)\n')
+    sys.exit(4)
+print('ok')
+'''
+
+
+def verify_guest_runtime_identity(vm, config_path, root_id, run):
+    res = run(lima_shell_prefix(vm, '/') +
+              ['/usr/bin/python3', '-I', '-c', GUEST_RUNTIME_IDENTITY_VERIFY, config_path, root_id],
+              capture=True, timeout=15)
+    require(res.returncode == 0 and isinstance(res.stdout, str) and res.stdout.strip() == 'ok',
+            'Guest runtime identity verification failed: '
+            + (res.stderr or res.stdout or 'unknown').strip())
 
 
 def verify_guest_isolation(vm, run):
@@ -697,11 +750,16 @@ def create_marker_exclusive(path, payload):
         stream.write(json.dumps(payload, sort_keys=True) + '\n')
 
 
+def needs_delegated_scope(arguments):
+    return is_run_command(arguments) or (bool(arguments) and arguments[0] == 'doctor')
+
+
 def launch_command(vm, repo, mars, arguments, state_dir=None, scope_unit=None):
     prefix = lima_shell_prefix(vm, repo)
     global_arguments = [] if state_dir is None else ['--state-dir', state_dir]
-    if is_run_command(arguments):
-        unit = scope_unit or make_scope_unit('run')
+    if needs_delegated_scope(arguments):
+        role = 'doctor' if arguments[:1] == ['doctor'] else 'run'
+        unit = scope_unit or make_scope_unit(role)
         return prefix + ['/bin/sh', '-c', SCOPE_SCRIPT, 'mars-macos-run',
                          unit, repo, mars] + global_arguments + arguments
     return prefix + [mars] + global_arguments + arguments
@@ -756,7 +814,8 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                 '(doctor, --version, --help)')
         authority = check_arguments(arguments, repo, state_dir)
         read_only_low_load = is_managed_low_load_command(arguments, repo)
-        scope_unit = make_scope_unit('run') if is_run_command(arguments) else None
+        scope_unit = (make_scope_unit('doctor' if arguments[:1] == ['doctor'] else 'run')
+                      if needs_delegated_scope(arguments) else None)
 
         if args.plan:
             planned = launch_command(vm, repo, guest_mars or 'mars', arguments,
@@ -812,9 +871,16 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
 
             if read_only_low_load:
                 return run(launch_command(vm, repo, guest_mars, arguments,
-                                          state_dir=state_dir)).returncode
+                                          state_dir=state_dir, scope_unit=scope_unit)).returncode
 
             verify_guest_paths_and_separation(vm, repo, state_dir, authority, run)
+            if '--machine-global-config' in authority and '--machine-global-runtime-root-id' in authority:
+                verify_guest_runtime_identity(
+                    vm,
+                    authority['--machine-global-config'],
+                    authority['--machine-global-runtime-root-id'],
+                    run,
+                )
             check_two_manager_clearance(vm, run)
 
             create_marker_exclusive(active_marker, {

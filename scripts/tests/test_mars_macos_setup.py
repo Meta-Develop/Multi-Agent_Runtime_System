@@ -277,6 +277,16 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertEqual(doc['mars_install']['rustup_bin'], '/home/alice/.cargo/bin/rustup')
         self.assertFalse(os.path.exists(MOD.vm_creating_path(self.home_dir, 'mars-linux')))
         self.assertFalse(os.path.exists(MOD.vm_active_path(self.home_dir, 'mars-linux')))
+        checkout_dir = doc['mars_install']['checkout_dir']
+        self.assertTrue(checkout_dir.startswith('/home/alice/mars-src/build-'))
+        prereq_text = '\n'.join(doc['remaining_prerequisites'])
+        self.assertIn(checkout_dir, prereq_text)
+        self.assertNotIn('mars-src/checkout', prereq_text)
+        # Every systemd-run invocation must pass --expand-environment=no
+        systemd_calls = [' '.join(a) for a in calls if 'systemd-run' in ' '.join(a)]
+        self.assertGreaterEqual(len(systemd_calls), 4)
+        for cmd_text in systemd_calls:
+            self.assertIn('--expand-environment=no', cmd_text)
         # Verify two-manager check happened BEFORE apt-get
         apt_idx = next(i for i, a in enumerate(calls) if 'apt-get' in ' '.join(a))
         pre_apt_systemctl = [a for a in calls[:apt_idx] if '/usr/bin/systemctl' in a]
@@ -422,15 +432,18 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('identity changed', res.stderr)
 
-        # Restore boot_id, replace runtime root directory (new inode) -> fails closed
+        # Restore boot_id, replace runtime root directory (keep old inode allocated via rename) -> fails closed
         with open(fake_boot, 'w', encoding='utf-8') as stream:
             stream.write('boot-uuid-1\n')
-        os.rmdir(rt_root)
+        os.rename(rt_root, rt_root + '.old')
         os.makedirs(rt_root, mode=0o700)
         res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
                              capture_output=True, text=True, check=False)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('identity changed', res.stderr)
+        # Restore original rt_root for subsequent schema checks
+        os.rmdir(rt_root)
+        os.rename(rt_root + '.old', rt_root)
 
         # Symlink runtime root refused on initial creation
         sym_rt = os.path.join(real_home, 'sym-rt')
@@ -442,15 +455,20 @@ class MarsMacosSetupTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('symlink component refused', res.stderr)
 
-        # Existing config with drifted declared runtime path fails closed
+        # Existing config with invalid quarantine_grace_seconds (0 or > 31d) or unknown keys fails closed
         with open(cfg_path, 'r', encoding='utf-8') as stream:
-            cfg_doc = json.load(stream)
-        cfg_doc['roots'][0]['path'] = os.path.join(real_home, 'other-rt')
-        with open(cfg_path, 'w', encoding='utf-8') as stream:
-            json.dump(cfg_doc, stream)
-        res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
-                             capture_output=True, text=True, check=False)
-        self.assertNotEqual(res.returncode, 0)
+            valid_cfg = json.load(stream)
+        for mutated in (
+            {**valid_cfg, 'extra_key': True},
+            {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'quarantine_grace_seconds': 0}]},
+            {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'quarantine_grace_seconds': 31 * 24 * 60 * 60 + 1}]},
+            {**valid_cfg, 'roots': [{**valid_cfg['roots'][0], 'path': os.path.join(real_home, 'other-rt')}]},
+        ):
+            with open(cfg_path, 'w', encoding='utf-8') as stream:
+                json.dump(mutated, stream)
+            res = subprocess.run([sys.executable, '-I', '-c', script, cfg_path, id_path, state_root, rt_root],
+                                 capture_output=True, text=True, check=False)
+            self.assertNotEqual(res.returncode, 0, f'should refuse mutated config: {mutated}')
 
     def test_real_command_helper_handles_binary_input_without_stdin_conflict(self):
         res = MOD.command([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())'],
