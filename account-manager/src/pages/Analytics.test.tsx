@@ -1,0 +1,166 @@
+import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { OverviewContext, type OverviewSession } from '@/App'
+import Analytics from '@/pages/Analytics'
+import * as sessions from '@/lib/sessions'
+import * as tauri from '@/lib/tauri'
+import type { SessionRun } from '@/lib/sessions'
+
+vi.mock('@/lib/sessions', async () => {
+  const actual = await vi.importActual<typeof sessions>('@/lib/sessions')
+  return {
+    ...actual,
+    discoverSessionRoutes: vi.fn(),
+    sessionRequest: vi.fn(),
+  }
+})
+
+vi.mock('@/lib/tauri', async () => {
+  const actual = await vi.importActual<typeof tauri>('@/lib/tauri')
+  return {
+    ...actual,
+    listQuota: vi.fn(),
+  }
+})
+
+function sampleRun(id: string, runtime: string | null): SessionRun {
+  return {
+    run_id: id,
+    kind: 'task',
+    attempt: 1,
+    state: 'exited',
+    terminal: true,
+    mars: {
+      available: runtime !== null,
+      runtime,
+      source_report_success: true,
+      operator_evidence: {
+        version: 1,
+        progress: null,
+        truncated: true,
+        independent_review: [
+          {
+            assignment_id: 'a1',
+            auditor_id: 'aud-1',
+            qualified: true,
+            status: 'done',
+            rejection_kind: null,
+            outcome: 'accept',
+          },
+        ],
+      },
+    },
+  }
+}
+
+describe('Analytics page', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('renders runtime share donut, pagination disclosure, truncated notice, and quota issues', async () => {
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [sampleRun('r1', 'codex'), sampleRun('r2', null)],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: 'cursor-2',
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([
+      {
+        providerId: 'codex',
+        planLabel: 'Plus',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'acc-1',
+            model: 'gpt-6.3-astra',
+            utilization: 0.65,
+            windowLabel: '5h',
+            resetsAt: '2026-12-18T18:00:00Z',
+            capturedAt: '2026-12-18T13:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+      {
+        providerId: 'claude',
+        planLabel: null,
+        outcome: { kind: 'no-signal' },
+        snapshots: [],
+      },
+    ])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Runtime selection share donut chart' }),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getByText(/older runs are uncounted/i)).toBeInTheDocument()
+    expect(screen.getByText('Unobserved runtime')).toBeInTheDocument()
+    expect(
+      screen.getByText(/had truncated operator evidence/i),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/65% used/i)).toBeInTheDocument()
+    expect(screen.getByText(/no-signal/i)).toBeInTheDocument()
+  })
+
+  it('falls back to OverviewContext single observation when no session route is selected', async () => {
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [],
+      selected: null,
+      local: 'not_configured',
+      remote: 'not_configured',
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    const overviewSession: OverviewSession = {
+      run: sampleRun('single-1', 'codex'),
+      route: 'Saved Overview Route',
+      observedAt: '2026-12-18T13:00:00Z',
+      disconnected: false,
+    }
+
+    render(
+      <OverviewContext.Provider
+        value={{
+          workspace: null,
+          setWorkspace: () => {},
+          session: overviewSession,
+          setSession: () => {},
+          evidence: null,
+          setEvidence: () => {},
+        }}
+      >
+        <MemoryRouter>
+          <Analytics />
+        </MemoryRouter>
+      </OverviewContext.Provider>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Single in-window observation/i),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getByText('Saved Overview Route')).toBeInTheDocument()
+  })
+})
