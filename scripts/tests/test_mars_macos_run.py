@@ -429,16 +429,36 @@ class MarsMacosRunTests(unittest.TestCase):
         self.assertIn('runtime identity verification failed', err)
         self.assertEqual(dispatched, [])
 
+        # `run help` and `resume help` treat `help` as positional plan/run-id, never as help
+        rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--', 'run', 'help'])
+        self.assertEqual(rc, 1)
+        self.assertIn('require explicit --machine-global-config', err)
+        rc, out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--', 'resume', 'help'])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)['scope_unit'].startswith('mars-macos-run-'))
+
         # Nested machine-global help forms and worktree gc/lifecycle with --machine-global-config succeed
         for valid_cmd in (
             ['machine-global', 'retention', 'quarantine', '--help'],
             ['machine-global', 'retention', 'restore', '-h'],
             ['machine-global', 'help', 'status'],
+            ['machine-global', 'retention', 'help', 'restore'],
             ['worktree', 'gc', '--repo', '.', '--machine-global-config', '/home/user/cfg/mg.json',
              '--machine-global-worktree-root-id', 'wt', '--machine-global-correlation', 'c1'],
         ):
             rc, _out, err = self._run_cli(['--repo', '/home/user/repo', '--plan', '--'] + valid_cmd)
             self.assertEqual(rc, 0, f'expected success for {valid_cmd}: {err}')
+
+        # Plan JSON redacts retention purge bearer tokens (--token VALUE and --token=VALUE)
+        for token_args in (['--token', 'secret-tok-1'], ['--token=secret-tok-2']):
+            rc, out, err = self._run_cli([
+                '--repo', '/home/user/repo', '--plan', '--',
+                'machine-global', 'retention', 'purge',
+                '--config', '/home/user/cfg/mg.json',
+            ] + token_args)
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn('secret-tok-', out)
+            self.assertIn('<redacted>', out)
 
         # `machine-global claim` missing --config, missing --root-id, or using transient /run config must fail closed
         for bad_mg in (

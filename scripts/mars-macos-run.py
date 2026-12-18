@@ -153,14 +153,23 @@ def is_plan_command(arguments):
              not arguments[1].startswith('-') and arguments[2] == '--dry-run'))
 
 
+SUBCOMMAND_PARENTS = frozenset((
+    'agent', 'agents', 'artifacts', 'autopilot', 'consult', 'eval-harness',
+    'evaluation', 'inbox', 'llm', 'machine-global', 'merge', 'optimizer',
+    'orchestrate', 'repo', 'review', 'scope', 'steer', 'supervise', 'sync',
+    'worktree',
+))
+
+
 def is_strict_help_invocation(arguments):
-    """Recognize exact subcommand help requests (1..3 non-flag tokens + --help/-h, or `<cmd> help ...`)."""
+    """Recognize exact subcommand help requests without misclassifying positional `help` on run/resume."""
     if not arguments:
         return False
     if len(arguments) >= 2 and arguments[-1] in ('--help', '-h') and len(arguments) <= 4:
         if all(not tok.startswith('-') for tok in arguments[:-1]):
             return True
-    if (len(arguments) >= 2 and arguments[1] == 'help'
+    if (len(arguments) >= 2 and arguments[0] in SUBCOMMAND_PARENTS
+            and 'help' in arguments[1:]
             and all(not tok.startswith('-') for tok in arguments)):
         return True
     return False
@@ -787,6 +796,23 @@ def launch_command(vm, repo, mars, arguments, state_dir=None, scope_unit=None):
     return prefix + [mars] + global_arguments + arguments
 
 
+def redact_plan_argv(argv):
+    redacted = []
+    skip_next = False
+    for tok in argv:
+        if skip_next:
+            redacted.append('<redacted>')
+            skip_next = False
+        elif tok == '--token':
+            redacted.append(tok)
+            skip_next = True
+        elif tok.startswith('--token='):
+            redacted.append('--token=<redacted>')
+        else:
+            redacted.append(tok)
+    return redacted
+
+
 def emit_warning(stderr, code, message, **fields):
     print(json.dumps(dict(schema=1, level='warning', code=code,
                           message=message, **fields), sort_keys=True), file=stderr)
@@ -850,7 +876,7 @@ def main(argv=None, run=None, lock_manager=None, env=None, stdout=None, stderr=N
                 'state_dir': state_dir,
                 'scope_unit': scope_unit,
                 'read_only_low_load': read_only_low_load,
-                'argv': planned,
+                'argv': redact_plan_argv(planned),
                 'version_parity': 'unchecked; execute probes before launch',
             }, sort_keys=True), file=stdout)
             return 0
