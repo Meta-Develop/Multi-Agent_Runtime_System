@@ -2256,10 +2256,34 @@ fn full_gc_preserves_lane_with_aborted_retirement_across_repeated_passes() -> Re
     fs::create_dir_all(private_ref.parent().expect("parent"))?;
     fs::write(&private_ref, format!("{head_oid}\n"))?;
 
+    // Also create a second lane with nested `.worktrees/child/wip.txt` (ignored by GC
+    // bounded status) and an aborted pending RunRetirement operation.
+    let (nested_rec, _) = manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+        agent_id: "aborted-retire-nested-wip".to_string(),
+        branch: None,
+        base: None,
+        worktree_root: None,
+    })?;
+    let _ = prepare_run_retirement_operation(
+        &repo,
+        "aborted-retire-nested-wip",
+        RunRetirementBranchEligibility::ZeroCommit {
+            base_oid: head_oid.to_string(),
+        },
+        head_oid,
+    )?;
+    let nested_wip = nested_rec
+        .path
+        .join(".worktrees")
+        .join("child")
+        .join("wip.txt");
+    fs::create_dir_all(nested_wip.parent().expect("parent"))?;
+    fs::write(&nested_wip, "nested worktree wip\n")?;
+
     // Run TWO consecutive full GC passes (max_count = Some(0)):
-    // Pass 1 aborts & clears the pending RunRetirement operation and skips the lane.
-    // Pass 2 inspects the lane as a normal GC candidate and MUST STILL preserve it
-    // because private Git metadata (`refs/worktree/keep`) is present!
+    // Pass 1 aborts & clears both pending RunRetirement operations and skips both lanes.
+    // Pass 2 inspects both lanes as normal GC candidates and MUST STILL preserve both
+    // `refs/worktree/keep` AND `.worktrees/child/wip.txt`!
     for pass in 1..=2 {
         let _report = manager.gc(WorktreeGcOptions {
             worktree_root: None,
@@ -2286,6 +2310,148 @@ fn full_gc_preserves_lane_with_aborted_retirement_across_repeated_passes() -> Re
             private_ref.exists(),
             "full GC pass {pass} must preserve refs/worktree/keep"
         );
+        assert!(
+            nested_wip.exists(),
+            "full GC pass {pass} must preserve nested .worktrees/child/wip.txt"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_gc_recovery_preserves_private_metadata_after_worktree_quarantine() -> Result<()> {
+    let (_temp, repo_path, repo, head_oid) = init_test_repo()?;
+    let manager = WorktreeManager::new(&repo_path);
+    let (_record, _incarnation) =
+        manager.create_for_test_with_incarnation(WorktreeCreateOptions {
+            agent_id: "gc-post-wt-quarantine-private-ref".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+    let _ = SyncStore::open(&repo_path)?;
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    let (binding, wt_q, meta_q) = {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let binding = registry
+            .records
+            .get("gc-post-wt-quarantine-private-ref")
+            .cloned()
+            .expect("binding");
+        let wt_q = deterministic_remove_quarantine_path(
+            &binding.root,
+            "worktree",
+            &binding.name,
+            &binding.path_identity,
+        );
+        let meta_q = deterministic_remove_quarantine_path(
+            &store.repository.common_dir.join("worktrees"),
+            "metadata",
+            &binding.name,
+            &binding.metadata_dir_identity,
+        );
+        registry.operations.insert(
+            binding.name.clone(),
+            ManagedWorktreeOperation {
+                kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
+                phase: ManagedWorktreeOperationPhase::WorktreeQuarantined,
+                name: binding.name.clone(),
+                root: binding.root.clone(),
+                root_identity: binding.root_identity.clone(),
+                path: binding.path.clone(),
+                prepared_path_identity: Some(binding.path_identity.clone()),
+                staging_root: None,
+                staging_root_identity: None,
+                staging_path: None,
+                staged_path_identity: None,
+                staged_metadata: None,
+                branch: binding.branch.clone(),
+                base_oid: binding.base_oid.clone(),
+                branch_preexisting_oid: None,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
+                owned_branch_oid: Some(binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
+                binding: Some(binding.clone()),
+                delete_branch: false,
+                force: true,
+                expected_branch_oid: Some(head_oid.to_string()),
+                gc_dirtiness_checksum: None,
+                removal_safety: Some(ManagedRemovalSafety::GarbageCollection {
+                    dirtiness: ManagedGcDirtinessSnapshot::Clean,
+                    target: ManagedGcTargetSnapshot::Absent,
+                }),
+                worktree_quarantine_path: Some(wt_q.clone()),
+                worktree_quarantine_identity: Some(binding.path_identity.clone()),
+                metadata_quarantine_path: Some(meta_q.clone()),
+                metadata_quarantine_identity: None,
+            },
+        );
+        store.save(&lock, &mut registry)?;
+        (binding, wt_q, meta_q)
+    };
+    fs::rename(&binding.path, &wt_q)?;
+    let private_ref = binding
+        .metadata_dir
+        .join("refs")
+        .join("worktree")
+        .join("keep");
+    fs::create_dir_all(private_ref.parent().expect("parent"))?;
+    fs::write(&private_ref, format!("{head_oid}\n"))?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+            .expect_err("GC WorktreeQuarantined must preserve private Git metadata");
+        assert!(
+            format!("{err:#}").contains("worktree-private Git references"),
+            "unexpected error: {err:#}"
+        );
+        assert!(private_ref.exists());
+    }
+
+    // Also verify WorktreeDeleted cleanup-coordinate inspection for GarbageCollection!
+    let metadata_root_path = store.repository.common_dir.join("worktrees");
+    let meta_q_name = meta_q.file_name().expect("meta_q name");
+    {
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        let _ = quarantine_bound_directory(
+            &metadata_root_path,
+            &binding.metadata_dir,
+            &meta_q,
+            &binding.metadata_dir_identity,
+        )?;
+    }
+    let cleanup_name = crate::safe_state::quarantined_direct_child_cleanup_name(
+        meta_q_name,
+        &binding.metadata_dir_identity,
+    )?;
+    let cleanup_path = metadata_root_path.join(&cleanup_name);
+    fs::rename(&meta_q, &cleanup_path)?;
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let op = registry
+            .operations
+            .get_mut("gc-post-wt-quarantine-private-ref")
+            .expect("op");
+        op.phase = ManagedWorktreeOperationPhase::WorktreeDeleted;
+        op.metadata_quarantine_identity = Some(binding.metadata_dir_identity.clone());
+        store.save(&lock, &mut registry)?;
+    }
+    {
+        let lock = store.lock()?;
+        let mut registry = store.load(&lock)?;
+        let err = recover_pending_operations(&repo, &store, &lock, &mut registry)
+            .expect_err("GC WorktreeDeleted cleanup path must preserve private Git metadata");
+        assert!(
+            format!("{err:#}").contains("worktree-private Git references"),
+            "unexpected error: {err:#}"
+        );
+        assert!(cleanup_path.join("payload/refs/worktree/keep").exists());
     }
     Ok(())
 }

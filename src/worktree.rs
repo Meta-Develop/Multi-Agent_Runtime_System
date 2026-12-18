@@ -4673,7 +4673,11 @@ impl WorktreeManager {
                     false,
                 )?;
                 if !options.targets_only
-                    && inspect_worktree_metadata_private_state(&binding.metadata_dir)?.is_some()
+                    && inspect_nested_repositories_and_submodules(
+                        &verified.path,
+                        &binding.metadata_dir,
+                    )?
+                    .is_some()
                 {
                     report.protected_count = report
                         .protected_count

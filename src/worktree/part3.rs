@@ -4788,9 +4788,10 @@ fn recover_remove_operation(
                             }
                             return err;
                         }
-                        if let Some(detail) =
-                            inspect_worktree_metadata_private_state(&binding.metadata_dir)?
-                        {
+                        if let Some(detail) = inspect_nested_repositories_and_submodules(
+                            &verified.path,
+                            &binding.metadata_dir,
+                        )? {
                             let err = Err(anyhow::anyhow!("{detail}"));
                             if let Some(snapshot) = _recovery_claims_guard.take() {
                                 return finish_with_neutral_claim_lock_verification(
@@ -4890,7 +4891,10 @@ fn recover_remove_operation(
             verify_metadata_binding_after_worktree_removal(&store.repository, &binding)?;
             if matches!(
                 operation.removal_safety.as_ref(),
-                Some(ManagedRemovalSafety::RunRetirement { .. })
+                Some(
+                    ManagedRemovalSafety::RunRetirement { .. }
+                        | ManagedRemovalSafety::GarbageCollection { .. }
+                )
             ) {
                 if let Some(detail) =
                     inspect_worktree_metadata_private_state(&binding.metadata_dir)?
@@ -4901,7 +4905,10 @@ fn recover_remove_operation(
             ensure_removal_worktree_lock(repo, &binding)?;
         } else if matches!(
             operation.removal_safety.as_ref(),
-            Some(ManagedRemovalSafety::RunRetirement { .. })
+            Some(
+                ManagedRemovalSafety::RunRetirement { .. }
+                    | ManagedRemovalSafety::GarbageCollection { .. }
+            )
         ) {
             if let Some(detail) = inspect_quarantined_metadata_private_state(
                 &metadata_root,
@@ -4958,7 +4965,10 @@ fn recover_remove_operation(
             .context("worktree-deleted operation lacks metadata quarantine identity")?;
         if matches!(
             operation.removal_safety.as_ref(),
-            Some(ManagedRemovalSafety::RunRetirement { .. })
+            Some(
+                ManagedRemovalSafety::RunRetirement { .. }
+                    | ManagedRemovalSafety::GarbageCollection { .. }
+            )
         ) {
             if let Some(detail) = inspect_quarantined_metadata_private_state(
                 &metadata_root,
