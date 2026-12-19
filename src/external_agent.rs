@@ -258,6 +258,7 @@ enum ExternalExecutionRuntime {
 pub(crate) struct CodexRuntimeModelCatalog {
     slugs: BTreeSet<String>,
     effort_metadata: std::collections::BTreeMap<String, CodexModelEffortMetadata>,
+    pub(crate) client_version: Option<String>,
     pub(crate) probe_receipt: Option<HelperProcessReceipt>,
 }
 
@@ -284,6 +285,10 @@ impl CodexRuntimeModelCatalog {
             .map_err(anyhow::Error::msg)?;
         let mut catalog =
             Self::from_slugs(models.models.iter().map(|model| model.model_id.clone()))?;
+        catalog.client_version = models
+            .provenance
+            .as_ref()
+            .and_then(|provenance| provenance.client_version.clone());
         for model in &models.models {
             catalog.effort_metadata.insert(
                 model.model_id.clone(),
@@ -320,6 +325,7 @@ impl CodexRuntimeModelCatalog {
         Ok(Self {
             slugs: validated,
             effort_metadata: Default::default(),
+            client_version: None,
             probe_receipt: None,
         })
     }
@@ -15292,9 +15298,10 @@ fn retain_environment_preflight_process_evidence(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EnvironmentVersionProbe {
     version: EnvironmentVersion,
+    raw_version: Option<String>,
     verified_confinement: SideEffectConfinementProfileKind,
 }
 
@@ -15572,14 +15579,46 @@ fn run_environment_preflight(
         Ok(probe) => {
             report.codex_version = Some(probe.version);
             report.verified_confinement = Some(probe.verified_confinement);
-            report.results.push(EnvironmentPreflightResult {
-                requirement: implicit_codex,
-                status: EnvironmentPreflightStatus::Satisfied,
-                observation: Some(EnvironmentPreflightObservation::ExecutableVersion {
-                    executable: EnvironmentExecutable::Codex,
-                    version: probe.version,
-                }),
+            let observed_semver = probe
+                .raw_version
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| probe.version.to_string());
+            let model_floor_violation = spec.model.as_deref().and_then(|model| {
+                crate::selection::runtime_model_policy::check_cli_version_for_model(
+                    "codex",
+                    model,
+                    &observed_semver,
+                )
+                .err()
+                .map(|minimum| (model, minimum))
             });
+            if let Some((model, minimum)) = model_floor_violation {
+                report.results.push(EnvironmentPreflightResult {
+                    requirement: implicit_codex.clone(),
+                    status: EnvironmentPreflightStatus::Blocked,
+                    observation: Some(EnvironmentPreflightObservation::ExecutableVersion {
+                        executable: EnvironmentExecutable::Codex,
+                        version: probe.version,
+                    }),
+                });
+                report.failures.push(environment_failure(
+                    EnvironmentFailureCategory::VersionMismatch,
+                    Some(implicit_codex),
+                    format!(
+                        "Codex {observed_semver} is too old for model '{model}'; {minimum} or newer is required"
+                    ),
+                ));
+            } else {
+                report.results.push(EnvironmentPreflightResult {
+                    requirement: implicit_codex,
+                    status: EnvironmentPreflightStatus::Satisfied,
+                    observation: Some(EnvironmentPreflightObservation::ExecutableVersion {
+                        executable: EnvironmentExecutable::Codex,
+                        version: probe.version,
+                    }),
+                });
+            }
         }
         Err(failure) => {
             report.timed_out = failure.timed_out;

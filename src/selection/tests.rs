@@ -1766,7 +1766,7 @@ fn assert_forbidden(input: &SelectionInput, model: &str, forbidden: bool) {
 }
 
 #[test]
-fn codex_policy_prefers_gpt_6_2_sol_when_the_catalog_offers_it() -> anyhow::Result<()> {
+fn codex_policy_keeps_all_compatible_models_eligible_for_objective_ranking() -> anyhow::Result<()> {
     let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
     let models: &[(&str, &[ReasoningEffort], bool)] = &[
         ("gpt-6.2-sol", efforts, true),
@@ -1777,43 +1777,43 @@ fn codex_policy_prefers_gpt_6_2_sol_when_the_catalog_offers_it() -> anyhow::Resu
     let mut input =
         codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
     runtime_model_policy::constrain(&mut input);
-    assert_forbidden(&input, "gpt-6.1-sol", true);
-    assert_forbidden(&input, "gpt-6.2-astra", true);
-    assert_forbidden(&input, "gpt-6.1-terra", true);
+    // Compatible models must not be artificially forbidden; the objective function ranks them.
     assert_forbidden(&input, "gpt-6.2-sol", false);
+    assert_forbidden(&input, "gpt-6.1-sol", false);
+    assert_forbidden(&input, "gpt-6.2-astra", false);
+    assert_forbidden(&input, "gpt-6.1-terra", false);
     assert_eq!(runtime_model_policy::missing_model_guidance(&input), "");
     let decision = select(&input)?;
-    assert_eq!(
+    let leaf_choice = decision.choice.expect("objective leaf choice");
+    assert_eq!(leaf_choice.candidate.runtime, "codex");
+    // Multiple compatible models remain eligible for ranking.
+    assert!(
         decision
-            .choice
-            .expect("preferred Sol leaf choice")
-            .candidate
-            .model,
-        "gpt-6.2-sol"
+            .candidate_set
+            .iter()
+            .filter(|c| c.eligible)
+            .map(|c| c.candidate.model.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            >= 2
     );
+
     let mut judgment = codex_policy_catalog("review_gate", AuthorityRole::ReviewAuditor, models);
     runtime_model_policy::constrain(&mut judgment);
     assert_eq!(runtime_model_policy::missing_model_guidance(&judgment), "");
     let decision = select(&judgment)?;
-    assert_eq!(
-        decision
-            .choice
-            .expect("preferred Sol judgment choice")
-            .candidate
-            .model,
-        "gpt-6.2-sol"
-    );
+    let judgment_choice = decision.choice.expect("objective judgment choice");
+    assert_eq!(judgment_choice.candidate.runtime, "codex");
+    assert_eq!(judgment_choice.candidate.effort, ReasoningEffort::Xhigh);
     Ok(())
 }
 
 #[test]
-fn codex_policy_falls_back_to_gpt_6_1_sol_when_gpt_6_2_sol_is_not_usable() -> anyhow::Result<()> {
+fn codex_policy_falls_back_cleanly_when_a_model_is_absent_or_unavailable() -> anyhow::Result<()> {
     let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
     let models: &[(&str, &[ReasoningEffort], bool)] = &[
         ("gpt-6.2-sol", efforts, true),
         ("gpt-6.1-sol", efforts, true),
-        ("gpt-6.2-astra", efforts, true),
-        ("gpt-6.1-terra", efforts, true),
     ];
     for case in ["absent", "unavailable", "access-unavailable"] {
         let mut input =
@@ -1841,11 +1841,6 @@ fn codex_policy_falls_back_to_gpt_6_1_sol_when_gpt_6_2_sol_is_not_usable() -> an
         }
         runtime_model_policy::constrain(&mut input);
         assert_forbidden(&input, "gpt-6.1-sol", false);
-        if case != "absent" {
-            assert_forbidden(&input, "gpt-6.2-sol", true);
-        }
-        assert_forbidden(&input, "gpt-6.2-astra", true);
-        assert_forbidden(&input, "gpt-6.1-terra", true);
         assert_eq!(runtime_model_policy::missing_model_guidance(&input), "");
         let decision = select(&input)?;
         assert_eq!(
@@ -1861,27 +1856,27 @@ fn codex_policy_falls_back_to_gpt_6_1_sol_when_gpt_6_2_sol_is_not_usable() -> an
 }
 
 #[test]
-fn codex_policy_fails_closed_when_no_preferred_sol_is_usable() -> anyhow::Result<()> {
+fn codex_policy_emits_guidance_only_when_no_usable_model_remains() -> anyhow::Result<()> {
     let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
-    let models: &[(&str, &[ReasoningEffort], bool)] = &[
-        ("gpt-6.2-astra", efforts, true),
-        ("gpt-5.6-sol", efforts, true),
-    ];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[("gpt-6.2-sol", efforts, true)];
     let mut input =
         codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    input.catalogs[0].models[0].available = false;
     runtime_model_policy::constrain(&mut input);
-    assert_forbidden(&input, "gpt-6.2-astra", true);
-    assert_forbidden(&input, "gpt-5.6-sol", true);
-    assert_eq!(
-        runtime_model_policy::missing_model_guidance(&input),
-        "; required codex model is absent or unavailable in the observed catalog; accepted models in preference order: 'gpt-6.3-astra' (codex-cli >= 0.177.0), 'gpt-6.2-sol' (codex-cli >= 0.169.1), 'gpt-6.1-sol' (codex-cli >= 0.162.0); install codex-cli >= 0.162.0 at the trusted path, validate the selected account, and rerun catalog preflight; no other model fallback is permitted"
+    let guidance = runtime_model_policy::missing_model_guidance(&input);
+    assert!(
+        guidance.contains("no usable codex model is available")
+            && guidance.contains("gpt-6.3-astra")
+            && guidance.contains("0.177.0"),
+        "unexpected guidance: {guidance}"
     );
     assert!(select(&input)?.choice.is_none());
     Ok(())
 }
 
 #[test]
-fn codex_policy_prefers_gpt_6_3_astra_low_on_bounded_tasks_over_sol_xhigh() -> anyhow::Result<()> {
+fn codex_policy_ranks_gpt_6_3_astra_low_by_objective_and_enforces_cli_version_floor(
+) -> anyhow::Result<()> {
     let astra_efforts = &[
         ReasoningEffort::Low,
         ReasoningEffort::Medium,
@@ -1897,13 +1892,14 @@ fn codex_policy_prefers_gpt_6_3_astra_low_on_bounded_tasks_over_sol_xhigh() -> a
         codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
     input.catalogs[0].revision = "codex-0.177.0".into();
     runtime_model_policy::constrain(&mut input);
+    // Both models remain eligible; the objective function selects gpt-6.3-astra (low) on cost-performance.
     assert_forbidden(&input, "gpt-6.3-astra", false);
-    assert_forbidden(&input, "gpt-6.2-sol", true);
+    assert_forbidden(&input, "gpt-6.2-sol", false);
     let choice = select(&input)?.choice.expect("gpt-6.3-astra choice");
     assert_eq!(choice.candidate.model, "gpt-6.3-astra");
     assert_eq!(choice.candidate.effort, ReasoningEffort::Low);
 
-    // Below 0.177.0, the CLI version gate falls back to gpt-6.2-sol even if astra is listed.
+    // Below 0.177.0, the CLI version gate forbids gpt-6.3-astra and falls back to gpt-6.2-sol.
     let mut older_cli =
         codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
     older_cli.catalogs[0].revision = "codex-0.176.9".into();
@@ -1933,7 +1929,8 @@ fn codex_policy_prefers_gpt_6_3_astra_low_on_bounded_tasks_over_sol_xhigh() -> a
         astra_only,
     );
     prod_current.catalogs[0].revision =
-        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.179.0".into();
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.179.0+001"
+            .into();
     runtime_model_policy::constrain(&mut prod_current);
     assert_forbidden(&prod_current, "gpt-6.3-astra", false);
     assert_eq!(
@@ -1944,6 +1941,116 @@ fn codex_policy_prefers_gpt_6_3_astra_low_on_bounded_tasks_over_sol_xhigh() -> a
             .model,
         "gpt-6.3-astra"
     );
+
+    // Unknown, malformed, prerelease-below-floor, or digest-only CLI revisions fail closed.
+    for unknown_rev in [
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=unknown",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=bad.version",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0+",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-rc..1",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.0177.0",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.00",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-rc.01",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-rc.1",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0;garbage",
+        "account-observe-sha256:abc",
+    ] {
+        let mut unknown_cli = codex_policy_catalog(
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            astra_only,
+        );
+        unknown_cli.catalogs[0].revision = unknown_rev.into();
+        runtime_model_policy::constrain(&mut unknown_cli);
+        assert_forbidden(&unknown_cli, "gpt-6.3-astra", true);
+        assert!(
+            select(&unknown_cli)?.choice.is_none(),
+            "revision {unknown_rev} must fail closed"
+        );
+        assert!(
+            runtime_model_policy::missing_model_guidance(&unknown_cli)
+                .contains("no usable codex model is available"),
+            "revision {unknown_rev} must emit missing-model guidance"
+        );
+    }
+
+    // Prohibited-only catalog emits missing-model guidance even when `available == true`.
+    let prohibited_only: &[(&str, &[ReasoningEffort], bool)] =
+        &[("gpt-6.2-astra", sol_efforts, true)];
+    let mut prohibited_input = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        prohibited_only,
+    );
+    runtime_model_policy::constrain(&mut prohibited_input);
+    assert!(
+        runtime_model_policy::missing_model_guidance(&prohibited_input)
+            .contains("no usable codex model is available")
+    );
+    assert!(select(&prohibited_input)?.choice.is_none());
+
+    // Debug override cannot bypass a CLI version floor on an incompatible model.
+    let mut override_older = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        astra_only,
+    );
+    override_older.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.176.9".into();
+    override_older.constraints.allow_debug_override = true;
+    override_older.debug_override = Some(DebugOverride {
+        candidate: CandidateKey {
+            runtime: "codex".into(),
+            model: "gpt-6.3-astra".into(),
+            effort: ReasoningEffort::Low,
+        },
+        requested_by: "test".into(),
+        reason: "must not bypass CLI version floor".into(),
+    });
+    runtime_model_policy::constrain(&mut override_older);
+    assert!(select(&override_older)?.choice.is_none());
+
+    // Trusted executable evidence overrides newer catalog metadata (e.g. catalog claims 0.179.0
+    // while installed trusted CLI is 0.169.1 -> gpt-6.3-astra is forbidden).
+    let mut mismatch =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    mismatch.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.179.0".into();
+    runtime_model_policy::constrain_with_trusted_codex_version(&mut mismatch, Some("0.169.1"));
+    assert_forbidden(&mismatch, "gpt-6.3-astra", true);
+    assert_forbidden(&mismatch, "gpt-6.2-sol", false);
+    assert_eq!(
+        select(&mismatch)?
+            .choice
+            .expect("fallback sol")
+            .candidate
+            .model,
+        "gpt-6.2-sol"
+    );
+
+    // Launch-preflight helper enforces full SemVer precedence (including prereleases).
+    assert_eq!(
+        runtime_model_policy::minimum_cli_version_for_model("codex", "gpt-6.3-astra"),
+        Some((0, 177, 0))
+    );
+    assert_eq!(
+        runtime_model_policy::minimum_cli_version_for_model("codex", "gpt-6.2-sol"),
+        Some((0, 169, 1))
+    );
+    assert_eq!(
+        runtime_model_policy::check_cli_version_for_model("codex", "gpt-6.3-astra", "0.177.0-rc.1"),
+        Err("0.177.0")
+    );
+    assert_eq!(
+        runtime_model_policy::check_cli_version_for_model("codex", "gpt-6.3-astra", "0.177.0"),
+        Ok(())
+    );
+    assert_eq!(
+        runtime_model_policy::check_cli_version_for_model("codex", "gpt-6.3-astra", "0.179.0+001"),
+        Ok(())
+    );
+
     Ok(())
 }
 

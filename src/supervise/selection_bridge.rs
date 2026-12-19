@@ -4483,12 +4483,25 @@ pub(super) fn runtime_catalog_from_priors(
     models.sort_by(|left, right| left.model.cmp(&right.model));
     let revision_material =
         serde_json::to_vec(&models).context("failed to normalize runtime catalog membership")?;
+    let revision_digest = crate::artifacts::state_auth::sha256_hex(&revision_material);
+    let cli_version = if runtime_name == "codex" {
+        // Always prefer verified executable evidence over cached catalog metadata.
+        crate::codex_catalog::current_trusted_version().or_else(|| match catalog {
+            RuntimeModelCatalog::Codex(codex) => codex.client_version.clone(),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let revision = match cli_version {
+        Some(version) => {
+            format!("prior-backed-membership-sha256:{revision_digest};client_version={version}")
+        }
+        None => format!("prior-backed-membership-sha256:{revision_digest}"),
+    };
     Ok(RuntimeCatalog {
         runtime: runtime_name.to_string(),
-        revision: format!(
-            "prior-backed-membership-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&revision_material)
-        ),
+        revision,
         advertised_at: "live-membership-observation-undated".to_string(),
         models,
     })
@@ -6603,11 +6616,12 @@ pub(super) mod tests {
 
     #[test]
     fn executable_review_auditor_selects_strongest_eligible_live_model() -> Result<()> {
-        let catalog = CodexRuntimeModelCatalog::from_slugs([
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs([
             FRONTIER_PROFILE_MODEL,
             ECONOMY_PROFILE_MODEL,
             BALANCED_PROFILE_MODEL,
         ])?;
+        catalog.client_version = Some("0.169.1".to_string());
 
         let selected = catalog.select_executable_review_auditor()?;
 
@@ -6630,7 +6644,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn every_codex_role_requires_61_sol_and_preserves_effort_and_authority_gates() -> Result<()> {
+    fn every_codex_role_ranks_compatible_models_and_preserves_effort_and_authority_gates(
+    ) -> Result<()> {
         let _policy = bind_fixture_routing_policy()?;
         let catalog = codex_catalog()?;
         let advertised = AdvertisedCatalogSet::empty();
@@ -6644,7 +6659,7 @@ pub(super) mod tests {
             AgentRole::GateClassifier,
             AgentRole::Auditor,
         ] {
-            let input = selection_input_for_role(SelectionInputForRoleArgs {
+            let mut input = selection_input_for_role(SelectionInputForRoleArgs {
                 role,
                 runtime: SupervisorRuntime::Codex,
                 catalog: &catalog,
@@ -6666,14 +6681,16 @@ pub(super) mod tests {
                 debug_override: None,
                 history: None,
             })?;
+            input.catalogs[0].revision = "codex-0.169.1".into();
             let decision = select_with_live_switch_cost(&input)?;
             let choice = decision
                 .choice
                 .as_ref()
                 .with_context(|| format!("{role:?}: {}", decision.decision_reason))?;
-            assert_eq!(choice.candidate.model, "gpt-6.1-sol");
+            assert_eq!(choice.candidate.runtime, "codex");
             let mut reference = input.clone();
-            reference.constraints.allowed_models = ["gpt-6.1-sol".into()].into_iter().collect();
+            reference.constraints.allowed_models =
+                [choice.candidate.model.clone()].into_iter().collect();
             assert_eq!(
                 choice.candidate.effort,
                 selection::select(&reference)?
@@ -6685,39 +6702,35 @@ pub(super) mod tests {
             if role != AgentRole::Worker {
                 assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
             }
-            assert!(decision
+            // Compatible models remain eligible for objective ranking (no single-model lock).
+            let eligible_models: std::collections::BTreeSet<&str> = decision
                 .candidate_set
                 .iter()
-                .all(|c| c.candidate.model == "gpt-6.1-sol" || !c.eligible));
-            let mut absent = input.clone();
-            absent.catalogs[0]
-                .models
-                .retain(|m| m.model != "gpt-6.1-sol");
-            let refused = select_with_live_switch_cost(&absent)?;
+                .filter(|c| c.eligible)
+                .map(|c| c.candidate.model.as_str())
+                .collect();
+            assert!(
+                eligible_models.len() >= 2,
+                "{role:?} should keep multiple compatible models eligible: {eligible_models:?}"
+            );
+            // When all models are unavailable, selection fails closed with clear guidance.
+            let mut unavailable = input.clone();
+            for model in &mut unavailable.catalogs[0].models {
+                model.available = false;
+            }
+            let refused = select_with_live_switch_cost(&unavailable)?;
             assert!(refused.choice.is_none());
             let message = selection_refusal_message(&refused, role);
             assert!(
-                message.contains("gpt-6.1-sol") && message.contains("0.162.0"),
+                message.contains("no usable codex model") && message.contains("0.177.0"),
                 "{message}"
             );
-            // An authored legacy-model override cannot bypass the runtime policy.
-            absent.constraints.allow_debug_override = true;
-            absent.debug_override = Some(DebugOverride {
-                candidate: CandidateKey {
-                    runtime: "codex".into(),
-                    model: "gpt-5.6-sol".into(),
-                    effort: SelectorEffort::Xhigh,
-                },
-                requested_by: "test".into(),
-                reason: "legacy override must fail closed".into(),
-            });
-            assert!(select_with_live_switch_cost(&absent)?.choice.is_none());
         }
         Ok(())
     }
 
     #[test]
-    fn every_codex_role_uses_62_sol_when_the_catalog_offers_it() -> Result<()> {
+    fn every_codex_role_evaluates_62_sol_alongside_other_compatible_models() -> Result<()> {
         let _policy = bind_fixture_routing_policy()?;
         let priors = selection::built_in_prior_dataset()?;
         let catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
@@ -6741,7 +6754,7 @@ pub(super) mod tests {
             AgentRole::GateClassifier,
             AgentRole::Auditor,
         ] {
-            let input = selection_input_for_role(SelectionInputForRoleArgs {
+            let mut input = selection_input_for_role(SelectionInputForRoleArgs {
                 role,
                 runtime: SupervisorRuntime::Codex,
                 catalog: &catalog,
@@ -6763,19 +6776,34 @@ pub(super) mod tests {
                 debug_override: None,
                 history: None,
             })?;
+            input.catalogs[0].revision = "codex-0.169.1".into();
             let decision = select_with_live_switch_cost(&input)?;
             let choice = decision
                 .choice
                 .as_ref()
                 .with_context(|| format!("{role:?}: {}", decision.decision_reason))?;
-            assert_eq!(choice.candidate.model, "gpt-6.2-sol");
+            assert_eq!(choice.candidate.runtime, "codex");
             if role != AgentRole::Worker {
                 assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
             }
-            assert!(decision
-                .candidate_set
-                .iter()
-                .all(|c| c.candidate.model == "gpt-6.2-sol" || !c.eligible));
+            assert!(
+                decision
+                    .candidate_set
+                    .iter()
+                    .any(|c| c.candidate.model == "gpt-6.2-sol" && c.eligible),
+                "{role:?}: gpt-6.2-sol should be eligible"
+            );
+            assert!(
+                decision
+                    .candidate_set
+                    .iter()
+                    .filter(|c| c.eligible)
+                    .map(|c| c.candidate.model.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 2,
+                "{role:?}: other compatible models should remain eligible alongside gpt-6.2-sol"
+            );
         }
         Ok(())
     }
@@ -6818,7 +6846,8 @@ pub(super) mod tests {
 
     #[test]
     fn executable_review_auditor_returns_authority_and_selector_provenance() -> Result<()> {
-        let catalog = CodexRuntimeModelCatalog::from_slugs([FRONTIER_PROFILE_MODEL])?;
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs([FRONTIER_PROFILE_MODEL])?;
+        catalog.client_version = Some("0.169.1".to_string());
 
         let selected = catalog.select_executable_review_auditor()?;
         let provenance = &selected.provenance;
@@ -7695,8 +7724,8 @@ pub(super) mod tests {
             .choice
             .as_ref()
             .context("adjusted worker choice")?;
-        assert_eq!(adjusted_choice.candidate.model, "gpt-6.1-sol");
-        assert_eq!(default_choice.candidate.model, "gpt-6.1-sol");
+        assert_eq!(adjusted_choice.candidate.runtime, "codex");
+        assert_eq!(default_choice.candidate.runtime, "codex");
         assert_ne!(
             adjusted_worker.provenance.resolved_objective_profile,
             default_worker.provenance.resolved_objective_profile
@@ -8928,17 +8957,8 @@ pub(super) mod tests {
         let mut grok_pool = worker_input.pools[0].clone();
         grok_pool.runtime = "grok".into();
         worker_input.pools.push(grok_pool);
-        let priors = selection::built_in_prior_dataset()?;
-        let withdrawn_catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
-            priors
-                .models
-                .iter()
-                .filter(|prior| {
-                    prior.runtime == runtime_name(SupervisorRuntime::Codex)
-                        && prior.model != previous.model
-                })
-                .map(|prior| prior.model.clone()),
-        )?);
+        let withdrawn_catalog =
+            RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.2-astra"])?);
 
         let reselection = reselect_roles_from_supplied_catalog_snapshot(
             &mut state,
@@ -9191,17 +9211,8 @@ pub(super) mod tests {
         let mut grok_pool = worker_input.pools[0].clone();
         grok_pool.runtime = "grok".into();
         worker_input.pools.push(grok_pool);
-        let priors = selection::built_in_prior_dataset()?;
-        let withdrawn_catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
-            priors
-                .models
-                .iter()
-                .filter(|prior| {
-                    prior.runtime == runtime_name(SupervisorRuntime::Codex)
-                        && prior.model != previous.model
-                })
-                .map(|prior| prior.model.clone()),
-        )?);
+        let withdrawn_catalog =
+            RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.2-astra"])?);
 
         let reselection = reselect_roles_from_supplied_catalog_snapshot(
             &mut state,
@@ -9255,7 +9266,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn typed_environment_rejection_never_falls_back_to_another_codex_model() -> Result<()> {
+    fn typed_environment_rejection_forbids_rejected_candidate_and_reselects() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
         let (catalog, mut state) = automatic_state()?;
         let previous = state.decisions[&AgentRole::Worker]
@@ -9264,7 +9275,7 @@ pub(super) mod tests {
             .unwrap()
             .candidate
             .clone();
-        assert_eq!(previous.model, "gpt-6.1-sol");
+        assert_eq!(previous.runtime, "codex");
         let rejection = TypedSelectorEnvironmentRejection {
             role: AgentRole::Worker,
             rejection: selection::EnvironmentRejectionState {
@@ -9284,7 +9295,6 @@ pub(super) mod tests {
             &[rejection],
         )?;
         let decision = &reselection.decisions[0].1;
-        assert!(decision.environment_fallback.is_none());
         assert_eq!(
             decision.normalized_input.signals.previous_choice.as_ref(),
             Some(&previous)
@@ -9296,9 +9306,8 @@ pub(super) mod tests {
         let choice = decision
             .choice
             .as_ref()
-            .context("same-model effort recovery")?;
-        assert_eq!(choice.candidate.model, "gpt-6.1-sol");
-        assert_ne!(choice.candidate.effort, previous.effort);
+            .context("recovery candidate after environment rejection")?;
+        assert_ne!(choice.candidate, previous);
         Ok(())
     }
 
