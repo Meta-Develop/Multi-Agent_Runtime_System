@@ -71,6 +71,9 @@ pub struct CodexCliAdapter {
     /// Override for non-interactive `codex app-server` rate-limit observation.
     /// `None` with an injected `home` stays strictly offline and returns no signal.
     quota_runner: Option<CodexQuotaRunner>,
+    /// Allow live `codex app-server` rate-limit probes when `data_dir` was bound
+    /// to a production authority root (as opposed to a hermetic test fixture).
+    allow_live_probe_for_data_dir: bool,
     /// Hermetic login-service tests: honour cancel via async watch only.
     #[doc(hidden)]
     test_oauth_watch_cancel_driver: bool,
@@ -108,7 +111,18 @@ impl CodexCliAdapter {
     /// real application-data directory.
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(data_dir.into());
+        self.allow_live_probe_for_data_dir = false;
         self
+    }
+
+    /// Root managed account reads and live account-scoped rate-limit probes at
+    /// an explicit authority `data_dir` without falling back to default app dirs.
+    pub fn for_authority_root(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: Some(data_dir.into()),
+            allow_live_probe_for_data_dir: true,
+            ..Self::default()
+        }
     }
 
     /// Override the running-tool check.
@@ -161,12 +175,23 @@ impl CodexCliAdapter {
 
     /// Collect rate-limit snapshots and plan label in one bounded probe for the
     /// live/on-disk Codex home, avoiding duplicate subprocess spawns.
+    ///
+    /// Revalidates the live `auth.json` identity digest and active account ID
+    /// across the probe; if the ambient identity changed mid-probe, discards the
+    /// snapshots rather than attributing them to the wrong account.
     pub fn quota_and_plan(&self) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
         let Some(codex_home) = self.codex_home() else {
             return Ok((Vec::new(), None));
         };
-        let account_id = self.active_ambient_account_id();
-        self.probe_rate_limits_at(&account_id, &codex_home)
+        let before_fingerprint = ambient_auth_identity_fingerprint(&codex_home);
+        let before_account_id = self.active_ambient_account_id();
+        let result = self.probe_rate_limits_at(&before_account_id, &codex_home, None)?;
+        let after_fingerprint = ambient_auth_identity_fingerprint(&codex_home);
+        let after_account_id = self.active_ambient_account_id();
+        if before_fingerprint != after_fingerprint || before_account_id != after_account_id {
+            return Ok((Vec::new(), None));
+        }
+        Ok(result)
     }
 
     /// Collect rate-limit snapshots and plan label in one bounded probe for a
@@ -174,6 +199,16 @@ impl CodexCliAdapter {
     pub fn quota_and_plan_for_account(
         &self,
         account: &StoredAccountMetadata,
+    ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        self.quota_and_plan_for_account_bounded(account, None)
+    }
+
+    /// Collect rate-limit snapshots and plan label in one bounded probe for a
+    /// complete managed Codex account, enforcing an optional caller `timeout`.
+    pub fn quota_and_plan_for_account_bounded(
+        &self,
+        account: &StoredAccountMetadata,
+        timeout: Option<std::time::Duration>,
     ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
         if account.provider_id != self.id()
             || !account_id_is_safe(&account.id)
@@ -185,26 +220,35 @@ impl CodexCliAdapter {
             return Ok((Vec::new(), None));
         };
         let home = managed_account_dir(&data_dir, self.id(), &account.id);
-        self.probe_rate_limits_at(&account.id, &home)
+        self.probe_rate_limits_at(&account.id, &home, timeout)
     }
 
     fn probe_rate_limits_at(
         &self,
         account_id: &str,
         codex_home: &Path,
+        timeout: Option<std::time::Duration>,
     ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        if timeout.is_some_and(|duration| duration.is_zero()) {
+            return Err(self.config_read("codex rate-limit probe failed (timed out)"));
+        }
         let output = if let Some(runner) = self.quota_runner {
             runner(codex_home).map_err(|error| {
                 self.config_read(format!("codex rate-limit probe failed ({})", error.kind()))
             })?
-        } else if self.home.is_some() || self.data_dir.is_some() {
-            // Injected fixture home or data_dir stays strictly offline unless a quota runner is supplied.
+        } else if self.home.is_some()
+            || (self.data_dir.is_some() && !self.allow_live_probe_for_data_dir)
+        {
+            // Injected fixture home or test data_dir stays strictly offline unless a quota runner is supplied.
             return Ok((Vec::new(), None));
         } else {
             if !codex_home.join("auth.json").is_file() || !binary_on_path("codex") {
                 return Ok((Vec::new(), None));
             }
-            match run_codex_rate_limits_probe(codex_home) {
+            let effective_timeout = timeout.map_or(CODEX_QUOTA_PROBE_TIMEOUT, |limit| {
+                limit.min(CODEX_QUOTA_PROBE_TIMEOUT)
+            });
+            match run_codex_rate_limits_probe(codex_home, effective_timeout) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Ok((Vec::new(), None));
@@ -231,6 +275,7 @@ impl CodexCliAdapter {
             injected_tool_running: self.injected_tool_running,
             login_runner: self.login_runner,
             quota_runner: self.quota_runner,
+            allow_live_probe_for_data_dir: self.allow_live_probe_for_data_dir,
             test_oauth_watch_cancel_driver: self.test_oauth_watch_cancel_driver,
             #[cfg(test)]
             fault: self.fault,
@@ -739,13 +784,19 @@ impl CodexCliAdapter {
             return Ok(Vec::new());
         };
         // Diagnostic read-only snapshot: never locks, creates files, or migrates v1.
-        let selected_id = crate::account_authority::StoredAccountRegistry::new(
+        let registered_rows = crate::account_authority::StoredAccountRegistry::new(
             paths::stored_accounts_path(&data_dir),
         )
-        .selected_account_snapshot(self.id())
-        .ok()
-        .flatten()
-        .map(|account| account.id);
+        .provider_accounts_snapshot(self.id())
+        .unwrap_or_default();
+        let selected_id = registered_rows
+            .iter()
+            .find(|account| account.state == StoredAccountState::Complete && account.is_selected)
+            .map(|account| account.id.clone());
+        let incarnations_by_id: std::collections::HashMap<&str, &str> = registered_rows
+            .iter()
+            .map(|account| (account.id.as_str(), account.account_incarnation.as_str()))
+            .collect();
         let root = data_dir.join("accounts").join(self.id());
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -810,7 +861,11 @@ impl CodexCliAdapter {
         for slot in slots {
             match slot {
                 ManagedSlot::Incomplete { account_id } => {
-                    accounts.push(incomplete_account(self.id(), &account_id));
+                    let mut account = incomplete_account(self.id(), &account_id);
+                    account.account_incarnation = incarnations_by_id
+                        .get(account_id.as_str())
+                        .map(|inc| (*inc).to_string());
+                    accounts.push(account);
                 }
                 ManagedSlot::Complete {
                     account_id,
@@ -831,6 +886,9 @@ impl CodexCliAdapter {
                     );
                     account.is_selected_for_launch =
                         selected_id.as_deref() == Some(account_id.as_str());
+                    account.account_incarnation = incarnations_by_id
+                        .get(account_id.as_str())
+                        .map(|inc| (*inc).to_string());
                     accounts.push(account);
                 }
             }
@@ -1039,6 +1097,7 @@ fn account_from_auth(
         // Inventing `expires_at` from it would fabricate a capability the file
         // does not provide (NFR-8).
         expires_at: None,
+        account_incarnation: None,
     }
 }
 
@@ -1057,6 +1116,7 @@ fn incomplete_account(provider_id: &str, account_id: &str) -> Account {
         is_stored: true,
         is_incomplete: true,
         expires_at: None,
+        account_incarnation: None,
     }
 }
 
@@ -1423,19 +1483,12 @@ impl ProviderAdapter for CodexCliAdapter {
     }
 
     fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
-        let Some(codex_home) = self.codex_home() else {
-            return Ok(Vec::new());
-        };
-        let account_id = self.active_ambient_account_id();
-        let (snapshots, _) = self.probe_rate_limits_at(&account_id, &codex_home)?;
+        let (snapshots, _) = self.quota_and_plan()?;
         Ok(snapshots)
     }
 
     fn plan_label(&self) -> Result<Option<String>> {
-        let Some(codex_home) = self.codex_home() else {
-            return Ok(None);
-        };
-        let (_, plan) = self.probe_rate_limits_at(ON_DISK_ACCOUNT_ID, &codex_home)?;
+        let (_, plan) = self.quota_and_plan()?;
         Ok(plan)
     }
 
@@ -1443,18 +1496,16 @@ impl ProviderAdapter for CodexCliAdapter {
         &self,
         account: &StoredAccountMetadata,
     ) -> Result<Vec<crate::model::QuotaSnapshot>> {
-        if account.provider_id != self.id()
-            || !account_id_is_safe(&account.id)
-            || account.state != StoredAccountState::Complete
-        {
-            return Ok(Vec::new());
-        }
-        let Some(data_dir) = self.resolved_data_dir() else {
-            return Ok(Vec::new());
-        };
-        let home = managed_account_dir(&data_dir, self.id(), &account.id);
-        let (snapshots, _) = self.probe_rate_limits_at(&account.id, &home)?;
+        let (snapshots, _) = self.quota_and_plan_for_account_bounded(account, None)?;
         Ok(snapshots)
+    }
+
+    fn quota_and_plan_for_account_with_timeout(
+        &self,
+        account: &StoredAccountMetadata,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        self.quota_and_plan_for_account_bounded(account, timeout)
     }
 
     fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
@@ -1483,25 +1534,32 @@ impl ProviderAdapter for CodexCliAdapter {
     }
 
     fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
-        if account.provider_id != self.id()
-            || !account_id_is_safe(&account.id)
-            || account.state != StoredAccountState::Complete
-        {
-            return Ok(None);
-        }
-        let Some(data_dir) = self.resolved_data_dir() else {
-            return Ok(None);
-        };
-        let home = managed_account_dir(&data_dir, self.id(), &account.id);
-        let (_, plan) = self.probe_rate_limits_at(&account.id, &home)?;
+        let (_, plan) = self.quota_and_plan_for_account_bounded(account, None)?;
         Ok(plan)
     }
+}
+
+/// Non-secret SHA-256 fingerprint of the live Codex `auth.json` bytes used strictly
+/// to detect mid-probe ambient identity changes without retaining or logging tokens.
+fn ambient_auth_identity_fingerprint(codex_home: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let auth_path = codex_home.join("auth.json");
+    let meta = fs::symlink_metadata(&auth_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&auth_path).ok()?;
+    Some(Sha256::digest(&bytes).into())
 }
 
 const CODEX_QUOTA_PROBE_MAX_BYTES: usize = 512 * 1024;
 const CODEX_QUOTA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
-fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
+fn run_codex_rate_limits_probe(
+    codex_home: &Path,
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
     let mut command = Command::new("codex");
     command
         .arg("app-server")
@@ -1563,7 +1621,7 @@ fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
         }
     };
 
-    let output = match done_rx.recv_timeout(CODEX_QUOTA_PROBE_TIMEOUT) {
+    let output = match done_rx.recv_timeout(timeout) {
         Ok(Ok(bytes)) => {
             terminate_probe_tree_bounded(child);
             let _ = worker.join();

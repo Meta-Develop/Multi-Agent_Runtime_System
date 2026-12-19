@@ -530,6 +530,7 @@ impl GeminiCliAdapter {
             is_stored: false,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         })
     }
 
@@ -628,6 +629,7 @@ impl ProviderAdapter for GeminiCliAdapter {
                     is_stored: true,
                     is_incomplete: !complete,
                     expires_at: self.stored_oauth_expiry(stored),
+                    account_incarnation: Some(stored.account_incarnation.clone()),
                 }
             })
             .collect();
@@ -655,6 +657,7 @@ impl ProviderAdapter for GeminiCliAdapter {
                 is_stored: false,
                 is_incomplete: false,
                 expires_at: None,
+                account_incarnation: None,
             });
         }
         Ok(accounts)

@@ -1,18 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useFreshSnapshots } from '@/lib/quotaExpiry'
 import type { ProviderQuotaList, QuotaSnapshot } from '@/types'
-
-const MAX_SNAPSHOT_AGE_WITHOUT_RESET_MS = 15 * 60 * 1000
-const MAX_TIMEOUT_MS = 2_147_483_647
-
-function snapshotExpiryMs(snapshot: QuotaSnapshot): number {
-  if (snapshot.resetsAt !== null && snapshot.resetsAt !== '') {
-    return Date.parse(snapshot.resetsAt)
-  }
-  const capturedMs = Date.parse(snapshot.capturedAt)
-  return Number.isFinite(capturedMs)
-    ? capturedMs + MAX_SNAPSHOT_AGE_WITHOUT_RESET_MS
-    : Number.NaN
-}
 
 /** A compact gauge for the most consumed reported window of this account. */
 export default function AccountWindow({
@@ -24,39 +11,24 @@ export default function AccountWindow({
   result: ProviderQuotaList | undefined
   state: 'loading' | 'ready' | 'failed'
 }) {
-  const [clockMs, setClockMs] = useState(() => Date.now())
-  const nowMs = Math.max(clockMs, Date.now())
+  const candidates =
+    state === 'ready' && result?.outcome.kind === 'available'
+      ? result.snapshots.filter(
+          (snapshot) =>
+            snapshot.accountId === accountId &&
+            Number.isFinite(snapshot.utilization) &&
+            snapshot.utilization >= 0 &&
+            snapshot.utilization <= 1,
+        )
+      : []
+  const fresh = useFreshSnapshots(candidates)
 
-  let nextExpiryMs = Number.POSITIVE_INFINITY
   let tightest: QuotaSnapshot | undefined
-  if (state === 'ready' && result?.outcome.kind === 'available') {
-    for (const snapshot of result.snapshots) {
-      if (
-        snapshot.accountId !== accountId ||
-        !Number.isFinite(snapshot.utilization) ||
-        snapshot.utilization < 0 ||
-        snapshot.utilization > 1
-      )
-        continue
-      const expiryMs = snapshotExpiryMs(snapshot)
-      if (!Number.isFinite(expiryMs) || expiryMs <= nowMs) continue
-      if (expiryMs < nextExpiryMs) nextExpiryMs = expiryMs
-      if (!tightest || snapshot.utilization > tightest.utilization)
-        tightest = snapshot
+  for (const snapshot of fresh) {
+    if (!tightest || snapshot.utilization > tightest.utilization) {
+      tightest = snapshot
     }
   }
-
-  useEffect(() => {
-    if (!Number.isFinite(nextExpiryMs)) return
-    const delay = Math.min(
-      MAX_TIMEOUT_MS,
-      Math.max(1, nextExpiryMs - Date.now() + 25),
-    )
-    const timer = window.setTimeout(() => {
-      setClockMs(Date.now())
-    }, delay)
-    return () => window.clearTimeout(timer)
-  }, [nextExpiryMs, clockMs])
 
   if (state === 'loading') return <>Loading…</>
   if (state === 'failed' || result?.outcome.kind === 'failed')

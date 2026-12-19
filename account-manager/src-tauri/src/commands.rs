@@ -111,7 +111,21 @@ fn collect_account_listings(provider_id: Option<&str>) -> Vec<ProviderAccountLis
     adapters
         .iter()
         .map(|adapter| match &authority {
-            Ok(AccountAuthority::InProcess(_)) => listing_for(adapter.as_ref()),
+            Ok(AccountAuthority::InProcess(registry)) => {
+                let mut listed = listing_for(adapter.as_ref());
+                if let Ok(registered) = registry.provider_accounts_snapshot(adapter.id()) {
+                    for account in &mut listed.accounts {
+                        if account.account_incarnation.is_none() {
+                            if let Some(stored) = registered.iter().find(|row| row.id == account.id)
+                            {
+                                account.account_incarnation =
+                                    Some(stored.account_incarnation.clone());
+                            }
+                        }
+                    }
+                }
+                listed
+            }
             Ok(AccountAuthority::Remote(client)) => listing_from_result(
                 adapter.id(),
                 (|| {
@@ -168,6 +182,7 @@ fn remote_account_rows(
                 is_stored: true,
                 is_incomplete: !complete,
                 expires_at: None,
+                account_incarnation: Some(record.account_incarnation),
             }
         })
         .collect())
@@ -467,58 +482,86 @@ fn ensure_no_registered_path_alias(
     Ok(())
 }
 
+fn metadata_if_exists(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn canonicalize_if_exists(path: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::canonicalize(path) {
+        Ok(canon) => Ok(Some(canon)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn directories_refer_to_same_inode(left: &Path, right: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Follow symlinks (`fs::metadata`) so a symlinked sibling pointing at a
-        // target directory resolves to the same `(dev, ino)` and fails closed.
-        let left_meta = match fs::metadata(left) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let right_meta = match fs::metadata(right) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        Ok(left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino())
+        // Inspect both paths independently (following symlinks via `fs::metadata`)
+        // so a missing path on one side never hides a permission or symlink-loop
+        // error on the other side.
+        let left_meta = metadata_if_exists(left)?;
+        let right_meta = metadata_if_exists(right)?;
+        Ok(match (left_meta, right_meta) {
+            (Some(l), Some(r)) => l.dev() == r.dev() && l.ino() == r.ino(),
+            _ => false,
+        })
     }
     #[cfg(not(unix))]
     {
-        let left_canon = match fs::canonicalize(left) {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let right_canon = match fs::canonicalize(right) {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        Ok(left_canon == right_canon)
+        let left_canon = canonicalize_if_exists(left)?;
+        let right_canon = canonicalize_if_exists(right)?;
+        Ok(match (left_canon, right_canon) {
+            (Some(l), Some(r)) => l == r,
+            _ => false,
+        })
     }
 }
 
 /// Forget a stored account. Core-managed deletion clears selection first,
 /// deletes credential-store material when present, and retains vendor homes.
+///
+/// `expected_incarnation` carries the authority incarnation shown in the UI
+/// confirmation so stale confirmations cannot delete a replacement account.
 #[tauri::command]
-pub async fn delete_account(provider_id: String, account_id: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || delete_account_blocking(provider_id, account_id))
-        .await
-        .expect("delete_account worker")
+pub async fn delete_account(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_account_blocking(provider_id, account_id, expected_incarnation)
+    })
+    .await
+    .expect("delete_account worker")
 }
 
-fn delete_account_blocking(provider_id: String, account_id: String) -> Result<()> {
+fn delete_account_blocking(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
     let adapter = adapter_for(&provider_id)?;
     let authority = account_authority()?;
-    delete_account_with_authority(&provider_id, &account_id, adapter.as_ref(), &authority)
+    delete_account_with_authority(
+        &provider_id,
+        &account_id,
+        expected_incarnation.as_deref(),
+        adapter.as_ref(),
+        &authority,
+    )
 }
 
 fn delete_account_with_authority(
     provider_id: &str,
     account_id: &str,
+    expected_incarnation: Option<&str>,
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
 ) -> Result<()> {
@@ -533,10 +576,16 @@ fn delete_account_with_authority(
     }
     let registry = authority.in_process_registry()?;
     if adapter.managed_account_plan().is_some() {
+        let Some(expected) = expected_incarnation else {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_owned(),
+            });
+        };
         let deleted_incarnation = providers::delete_managed_account_fenced(
             registry,
             adapter,
             account_id,
+            Some(expected),
             storage::default_store,
         )?;
         quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
@@ -548,66 +597,63 @@ fn delete_account_with_authority(
     }
     // Hybrid adapters (Codex / Claude) list managed directories on disk while
     // participating in `StoredAccountRegistry` selection and `SelectedUseLease`
-    // protection. Execute registered deletion in one incarnation-fenced locked
-    // transaction so concurrent deletions or recreations cannot race disk
-    // removal; fall back to locked legacy deletion only when unregistered.
-    match registry.delete_hybrid_under_lock(
+    // protection. When an expected incarnation is supplied, require an exact
+    // registered incarnation match inside the locked transaction and never fall
+    // back to legacy disk deletion. When absent (unregistered legacy disk slot),
+    // verify under the registry lock that the account was not concurrently
+    // enrolled before deleting the disk directory.
+    if let Some(expected) = expected_incarnation {
+        let deleted_incarnation = registry.delete_hybrid_under_lock(
+            provider_id,
+            account_id,
+            Some(expected),
+            |account| {
+                if account.material == crate::model::StoredAccountMaterial::VendorHome {
+                    adapter.validate_stored_account_delete(account)?;
+                }
+                Ok(())
+            },
+            |account| {
+                if account.material == crate::model::StoredAccountMaterial::CredentialStore {
+                    let store = storage::default_store()?;
+                    store.delete(&crate::storage::SecretRef::for_account(
+                        provider_id,
+                        account_id,
+                    ))?;
+                } else {
+                    match adapter.delete_account(account_id) {
+                        Ok(()) | Err(Error::UnknownAccount(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
+            provider_id,
+            account_id,
+            Some(&deleted_incarnation),
+        );
+        return Ok(());
+    }
+    registry.with_registry_lock(|registered| {
+        if registered
+            .iter()
+            .any(|account| account.provider_id == provider_id && account.id == account_id)
+        {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_owned(),
+            });
+        }
+        ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
+        adapter.delete_account(account_id)
+    })?;
+    quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
         provider_id,
         account_id,
-        |account| {
-            if account.material == crate::model::StoredAccountMaterial::VendorHome {
-                adapter.validate_stored_account_delete(account)?;
-            }
-            Ok(())
-        },
-        |account| {
-            if account.material == crate::model::StoredAccountMaterial::CredentialStore {
-                let store = storage::default_store()?;
-                store.delete(&crate::storage::SecretRef::for_account(
-                    provider_id,
-                    account_id,
-                ))?;
-            } else {
-                match adapter.delete_account(account_id) {
-                    Ok(()) | Err(Error::UnknownAccount(_)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(())
-        },
-    ) {
-        Ok(deleted_incarnation) => {
-            quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
-                provider_id,
-                account_id,
-                Some(&deleted_incarnation),
-            );
-            Ok(())
-        }
-        Err(Error::UnknownAccount(_)) => {
-            // Hold the registry lock across alias verification and legacy disk
-            // removal so concurrent enrollment cannot race ownership changes.
-            registry.with_registry_lock(|registered| {
-                if registered
-                    .iter()
-                    .any(|account| account.provider_id == provider_id && account.id == account_id)
-                {
-                    return Err(Error::AccountAuthorityBusy {
-                        reason: "account was concurrently registered; retry deletion".to_owned(),
-                    });
-                }
-                ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
-                adapter.delete_account(account_id)
-            })?;
-            quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
-                provider_id,
-                account_id,
-                None,
-            );
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
+        None,
+    );
+    Ok(())
 }
 
 /// Start a provider tool with the environment of its selected stored account.
@@ -695,10 +741,17 @@ fn quota_listing_for(
         cache.snapshots_for_provider_incarnations(adapter.id(), &snapshot.live_incarnations);
 
     let (primary_snapshots, plan_label) = if adapter.id() == "codex-cli" {
-        let codex = CodexCliAdapter::default();
         let combined = match selected {
-            Some(account) => codex.quota_and_plan_for_account(account),
-            None => codex.quota_and_plan(),
+            Some(account) => match registry
+                .metadata_path()
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                Some(data_dir) => CodexCliAdapter::for_authority_root(data_dir)
+                    .quota_and_plan_for_account(account),
+                None => Ok((Vec::new(), None)),
+            },
+            None => CodexCliAdapter::default().quota_and_plan(),
         };
         match combined {
             Ok((snapshots, plan)) => (Ok(snapshots), Ok(plan)),
@@ -714,8 +767,14 @@ fn quota_listing_for(
     };
 
     let merged = primary_snapshots.map(|primary| {
+        // Only persist observations into the reusable cross-request cache when
+        // bound to a verified leased incarnation. Unbound ambient observations
+        // are displayed directly for this refresh without poisoning future
+        // ambient identities.
         if !primary.is_empty() {
-            cache.record_all_for_incarnation(adapter.id(), selected_incarnation, primary.clone());
+            if let Some(incarnation) = selected_incarnation {
+                cache.record_all_for_incarnation(adapter.id(), Some(incarnation), primary.clone());
+            }
         }
         quota_cache::merge_quota_snapshots(primary, observed)
     });
@@ -1240,6 +1299,7 @@ mod tests {
             is_stored: false,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         }
     }
 
@@ -1693,6 +1753,7 @@ mod tests {
         let error = tauri::async_runtime::block_on(delete_account(
             "not-a-provider".into(),
             "acct-work".into(),
+            None,
         ))
         .expect_err("unknown provider");
         assert!(matches!(
@@ -1714,8 +1775,9 @@ mod tests {
             .expect_err("unimplemented add");
         let activate = activate_account_with_authority(&adapter, &authority, "acct-work")
             .expect_err("unimplemented activate");
-        let delete = delete_account_with_authority(adapter.id(), "acct-work", &adapter, &authority)
-            .expect_err("unimplemented delete");
+        let delete =
+            delete_account_with_authority(adapter.id(), "acct-work", None, &adapter, &authority)
+                .expect_err("unimplemented delete");
         assert!(matches!(add, Error::NotImplemented(_)), "got {add:?}");
         assert!(
             matches!(activate, Error::NotImplemented(_)),
@@ -1804,19 +1866,35 @@ mod tests {
             crate::account_authority::StoredAccountRegistry::new(metadata_path),
         );
 
-        let busy = delete_account_with_authority("codex-cli", "work", &adapter, &authority)
-            .expect_err("active lease must block delete");
+        let busy = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&binding.account_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect_err("active lease must block delete");
         assert!(
             matches!(busy, Error::AccountAuthorityBusy { .. }),
             "expected AccountAuthorityBusy, got {busy:?}"
         );
         // Case-insensitive alias must never bypass the lease check on macOS/Windows FS.
-        let alias_err = delete_account_with_authority("codex-cli", "WORK", &adapter, &authority)
-            .expect_err("case alias must be refused while registered");
+        let alias_err =
+            delete_account_with_authority("codex-cli", "WORK", None, &adapter, &authority)
+                .expect_err("case alias must be refused while registered");
         assert!(
             matches!(alias_err, Error::ConfigWrite { .. }),
             "expected ConfigWrite for case alias, got {alias_err:?}"
         );
+        // Missing expected incarnation for a registered account must reject as stale.
+        let missing_inc =
+            delete_account_with_authority("codex-cli", "work", None, &adapter, &authority)
+                .expect_err("registered account requires matching incarnation");
+        assert!(
+            matches!(missing_inc, Error::StaleAccount { .. }),
+            "expected StaleAccount, got {missing_inc:?}"
+        );
+        // Stale incarnation must reject without touching disk even after lease release.
         assert!(managed_dir.is_dir(), "managed dir must remain while leased");
         assert!(
             registry.account("codex-cli", "work").is_ok(),
@@ -1825,8 +1903,31 @@ mod tests {
 
         drop(lease);
 
-        delete_account_with_authority("codex-cli", "work", &adapter, &authority)
-            .expect("delete after lease release");
+        let stale_err = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some("stale-incarnation"),
+            &adapter,
+            &authority,
+        )
+        .expect_err("stale incarnation must reject without deleting replacement");
+        assert!(
+            matches!(stale_err, Error::StaleAccount { .. }),
+            "expected StaleAccount, got {stale_err:?}"
+        );
+        assert!(
+            managed_dir.is_dir(),
+            "managed dir must remain on stale delete"
+        );
+
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&binding.account_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect("delete after lease release");
         assert!(
             !managed_dir.exists(),
             "hybrid codex delete must remove managed dir"
@@ -1838,6 +1939,91 @@ mod tests {
             ),
             "registry entry must be removed after delete"
         );
+
+        // Recreating a legacy unregistered directory must NOT be deleted by a stale incarnation.
+        fs::create_dir_all(&managed_dir).expect("recreate legacy dir");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-replacement"}}"#,
+        )
+        .expect("write replacement auth");
+        let stale_missing = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&binding.account_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect_err("stale incarnation must never fall back to legacy disk deletion");
+        assert!(matches!(stale_missing, Error::StaleAccount { .. }));
+        assert!(
+            managed_dir.is_dir(),
+            "legacy replacement dir must remain intact"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_refer_to_same_inode_propagates_errors_in_both_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        let symlink_loop = dir.path().join("loop");
+        std::os::unix::fs::symlink(&symlink_loop, &symlink_loop).expect("symlink loop");
+        assert!(
+            directories_refer_to_same_inode(&missing, &symlink_loop).is_err(),
+            "(missing, symlink_loop) must propagate error"
+        );
+        assert!(
+            directories_refer_to_same_inode(&symlink_loop, &missing).is_err(),
+            "(symlink_loop, missing) must propagate error"
+        );
+    }
+
+    #[test]
+    fn ambient_quota_listing_does_not_cache_across_identity_changes() {
+        struct AmbientOnceAdapter(std::sync::atomic::AtomicBool);
+        impl ProviderAdapter for AmbientOnceAdapter {
+            fn id(&self) -> &'static str {
+                "ambient-test-provider"
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> crate::model::InstallState {
+                crate::model::InstallState::Unknown
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn quota(&self) -> Result<Vec<QuotaSnapshot>> {
+                if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    Ok(vec![sample_quota()])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry =
+            crate::account_authority::StoredAccountRegistry::new(dir.path().join("accounts.json"));
+        let adapter = AmbientOnceAdapter(std::sync::atomic::AtomicBool::new(true));
+
+        let first = quota_listing_for(&adapter, &registry);
+        assert_eq!(first.outcome, QuotaListOutcome::Available);
+        assert_eq!(first.snapshots.len(), 1);
+
+        // Next refresh returns empty (e.g., ambient account changed); old ambient snapshot
+        // must NOT survive in the global cache and leak into the new listing.
+        let second = quota_listing_for(&adapter, &registry);
+        assert_eq!(second.outcome, QuotaListOutcome::NoSignal);
+        assert!(second.snapshots.is_empty());
     }
 
     #[test]

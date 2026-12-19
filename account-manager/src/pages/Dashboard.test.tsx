@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -53,6 +53,7 @@ describe('Dashboard quota visibility', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
@@ -106,8 +107,8 @@ describe('Dashboard quota visibility', () => {
 
   it('shows name, remaining quota, and reset on the same sourced card', async () => {
     const provider = CLAUDE_PROVIDER
-    const capturedAt = '2026-08-20T10:00:00Z'
-    const resetsAt = '2026-08-20T15:00:00Z'
+    const capturedAt = new Date(Date.now() - 60_000).toISOString()
+    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
     vi.mocked(listProviders).mockResolvedValue([provider])
     vi.mocked(listAccounts).mockResolvedValue([
       listing(provider, [
@@ -153,11 +154,113 @@ describe('Dashboard quota visibility', () => {
       capturedAt,
     )
     expect(within(card).getByText(/Source: local-file/)).toBeVisible()
-    expect(within(card).getByText(/Reset has passed/)).toBeVisible()
+    expect(
+      within(card).getByText(/current remaining quota is unverified/i),
+    ).toBeVisible()
     expect(within(card).getByTitle(resetsAt)).toHaveAttribute(
       'dateTime',
       resetsAt,
     )
+  })
+
+  it('expires mounted dashboard quota cards automatically after explicit resetsAt', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
+
+    const provider = CLAUDE_PROVIDER
+    vi.mocked(listProviders).mockResolvedValue([provider])
+    vi.mocked(listAccounts).mockResolvedValue([
+      listing(provider, [
+        account(provider, { id: 'work', label: 'Work', isActive: true }),
+      ]),
+    ])
+    vi.mocked(listQuota).mockResolvedValue([
+      {
+        providerId: provider.id,
+        planLabel: 'Pro',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            model: 'claude-sonnet',
+            utilization: 0.25,
+            windowLabel: '5 hours',
+            resetsAt: '2026-12-20T00:00:10Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'local-file',
+          },
+        ],
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const card = screen.getByRole('article', { name: 'Work quota' })
+    expect(within(card).getByText('75% remaining')).toBeVisible()
+    expect(within(card).getByRole('progressbar')).toBeVisible()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_000)
+    })
+
+    expect(within(card).getByText('No quota signal available')).toBeVisible()
+    expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
+    expect(within(card).queryByRole('progressbar')).not.toBeInTheDocument()
+    expect(within(card).getByText('—')).toBeVisible()
+  })
+
+  it('expires mounted dashboard quota cards without resetsAt after 15 minutes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
+
+    const provider = CODEX_PROVIDER
+    vi.mocked(listProviders).mockResolvedValue([provider])
+    vi.mocked(listAccounts).mockResolvedValue([
+      listing(provider, [
+        account(provider, { id: 'work', label: 'Work', isActive: true }),
+      ]),
+    ])
+    vi.mocked(listQuota).mockResolvedValue([
+      {
+        providerId: provider.id,
+        planLabel: null,
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            model: null,
+            utilization: 0.25,
+            windowLabel: '5 hours',
+            resetsAt: null,
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const card = screen.getByRole('article', { name: 'Work quota' })
+    expect(within(card).getByText('75% remaining')).toBeVisible()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000 + 100)
+    })
+
+    expect(within(card).getByText('No quota signal available')).toBeVisible()
+    expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
+    expect(within(card).queryByRole('progressbar')).not.toBeInTheDocument()
   })
 
   it('shows provider planLabel only on the launch-selected account card, not sibling cards', async () => {
@@ -529,8 +632,8 @@ describe('Dashboard quota visibility', () => {
         },
       },
     ])
-    const capturedAt = '2026-08-20T10:00:00Z'
-    const resetsAt = '2026-08-20T15:00:00Z'
+    const capturedAt = new Date(Date.now() - 60_000).toISOString()
+    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
     vi.mocked(listQuota).mockResolvedValue([
       {
         providerId: successful.id,
@@ -575,7 +678,9 @@ describe('Dashboard quota visibility', () => {
     )
     expect(within(card).getByTitle(capturedAt)).toBeVisible()
     expect(within(card).getByTitle(resetsAt)).toBeVisible()
-    expect(within(card).getByText(/Reset has passed/)).toBeVisible()
+    expect(
+      within(card).getByText(/current remaining quota is unverified/i),
+    ).toBeVisible()
     expect(within(card).getByText(/Source: local-file/)).toBeVisible()
     const summary = screen.getByRole('region', { name: 'Account authority' })
     expect(

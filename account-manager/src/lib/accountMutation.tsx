@@ -59,6 +59,7 @@ export interface PendingConfirmation {
   accountId: string
   kind: PendingKind
   authKind?: AuthKind
+  expectedIncarnation?: string
 }
 
 export interface Notice {
@@ -83,6 +84,7 @@ interface AccountMutationValue {
     accountId: string,
     accountName: string,
     authKind?: AuthKind,
+    expectedIncarnation?: string,
   ) => Promise<boolean>
   runLaunch: (
     provider: ProviderDescriptor,
@@ -436,6 +438,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       accountId: string,
       accountName: string,
       authKind?: AuthKind,
+      expectedIncarnation?: string,
     ): Promise<boolean> => {
       if (busyRef.current) {
         return false
@@ -467,7 +470,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           } else if (kind === 'switch') {
             await activateAccount(provider.id, accountId)
           } else {
-            await deleteAccount(provider.id, accountId)
+            await deleteAccount(provider.id, accountId, expectedIncarnation)
           }
         } catch (cause: unknown) {
           setNotice({

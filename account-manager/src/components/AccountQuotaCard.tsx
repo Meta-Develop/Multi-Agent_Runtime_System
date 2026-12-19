@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
+import { useFreshSnapshots } from '@/lib/quotaExpiry'
 import type {
   ProviderDescriptor,
   ProviderQuotaList,
@@ -41,7 +42,8 @@ export default function AccountQuotaCard({
   view: QuotaView
 }) {
   const plan = planLabel?.trim() ?? ''
-  const reset = resetTimestamp(snapshots)
+  const freshSnapshots = useFreshSnapshots(snapshots)
+  const reset = resetTimestamp(freshSnapshots)
 
   return (
     <article
@@ -78,7 +80,7 @@ export default function AccountQuotaCard({
       </header>
       <div className={view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3'}>
         <QuotaUsage
-          snapshots={snapshots}
+          snapshots={freshSnapshots}
           result={result}
           requestError={requestError}
           authorityFailureGrouped={authorityFailureGrouped}
@@ -183,9 +185,7 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
         {snapshot.source}
       </p>
       <p className="mt-1 text-xs text-ink-muted">
-        {snapshot.resetsAt && Date.parse(snapshot.resetsAt) <= Date.now()
-          ? 'Reset has passed; this snapshot may be outdated.'
-          : 'Snapshot only; current remaining quota is unverified.'}
+        Snapshot only; current remaining quota is unverified.
       </p>
     </div>
   )

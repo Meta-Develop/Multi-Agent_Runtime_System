@@ -97,6 +97,10 @@ pub struct Account {
     pub is_incomplete: bool,
     /// RFC 3339 timestamp, when the adapter can determine one.
     pub expires_at: Option<String>,
+    /// Authority-assigned incarnation for registered stored accounts. Non-secret
+    /// fencing token so stale UI confirmations cannot delete a replacement account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_incarnation: Option<String>,
 }
 
 /// Durable lifecycle of application-owned account metadata.
@@ -466,6 +470,7 @@ mod tests {
             is_stored: true,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         };
         assert_eq!(
             serde_json::to_value(&stored).unwrap(),
@@ -494,6 +499,7 @@ mod tests {
             is_stored: false,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         };
         assert_eq!(
             serde_json::to_value(&live).unwrap(),
@@ -522,6 +528,7 @@ mod tests {
             is_stored: true,
             is_incomplete: true,
             expires_at: None,
+            account_incarnation: None,
         };
         assert_eq!(
             serde_json::to_value(&incomplete).unwrap(),

@@ -239,10 +239,7 @@ fn target_for_selected_account(
     }
     let (endpoint, dialect, auth) = match account.provider_id.as_str() {
         "codex-cli" => {
-            let dialect = match std::env::var(CODEX_DIALECT_ENV).ok().as_deref() {
-                Some("openai-responses") => WireFormat::OpenAiResponses,
-                _ => WireFormat::OpenAiChatCompletions,
-            };
+            let dialect = resolve_codex_managed_dialect()?;
             let Some(secret) = load_codex_secret(account, data_dir, credential_store)? else {
                 return Ok(None);
             };
@@ -344,6 +341,30 @@ fn non_empty_str(value: Option<&Value>) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
+}
+
+fn parse_codex_managed_dialect(
+    raw: std::result::Result<String, std::env::VarError>,
+) -> Result<WireFormat> {
+    match raw {
+        Ok(value) => match value.as_str() {
+            "openai-chat-completions" => Ok(WireFormat::OpenAiChatCompletions),
+            "openai-responses" => Ok(WireFormat::OpenAiResponses),
+            _ => Err(Error::ConfigRead {
+                provider: "codex-cli".to_owned(),
+                reason: "relay Codex upstream dialect configuration is unsupported".to_owned(),
+            }),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(WireFormat::OpenAiChatCompletions),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::ConfigRead {
+            provider: "codex-cli".to_owned(),
+            reason: "relay Codex upstream dialect configuration is not valid Unicode".to_owned(),
+        }),
+    }
+}
+
+fn resolve_codex_managed_dialect() -> Result<WireFormat> {
+    parse_codex_managed_dialect(std::env::var(CODEX_DIALECT_ENV))
 }
 
 fn load_codex_secret(
@@ -951,5 +972,42 @@ mod tests {
             resolved.target_identities(),
             vec![("codex-cli", "env-account")]
         );
+    }
+
+    #[test]
+    fn managed_codex_dialect_defaults_only_when_absent_and_rejects_invalid_values() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            parse_codex_managed_dialect(Err(std::env::VarError::NotPresent)).expect("absent"),
+            WireFormat::OpenAiChatCompletions
+        );
+        assert_eq!(
+            parse_codex_managed_dialect(Ok("openai-chat-completions".to_owned()))
+                .expect("chat completions"),
+            WireFormat::OpenAiChatCompletions
+        );
+        assert_eq!(
+            parse_codex_managed_dialect(Ok("openai-responses".to_owned())).expect("responses"),
+            WireFormat::OpenAiResponses
+        );
+
+        let invalid = parse_codex_managed_dialect(Ok("secret-invalid-dialect".to_owned()))
+            .expect_err("invalid dialect must fail closed");
+        let invalid_msg = invalid.to_string();
+        assert!(
+            !invalid_msg.contains("secret-invalid-dialect"),
+            "error must stay sanitized: {invalid_msg}"
+        );
+
+        let empty = parse_codex_managed_dialect(Ok(String::new()))
+            .expect_err("empty dialect must fail closed");
+        assert!(matches!(empty, Error::ConfigRead { .. }));
+
+        let non_unicode = parse_codex_managed_dialect(Err(std::env::VarError::NotUnicode(
+            OsString::from("non-unicode"),
+        )))
+        .expect_err("non-Unicode dialect must fail closed");
+        assert!(matches!(non_unicode, Error::ConfigRead { .. }));
     }
 }
