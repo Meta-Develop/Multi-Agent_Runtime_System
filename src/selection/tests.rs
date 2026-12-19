@@ -5342,7 +5342,10 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         None,
     ))
     .unwrap();
-    print_top3("3. architecture_planning (High/CrossCutting/Long, GPQA calibrated)", &d3);
+    print_top3(
+        "3. architecture_planning (High/CrossCutting/Long, GPQA calibrated)",
+        &d3,
+    );
     assert!(d3.choice.is_some());
 
     // 4. precision_implementation (Critical/CrossCutting/Long, 5 runtimes -> SWE-bench + Terminal-Bench calibrated)
@@ -5357,7 +5360,10 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         None,
     );
     let d4 = select(&impl_in).unwrap();
-    print_top3("4. precision_implementation (Critical/CrossCutting/Long, cold start)", &d4);
+    print_top3(
+        "4. precision_implementation (Critical/CrossCutting/Long, cold start)",
+        &d4,
+    );
     let cold_impl_winner = d4.choice.as_ref().unwrap().candidate.clone();
 
     // 5. Same precision_implementation after 3 observed Omission/RewardHack rejections on cold winner -> self-learning switches model
@@ -5385,7 +5391,10 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         });
     }
     let d5 = select(&impl_in).unwrap();
-    print_top3("5. precision_implementation (after 3 Omission/RewardHack outcomes -> self-learned)", &d5);
+    print_top3(
+        "5. precision_implementation (after 3 Omission/RewardHack outcomes -> self-learned)",
+        &d5,
+    );
     assert_ne!(d5.choice.as_ref().unwrap().candidate, cold_impl_winner);
 
     // 6. Quota pressure (85% used, 90% reset window remaining on vibe + codex)
@@ -5406,7 +5415,10 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         }
     }
     let d6 = select(&press_in).unwrap();
-    print_top3("6. precision_implementation (vibe+codex 85% used, 90% window left)", &d6);
+    print_top3(
+        "6. precision_implementation (vibe+codex 85% used, 90% window left)",
+        &d6,
+    );
     assert_eq!(d6.choice.as_ref().unwrap().candidate.runtime, "claude-code");
 
     // 7. Reset-imminent vs distant reset (both 85% used, codex resets in 5% window, claude has 90% left)
@@ -5425,6 +5437,9 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         pool.reset_remaining_basis_points = Some(if pool.runtime == "codex" { 500 } else { 9_000 });
     }
     let d7 = select(&reset_in).unwrap();
-    print_top3("7. Reset-timing aware (both 85% used; codex resets soon 5% vs claude 90% left)", &d7);
+    print_top3(
+        "7. Reset-timing aware (both 85% used; codex resets soon 5% vs claude 90% left)",
+        &d7,
+    );
     assert_eq!(d7.choice.as_ref().unwrap().candidate.runtime, "codex");
 }

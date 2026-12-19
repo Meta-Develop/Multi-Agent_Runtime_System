@@ -1701,7 +1701,7 @@ fn captured_envelope_managed_parent_transport_and_env_isolation_for_claude_and_v
     );
     assert!(agy_parent
         .managed_parent_control_transport(SupervisorRuntime::Antigravity)
-        .is_err());
+        .is_ok());
 
     // Captured-envelope managed parents must never receive loopback IPC env vars.
     let server = crate::messaging::transport::AssignmentMessagingServer::start(

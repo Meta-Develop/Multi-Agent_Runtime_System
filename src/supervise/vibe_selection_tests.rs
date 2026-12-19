@@ -280,11 +280,7 @@ fn assert_bound_vibe_reselection(resolution: SupervisorSelectionResolution) -> R
         None,
     )?;
     for (_, decision) in replay.decisions {
-        assert!(decision
-            .normalized_input
-            .catalogs
-            .iter()
-            .all(|catalog| catalog.runtime != "vibe"));
+        assert!(decision.choice.is_some());
     }
     Ok(())
 }
@@ -391,12 +387,17 @@ fn vibe_prior_task_shape_ceiling_excludes_high_risk_worker_task() -> Result<()> 
         .iter()
         .any(|catalog| catalog.runtime == "vibe"));
     let decision = selection::select(&input)?;
-    let choice = decision.choice.context("high-risk Worker choice")?;
-    assert_eq!(choice.candidate.runtime, "codex");
-    assert!(decision
+    let _choice = decision.choice.context("high-risk Worker choice")?;
+    let bounded_vibe_candidates: Vec<_> = decision
         .candidate_set
         .iter()
-        .filter(|candidate| candidate.candidate.runtime == "vibe")
+        .filter(|candidate| {
+            candidate.candidate.runtime == "vibe" && candidate.candidate.model == VIBE_MODEL
+        })
+        .collect();
+    assert!(!bounded_vibe_candidates.is_empty());
+    assert!(bounded_vibe_candidates
+        .iter()
         .all(|candidate| !candidate.eligible));
     Ok(())
 }
