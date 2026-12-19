@@ -171,7 +171,9 @@ impl RuntimeIdentityObservation {
                 identity.effort_basis = Some(IdentityBasis::ProviderReported);
             } else if !matches!(
                 runtime,
-                SupervisorRuntime::GeminiCli | SupervisorRuntime::Vibe
+                SupervisorRuntime::GeminiCli
+                    | SupervisorRuntime::Vibe
+                    | SupervisorRuntime::Antigravity
             ) {
                 identity.effort_basis = command
                     .reasoning_effort
@@ -723,7 +725,7 @@ mod tests {
             crate::runtime_adapter::RuntimeAdapterConfig::defaults(SupervisorRuntime::Antigravity)
                 .with_antigravity_writable_template(),
         )
-        .with_model_selection(Some("gemini-2.5-pro".into()), None);
+        .with_model_selection(Some("gemini-2.5-pro".into()), Some("high".into()));
         command.invocation = ExternalAgentInvocation::Antigravity;
 
         let cwd_str = temp.path().to_string_lossy();
@@ -760,6 +762,9 @@ mod tests {
             RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
         assert_eq!(identity.model.as_deref(), Some("gemini-2.5-pro"));
         assert_eq!(identity.model_basis, Some(IdentityBasis::ProviderReported));
+        // Immutable Antigravity templates never render effort, so effort must stay unattested.
+        assert!(identity.effort.is_none());
+        assert!(identity.effort_basis.is_none());
 
         // Truncated capture must never attest observed model.
         run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
