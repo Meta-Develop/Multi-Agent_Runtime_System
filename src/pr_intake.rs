@@ -32,7 +32,10 @@ use crate::mutation_taxonomy::{
     SupervisorCatalogCodexPreflightGrantError,
 };
 use crate::selection::ReasoningEffort;
-use crate::supervise::PhaseModelPolicyDecision;
+use crate::supervise::{
+    select_executable_review_auditor_from_catalogs, PhaseModelPolicyDecision, RuntimeModelCatalog,
+    SupervisorRuntime,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -811,7 +814,56 @@ where
     S: Into<String>,
 {
     handle_intake_event_with_catalog_loader(envelope, authenticator, provider, None, None, || {
-        CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)?;
+        catalog.client_version = crate::codex_catalog::current_trusted_version()
+            .or_else(|| crate::codex_catalog::trusted_version(Path::new(".")));
+        Ok(vec![(
+            SupervisorRuntime::Codex,
+            RuntimeModelCatalog::Codex(catalog),
+        )])
+    })
+}
+
+/// Authenticate one event with explicit trusted CLI version evidence.
+pub fn handle_intake_event_with_cli_version<A, P, I, S>(
+    envelope: &IntakeEventEnvelope,
+    observed_available_model_slugs: I,
+    cli_version: Option<&str>,
+    authenticator: &A,
+    provider: &mut P,
+) -> PrIntakeReport
+where
+    A: IntakeAuthenticator,
+    P: MergeAuditorLaneProvider,
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    handle_intake_event_with_catalog_loader(envelope, authenticator, provider, None, None, || {
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)?;
+        catalog.client_version = cli_version.map(ToString::to_string);
+        Ok(vec![(
+            SupervisorRuntime::Codex,
+            RuntimeModelCatalog::Codex(catalog),
+        )])
+    })
+}
+
+/// Authenticate one event and select an executable `ReviewAuditor` across any
+/// supplied runtime catalogs (Codex, Claude Code, Vibe, Antigravity, or a
+/// multi-runtime set) without coupling PR intake to Codex.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn handle_intake_event_with_runtime_catalogs<A, P>(
+    envelope: &IntakeEventEnvelope,
+    observed_catalogs: Vec<(SupervisorRuntime, RuntimeModelCatalog)>,
+    authenticator: &A,
+    provider: &mut P,
+) -> PrIntakeReport
+where
+    A: IntakeAuthenticator,
+    P: MergeAuditorLaneProvider,
+{
+    handle_intake_event_with_catalog_loader(envelope, authenticator, provider, None, None, || {
+        Ok(observed_catalogs)
     })
 }
 
@@ -821,12 +873,12 @@ fn handle_intake_event_with_catalog_loader<A, P, F>(
     provider: &mut P,
     trusted_head_repository: Option<&str>,
     before_irreversible_launch: Option<BeforeIrreversibleLaunch<'_>>,
-    load_catalog: F,
+    load_catalogs: F,
 ) -> PrIntakeReport
 where
     A: IntakeAuthenticator,
     P: MergeAuditorLaneProvider,
-    F: FnOnce() -> anyhow::Result<CodexRuntimeModelCatalog>,
+    F: FnOnce() -> anyhow::Result<Vec<(SupervisorRuntime, RuntimeModelCatalog)>>,
 {
     let mut report = PrIntakeReport::new(envelope);
 
@@ -903,15 +955,15 @@ where
     report.event_kind = Some(event_kind_name(normalized.event_kind).to_string());
     report.task = Some(normalized.task.clone());
 
-    let catalog = match load_catalog() {
-        Ok(catalog) => catalog,
+    let catalogs = match load_catalogs() {
+        Ok(catalogs) => catalogs,
         Err(error) => {
             return report.refuse(PrIntakeRefusalCause::SelectionFailure {
                 detail: bounded_detail(&format!("{error:#}")),
             });
         }
     };
-    let selected = match catalog.select_executable_review_auditor() {
+    let selected = match select_executable_review_auditor_from_catalogs(&catalogs) {
         Ok(selected) => selected,
         Err(error) => {
             return report.refuse(PrIntakeRefusalCause::SelectionFailure {
@@ -1026,12 +1078,23 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    let repo = options.repo.clone();
     let mut provider = InboxMergeAuditorLaneProvider { options };
-    handle_intake_event(
+    handle_intake_event_with_catalog_loader(
         envelope,
-        observed_available_model_slugs,
         authenticator,
         &mut provider,
+        None,
+        None,
+        || {
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)?;
+            catalog.client_version = crate::codex_catalog::trusted_version(&repo)
+                .or_else(crate::codex_catalog::current_trusted_version);
+            Ok(vec![(
+                SupervisorRuntime::Codex,
+                RuntimeModelCatalog::Codex(catalog),
+            )])
+        },
     )
 }
 
@@ -1055,7 +1118,12 @@ where
         provider,
         Some(trusted_head_repository),
         Some(before_irreversible_launch),
-        || Ok(observed_catalog),
+        || {
+            Ok(vec![(
+                SupervisorRuntime::Codex,
+                RuntimeModelCatalog::Codex(observed_catalog),
+            )])
+        },
     )
 }
 
@@ -1176,14 +1244,18 @@ fn load_pr_intake_codex_runtime_model_catalog(
     if grant.origin() != CatalogPreflightOrigin::PrIntake {
         return Err(catalog_preflight_grant_origin_mismatch_failure().summary);
     }
-    load_codex_runtime_model_catalog_authorized(
+    let mut catalog = load_codex_runtime_model_catalog_authorized(
         program,
         repo,
         PRODUCTION_CATALOG_TIMEOUT,
         grant,
         CatalogPreflightOrigin::PrIntake,
     )
-    .map_err(|failure| failure.summary)
+    .map_err(|failure| failure.summary)?;
+    if let Some(trusted) = crate::codex_catalog::trusted_version(repo) {
+        catalog.client_version = Some(trusted);
+    }
+    Ok(catalog)
 }
 
 /// Produce one durable repository-authenticated event from an exact
@@ -2624,7 +2696,10 @@ mod tests {
     }
 
     fn loaded_sol_catalog() -> Result<CodexRuntimeModelCatalog, String> {
-        CodexRuntimeModelCatalog::from_slugs(sol_catalog()).map_err(|error| error.to_string())
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(sol_catalog())
+            .map_err(|error| error.to_string())?;
+        catalog.client_version = Some("0.169.1".to_string());
+        Ok(catalog)
     }
 
     fn repository() -> (TempDir, PathBuf) {
@@ -3370,7 +3445,14 @@ mod tests {
             &mut provider,
             None,
             Some(&mut persist),
-            || CodexRuntimeModelCatalog::from_slugs(sol_catalog()),
+            || {
+                let mut catalog = CodexRuntimeModelCatalog::from_slugs(sol_catalog())?;
+                catalog.client_version = Some("0.169.1".to_string());
+                Ok(vec![(
+                    SupervisorRuntime::Codex,
+                    RuntimeModelCatalog::Codex(catalog),
+                )])
+            },
         );
 
         assert!(matches!(
@@ -3700,5 +3782,34 @@ mod tests {
             provider.requests.is_empty(),
             "wrong-origin catalog grant must not launch the merge auditor"
         );
+    }
+
+    #[test]
+    fn runtime_agnostic_intake_selects_non_codex_review_auditor() {
+        let envelope = envelope(pull_request_event());
+        let authenticator = FakeAuthenticator::accepting();
+        let mut provider = FakeProvider::default();
+        let report = handle_intake_event_with_runtime_catalogs(
+            &envelope,
+            vec![(
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            )],
+            &authenticator,
+            &mut provider,
+        );
+        assert!(report.success, "expected success: {report:#?}");
+        let selection = report.selection.as_ref().expect("selection");
+        assert_eq!(selection.runtime, "claude-code");
+        assert!(
+            matches!(
+                selection.model.as_str(),
+                "claude-opus-4-6" | "claude-sonnet-4-6"
+            ),
+            "unexpected non-Codex model: {}",
+            selection.model
+        );
+        assert_eq!(provider.requests.len(), 1);
+        assert_eq!(provider.requests[0].selection.runtime, "claude-code");
     }
 }

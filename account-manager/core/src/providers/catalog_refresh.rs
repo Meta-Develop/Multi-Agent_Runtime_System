@@ -704,5 +704,12 @@ mod effort_metadata_tests {
         assert!(observed_model_count(&empty).is_none());
         let mixed = observed(vec![model("gpt-a", Some(&["high"])), model("gpt-b", None)]);
         assert_eq!(observed_model_count(&mixed), Some(1));
+        let persistent_only = observed(vec![model("gpt-p", Some(&["persistent"]))]);
+        assert!(observed_model_count(&persistent_only).is_none());
+        let mixed_persistent = observed(vec![
+            model("gpt-a", Some(&["high", "persistent"])),
+            model("gpt-p", Some(&["persistent"])),
+        ]);
+        assert_eq!(observed_model_count(&mixed_persistent), Some(1));
     }
 }

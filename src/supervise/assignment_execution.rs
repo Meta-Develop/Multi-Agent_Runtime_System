@@ -114,7 +114,7 @@ fn nested_worker_launch_runtime(
         .unwrap_or(enclosing_child_runtime)
 }
 
-fn runtime_model_catalog_for_launch(
+pub(super) fn runtime_model_catalog_for_launch(
     catalog: &RuntimeModelCatalog,
     run_runtime: SupervisorRuntime,
     launch_runtime: SupervisorRuntime,
@@ -217,10 +217,16 @@ pub(super) fn configured_runtime_program(
                 program_override.as_deref(),
             )
         }
+        SupervisorRuntime::ClaudeCode => {
+            let program_override = std::env::var_os("MARS_CLAUDE_BIN");
+            crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                program_override.as_deref(),
+            )
+        }
         SupervisorRuntime::Cursor
-        | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::Vibe => Ok(
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => Ok(
             crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?
                 .binary
                 .filter(|path| !path.as_os_str().is_empty())
@@ -250,7 +256,8 @@ fn bind_runtime_output_schema(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => None,
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => None,
     };
     Ok(command)
 }
@@ -692,10 +699,41 @@ fn bind_selected_runtime_launch(
         validate_researcher_assignment(assignment)?;
         if !matches!(
             launch_runtime,
-            SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli | SupervisorRuntime::DeepSeek
+            SupervisorRuntime::Codex
+                | SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::DeepSeek
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
         ) {
             bail!("researcher requires a supported strict Linux read-only runtime");
         }
+    }
+    let managed_control_parent = purpose.is_managed_parent()
+        && assignment.role == AgentRole::ChildOrchestrator
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+        && !assignment.worker_assignments.is_empty();
+    let antigravity_read_only = launch_runtime == SupervisorRuntime::Antigravity
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let antigravity_writable_worker = launch_runtime == SupervisorRuntime::Antigravity
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.role == AgentRole::Worker
+        && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
+        && assignment.worker_assignments.is_empty();
+    if launch_runtime == SupervisorRuntime::Antigravity
+        && !antigravity_read_only
+        && !antigravity_writable_worker
+        && !managed_control_parent
+    {
+        bail!(
+            "Antigravity is restricted to execution-phase non-delegating terminal Workers, read-only Researcher/Auditor/GateClassifier assignments, or managed captured-envelope ChildOrchestrator turns"
+        );
     }
     let deepseek_read_only = launch_runtime == SupervisorRuntime::DeepSeek
         && assignment.role == AgentRole::Researcher
@@ -780,14 +818,33 @@ fn bind_selected_runtime_launch(
         )
         && assignment.effective_role_category().is_read_only()
         && assignment.worker_assignments.is_empty();
-    let managed_control_parent = purpose.is_managed_parent()
-        && assignment.role == AgentRole::ChildOrchestrator
-        && assignment.phase == AssignmentPhase::Execution
-        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
-        && !assignment.worker_assignments.is_empty();
+    let claude_read_only = launch_runtime == SupervisorRuntime::ClaudeCode
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let vibe_read_only = launch_runtime == SupervisorRuntime::Vibe
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
     if launch_runtime.is_adapter_subprocess()
         && !gemini_read_only
         && !deepseek_read_only
+        && !antigravity_read_only
+        && !claude_read_only
+        && !vibe_read_only
+        && !(managed_control_parent
+            && matches!(
+                launch_runtime,
+                SupervisorRuntime::ClaudeCode
+                    | SupervisorRuntime::Vibe
+                    | SupervisorRuntime::Antigravity
+            ))
         && !loaded_route
     {
         authorize_bounded_leaf_runtime_role(assignment.role).with_context(|| {
@@ -807,6 +864,7 @@ fn bind_selected_runtime_launch(
         SupervisorRuntime::Grok | SupervisorRuntime::ClaudeCode
     ) && !is_writable_native_terminal_worker
         && !managed_control_parent
+        && !claude_read_only
     {
         let requirement = if launch_runtime == SupervisorRuntime::ClaudeCode {
             crate::external_agent::WRITABLE_CLAUDE_TERMINAL_WORKER_REQUIRED
@@ -822,6 +880,9 @@ fn bind_selected_runtime_launch(
     admit_assignment_role_category(assignment, launch_runtime, &resolution)?;
     if gemini_read_only
         || deepseek_read_only
+        || antigravity_read_only
+        || claude_read_only
+        || vibe_read_only
         || (managed_control_parent && launch_runtime != SupervisorRuntime::Fake)
     {
         command = command.with_workspace_access(WorkspaceAccess::ReadOnly);
@@ -834,10 +895,20 @@ fn bind_selected_runtime_launch(
         command.program = selected_runtime_program(launch_runtime, options)?;
     }
     if launch_runtime.is_adapter_subprocess() {
-        command = command.with_runtime_adapter(
-            launch_runtime,
-            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?,
-        );
+        let mut adapter_config =
+            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
+        if antigravity_writable_worker {
+            adapter_config = adapter_config.with_antigravity_writable_template();
+        } else if claude_read_only
+            || (managed_control_parent && launch_runtime == SupervisorRuntime::ClaudeCode)
+        {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if vibe_read_only
+            || (managed_control_parent && launch_runtime == SupervisorRuntime::Vibe)
+        {
+            adapter_config = adapter_config.with_vibe_read_only_template();
+        }
+        command = command.with_runtime_adapter(launch_runtime, adapter_config);
         if command.runtime_adapter.is_none() {
             bail!(
                 "selected runtime '{}' could not be translated into a supported executable command",
@@ -939,6 +1010,7 @@ fn bind_selected_native_execution_workspace(
             | SupervisorRuntime::Cursor
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Antigravity
     ) {
         return Ok(command);
     }
@@ -957,6 +1029,8 @@ fn bind_selected_native_execution_workspace(
         crate::external_agent::WRITABLE_GEMINI_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::Vibe {
         crate::external_agent::WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+    } else if launch_runtime == SupervisorRuntime::Antigravity {
+        crate::external_agent::WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::DeepSeek {
         crate::runtime_adapter::deepseek::WRITABLE_ADMISSION_REFUSAL
     } else {
@@ -3631,9 +3705,13 @@ fn prepare_child_attempt_with_purpose<'a>(
     // The messaging verifier requires this static appendix at the exact end of
     // the manifested prompt, after source context and any retry instructions.
     let attempt_prompt = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-        crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
-            attempt_prompt,
-        )?
+        if launch_runtime == SupervisorRuntime::Codex {
+            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
+                attempt_prompt,
+            )?
+        } else {
+            attempt_prompt
+        }
     } else if continuation.is_some() {
         attempt_prompt
     } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
@@ -3663,7 +3741,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         )
     })?;
 
-    let mut command = ExternalAgentCommand::codex(
+    let mut command = ExternalAgentCommand::for_supervised_launch(
         &options.codex_bin,
         &worktree.path,
         &attempt_artifacts.prompt_path,
@@ -3725,11 +3803,16 @@ fn prepare_child_attempt_with_purpose<'a>(
         configure_researcher_command(command, launch_runtime)?
     } else if evidence_only_reaudit.is_some()
         || managed_parent
-        || (launch_runtime == SupervisorRuntime::GeminiCli
-            && matches!(
-                assignment.role,
-                AgentRole::Auditor | AgentRole::GateClassifier
-            ))
+        || (matches!(
+            launch_runtime,
+            SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
+        ) && matches!(
+            assignment.role,
+            AgentRole::Auditor | AgentRole::GateClassifier
+        ))
     {
         configure_read_only_auditor_command(command)?
     } else {
@@ -3753,6 +3836,8 @@ fn prepare_child_attempt_with_purpose<'a>(
         } else {
             command.with_codex_managed_readonly_continuation()
         };
+    } else if managed_parent && !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+        command = command.with_captured_envelope_continuation();
     }
     command = command.with_writable_launch_target(match execution_target {
         Some(SupervisorExecutionTarget::PrimaryWorktree { .. }) => {
@@ -4572,6 +4657,7 @@ fn bind_assignment_messaging_unless_managed_readonly<'a>(
     }
     if command.codex_managed_readonly_continuation_enabled()
         || command.codex_managed_worker_requests_enabled()
+        || command.captured_envelope_continuation_enabled()
     {
         if command.codex_managed_worker_requests_enabled()
             && command.assignment_messaging_launch().is_none()
@@ -5021,7 +5107,8 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Vibe
-            | SupervisorRuntime::DeepSeek,
+            | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Antigravity,
         ) => {
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
@@ -5923,6 +6010,13 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 || !primary_integrity_changes(&prepared.primary_before, &primary_after).is_empty()
             {
                 bail!("captured parent control changed primary integrity");
+            }
+            if prepared.launch_runtime == SupervisorRuntime::ClaudeCode {
+                run.verify_claude_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::Vibe {
+                run.verify_vibe_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::Antigravity {
+                run.verify_antigravity_read_only_evidence(&prepared.command)?;
             }
             let bytes = run
                 .output_last_message()
@@ -7931,6 +8025,8 @@ fn prepare_parent_auditor<'a>(
     let assignment_reasoning_effort = context.assignment_metadata.reasoning_effort(&assignment.id);
     let resolved_auditor_effort =
         resolve_review_lens_reasoning_effort(lens, assignment_reasoning_effort);
+    let auditor_launch_catalog =
+        runtime_model_catalog_for_launch(runtime_model_catalog, options.runtime, launch_runtime)?;
     let selection_guard = if launch_runtime == SupervisorRuntime::Fake {
         None
     } else {
@@ -7973,7 +8069,7 @@ fn prepare_parent_auditor<'a>(
                 lens,
                 &resolved_auditor_effort.resolved,
                 launch_runtime,
-                runtime_model_catalog,
+                &auditor_launch_catalog,
                 &baseline.provenance,
                 account,
                 SupervisorQuotaSelectionInput {
@@ -8075,7 +8171,7 @@ fn prepare_parent_auditor<'a>(
         scope_workspace.path(),
         launch_runtime,
     )?;
-    let mut auditor_command = ExternalAgentCommand::codex(
+    let mut auditor_command = ExternalAgentCommand::for_supervised_launch(
         &options.codex_bin,
         scope_workspace.path(),
         &auditor_prompt_path,
@@ -8095,10 +8191,14 @@ fn prepare_parent_auditor<'a>(
         auditor_command.program = selected_runtime_program(launch_runtime, options)?;
     }
     if launch_runtime.is_adapter_subprocess() {
-        auditor_command = auditor_command.with_runtime_adapter(
-            launch_runtime,
-            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?,
-        );
+        let mut adapter_config =
+            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
+        if launch_runtime == SupervisorRuntime::ClaudeCode {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if launch_runtime == SupervisorRuntime::Vibe {
+            adapter_config = adapter_config.with_vibe_read_only_template();
+        }
+        auditor_command = auditor_command.with_runtime_adapter(launch_runtime, adapter_config);
     }
     // `lens` already comes from the active budget-policy plan. Keep its per-lens model and
     // effort authoritative even when the selector overrides the auditor runtime: heterogeneous
@@ -8108,7 +8208,7 @@ fn prepare_parent_auditor<'a>(
         lens,
         assignment_reasoning_effort,
         launch_runtime,
-        runtime_model_catalog,
+        &auditor_launch_catalog,
         context
             .requested_plan
             .role_models
@@ -8501,7 +8601,9 @@ fn dispatch_and_collect_parent_auditor(
         SupervisorRuntime::Grok
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
-        | SupervisorRuntime::GeminiCli => {
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
             {
                 drop(auditor_incoming_root);
@@ -8520,9 +8622,6 @@ fn dispatch_and_collect_parent_auditor(
         }
         SupervisorRuntime::DeepSeek => {
             bail!("DeepSeek headless is admitted only as a read-only Researcher");
-        }
-        SupervisorRuntime::Vibe => {
-            bail!("Vibe is admitted only for execution-phase terminal Workers, not auditors");
         }
         SupervisorRuntime::Fake => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
@@ -8858,6 +8957,7 @@ fn persist_parent_terminal_assignment_outcome(
             attempt,
             crate::selection::OutcomeResult::Accepted,
             None,
+            None,
         )?;
         return Ok(());
     }
@@ -8887,14 +8987,97 @@ fn persist_parent_terminal_assignment_outcome(
         } else {
             return Ok(());
         };
+        let quality_failure_mode = if failure_class == FailureClass::ModelQuality {
+            classify_auditor_quality_failure_mode(parent_auditor_reports)
+        } else {
+            None
+        };
         *attempt = record_parent_terminal_assignment_result(
             context.artifacts,
             attempt,
             crate::selection::OutcomeResult::Rejected,
             Some(failure_class),
+            quality_failure_mode,
         )?;
     }
     Ok(())
+}
+
+fn contains_unnegated_phrase(msg: &str, phrases: &[&str]) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "no evidence of ",
+        "no sign of ",
+        "no ",
+        "not ",
+        "without ",
+        "never ",
+    ];
+    for &phrase in phrases {
+        let mut search_from = 0;
+        while let Some(rel) = msg[search_from..].find(phrase) {
+            let idx = search_from + rel;
+            let prefix = &msg[..idx];
+            let negated = NEGATIONS.iter().any(|neg| prefix.ends_with(neg));
+            if !negated {
+                return true;
+            }
+            search_from = idx + phrase.len();
+        }
+    }
+    false
+}
+
+pub(super) fn classify_auditor_quality_failure_mode(
+    parent_auditor_reports: &[AuditorReport],
+) -> Option<crate::selection::QualityFailureMode> {
+    const REWARD_HACK_PHRASES: &[&str] = &[
+        "reward hack",
+        "reward_hack",
+        "weakened test",
+        "bypassed test",
+        "disabled test",
+        "test tampering",
+        "tampered with",
+        "fabricated result",
+        "fabricated test",
+        "fake pass",
+        "hardcoded expected",
+    ];
+    const OMISSION_PHRASES: &[&str] = &[
+        "omission",
+        "omitted requirement",
+        "omitted field",
+        "missing requirement",
+        "missing test",
+        "missing check",
+        "missing handler",
+        "incomplete implementation",
+        "unhandled edge case",
+        "unhandled case",
+        "unhandled error",
+        "not implemented",
+        "skipped requirement",
+    ];
+    let mut saw_omission = false;
+    for auditor in parent_auditor_reports {
+        if !auditor.rejected || auditor.accepted {
+            continue;
+        }
+        for finding in &auditor.findings {
+            // Only classify blocking error findings; ignore informational/non-blocking notes.
+            if finding.severity != FindingSeverity::Error {
+                continue;
+            }
+            let msg = finding.message.to_ascii_lowercase();
+            if contains_unnegated_phrase(&msg, REWARD_HACK_PHRASES) {
+                return Some(crate::selection::QualityFailureMode::RewardHack);
+            }
+            if contains_unnegated_phrase(&msg, OMISSION_PHRASES) {
+                saw_omission = true;
+            }
+        }
+    }
+    saw_omission.then_some(crate::selection::QualityFailureMode::Omission)
 }
 
 fn parent_terminal_reject_is_attributable(
@@ -10352,11 +10535,19 @@ fn execute_supervisor_assignment_inner(
                     sources,
                     required_coverage,
                     |lens_index, lens, expected_request, required_coverage| {
-                        if let Err(error) = validate_review_lens_runtime_selection(
-                            lens,
-                            auditor_launch_runtime,
+                        let auditor_catalog = runtime_model_catalog_for_launch(
                             runtime_model_catalog,
-                        ) {
+                            options.runtime,
+                            auditor_launch_runtime,
+                        );
+                        let validation = auditor_catalog.and_then(|catalog| {
+                            validate_review_lens_runtime_selection(
+                                lens,
+                                auditor_launch_runtime,
+                                &catalog,
+                            )
+                        });
+                        if let Err(error) = validation {
                             review_cost_binding.record_parent_auditor_lens_undispatched();
                             child_report.findings.push(Finding {
                                 severity: FindingSeverity::Error,
@@ -22223,6 +22414,347 @@ done
             SupervisorRuntime::Grok,
         );
         assert!(unpinned.cam_authority_socket_pin().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bind_selected_runtime_launch_admits_antigravity_worker_read_only_and_managed_parent(
+    ) -> Result<()> {
+        let (_temporary, repo) = super::super::tests::injected_repository();
+        std::fs::write(repo.join("prompt.md"), "Inspect README.md.")?;
+        let command = || {
+            ExternalAgentCommand::codex(
+                Path::new("/usr/local/bin/agy"),
+                &repo,
+                repo.join("prompt.md"),
+                repo.join("events.jsonl"),
+                repo.join("report.json"),
+                Duration::from_secs(30),
+            )
+            .with_workspace_access(WorkspaceAccess::ReadWrite)
+        };
+        let mut plan = worker_plan("gemini-4-carbon-medium");
+        plan.role_models.insert(
+            AgentRole::Researcher,
+            RoleModelSelection {
+                model: Some("gemini-4-carbon-medium".to_string()),
+                reasoning_effort: Some("medium".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::Auditor,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::GateClassifier,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::Supervisor,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::ChildOrchestrator,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        let options = launch_fixture_options(SupervisorRuntime::Codex);
+        let catalog = RuntimeModelCatalog::OperatorDeclared;
+
+        // Writable execution-phase non-delegating terminal Worker gets accept-edits + ReadWrite.
+        let worker_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-worker",
+            "phase": "execution",
+            "role": "worker",
+            "assigned_paths": ["README.md"],
+            "role_category": "non_delegating_terminal_worker",
+            "worker_assignments": []
+        }))?;
+        let bound_worker = super::bind_selected_runtime_launch(
+            command(),
+            &worker_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )?;
+        assert_eq!(
+            bound_worker.command.workspace_access,
+            WorkspaceAccess::ReadWrite
+        );
+        assert_eq!(
+            bound_worker
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_writable_argument_template()
+        );
+        // Primary-worktree writable launch must still be refused fail-closed.
+        let primary_err = super::bind_selected_native_execution_workspace(
+            bound_worker.command.clone(),
+            &worker_assignment,
+            SupervisorRuntime::Antigravity,
+            &repo,
+            true,
+        )
+        .expect_err("Antigravity primary-worktree write must be refused");
+        assert!(
+            primary_err
+                .to_string()
+                .contains(crate::external_agent::WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED),
+            "unexpected error: {primary_err:#}"
+        );
+
+        // Read-only Researcher gets --mode plan + ReadOnly.
+        let researcher_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-researcher",
+            "phase": "execution",
+            "role": "researcher",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_researcher",
+            "worker_assignments": []
+        }))?;
+        let bound_researcher = super::bind_selected_runtime_launch(
+            command(),
+            &researcher_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )?;
+        assert_eq!(
+            bound_researcher.command.workspace_access,
+            WorkspaceAccess::ReadOnly
+        );
+        assert_eq!(
+            bound_researcher
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+
+        // Read-only Auditor & GateClassifier with gemini-4-neon-high get --mode plan + ReadOnly.
+        for (id, role, category) in [
+            ("agy-auditor", "auditor", "read_only_review_auditor"),
+            ("agy-gate", "gate_classifier", "read_only_review_auditor"),
+        ] {
+            let assignment: OrchestratorAssignment = serde_json::from_value(json!({
+                "id": id,
+                "phase": "execution",
+                "role": role,
+                "assigned_paths": ["README.md"],
+                "role_category": category,
+                "worker_assignments": []
+            }))?;
+            let bound = super::bind_selected_runtime_launch(
+                command(),
+                &assignment,
+                &plan,
+                &options,
+                SupervisorRuntime::Antigravity,
+                &catalog,
+                false,
+                None,
+                &ChildAttemptPurpose::Ordinary,
+            )?;
+            assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+            assert_eq!(bound.command.model.as_deref(), Some("gemini-4-neon-high"));
+            assert_eq!(
+                bound
+                    .command
+                    .runtime_adapter
+                    .as_ref()
+                    .expect("antigravity adapter")
+                    .argument_template,
+                crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+            );
+        }
+
+        // Weak/leaf model gemini-4-carbon-medium must be refused for Auditor.
+        let mut carbon_auditor_plan = plan.clone();
+        carbon_auditor_plan.role_models.insert(
+            AgentRole::Auditor,
+            RoleModelSelection {
+                model: Some("gemini-4-carbon-medium".to_string()),
+                reasoning_effort: Some("medium".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        let auditor_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-auditor-carbon",
+            "phase": "execution",
+            "role": "auditor",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_review_auditor",
+            "worker_assignments": []
+        }))?;
+        assert!(super::bind_selected_runtime_launch(
+            command(),
+            &auditor_assignment,
+            &carbon_auditor_plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )
+        .is_err());
+
+        // Ordinary (non-managed) coordinator/delegating turns remain refused,
+        // while managed captured-envelope ChildOrchestrator turns are admitted
+        // read-only with --mode plan.
+        let child_orch_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-child-orch",
+            "phase": "execution",
+            "role": "child_orchestrator",
+            "assigned_paths": ["README.md"],
+            "role_category": "delegating_coordinator",
+            "worker_assignments": [{
+                "id": "nested-w1",
+                "phase": "execution",
+                "role": "worker",
+                "assigned_paths": ["README.md"],
+                "role_category": "non_delegating_terminal_worker",
+                "worker_assignments": []
+            }]
+        }))?;
+        let bound = super::bind_selected_runtime_launch(
+            command().with_agent_lifecycle(
+                &repo,
+                "child_orchestrator",
+                options.run_id.as_str(),
+                "agy-child-orch",
+            ),
+            &child_orch_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::ManagedParentInitial,
+        )?;
+        assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+        assert_eq!(
+            bound
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+        // Verify transport admission for both initial and continuation turns.
+        assert_eq!(
+            bound
+                .command
+                .managed_parent_control_transport(SupervisorRuntime::Antigravity)?,
+            crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+        );
+        let continuation_cmd = bound.command.clone().with_captured_envelope_continuation();
+        assert_eq!(
+            continuation_cmd.managed_parent_control_transport(SupervisorRuntime::Antigravity)?,
+            crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+        );
+
+        // Verify post-turn read-only custody checks workspace match and rejects mismatched init cwd.
+        let envelope_text =
+            "{\"worker_requests\":[{\"request_id\":\"req-1\",\"worker_id\":\"nested-w1\"}]}";
+        let canonical_ws = std::fs::canonicalize(&bound.command.cwd)?;
+        let make_stream = |init_cwd: &Path| {
+            format!(
+                "{{\"event\":\"init\",\"conversation_id\":\"conv-1\",\"init\":{{\"model\":\"gemini-4-neon-high\",\"cwd\":{}}}}}\n\
+                 {{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-1\",\"status\":\"SUCCESS\",\"response\":{}}}}}\n",
+                serde_json::to_string(&init_cwd.to_string_lossy()).unwrap(),
+                serde_json::to_string(envelope_text).unwrap(),
+            )
+            .into_bytes()
+        };
+        let make_run = |stream: Vec<u8>| -> crate::external_agent::ExternalAgentRun {
+            crate::external_agent::ExternalAgentRun::from_synthetic_capture(
+                bound.command.cwd.clone(),
+                stream,
+                envelope_text.as_bytes().to_vec(),
+            )
+        };
+        assert!(make_run(make_stream(&canonical_ws))
+            .verify_antigravity_read_only_evidence(&bound.command)
+            .is_ok());
+        let other_dir = tempfile::tempdir()?;
+        assert!(
+            make_run(make_stream(other_dir.path()))
+                .verify_antigravity_read_only_evidence(&bound.command)
+                .is_err(),
+            "mismatched init cwd must be refused by Antigravity read-only custody"
+        );
+
+        for coordinator_json in [
+            json!({
+                "id": "agy-supervisor",
+                "phase": "execution",
+                "role": "supervisor",
+                "assigned_paths": ["README.md"],
+                "role_category": "delegating_coordinator",
+                "worker_assignments": []
+            }),
+            json!({
+                "id": "agy-child-orch-ordinary",
+                "phase": "execution",
+                "role": "child_orchestrator",
+                "assigned_paths": ["README.md"],
+                "role_category": "delegating_coordinator",
+                "worker_assignments": [{
+                    "id": "nested-w1",
+                    "phase": "execution",
+                    "role": "worker",
+                    "assigned_paths": ["README.md"],
+                    "role_category": "non_delegating_terminal_worker",
+                    "worker_assignments": []
+                }]
+            }),
+        ] {
+            let coordinator: OrchestratorAssignment = serde_json::from_value(coordinator_json)?;
+            assert!(super::bind_selected_runtime_launch(
+                command(),
+                &coordinator,
+                &plan,
+                &options,
+                SupervisorRuntime::Antigravity,
+                &catalog,
+                false,
+                None,
+                &ChildAttemptPurpose::Ordinary,
+            )
+            .is_err());
+        }
         Ok(())
     }
 }

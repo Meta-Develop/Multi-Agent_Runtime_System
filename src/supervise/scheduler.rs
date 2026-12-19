@@ -4886,7 +4886,8 @@ fn prepare_supervisor_run(
         &plan,
         &validated_scheduler_assignment_schedule(&plan, &plan_metadata)?,
         plan_metadata.resolved_routing_policy.as_ref(),
-    )?;
+    )?
+    .with_researcher_source_inputs(&assignment_metadata.source_inputs);
     let mut selector_plan = plan.clone();
     selector_plan.assignments = selector_plan
         .assignments
@@ -5049,7 +5050,10 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
         SupervisorRuntime::GeminiCli => Some("gemini-cli"),
         SupervisorRuntime::ClaudeCode => Some("claude-code"),
         SupervisorRuntime::Cursor => Some("cursor"),
-        SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
+        SupervisorRuntime::DeepSeek
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Fake => None,
     }
 }
 
@@ -11917,6 +11921,7 @@ mod selection_policy_tests {
                 parent_result: Some(OutcomeResult::Accepted),
                 parent_cause: None,
                 failure_class: None,
+                quality_failure_mode: None,
                 costs: complete_attempt_costs(),
                 parent_phase_continuation: None,
             };
@@ -12074,6 +12079,7 @@ mod selection_policy_tests {
             parent_result: None,
             parent_cause: None,
             failure_class: None,
+            quality_failure_mode: None,
             costs: complete_attempt_costs(),
             parent_phase_continuation: None,
         };

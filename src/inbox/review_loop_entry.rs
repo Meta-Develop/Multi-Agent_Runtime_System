@@ -242,6 +242,20 @@ pub fn independent_auditor_permission_profile() -> &'static str {
 pub fn select_critical_independent_auditor(
     available_models: &BTreeSet<String>,
 ) -> Result<SelectionProvenance> {
+    let trusted_version = crate::codex_catalog::current_trusted_version();
+    select_critical_independent_auditor_with_cli_version(
+        available_models,
+        trusted_version.as_deref(),
+    )
+}
+
+/// Select a critical independent auditor using explicit trusted CLI version
+/// evidence. Missing or unparseable CLI version fails closed for version-gated
+/// models.
+pub fn select_critical_independent_auditor_with_cli_version(
+    available_models: &BTreeSet<String>,
+    cli_version: Option<&str>,
+) -> Result<SelectionProvenance> {
     let priors = selection::built_in_prior_dataset()
         .context("load built-in selector priors for independent auditor")?;
     let task = TaskProfile {
@@ -323,7 +337,12 @@ pub fn select_critical_independent_auditor(
         assignment_shape_identity: None,
         catalogs: vec![RuntimeCatalog {
             runtime: "codex".to_string(),
-            revision: format!("independent-auditor-catalog-sha256:{catalog_sha256}"),
+            revision: match cli_version {
+                Some(version) => format!(
+                    "independent-auditor-catalog-sha256:{catalog_sha256};client_version={version}"
+                ),
+                None => format!("independent-auditor-catalog-sha256:{catalog_sha256}"),
+            },
             advertised_at: "runtime-catalog-observation".to_string(),
             models,
         }],
@@ -336,6 +355,7 @@ pub fn select_critical_independent_auditor(
             entitlement_capacity_units: 1,
             entitlement_remaining_units: 1,
             pool_pressure_basis_points: 0,
+            reset_remaining_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -371,6 +391,7 @@ pub fn select_critical_independent_auditor(
             previous_choice: None,
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
+            review_author_runtime: None,
             accepted_task_cost_context: None,
             accepted_task_cost_observations: Vec::new(),
         },
@@ -1674,7 +1695,8 @@ mod tests {
             .into_iter()
             .collect();
         let decision =
-            select_critical_independent_auditor(&available).expect("critical auditor selection");
+            select_critical_independent_auditor_with_cli_version(&available, Some("0.169.1"))
+                .expect("critical auditor selection");
         let evidence =
             compact_independent_auditor_selection(&decision).expect("selected auditor evidence");
 
@@ -1686,18 +1708,18 @@ mod tests {
         assert!(!evidence.objective_profile_sha256.is_empty());
         assert!(!evidence.selector_input_sha256.is_empty());
 
-        let unavailable = select_critical_independent_auditor(&BTreeSet::new())
-            .expect("fail-closed selection decision");
+        // Missing CLI version fails closed for models above the baseline CLI floor (e.g. gpt-6.3-astra).
+        let astra_only = ["gpt-6.3-astra".to_string()].into_iter().collect();
+        let unversioned = select_critical_independent_auditor_with_cli_version(&astra_only, None)
+            .expect("fail-closed unversioned decision");
+        assert_eq!(unversioned.status, DecisionStatus::FailClosed);
+        assert!(compact_independent_auditor_selection(&unversioned).is_err());
+
+        let unavailable =
+            select_critical_independent_auditor_with_cli_version(&BTreeSet::new(), Some("0.169.1"))
+                .expect("fail-closed selection decision");
         assert_eq!(unavailable.status, DecisionStatus::FailClosed);
-        assert!(compact_independent_auditor_selection(&unavailable).is_err());
-        let legacy_only = select_critical_independent_auditor(
-            &["gpt-5.6-sol".to_string(), "gpt-5.6-luna".to_string()]
-                .into_iter()
-                .collect(),
-        )
-        .expect("legacy catalog refusal");
-        assert!(legacy_only.choice.is_none());
-        let error = compact_independent_auditor_selection(&legacy_only)
+        let error = compact_independent_auditor_selection(&unavailable)
             .unwrap_err()
             .to_string();
         assert!(error.contains("gpt-6.1-sol") && error.contains("0.162.0"));

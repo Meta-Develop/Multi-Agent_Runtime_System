@@ -308,6 +308,8 @@ mod scheduler;
 pub use scheduler::*;
 
 mod selection_bridge;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use selection_bridge::select_executable_review_auditor_from_catalogs;
 #[cfg(test)]
 #[path = "supervise/selection_preflight_tests.rs"]
 mod selection_preflight_tests;
@@ -440,6 +442,7 @@ pub(crate) fn bind_injected_supervisor_parent_acceptance_for_test<'a>(
     })
 }
 
+pub(crate) mod decomposition_optimizer;
 mod plan_validation;
 use plan_validation::*;
 
@@ -1435,7 +1438,7 @@ pub enum RoleModelAvailability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RuntimeModelCatalog {
+pub(crate) enum RuntimeModelCatalog {
     Codex(CodexRuntimeModelCatalog),
     OperatorDeclared,
     LocalDeterministicFake,
@@ -1490,7 +1493,8 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => Ok(None),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => Ok(None),
     }
 }
 
@@ -1548,7 +1552,8 @@ impl RuntimeModelCatalog {
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::DeepSeek
-            | SupervisorRuntime::Vibe => Ok(Self::OperatorDeclared),
+            | SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity => Ok(Self::OperatorDeclared),
         }
     }
 

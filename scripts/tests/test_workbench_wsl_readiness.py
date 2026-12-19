@@ -296,6 +296,46 @@ class ReadyTests(unittest.TestCase):
             self.assertIsNone(result['storage'])
             self.assertEqual(result['live_execution']['status'], 'unknown')
 
+    def test_lima_guest_kind_skips_wsl_conf_requirement_but_keeps_linux_checks(self):
+        host = FakeHost()
+        host.nodes.pop("/etc/wsl.conf", None)
+        # Default WSL guest fails without /etc/wsl.conf.
+        stdout_wsl = io.StringIO()
+        code_wsl = PROBE.main(host, stdout_wsl, stdin=io.BytesIO(b'{"guest_kind":"wsl"}'))
+        self.assertEqual(code_wsl, 0)
+        res_wsl = json.loads(stdout_wsl.getvalue())["result"]
+        self.assertFalse(res_wsl["ready"])
+        self.assertEqual(res_wsl["missing"], ["wsl_conf_systemd"])
+        self.assertFalse(res_wsl["wsl_conf_systemd"])
+
+        # Lima guest succeeds without /etc/wsl.conf when Linux prerequisites pass.
+        stdout_lima = io.StringIO()
+        code_lima = PROBE.main(host, stdout_lima, stdin=io.BytesIO(b'{"guest_kind":"lima"}'))
+        self.assertEqual(code_lima, 0)
+        res_lima = json.loads(stdout_lima.getvalue())["result"]
+        self.assertTrue(res_lima["ready"])
+        self.assertEqual(res_lima["missing"], [])
+        self.assertFalse(res_lima["wsl_conf_systemd"])
+
+        # Lima guest still enforces Linux prerequisites (e.g. linger).
+        host.outputs[("/usr/bin/loginctl", "show-user", str(UID), "--property=Linger", "--value")] = (0, "no\n")
+        stdout_no_linger = io.StringIO()
+        code_no_linger = PROBE.main(host, stdout_no_linger, stdin=io.BytesIO(b'{"guest_kind":"lima"}'))
+        self.assertEqual(code_no_linger, 0)
+        res_no_linger = json.loads(stdout_no_linger.getvalue())["result"]
+        self.assertFalse(res_no_linger["ready"])
+        self.assertEqual(res_no_linger["missing"], ["linger"])
+
+    def test_invalid_guest_kind_is_rejected_fail_closed(self):
+        for raw in (b'{"guest_kind":"ssh"}', b'{"guest_kind":123}', b'{"guest_kind":null}', b'{"guest_kind":""}'):
+            with self.subTest(raw=raw):
+                host, stdout = FakeHost(), io.StringIO()
+                code = PROBE.main(host, stdout, stdin=io.BytesIO(raw))
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(stdout.getvalue()), {
+                    "version": 1, "ok": False, "error": {"code": "probe_failed"}})
+                self.assertEqual(host.calls, [])
+
     def test_ready_host_emits_one_strict_json_line_and_recommends_physical_mars(self):
         host = FakeHost()
         code, raw, envelope = run(host)

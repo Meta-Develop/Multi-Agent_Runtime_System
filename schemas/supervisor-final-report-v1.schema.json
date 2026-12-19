@@ -4339,7 +4339,8 @@
                         "claude-code",
                         "gemini-cli",
                         "deepseek",
-                        "vibe"
+                        "vibe",
+                        "antigravity"
                       ]
                     },
                     "selection_source": {
@@ -11587,7 +11588,8 @@
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
-                              "vibe"
+                              "vibe",
+                              "antigravity"
                             ]
                           },
                           "selection_source": {
@@ -17396,6 +17398,14 @@
                         ],
                         "type": "object"
                       },
+                      "reset_remaining_basis_points": {
+                        "maximum": 10000,
+                        "minimum": 0,
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
                       "runtime": {
                         "minLength": 1,
                         "type": "string"
@@ -17410,6 +17420,7 @@
                       "entitlement_capacity_units",
                       "entitlement_remaining_units",
                       "pool_pressure_basis_points",
+                      "reset_remaining_basis_points",
                       "observed_consumption_units",
                       "marginal_cost_microunits",
                       "exhausted",
@@ -19244,6 +19255,10 @@
                                       ],
                                       "type": "string"
                                     },
+                                    "cross_family_audit_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "degrade_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -19678,6 +19693,10 @@
                                       "type": "integer"
                                     },
                                     "total_score_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "trait_risk_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     }
@@ -21135,7 +21154,8 @@
                                                                 "claude-code",
                                                                 "gemini-cli",
                                                                 "deepseek",
-                                                                "vibe"
+                                                                "vibe",
+                                                                "antigravity"
                                                               ]
                                                             }
                                                           },
@@ -21235,6 +21255,21 @@
                                     "type": "object"
                                   },
                                   "type": "array"
+                                },
+                                "quality_failure_mode": {
+                                  "oneOf": [
+                                    {
+                                      "enum": [
+                                        "omission",
+                                        "reward_hack",
+                                        "other"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 },
                                 "rereview_cost_microunits": {
                                   "minimum": 0,
@@ -21555,6 +21590,18 @@
                                     }
                                   ]
                                 },
+                                "reset_remaining_basis_points": {
+                                  "oneOf": [
+                                    {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "runtime": {
                                   "minLength": 1,
                                   "type": "string"
@@ -21569,6 +21616,7 @@
                                 "entitlement_capacity_units",
                                 "entitlement_remaining_units",
                                 "pool_pressure_basis_points",
+                                "reset_remaining_basis_points",
                                 "observed_consumption_units",
                                 "marginal_cost_microunits",
                                 "exhausted",
@@ -21728,6 +21776,11 @@
                                       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
                                       "type": "string"
                                     },
+                                    "omission_risk_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "one_shot_environment_fallbacks": {
                                       "items": {
                                         "additionalProperties": false,
@@ -21803,6 +21856,11 @@
                                           "type": "null"
                                         }
                                       ]
+                                    },
+                                    "reward_hack_risk_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
                                     },
                                     "runtime": {
                                       "minLength": 1,
@@ -21917,6 +21975,10 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "cross_family_audit_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "degrade_effort_rank_penalty_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -21950,11 +22012,19 @@
                                       "minimum": 0,
                                       "type": "integer"
                                     },
+                                    "omission_risk_full_cost_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "pool_pressure_full_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
                                     "retry_penalty_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "reward_hack_risk_full_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
@@ -21984,6 +22054,17 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "calibration_only": {
+                                      "type": "boolean"
+                                    },
+                                    "dimension": {
+                                      "enum": [
+                                        "task_quality",
+                                        "completeness",
+                                        "integrity"
+                                      ],
+                                      "type": "string"
+                                    },
                                     "max_age_days": {
                                       "maximum": 90,
                                       "minimum": 1,
@@ -22138,6 +22219,11 @@
                                       },
                                       "type": "array",
                                       "uniqueItems": true
+                                    },
+                                    "weight_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 1,
+                                      "type": "integer"
                                     }
                                   },
                                   "required": [
@@ -22488,6 +22574,18 @@
                               "retry_count": {
                                 "minimum": 0,
                                 "type": "integer"
+                              },
+                              "review_author_runtime": {
+                                "oneOf": [
+                                  {
+                                    "minLength": 1,
+                                    "pattern": "^\\S(.*\\S)?$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
                               }
                             },
                             "required": [
@@ -24975,6 +25073,18 @@
                                 }
                               ]
                             },
+                            "reset_remaining_basis_points": {
+                              "oneOf": [
+                                {
+                                  "maximum": 10000,
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
                             "runtime": {
                               "minLength": 1,
                               "type": "string"
@@ -24989,6 +25099,7 @@
                             "entitlement_capacity_units",
                             "entitlement_remaining_units",
                             "pool_pressure_basis_points",
+                            "reset_remaining_basis_points",
                             "observed_consumption_units",
                             "marginal_cost_microunits",
                             "exhausted",
@@ -26205,7 +26316,8 @@
                                         "claude-code",
                                         "gemini-cli",
                                         "deepseek",
-                                        "vibe"
+                                        "vibe",
+                                        "antigravity"
                                       ]
                                     }
                                   },
@@ -26651,7 +26763,8 @@
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
-                              "vibe"
+                              "vibe",
+                              "antigravity"
                             ]
                           }
                         },
@@ -26970,7 +27083,8 @@
         "claude-code",
         "gemini-cli",
         "deepseek",
-        "vibe"
+        "vibe",
+        "antigravity"
       ],
       "type": "string"
     },

@@ -344,14 +344,25 @@ fn normal_intake_launchable_binary_requires_selected_account_and_safe_identity()
         .to_string()
         .contains("not group/world-writable")
     );
-    // A safe arbitrary executable is still not the qualified Claude pin.
+    // A safe canonical executable passes portable Claude qualification, while an
+    // unsafe group/world-writable executable is still refused.
     assert!(
         crate::external_agent::qualify_runtime_executable_for_selection(
             SupervisorRuntime::ClaudeCode,
             &device.codex,
             device.root.path(),
         )
-        .is_err()
+        .is_ok()
+    );
+    assert!(
+        crate::external_agent::qualify_runtime_executable_for_selection(
+            SupervisorRuntime::ClaudeCode,
+            &unsafe_binary,
+            device.root.path(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not group/world-writable")
     );
     // A missing adapter pin cannot relabel a present arbitrary executable as
     // merely absent: the supplied executable failed runtime qualification.
@@ -379,36 +390,68 @@ fn normal_intake_safe_custom_codex_is_refused_before_account_scoring() -> Result
     fs::copy(&device.codex, &custom)?;
     device.grok = device.root.path().join("grok");
     fs::copy(&device.codex, &device.grok)?;
-    let error = independently_verified_supervisor_catalog_codex_executable(
-        &custom,
-        device.root.path(),
-    ).unwrap_err();
+    let error =
+        independently_verified_supervisor_catalog_codex_executable(&custom, device.root.path())
+            .unwrap_err();
     assert!(error.to_string().contains("untrusted_custom_executable"));
     let (accounts, reasons) = normal_intake_observations(
         [SupervisorRuntime::Codex, SupervisorRuntime::Grok],
-        |runtime| if runtime == SupervisorRuntime::Codex {
-            qualify_normal_intake_runtime(device.root.path(), runtime, Some(&custom))
-        } else {
-            device.qualify(runtime)
+        |runtime| {
+            if runtime == SupervisorRuntime::Codex {
+                qualify_normal_intake_runtime(device.root.path(), runtime, Some(&custom))
+            } else {
+                device.qualify(runtime)
+            }
         },
         |runtime| {
-            assert_eq!(runtime, SupervisorRuntime::Grok,
-                "production-rejected Codex must never read accounts or enter scoring");
-            Ok(Some(qualified_account_fixture("grok-cli", "grok-4.7-build-fast", "low")))
+            assert_eq!(
+                runtime,
+                SupervisorRuntime::Grok,
+                "production-rejected Codex must never read accounts or enter scoring"
+            );
+            Ok(Some(qualified_account_fixture(
+                "grok-cli",
+                "grok-4.7-build-fast",
+                "low",
+            )))
         },
     )?;
     let reasons: Value = serde_json::from_str(&reasons)?;
     assert_eq!(reasons[0]["reason"], "unsafe_selection");
-    assert!(reasons[0]["detail"].as_str().unwrap().contains(custom.to_str().unwrap()));
+    assert!(reasons[0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains(custom.to_str().unwrap()));
     let (selected, decision) = select(&accounts)?;
-    assert_eq!(selected.context("qualified alternative")?.candidate().runtime, "grok");
-    assert!(decision.candidate_set.iter().all(|entry| entry.candidate.runtime == "grok"));
+    assert_eq!(
+        selected
+            .context("qualified alternative")?
+            .candidate()
+            .runtime,
+        "grok"
+    );
+    assert!(decision
+        .candidate_set
+        .iter()
+        .all(|entry| entry.candidate.runtime == "grok"));
     assert!(!custom.with_extension("executed").exists());
     // The explicit trusted identity still passes the independent production gate.
-    assert_eq!(independently_verified_supervisor_catalog_codex_executable(
-        &device.codex, device.root.path()).map_err(|failure| anyhow!(failure.summary))?, fs::canonicalize(&device.codex)?);
-    assert_eq!(qualify_normal_intake_runtime(device.root.path(),
-        SupervisorRuntime::Codex, Some(&device.codex))?, fs::canonicalize(&device.codex)?);
+    assert_eq!(
+        independently_verified_supervisor_catalog_codex_executable(
+            &device.codex,
+            device.root.path()
+        )
+        .map_err(|failure| anyhow!(failure.summary))?,
+        fs::canonicalize(&device.codex)?
+    );
+    assert_eq!(
+        qualify_normal_intake_runtime(
+            device.root.path(),
+            SupervisorRuntime::Codex,
+            Some(&device.codex)
+        )?,
+        fs::canonicalize(&device.codex)?
+    );
     Ok(())
 }
 

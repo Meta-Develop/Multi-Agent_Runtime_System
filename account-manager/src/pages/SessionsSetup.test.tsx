@@ -6,7 +6,9 @@ import Sessions from './Sessions'
 import SessionsSetup from './SessionsSetup'
 import {
   isValidRepoPathInput,
+  sameSessionBinding,
   savePending,
+  validSessionBinding,
   type SetupRequest,
   type SetupResult,
   type StorageReport,
@@ -1062,4 +1064,201 @@ it('sends the selected repository only on explicit check and discards observatio
   expect(calls('session_wsl_readiness')).toHaveLength(1)
   expect(calls('session_setup')).toHaveLength(0)
   expect(calls('session_request')).toHaveLength(0)
+})
+
+it('validates and compares Lima session bindings strictly', () => {
+  const limaA = {
+    route: { kind: 'lima' as const, instance: 'mars-linux' },
+    service_id: 's-' + 'c'.repeat(64),
+  }
+  const limaB = {
+    route: { kind: 'lima' as const, instance: 'mars-other' },
+    service_id: 's-' + 'c'.repeat(64),
+  }
+  expect(validSessionBinding(limaA)).toBe(true)
+  expect(
+    validSessionBinding({
+      route: { kind: 'lima', instance: '-invalid' },
+      service_id: limaA.service_id,
+    }),
+  ).toBe(false)
+  expect(sameSessionBinding(limaA, { ...limaA })).toBe(true)
+  expect(sameSessionBinding(limaA, limaB)).toBe(false)
+  expect(sameSessionBinding(limaA, binding)).toBe(false)
+})
+
+it('omits mars and inbox_project_root on Lima preview and confirmation, hides Use detected MARS path, and renders pending Lima route', async () => {
+  const limaRoute = { handle: 'installed-lima' }
+  const limaBinding = {
+    route: { kind: 'lima' as const, instance: 'mars-linux' },
+    service_id: 's-' + 'd'.repeat(64),
+  }
+  const limaPreview: SetupResult = {
+    ...preview,
+    repo: '/home/operator/project',
+    route: limaBinding.route,
+    binding: null,
+  }
+  const limaReadiness: WslReadinessResult = {
+    ...readyHost,
+    wsl_conf_systemd: false,
+    route: limaBinding.route,
+  }
+  vi.mocked(invoke).mockImplementation(async (command, raw) => {
+    if (command === 'session_routes') {
+      return {
+        routes: [
+          {
+            route: limaRoute,
+            label: 'Local Lima · mars-linux',
+            route_kind: 'lima',
+            setup_available: true,
+          },
+          {
+            route: { handle: 'remote-ssh' },
+            label: 'Remote SSH · mars-workbench',
+            route_kind: 'ssh',
+            setup_available: false,
+          },
+        ],
+        selected: limaRoute,
+        local: 'available',
+        remote: 'available',
+      }
+    }
+    if (command === 'session_wsl_readiness') {
+      return limaReadiness
+    }
+    if (command === 'session_setup') {
+      const args = raw as { request: SetupRequest }
+      if (args.request.confirm) {
+        return {
+          ...limaPreview,
+          writes: true,
+          prepared: true,
+          binding: limaBinding,
+        }
+      }
+      return limaPreview
+    }
+    if (command === 'session_request') {
+      return {
+        runs: [],
+        capabilities: {
+          start: true,
+          cancel: true,
+          correction: true,
+          retry: true,
+          review: true,
+          publication: false,
+        },
+        binding: limaBinding,
+      }
+    }
+    throw new Error(`unexpected ${String(command)}`)
+  })
+
+  const user = userEvent.setup()
+  render(<Sessions />)
+  await screen.findByText('Set up an existing Lima Linux VM project')
+  expect(screen.getByText(/Local Lima: available\./)).toBeInTheDocument()
+  expect(
+    screen.getByText(/Connecting uses the verified running Lima VM\./),
+  ).toBeInTheDocument()
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Session route' }),
+    'remote-ssh',
+  )
+  expect(
+    screen.getByText(
+      /Connecting uses the configured Remote SSH workbench alias\./,
+    ),
+  ).toBeInTheDocument()
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Session route' }),
+    limaRoute.handle,
+  )
+  expect(
+    screen.queryByLabelText('Installed MARS executable (optional)'),
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByLabelText('Windows Inbox repository coordinate (optional)'),
+  ).not.toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'Check Lima readiness' }))
+  await screen.findByRole('region', { name: 'Lima readiness' })
+  expect(
+    screen.queryByRole('button', { name: 'Use detected MARS path' }),
+  ).not.toBeInTheDocument()
+
+  await user.type(
+    screen.getByLabelText('Existing guest-private Linux repository path'),
+    '/home/operator/project',
+  )
+  await user.type(
+    screen.getByLabelText('Exact GitHub owner/repository'),
+    'Example/Project',
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Preview project setup' }),
+  )
+  await screen.findByRole('button', { name: 'Confirm project setup' })
+  expect(invoke).toHaveBeenCalledWith('session_setup', {
+    route: limaRoute,
+    request: {
+      repo: '/home/operator/project',
+      github_repo: 'Example/Project',
+    },
+  })
+
+  await user.click(
+    screen.getByRole('button', { name: 'Confirm project setup' }),
+  )
+  await screen.findByText(
+    'Project prepared; sessions loaded from its verified service.',
+  )
+  expect(invoke).toHaveBeenCalledWith('session_setup', {
+    route: limaRoute,
+    request: {
+      repo: '/home/operator/project',
+      github_repo: 'Example/Project',
+      confirm: limaPreview.preview_id,
+    },
+  })
+
+  // Verify pending Lima route renders Lima label and blocks recovery when connected to a different Lima instance (same service_id).
+  const otherLimaBinding = {
+    route: { kind: 'lima' as const, instance: 'other-linux' },
+    service_id: limaBinding.service_id,
+  }
+  savePending(
+    { command: 'start', request_id: 'lima-pending-1', task: 'Resume Lima' },
+    otherLimaBinding,
+  )
+  const savedPending = localStorage.getItem('mars.sessions.v1.pending')
+  const { container } = render(<Sessions />)
+  expect(
+    await within(container).findByText(
+      /Original route: Local Lima · other-linux\./,
+    ),
+  ).toBeInTheDocument()
+  await user.click(
+    await within(container).findByRole('button', { name: 'Connect route' }),
+  )
+  expect(
+    await within(container).findByText(
+      /This connection does not match the pending request\./,
+    ),
+  ).toBeInTheDocument()
+  expect(
+    within(container).getByRole('button', { name: 'Reconnect pending start' }),
+  ).toBeDisabled()
+  expect(
+    calls('session_request').some(
+      ([, raw]) =>
+        (raw as { request?: { command?: string } })?.request?.command ===
+        'start',
+    ),
+  ).toBe(false)
+  expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(savedPending)
 })

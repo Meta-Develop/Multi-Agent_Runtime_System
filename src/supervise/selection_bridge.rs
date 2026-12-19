@@ -738,6 +738,17 @@ pub(crate) struct ExecutableReviewAuditorSelection {
     pub(crate) provenance: SelectionProvenance,
 }
 
+impl RuntimeModelCatalog {
+    /// Select one executable `ReviewAuditor` directly from this runtime catalog.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn select_executable_review_auditor(
+        &self,
+        runtime: SupervisorRuntime,
+    ) -> Result<ExecutableReviewAuditorSelection> {
+        select_executable_review_auditor_from_catalogs(&[(runtime, self.clone())])
+    }
+}
+
 impl CodexRuntimeModelCatalog {
     /// Invoke the shared bridge without importing its private module path.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -748,37 +759,39 @@ impl CodexRuntimeModelCatalog {
     }
 }
 
-/// Select one executable `ReviewAuditor` directly from a live Codex catalog.
+/// Select one executable `ReviewAuditor` across one or more live runtime catalogs.
 ///
-/// This is deliberately independent of supervisor-plan authority: it admits a
-/// single read-only auditor, requests only `ReviewAuditor` authority, and never
-/// constructs a supervisor or delegating role binding. Unknown, unavailable,
-/// measured-ineligible, below-`CriticalJudgment`, and below-xhigh candidates
-/// all fail closed before an executable selection is returned.
+/// This is deliberately independent of supervisor-plan authority and runtime
+/// vendor: it admits a single read-only auditor across any supplied runtime
+/// catalogs, requests only `ReviewAuditor` authority, and never constructs a
+/// supervisor or delegating role binding. Empty or duplicate runtime sets,
+/// unknown, unavailable, measured-ineligible, below-`CriticalJudgment`, and
+/// below-xhigh candidates all fail closed before an executable selection is
+/// returned.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn select_executable_review_auditor(
-    catalog: &CodexRuntimeModelCatalog,
+pub(crate) fn select_executable_review_auditor_from_catalogs(
+    catalogs: &[(SupervisorRuntime, RuntimeModelCatalog)],
 ) -> Result<ExecutableReviewAuditorSelection> {
+    if catalogs.is_empty() {
+        bail!("critical ReviewAuditor selector requires at least one live runtime catalog");
+    }
     let task = task_profile_for_role(AgentRole::Auditor);
     let priors = selector_priors_with_terminal_worker_economics()?;
-    let runtime_catalog = runtime_catalog_from_priors(
-        runtime_name(SupervisorRuntime::Codex),
-        &RuntimeModelCatalog::Codex(catalog.clone()),
-        &task,
-        &priors,
-    )?;
-    let catalog_revision = runtime_catalog.revision.clone();
-    let (calibration_name, calibration_version) = priors
-        .objective_profiles
-        .first()
-        .map(|calibration| (calibration.name.clone(), calibration.version))
-        .context("built-in selector data has no objective profile")?;
-    let mut input = SelectionInput {
-        task,
-        assignment_shape_identity: None,
-        catalogs: vec![runtime_catalog],
-        pools: vec![RuntimePoolState {
-            runtime: runtime_name(SupervisorRuntime::Codex).to_string(),
+    let mut runtime_catalogs = Vec::with_capacity(catalogs.len());
+    let mut pools = Vec::with_capacity(catalogs.len());
+    let mut allowed_runtimes = BTreeSet::new();
+    for (runtime, catalog) in catalogs {
+        let runtime_id = runtime_name(*runtime);
+        if !allowed_runtimes.insert(runtime_id.to_string()) {
+            bail!(
+                "critical ReviewAuditor selector received duplicate runtime catalog '{runtime_id}'"
+            );
+        }
+        let runtime_catalog = runtime_catalog_from_priors(runtime_id, catalog, &task, &priors)?;
+        let catalog_revision = runtime_catalog.revision.clone();
+        runtime_catalogs.push(runtime_catalog);
+        pools.push(RuntimePoolState {
+            runtime: runtime_id.to_string(),
             admission_open: true,
             pool_reference: None,
             pool_kind: None,
@@ -786,6 +799,7 @@ pub(crate) fn select_executable_review_auditor(
             entitlement_capacity_units: 1,
             entitlement_remaining_units: 1,
             pool_pressure_basis_points: 0,
+            reset_remaining_basis_points: None,
             observed_consumption_units: 0,
             marginal_cost_microunits: 0,
             exhausted: false,
@@ -797,12 +811,21 @@ pub(crate) fn select_executable_review_auditor(
                 "crate-internal launch adapter admits one non-delegating read-only review auditor"
                     .to_string(),
             failover_provenance: None,
-        }],
+        });
+    }
+    let (calibration_name, calibration_version) = priors
+        .objective_profiles
+        .first()
+        .map(|calibration| (calibration.name.clone(), calibration.version))
+        .context("built-in selector data has no objective profile")?;
+    let mut input = SelectionInput {
+        task,
+        assignment_shape_identity: None,
+        catalogs: runtime_catalogs,
+        pools,
         quota_source: None,
         constraints: OperatorConstraints {
-            allowed_runtimes: [runtime_name(SupervisorRuntime::Codex).to_string()]
-                .into_iter()
-                .collect(),
+            allowed_runtimes,
             allowed_models: BTreeSet::new(),
             forbidden_runtimes: BTreeSet::new(),
             forbidden_models: BTreeSet::new(),
@@ -824,6 +847,7 @@ pub(crate) fn select_executable_review_auditor(
             previous_choice: None,
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
+            review_author_runtime: None,
             accepted_task_cost_context: None,
             accepted_task_cost_observations: Vec::new(),
         },
@@ -847,8 +871,23 @@ pub(crate) fn select_executable_review_auditor(
         .choice
         .as_ref()
         .context("critical ReviewAuditor selector reported selected status without a choice")?;
-    if choice.candidate.runtime != runtime_name(SupervisorRuntime::Codex)
-        || !catalog.contains(&choice.candidate.model)
+    let chosen_runtime = runtime_from_name(&choice.candidate.runtime).with_context(|| {
+        format!(
+            "critical ReviewAuditor selector returned unknown runtime '{}'",
+            choice.candidate.runtime
+        )
+    })?;
+    let Some((_, chosen_catalog)) = catalogs
+        .iter()
+        .find(|(runtime, _)| *runtime == chosen_runtime)
+    else {
+        bail!(
+            "critical ReviewAuditor selector returned runtime '{}' absent from the supplied live catalogs",
+            choice.candidate.runtime
+        );
+    };
+    if chosen_catalog.availability(Some(&choice.candidate.model), chosen_runtime)?
+        != RoleModelAvailability::Available
     {
         bail!(
             "critical ReviewAuditor selector returned a runtime/model pair absent from the supplied live catalog"
@@ -891,6 +930,18 @@ pub(crate) fn select_executable_review_auditor(
         authority,
         provenance,
     })
+}
+
+/// Compatibility wrapper for selecting one executable `ReviewAuditor` directly
+/// from a live Codex catalog. Prefer [`select_executable_review_auditor_from_catalogs`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn select_executable_review_auditor(
+    catalog: &CodexRuntimeModelCatalog,
+) -> Result<ExecutableReviewAuditorSelection> {
+    select_executable_review_auditor_from_catalogs(&[(
+        SupervisorRuntime::Codex,
+        RuntimeModelCatalog::Codex(catalog.clone()),
+    )])
 }
 
 #[cfg(test)]
@@ -1222,6 +1273,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         previous_choice: None,
                         previous_catalog_digest: None,
                         environment_rejections: Vec::new(),
+                        review_author_runtime: None,
                         accepted_task_cost_context: None,
                         accepted_task_cost_observations: Vec::new(),
                     },
@@ -1256,7 +1308,8 @@ fn initialize_supervisor_selection_with_task_binding(
                         &input.priors,
                     )?
                 };
-                append_vibe_worker_catalog(
+                let rebuilt_count = input.catalogs.len();
+                append_vibe_catalog(
                     &mut input.catalogs,
                     role,
                     input.debug_override.as_ref(),
@@ -1270,6 +1323,44 @@ fn initialize_supervisor_selection_with_task_binding(
                     &input.task,
                     &input.priors,
                 )?;
+                append_antigravity_catalog(
+                    &mut input.catalogs,
+                    role,
+                    input.debug_override.as_ref(),
+                    &input.task,
+                    &input.priors,
+                )?;
+                if input.catalogs.len() != rebuilt_count {
+                    if let Some(primary_pool) = input
+                        .pools
+                        .iter()
+                        .find(|pool| pool.runtime == runtime_name(runtime))
+                        .cloned()
+                    {
+                        for pool in pools_for_constructed_catalogs(
+                            &input.catalogs[rebuilt_count..],
+                            runtime_name(runtime),
+                            primary_pool,
+                        ) {
+                            if !input
+                                .pools
+                                .iter()
+                                .any(|existing| existing.runtime == pool.runtime)
+                            {
+                                input.pools.push(pool);
+                            }
+                        }
+                    }
+                    input.constraints.allowed_runtimes = input
+                        .catalogs
+                        .iter()
+                        .map(|runtime_catalog| runtime_catalog.runtime.clone())
+                        .collect();
+                }
+            }
+            if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
+            {
+                enforce_source_input_capable_researcher_selection(&mut input);
             }
             selection_preflight::apply_frozen_quota(
                 &mut input,
@@ -1773,7 +1864,8 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             )?
         };
         let constructed_count = constructed.len();
-        append_vibe_worker_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        append_vibe_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        append_antigravity_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
         if constructed.len() != constructed_count {
             let primary_pool = input
                 .pools
@@ -1800,6 +1892,18 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .map(|runtime_catalog| runtime_catalog.runtime.clone())
             .collect();
         input.catalogs = constructed;
+        let researcher_requires_source_inputs = role == AgentRole::Researcher
+            && assignment_id.map_or_else(
+                || state.assignment_shapes.has_any_researcher_source_inputs(),
+                |id| {
+                    state
+                        .assignment_shapes
+                        .assignment_has_researcher_source_inputs(id)
+                },
+            );
+        if researcher_requires_source_inputs {
+            enforce_source_input_capable_researcher_selection(&mut input);
+        }
         input.constraints.allow_debug_override = false;
         input.debug_override = None;
         input.signals.retry_count = retry_count;
@@ -1814,6 +1918,12 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .filter(|rejection| rejection.role == role)
             .map(|rejection| rejection.rejection.clone())
             .collect();
+        if role == AgentRole::Auditor {
+            input.signals.review_author_runtime = next_decisions
+                .get(&AgentRole::Worker)
+                .and_then(|decision| decision.choice.as_ref())
+                .map(|choice| choice.candidate.runtime.clone());
+        }
         input.signals.accepted_task_cost_context =
             input
                 .assignment_shape_identity
@@ -2131,7 +2241,13 @@ impl SelectedReviewLens {
                 bail!("review lens launch differs from its selector decision");
             }
             ReviewLensAuthority::LocalAuth { run_id } => {
-                require_local_auth_review(run_id)?;
+                if candidate.runtime == runtime_name(SupervisorRuntime::Antigravity) {
+                    require_antigravity_local_review()?;
+                } else if candidate.runtime == runtime_name(SupervisorRuntime::Vibe) {
+                    require_vibe_local_review()?;
+                } else {
+                    require_local_auth_review(run_id)?;
+                }
             }
             ReviewLensAuthority::Selected(_) => {}
         }
@@ -2171,11 +2287,19 @@ pub(super) fn frozen_review_account_binding(
                 .map(|binding| binding.to_selected_binding()),
             SupervisorRuntime::Cursor => authority::cursor_run_account_binding(run)
                 .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
+            SupervisorRuntime::Antigravity => {
+                require_antigravity_local_review()?;
+                return Ok(None);
+            }
+            SupervisorRuntime::Vibe => {
+                require_vibe_local_review()?;
+                return Ok(None);
+            }
+            SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
         };
     binding
         .map(Some)
-        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex binding")
+        .context("review lens requires the run's frozen selected account or CAM-unconfigured LocalAuth Codex/Antigravity/Vibe binding")
 }
 
 #[cfg(target_os = "linux")]
@@ -2186,6 +2310,22 @@ fn require_local_auth_review(run_id: &str) -> Result<()> {
     {
         bail!("local-auth review requires CAM unconfigured and the run's frozen LocalAuth Codex binding");
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_antigravity_local_review() -> Result<()> {
+    let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity)
+        .context("Antigravity review lens requires a frozen executable binding")?;
+    super::runtime_executables::validate_executable(&program)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_vibe_local_review() -> Result<()> {
+    let program = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe)
+        .context("Vibe review lens requires a frozen executable binding")?;
+    super::runtime_executables::validate_executable(&program)?;
     Ok(())
 }
 
@@ -2213,10 +2353,15 @@ pub(super) fn select_authored_review_lens(
             Some(*observation)
         }
         ReviewLensAccount::LocalAuth { run_id } => {
-            if runtime != SupervisorRuntime::Codex {
-                bail!("local-auth review is supported only for Codex");
+            if runtime == SupervisorRuntime::Codex {
+                require_local_auth_review(run_id)?;
+            } else if runtime == SupervisorRuntime::Antigravity {
+                require_antigravity_local_review()?;
+            } else if runtime == SupervisorRuntime::Vibe {
+                require_vibe_local_review()?;
+            } else {
+                bail!("local-auth review is supported only for Codex, Antigravity, or Vibe");
             }
-            require_local_auth_review(run_id)?;
             None
         }
     };
@@ -2255,11 +2400,16 @@ pub(super) fn select_authored_review_lens(
         if input
             .catalogs
             .iter()
+            .filter(|catalog| catalog.runtime == runtime.as_str())
             .any(|catalog| catalog.models.iter().any(|model| model.access.is_some()))
-            || input.pools.iter().any(|pool| {
-                pool.observation_revision
-                    .starts_with("account-observe-sha256:")
-            })
+            || input
+                .pools
+                .iter()
+                .filter(|pool| pool.runtime == runtime.as_str())
+                .any(|pool| {
+                    pool.observation_revision
+                        .starts_with("account-observe-sha256:")
+                })
         {
             bail!("local-auth review cannot reuse CAM account observations");
         }
@@ -2314,7 +2464,9 @@ pub(super) fn select_authored_review_lens(
             .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
             .and_then(|category| category.content.as_ref())
         {
-            pool.pool_pressure_basis_points = observed_quota_pressure_basis_points(content);
+            let (pressure_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(content);
+            pool.pool_pressure_basis_points = pressure_bp;
+            pool.reset_remaining_basis_points = reset_bp;
         }
         pool.observation_revision = format!(
             "account-observe-sha256:{}",
@@ -2938,6 +3090,7 @@ fn select_account_intake_for_role_with_assessment(
                     previous_choice: None,
                     previous_catalog_digest: None,
                     environment_rejections: vec![],
+                    review_author_runtime: None,
                     accepted_task_cost_context: None,
                     accepted_task_cost_observations: Vec::new(),
                 },
@@ -3077,6 +3230,8 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
         task_shape_ceiling: Some(selection::TaskShapeCeiling::bounded_terminal()),
         strong_gate_fallback_efforts: BTreeSet::new(),
         strength_rank: 40,
+        omission_risk_bp: 0,
+        reward_hack_risk_bp: 0,
         class_fit: vec![selection::ClassFitPrior {
             task_class: AUTOMATIC_SELECTION_TASK_CLASS.to_string(),
             effort,
@@ -3135,7 +3290,7 @@ fn selection_input_for_role_with_assessment(
     )?;
     // Account catalogs are combined before adding operator-declared lanes.
     if account_observation.is_none() {
-        append_vibe_worker_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
+        append_vibe_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
         append_deepseek_worker_catalog(
             &mut catalogs,
             role,
@@ -3143,6 +3298,7 @@ fn selection_input_for_role_with_assessment(
             &task,
             &priors,
         )?;
+        append_antigravity_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
     }
     let profile = priors
         .objective_profiles
@@ -3258,6 +3414,13 @@ fn selection_input_for_role_with_assessment_and_accounts(
     let mut input = combined.context("account catalog set is empty")?;
     let account_catalog_count = input.catalogs.len();
     append_deepseek_research_catalog(&mut input.catalogs, args.role, &input.task, &input.priors)?;
+    append_antigravity_catalog(
+        &mut input.catalogs,
+        args.role,
+        args.debug_override.as_ref(),
+        &input.task,
+        &input.priors,
+    )?;
     append_deepseek_worker_catalog(
         &mut input.catalogs,
         args.role,
@@ -3265,7 +3428,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         &input.task,
         &input.priors,
     )?;
-    append_vibe_worker_catalog(
+    append_vibe_catalog(
         &mut input.catalogs,
         args.role,
         args.debug_override.as_ref(),
@@ -3602,20 +3765,34 @@ fn append_deepseek_worker_catalog(
     Ok(())
 }
 
-/// Vibe is a non-delegating terminal Worker lane. Its operator-declared menu
-/// requires a frozen bound executable and operator prior rows. With both, its
-/// models are automatic Worker candidates ranked by the ordinary selector; an
-/// explicit Worker override for another runtime keeps Vibe out.
-fn append_vibe_worker_catalog(
+/// Vibe (`vibe`) is exposed across managed-worktree terminal Workers, read-only
+/// Researcher/Auditor/GateClassifier profiles, Supervisor acceptance selection,
+/// and read-only captured-envelope ChildOrchestrator delegation when a frozen
+/// bound executable and operator prior rows are present. GitPublication and
+/// UnknownJudgment remain excluded fail-closed.
+fn append_vibe_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<()> {
-    if role != AgentRole::Worker
+    let role_admitted = matches!(
+        role,
+        AgentRole::Worker
+            | AgentRole::Researcher
+            | AgentRole::Auditor
+            | AgentRole::GateClassifier
+            | AgentRole::Supervisor
+            | AgentRole::ChildOrchestrator
+    );
+    let authority_admitted = !matches!(
+        task.authority_role,
+        AuthorityRole::GitPublication | AuthorityRole::UnknownJudgment
+    );
+    if !role_admitted
+        || !authority_admitted
         || debug_override.is_some_and(|request| request.candidate.runtime != "vibe")
-        || task.authority_role != AuthorityRole::TerminalLeaf
         || catalogs.iter().any(|catalog| catalog.runtime == "vibe")
     {
         return Ok(());
@@ -3637,6 +3814,66 @@ fn append_vibe_worker_catalog(
         catalogs.push(catalog);
     }
     Ok(())
+}
+
+/// Antigravity (`agy`) is exposed across all roles (managed-worktree terminal
+/// Workers, read-only Researcher, Auditor, GateClassifier, captured-envelope
+/// ChildOrchestrator, and Supervisor) when a bound frozen executable and prior
+/// rows are present.
+fn append_antigravity_catalog(
+    catalogs: &mut Vec<RuntimeCatalog>,
+    _role: AgentRole,
+    debug_override: Option<&DebugOverride>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<()> {
+    if debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
+        || catalogs
+            .iter()
+            .any(|catalog| catalog.runtime == "antigravity")
+    {
+        return Ok(());
+    }
+    let Some(program) =
+        super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity)
+    else {
+        return Ok(());
+    };
+    super::runtime_executables::validate_executable(&program)?;
+    let mut catalog = runtime_catalog_from_priors(
+        "antigravity",
+        &RuntimeModelCatalog::OperatorDeclared,
+        task,
+        priors,
+    )?;
+    if !catalog.models.is_empty() {
+        let binding = serde_json::to_vec(&program)?;
+        catalog.revision = format!(
+            "{};frozen-executable-sha256:{}",
+            catalog.revision,
+            crate::artifacts::state_auth::sha256_hex(&binding)
+        );
+        catalogs.push(catalog);
+    }
+    Ok(())
+}
+
+/// Researcher assignments with declared `source_inputs` require a runtime that
+/// supports verified read-only snapshot confinement (`supports_researcher_source_inputs`:
+/// Codex, Claude Code, Vibe, Antigravity). Strip runtimes without verified
+/// source-input confinement (such as DeepSeek) across initial selection,
+/// account-backed selection, and reselection so automatic routing stays
+/// consistent with launch enforcement.
+fn enforce_source_input_capable_researcher_selection(input: &mut SelectionInput) {
+    let supports = |runtime: &str| {
+        runtime_from_name(runtime).is_ok_and(SupervisorRuntime::supports_researcher_source_inputs)
+    };
+    input.catalogs.retain(|catalog| supports(&catalog.runtime));
+    input.pools.retain(|pool| supports(&pool.runtime));
+    input
+        .constraints
+        .allowed_runtimes
+        .retain(|runtime| supports(runtime));
 }
 
 fn vibe_lane_absence_for_ledger(
@@ -3869,6 +4106,12 @@ fn catalog_model_from_observed(
     let mut supported_efforts = Vec::new();
     if let Some(raw_efforts) = &observed.supported_efforts {
         for effort in raw_efforts {
+            // Vendor CLIs (e.g. codex-cli >= 0.179.0) may advertise long-running
+            // `persistent` mode alongside standard selector efforts; skip it so
+            // the remaining standard efforts stay selectable.
+            if effort == "persistent" {
+                continue;
+            }
             let Some(effort) = selector_effort_from_str(effort) else {
                 return Ok(None);
             };
@@ -4012,6 +4255,7 @@ fn primary_pool_for_selection(
         entitlement_capacity_units: capacity,
         entitlement_remaining_units: capacity,
         pool_pressure_basis_points: 0,
+        reset_remaining_basis_points: None,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -4039,20 +4283,22 @@ fn account_observation_primary_pool(
 ) -> Result<RuntimePoolState> {
     let observation_bytes = serde_json::to_vec(observation)
         .context("failed to normalize account observation for selection")?;
-    let (pressure, provenance) = match observation.quota.as_ref() {
+    let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            let pressure = category
+            let (pressure, reset_remaining) = category
                 .content
                 .as_ref()
-                .map(observed_quota_pressure_basis_points)
-                .unwrap_or(0);
+                .map(observed_quota_pressure_and_reset_basis_points)
+                .unwrap_or((0, None));
             (
                 pressure,
+                reset_remaining,
                 "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
             )
         }
         _ => (
             0,
+            None,
             "supervisor admission supplies a bounded active-runtime inflight pool; account observation did not supply Observed quota utilization, remaining, consumption, or marginal price",
         ),
     };
@@ -4065,6 +4311,7 @@ fn account_observation_primary_pool(
         entitlement_capacity_units: 0,
         entitlement_remaining_units: 0,
         pool_pressure_basis_points: pressure,
+        reset_remaining_basis_points: reset_remaining,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -4081,20 +4328,193 @@ fn account_observation_primary_pool(
 }
 
 #[cfg(target_os = "linux")]
-fn observed_quota_pressure_basis_points(quota: &QuotaObservation) -> u16 {
+fn observed_quota_pressure_and_reset_basis_points(quota: &QuotaObservation) -> (u16, Option<u16>) {
     quota
         .snapshots
         .iter()
         .map(|snapshot| {
             let scaled = (f64::from(snapshot.utilization) * 10_000.0).round();
-            if scaled.is_finite() {
+            let raw_bp = if scaled.is_finite() {
                 scaled.clamp(0.0, 10_000.0) as u16
             } else {
                 0
-            }
+            };
+            let reset_bp = snapshot_reset_remaining_basis_points(
+                snapshot.resets_at.as_deref(),
+                &snapshot.captured_at,
+                snapshot.window_label.as_deref(),
+            );
+            (raw_bp, reset_bp)
         })
-        .max()
-        .unwrap_or(0)
+        .max_by_key(|&(raw_bp, reset_bp)| effective_window_pressure_bp(raw_bp, reset_bp))
+        .unwrap_or((0, None))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_window_pressure_bp(raw_bp: u16, reset_bp: Option<u16>) -> u16 {
+    match reset_bp {
+        Some(reset) => ((u32::from(raw_bp) * u32::from(reset)) / 10_000).min(10_000) as u16,
+        None => raw_bp.min(10_000),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_reset_remaining_basis_points(
+    resets_at: Option<&str>,
+    captured_at: &str,
+    window_label: Option<&str>,
+) -> Option<u16> {
+    let resets_at = parse_quota_rfc3339_seconds(resets_at?)?;
+    let captured_at = parse_quota_rfc3339_seconds(captured_at)?;
+    let window_seconds = parse_quota_window_seconds(window_label?)?;
+    if window_seconds <= 0 {
+        return None;
+    }
+    let remaining = resets_at.saturating_sub(captured_at).max(0);
+    let ratio = (remaining as f64 / window_seconds as f64) * 10_000.0;
+    ratio
+        .is_finite()
+        .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_quota_window_seconds(label: &str) -> Option<i64> {
+    let trimmed = label.trim().to_ascii_lowercase();
+    let (digits, multiplier) = if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60_i64)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3_600_i64)
+    } else if let Some(v) = trimmed.strip_suffix('d') {
+        (v, 86_400_i64)
+    } else if let Some(v) = trimmed.strip_suffix('w') {
+        (v, 7 * 86_400_i64)
+    } else {
+        return None;
+    };
+    let count = digits.parse::<i64>().ok()?;
+    (count > 0).then(|| count.checked_mul(multiplier)).flatten()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_quota_rfc3339_seconds(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let (date_part, rest) = trimmed.split_once('T')?;
+    let mut date_iter = date_part.split('-');
+    let year_str = date_iter.next()?;
+    let month_str = date_iter.next()?;
+    let day_str = date_iter.next()?;
+    if date_iter.next().is_some()
+        || year_str.len() != 4
+        || month_str.len() != 2
+        || day_str.len() != 2
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let (time_core, tz_offset_seconds) = if let Some(core) = rest.strip_suffix('Z') {
+        (core, 0_i64)
+    } else if let Some((core, tz)) = rest.rsplit_once('+') {
+        let (h_str, m_str) = tz.split_once(':')?;
+        if h_str.len() != 2
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let h: i64 = h_str.parse().ok()?;
+        let m: i64 = m_str.parse().ok()?;
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+            return None;
+        }
+        (core, h.checked_mul(3_600)?.checked_add(m.checked_mul(60)?)?)
+    } else if let Some((core, tz)) = rest.rsplit_once('-') {
+        let (h_str, m_str) = tz.split_once(':')?;
+        if h_str.len() != 2
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let h: i64 = h_str.parse().ok()?;
+        let m: i64 = m_str.parse().ok()?;
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+            return None;
+        }
+        let mag = h.checked_mul(3_600)?.checked_add(m.checked_mul(60)?)?;
+        (core, mag.checked_neg()?)
+    } else {
+        return None;
+    };
+    let time_no_frac = if let Some((base, frac)) = time_core.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        base
+    } else {
+        time_core
+    };
+    let mut time_iter = time_no_frac.split(':');
+    let hour_str = time_iter.next()?;
+    let minute_str = time_iter.next()?;
+    let second_str = time_iter.next()?;
+    if time_iter.next().is_some()
+        || hour_str.len() != 2
+        || minute_str.len() != 2
+        || second_str.len() != 2
+        || !hour_str.bytes().all(|b| b.is_ascii_digit())
+        || !minute_str.bytes().all(|b| b.is_ascii_digit())
+        || !second_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: i64 = hour_str.parse().ok()?;
+    let minute: i64 = minute_str.parse().ok()?;
+    let second: i64 = second_str.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let adj_year = year - i64::from(month <= 2);
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year.rem_euclid(400);
+    let m_adj = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_sub(tz_offset_seconds)
 }
 
 fn runtime_catalog_from_unavailable_priors(
@@ -4251,12 +4671,25 @@ pub(super) fn runtime_catalog_from_priors(
     models.sort_by(|left, right| left.model.cmp(&right.model));
     let revision_material =
         serde_json::to_vec(&models).context("failed to normalize runtime catalog membership")?;
+    let revision_digest = crate::artifacts::state_auth::sha256_hex(&revision_material);
+    let cli_version = if runtime_name == "codex" {
+        // Always prefer verified executable evidence over cached catalog metadata.
+        crate::codex_catalog::current_trusted_version().or_else(|| match catalog {
+            RuntimeModelCatalog::Codex(codex) => codex.client_version.clone(),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let revision = match cli_version {
+        Some(version) => {
+            format!("prior-backed-membership-sha256:{revision_digest};client_version={version}")
+        }
+        None => format!("prior-backed-membership-sha256:{revision_digest}"),
+    };
     Ok(RuntimeCatalog {
         runtime: runtime_name.to_string(),
-        revision: format!(
-            "prior-backed-membership-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&revision_material)
-        ),
+        revision,
         advertised_at: "live-membership-observation-undated".to_string(),
         models,
     })
@@ -5458,6 +5891,7 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
         "gemini-cli" | "gemini" => Ok(SupervisorRuntime::GeminiCli),
         "deepseek" | "dsh" => Ok(SupervisorRuntime::DeepSeek),
         "vibe" => Ok(SupervisorRuntime::Vibe),
+        "antigravity" | "agy" => Ok(SupervisorRuntime::Antigravity),
         _ => bail!("selector runtime '{runtime}' is not executable by the supervisor"),
     }
 }
@@ -5500,6 +5934,11 @@ pub(super) mod tests {
     include!("deepseek_selection_tests.rs");
     #[cfg(target_os = "linux")]
     include!("vibe_selection_tests.rs");
+    #[cfg(target_os = "linux")]
+    mod multi_runtime_selection_tests {
+        use super::*;
+        include!("multi_runtime_selection_tests.rs");
+    }
     #[cfg(target_os = "linux")]
     mod normal_intake {
         include!("normal_intake_tests.rs");
@@ -5662,11 +6101,6 @@ pub(super) mod tests {
                                     .context("baseline choice")?
                                     .candidate
                             );
-                            assert_eq!(choice.candidate.runtime, "codex");
-                            assert!(decision
-                                .candidate_set
-                                .iter()
-                                .all(|candidate| candidate.candidate.runtime != "vibe"));
                             continue;
                         }
                         assert_eq!(
@@ -5720,9 +6154,11 @@ pub(super) mod tests {
             for (program, prior) in [(false, true), (true, false)] {
                 let _binding = bind_program(&repo, program)?;
                 let _prior = if prior {
-                    Some(bind_prior(&repo)?)
+                    bind_prior(&repo)?
                 } else {
-                    None
+                    super::super::super::prior_input::bind_test_priors_without_runtime(
+                        &repo, "vibe",
+                    )?
                 };
                 for accounts in [
                     vec![],
@@ -5764,12 +6200,12 @@ pub(super) mod tests {
             let (_temporary, repo) = super::super::super::tests::injected_repository();
             let _binding = bind_program(&repo, true)?;
             let _prior = bind_prior(&repo)?;
+            // Roles whose task class has no matching class_fit in bind_prior still reject without fallback.
             for role in [
                 AgentRole::Researcher,
                 AgentRole::Auditor,
                 AgentRole::GateClassifier,
                 AgentRole::Supervisor,
-                AgentRole::ChildOrchestrator,
             ] {
                 let refused = resolve(&mut plan_for(role)?, &[], false)?;
                 assert!(refused.selection_preflight_failure.is_some(), "{role:?}");
@@ -5788,12 +6224,37 @@ pub(super) mod tests {
                         .disposition,
                     selection::DebugOverrideDisposition::Rejected
                 );
-                assert!(refused.decisions.iter().all(|event| event
-                    .provenance
-                    .candidate_set
-                    .iter()
-                    .all(|candidate| candidate.candidate.runtime != "vibe")));
             }
+            // ChildOrchestrator shares AUTOMATIC_SELECTION_TASK_CLASS and is admitted when prior-backed.
+            let admitted = resolve(&mut plan_for(AgentRole::ChildOrchestrator)?, &[], false)?;
+            assert!(
+                admitted.selection_preflight_failure.is_none(),
+                "{:?}",
+                admitted.selection_preflight_failure
+            );
+            let child_decision = &admitted
+                .decisions
+                .iter()
+                .find(|event| event.role == AgentRole::ChildOrchestrator)
+                .context("ChildOrchestrator decision")?
+                .provenance;
+            assert_eq!(
+                child_decision
+                    .choice
+                    .as_ref()
+                    .context("ChildOrchestrator choice")?
+                    .candidate
+                    .runtime,
+                "vibe"
+            );
+            assert_eq!(
+                child_decision
+                    .debug_override
+                    .as_ref()
+                    .context("ChildOrchestrator override receipt")?
+                    .disposition,
+                selection::DebugOverrideDisposition::Applied
+            );
             Ok(())
         }
 
@@ -5897,6 +6358,7 @@ pub(super) mod tests {
                         previous_choice: None,
                         previous_catalog_digest: None,
                         environment_rejections: Vec::new(),
+                        review_author_runtime: None,
                         accepted_task_cost_context: None,
                         accepted_task_cost_observations: Vec::new(),
                     },
@@ -6363,11 +6825,12 @@ pub(super) mod tests {
 
     #[test]
     fn executable_review_auditor_selects_strongest_eligible_live_model() -> Result<()> {
-        let catalog = CodexRuntimeModelCatalog::from_slugs([
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs([
             FRONTIER_PROFILE_MODEL,
             ECONOMY_PROFILE_MODEL,
             BALANCED_PROFILE_MODEL,
         ])?;
+        catalog.client_version = Some("0.169.1".to_string());
 
         let selected = catalog.select_executable_review_auditor()?;
 
@@ -6390,7 +6853,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn every_codex_role_requires_61_sol_and_preserves_effort_and_authority_gates() -> Result<()> {
+    fn every_codex_role_ranks_compatible_models_and_preserves_effort_and_authority_gates(
+    ) -> Result<()> {
         let _policy = bind_fixture_routing_policy()?;
         let catalog = codex_catalog()?;
         let advertised = AdvertisedCatalogSet::empty();
@@ -6404,7 +6868,7 @@ pub(super) mod tests {
             AgentRole::GateClassifier,
             AgentRole::Auditor,
         ] {
-            let input = selection_input_for_role(SelectionInputForRoleArgs {
+            let mut input = selection_input_for_role(SelectionInputForRoleArgs {
                 role,
                 runtime: SupervisorRuntime::Codex,
                 catalog: &catalog,
@@ -6420,20 +6884,23 @@ pub(super) mod tests {
                     previous_choice: None,
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
+                    review_author_runtime: None,
                     accepted_task_cost_context: None,
                     accepted_task_cost_observations: Vec::new(),
                 },
                 debug_override: None,
                 history: None,
             })?;
+            input.catalogs[0].revision = "codex-0.169.1".into();
             let decision = select_with_live_switch_cost(&input)?;
             let choice = decision
                 .choice
                 .as_ref()
                 .with_context(|| format!("{role:?}: {}", decision.decision_reason))?;
-            assert_eq!(choice.candidate.model, "gpt-6.1-sol");
+            assert_eq!(choice.candidate.runtime, "codex");
             let mut reference = input.clone();
-            reference.constraints.allowed_models = ["gpt-6.1-sol".into()].into_iter().collect();
+            reference.constraints.allowed_models =
+                [choice.candidate.model.clone()].into_iter().collect();
             assert_eq!(
                 choice.candidate.effort,
                 selection::select(&reference)?
@@ -6445,46 +6912,45 @@ pub(super) mod tests {
             if role != AgentRole::Worker {
                 assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
             }
-            assert!(decision
+            // Compatible models remain eligible for objective ranking (no single-model lock).
+            let eligible_models: std::collections::BTreeSet<&str> = decision
                 .candidate_set
                 .iter()
-                .all(|c| c.candidate.model == "gpt-6.1-sol" || !c.eligible));
-            let mut absent = input.clone();
-            absent.catalogs[0]
-                .models
-                .retain(|m| m.model != "gpt-6.1-sol");
-            let refused = select_with_live_switch_cost(&absent)?;
+                .filter(|c| c.eligible)
+                .map(|c| c.candidate.model.as_str())
+                .collect();
+            assert!(
+                eligible_models.len() >= 2,
+                "{role:?} should keep multiple compatible models eligible: {eligible_models:?}"
+            );
+            // When all models are unavailable, selection fails closed with clear guidance.
+            let mut unavailable = input.clone();
+            for model in &mut unavailable.catalogs[0].models {
+                model.available = false;
+            }
+            let refused = select_with_live_switch_cost(&unavailable)?;
             assert!(refused.choice.is_none());
             let message = selection_refusal_message(&refused, role);
             assert!(
-                message.contains("gpt-6.1-sol") && message.contains("0.162.0"),
+                message.contains("no usable codex model") && message.contains("0.177.0"),
                 "{message}"
             );
-            // An authored legacy-model override cannot bypass the runtime policy.
-            absent.constraints.allow_debug_override = true;
-            absent.debug_override = Some(DebugOverride {
-                candidate: CandidateKey {
-                    runtime: "codex".into(),
-                    model: "gpt-5.6-sol".into(),
-                    effort: SelectorEffort::Xhigh,
-                },
-                requested_by: "test".into(),
-                reason: "legacy override must fail closed".into(),
-            });
-            assert!(select_with_live_switch_cost(&absent)?.choice.is_none());
         }
         Ok(())
     }
 
     #[test]
-    fn every_codex_role_uses_62_sol_when_the_catalog_offers_it() -> Result<()> {
+    fn every_codex_role_evaluates_62_sol_alongside_other_compatible_models() -> Result<()> {
         let _policy = bind_fixture_routing_policy()?;
         let priors = selection::built_in_prior_dataset()?;
         let catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
             priors
                 .models
                 .iter()
-                .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+                .filter(|prior| {
+                    prior.runtime == runtime_name(SupervisorRuntime::Codex)
+                        && prior.model != "gpt-6.3-astra"
+                })
                 .map(|prior| prior.model.clone()),
         )?);
         let advertised = AdvertisedCatalogSet::empty();
@@ -6498,7 +6964,7 @@ pub(super) mod tests {
             AgentRole::GateClassifier,
             AgentRole::Auditor,
         ] {
-            let input = selection_input_for_role(SelectionInputForRoleArgs {
+            let mut input = selection_input_for_role(SelectionInputForRoleArgs {
                 role,
                 runtime: SupervisorRuntime::Codex,
                 catalog: &catalog,
@@ -6514,25 +6980,41 @@ pub(super) mod tests {
                     previous_choice: None,
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
+                    review_author_runtime: None,
                     accepted_task_cost_context: None,
                     accepted_task_cost_observations: Vec::new(),
                 },
                 debug_override: None,
                 history: None,
             })?;
+            input.catalogs[0].revision = "codex-0.169.1".into();
             let decision = select_with_live_switch_cost(&input)?;
             let choice = decision
                 .choice
                 .as_ref()
                 .with_context(|| format!("{role:?}: {}", decision.decision_reason))?;
-            assert_eq!(choice.candidate.model, "gpt-6.2-sol");
+            assert_eq!(choice.candidate.runtime, "codex");
             if role != AgentRole::Worker {
                 assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
             }
-            assert!(decision
-                .candidate_set
-                .iter()
-                .all(|c| c.candidate.model == "gpt-6.2-sol" || !c.eligible));
+            assert!(
+                decision
+                    .candidate_set
+                    .iter()
+                    .any(|c| c.candidate.model == "gpt-6.2-sol" && c.eligible),
+                "{role:?}: gpt-6.2-sol should be eligible"
+            );
+            assert!(
+                decision
+                    .candidate_set
+                    .iter()
+                    .filter(|c| c.eligible)
+                    .map(|c| c.candidate.model.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 2,
+                "{role:?}: other compatible models should remain eligible alongside gpt-6.2-sol"
+            );
         }
         Ok(())
     }
@@ -6575,7 +7057,8 @@ pub(super) mod tests {
 
     #[test]
     fn executable_review_auditor_returns_authority_and_selector_provenance() -> Result<()> {
-        let catalog = CodexRuntimeModelCatalog::from_slugs([FRONTIER_PROFILE_MODEL])?;
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs([FRONTIER_PROFILE_MODEL])?;
+        catalog.client_version = Some("0.169.1".to_string());
 
         let selected = catalog.select_executable_review_auditor()?;
         let provenance = &selected.provenance;
@@ -6620,6 +7103,63 @@ pub(super) mod tests {
                             .contains(&AuthorityRole::ReviewAuditor)
                 })
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn executable_review_auditor_selects_non_codex_runtime_catalogs() -> Result<()> {
+        let claude = RuntimeModelCatalog::OperatorDeclared
+            .select_executable_review_auditor(SupervisorRuntime::ClaudeCode)?;
+        assert_eq!(claude.candidate.runtime, "claude-code");
+        assert!(
+            matches!(
+                claude.candidate.model.as_str(),
+                "claude-opus-4-6" | "claude-sonnet-4-6"
+            ),
+            "unexpected Claude auditor model: {}",
+            claude.candidate.model
+        );
+        assert!(claude.candidate.effort >= SelectorEffort::Xhigh);
+        assert_eq!(
+            claude.authority.selected_capability,
+            ModelCapabilityClass::CriticalJudgment
+        );
+
+        let vibe = RuntimeModelCatalog::OperatorDeclared
+            .select_executable_review_auditor(SupervisorRuntime::Vibe)?;
+        assert_eq!(vibe.candidate.runtime, "vibe");
+        assert_eq!(vibe.candidate.model, "mistral-large-4-0");
+        assert!(vibe.candidate.effort >= SelectorEffort::Xhigh);
+
+        let multi = select_executable_review_auditor_from_catalogs(&[
+            (
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+            (
+                SupervisorRuntime::Vibe,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+        ])?;
+        assert!(
+            matches!(multi.candidate.runtime.as_str(), "claude-code" | "vibe"),
+            "unexpected multi-runtime auditor: {}",
+            multi.candidate.runtime
+        );
+        assert!(multi.candidate.effort >= SelectorEffort::Xhigh);
+
+        assert!(select_executable_review_auditor_from_catalogs(&[]).is_err());
+        assert!(select_executable_review_auditor_from_catalogs(&[
+            (
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+            (
+                SupervisorRuntime::ClaudeCode,
+                RuntimeModelCatalog::OperatorDeclared,
+            ),
+        ])
+        .is_err());
         Ok(())
     }
 
@@ -7246,6 +7786,7 @@ pub(super) mod tests {
                 previous_choice: None,
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -7395,8 +7936,8 @@ pub(super) mod tests {
             .choice
             .as_ref()
             .context("adjusted worker choice")?;
-        assert_eq!(adjusted_choice.candidate.model, "gpt-6.1-sol");
-        assert_eq!(default_choice.candidate.model, "gpt-6.1-sol");
+        assert_eq!(adjusted_choice.candidate.runtime, "codex");
+        assert_eq!(default_choice.candidate.runtime, "codex");
         assert_ne!(
             adjusted_worker.provenance.resolved_objective_profile,
             default_worker.provenance.resolved_objective_profile
@@ -8381,6 +8922,7 @@ pub(super) mod tests {
             parent_result: Some(result),
             parent_cause: Some("parent_terminal_result".to_string()),
             failure_class,
+            quality_failure_mode: None,
             costs: AttemptAttributableCosts {
                 execution_cost_microunits: Some(50_000),
                 review_cost_microunits: Some(10_000),
@@ -8628,17 +9170,8 @@ pub(super) mod tests {
         let mut grok_pool = worker_input.pools[0].clone();
         grok_pool.runtime = "grok".into();
         worker_input.pools.push(grok_pool);
-        let priors = selection::built_in_prior_dataset()?;
-        let withdrawn_catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
-            priors
-                .models
-                .iter()
-                .filter(|prior| {
-                    prior.runtime == runtime_name(SupervisorRuntime::Codex)
-                        && prior.model != previous.model
-                })
-                .map(|prior| prior.model.clone()),
-        )?);
+        let withdrawn_catalog =
+            RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.2-astra"])?);
 
         let reselection = reselect_roles_from_supplied_catalog_snapshot(
             &mut state,
@@ -8891,17 +9424,8 @@ pub(super) mod tests {
         let mut grok_pool = worker_input.pools[0].clone();
         grok_pool.runtime = "grok".into();
         worker_input.pools.push(grok_pool);
-        let priors = selection::built_in_prior_dataset()?;
-        let withdrawn_catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
-            priors
-                .models
-                .iter()
-                .filter(|prior| {
-                    prior.runtime == runtime_name(SupervisorRuntime::Codex)
-                        && prior.model != previous.model
-                })
-                .map(|prior| prior.model.clone()),
-        )?);
+        let withdrawn_catalog =
+            RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.2-astra"])?);
 
         let reselection = reselect_roles_from_supplied_catalog_snapshot(
             &mut state,
@@ -8955,7 +9479,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn typed_environment_rejection_never_falls_back_to_another_codex_model() -> Result<()> {
+    fn typed_environment_rejection_forbids_rejected_candidate_and_reselects() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
         let (catalog, mut state) = automatic_state()?;
         let previous = state.decisions[&AgentRole::Worker]
@@ -8964,7 +9488,7 @@ pub(super) mod tests {
             .unwrap()
             .candidate
             .clone();
-        assert_eq!(previous.model, "gpt-6.1-sol");
+        assert_eq!(previous.runtime, "codex");
         let rejection = TypedSelectorEnvironmentRejection {
             role: AgentRole::Worker,
             rejection: selection::EnvironmentRejectionState {
@@ -8984,7 +9508,6 @@ pub(super) mod tests {
             &[rejection],
         )?;
         let decision = &reselection.decisions[0].1;
-        assert!(decision.environment_fallback.is_none());
         assert_eq!(
             decision.normalized_input.signals.previous_choice.as_ref(),
             Some(&previous)
@@ -8996,9 +9519,8 @@ pub(super) mod tests {
         let choice = decision
             .choice
             .as_ref()
-            .context("same-model effort recovery")?;
-        assert_eq!(choice.candidate.model, "gpt-6.1-sol");
-        assert_ne!(choice.candidate.effort, previous.effort);
+            .context("recovery candidate after environment rejection")?;
+        assert_ne!(choice.candidate, previous);
         Ok(())
     }
 
@@ -9830,6 +10352,7 @@ pub(super) mod tests {
                 previous_choice: None,
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -9895,6 +10418,7 @@ pub(super) mod tests {
                 previous_choice: None,
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -12116,6 +12640,7 @@ pub(super) mod tests {
                 previous_choice: None,
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -12996,6 +13521,7 @@ pub(super) mod tests {
                     previous_choice: None,
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
+                    review_author_runtime: None,
                     accepted_task_cost_context: None,
                     accepted_task_cost_observations: Vec::new(),
                 },
@@ -13466,6 +13992,7 @@ pub(super) mod tests {
                 previous_choice: None,
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -13525,6 +14052,7 @@ pub(super) mod tests {
                 previous_choice: None,
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -13664,5 +14192,52 @@ pub(super) mod tests {
         }
         assert_eq!(current_routing_policy(), Some(frozen));
         Ok(())
+    }
+
+    #[test]
+    fn quota_window_and_rfc3339_parsers_project_reset_remaining_ratio() {
+        assert_eq!(parse_quota_window_seconds("5h"), Some(18_000));
+        assert_eq!(parse_quota_window_seconds("7d"), Some(604_800));
+        assert_eq!(parse_quota_window_seconds("30m"), Some(1_800));
+        assert_eq!(parse_quota_window_seconds("invalid"), None);
+        let captured = parse_quota_rfc3339_seconds("2026-12-19T00:00:00Z").expect("captured");
+        let resets = parse_quota_rfc3339_seconds("2026-12-19T02:30:00Z").expect("resets");
+        assert_eq!(resets - captured, 9_000);
+        let ratio = ((resets - captured) as f64 / 18_000.0 * 10_000.0).round() as u16;
+        assert_eq!(ratio, 5_000);
+        // Reject malformed dates, non-numeric fractional seconds, huge years, and invalid offsets.
+        for bad in [
+            "2026-02-31T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-12-19T00:00:00.abcZ",
+            "2026-12-19T00:00:00.Z",
+            "2026-12-19T00:00:00+25:00",
+            "2026-12-19T00:00:00-00:99",
+            "2026-12-19T12:34:60Z",
+            "9999999999999-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_quota_rfc3339_seconds(bad), None, "must reject {bad}");
+        }
+        assert!(parse_quota_rfc3339_seconds("2024-02-29T12:34:56.789+09:00").is_some());
+
+        // Multi-window effective pressure: a 90%-used window with 5% left (4.5% effective)
+        // must not mask an 85%-used window with 95% left (80.75% effective).
+        let short_reset = snapshot_reset_remaining_basis_points(
+            Some("2026-12-19T00:15:00Z"),
+            "2026-12-19T00:00:00Z",
+            Some("5h"),
+        );
+        let long_reset = snapshot_reset_remaining_basis_points(
+            Some("2026-12-25T15:36:00Z"),
+            "2026-12-19T00:00:00Z",
+            Some("7d"),
+        );
+        assert_eq!(short_reset, Some(500));
+        assert_eq!(long_reset, Some(9_500));
+        let winner = [(9_000_u16, short_reset), (8_500_u16, long_reset)]
+            .into_iter()
+            .max_by_key(|&(raw, reset)| effective_window_pressure_bp(raw, reset))
+            .unwrap();
+        assert_eq!(winner, (8_500, Some(9_500)));
     }
 }

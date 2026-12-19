@@ -99,7 +99,7 @@ mod codex_parent_evidence;
 mod deepseek_boundary_tests;
 mod deepseek_capture;
 mod deepseek_writable;
-mod vibe;
+pub(crate) mod vibe;
 
 pub use vibe::{ProviderCapacityFailure, VibeUsageCapture};
 #[allow(dead_code, unused_imports)]
@@ -151,6 +151,13 @@ const MAX_CREDENTIAL_REDACTION_PATTERN_BYTES: usize = 128 * 1024;
 const CREDENTIAL_REDACTION: &[u8] = b"[REDACTED]";
 const CODEX_MINIMUM_VERSION: (u64, u64, u64) = (0, 138, 0);
 const CODEX_DUPLEX_AUDITED_VERSIONS: &[(u64, u64, u64)] = &[(0, 144, 4), (0, 162, 0), (0, 169, 1)];
+const CODEX_DUPLEX_MIN_FORWARD_VERSION: (u64, u64, u64) = (0, 169, 1);
+
+fn is_supported_duplex_app_server_version(version: (u64, u64, u64)) -> bool {
+    CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version)
+        || (version.0 == CODEX_DUPLEX_MIN_FORWARD_VERSION.0
+            && version >= CODEX_DUPLEX_MIN_FORWARD_VERSION)
+}
 const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
 const OUTER_SYSTEMD_POLICY_ID: &str = "mars_external_codex_outer_systemd_v1";
 const INNER_CODEX_POLICY_ID: &str = "mars_external_codex_inner_v1";
@@ -251,6 +258,7 @@ enum ExternalExecutionRuntime {
 pub(crate) struct CodexRuntimeModelCatalog {
     slugs: BTreeSet<String>,
     effort_metadata: std::collections::BTreeMap<String, CodexModelEffortMetadata>,
+    pub(crate) client_version: Option<String>,
     pub(crate) probe_receipt: Option<HelperProcessReceipt>,
 }
 
@@ -277,6 +285,10 @@ impl CodexRuntimeModelCatalog {
             .map_err(anyhow::Error::msg)?;
         let mut catalog =
             Self::from_slugs(models.models.iter().map(|model| model.model_id.clone()))?;
+        catalog.client_version = models
+            .provenance
+            .as_ref()
+            .and_then(|provenance| provenance.client_version.clone());
         for model in &models.models {
             catalog.effort_metadata.insert(
                 model.model_id.clone(),
@@ -313,6 +325,7 @@ impl CodexRuntimeModelCatalog {
         Ok(Self {
             slugs: validated,
             effort_metadata: Default::default(),
+            client_version: None,
             probe_receipt: None,
         })
     }
@@ -434,6 +447,9 @@ pub struct ExternalAgentCommand {
     /// Sealed opt-in for the verified managed read-only Codex parent app-server.
     /// Ordinary children, researchers, and workers stay off this route.
     codex_managed_readonly_route: CodexManagedReadonlyRoute,
+    /// Sealed opt-in for a non-Codex captured-envelope managed parent continuation.
+    /// Carries no inbox endpoint and no initial worker-request contract.
+    captured_envelope_continuation: bool,
     /// Selector-issued private admission; never reconstructed from report flags.
     selected_merge_arbiter: Option<std::sync::Arc<SelectedMergeArbiterAdmission>>,
 }
@@ -1917,6 +1933,38 @@ impl ExternalAgentCommand {
             && self.writable_launch_target == WritableLaunchTarget::ManagedChildWorktree
     }
 
+    /// Separate read-only CAM OAuth path for Claude Code Researcher, Auditor,
+    /// GateClassifier, and read-only ChildOrchestrator launches (never relaxes
+    /// writable-worker reservation or confinement invariants).
+    pub(crate) fn uses_live_claude_read_only_managed_oauth(&self) -> bool {
+        self.invocation == ExternalAgentInvocation::ClaudeCode
+            && self.workspace_access == WorkspaceAccess::ReadOnly
+            && self.runtime_adapter.as_ref().is_some_and(|adapter| {
+                adapter.argument_template
+                    == crate::runtime_adapter::claude::read_only_argument_template()
+            })
+    }
+
+    /// True for any live Claude Code launch backed by CAM Managed OAuth
+    /// (either writable terminal Worker or read-only Researcher/Auditor/
+    /// GateClassifier/ChildOrchestrator).
+    pub(crate) fn uses_live_claude_managed_oauth(&self) -> bool {
+        self.uses_live_claude_managed_worker_budget()
+            || self.uses_live_claude_read_only_managed_oauth()
+    }
+
+    /// True when this command is a non-Codex read-only managed `ChildOrchestrator`
+    /// using `ControlTransport::SupervisorCapturedEnvelope` (keeps supervisor-held
+    /// frozen-inbox binding without exposing loopback IPC env vars to the child).
+    pub(crate) fn is_captured_envelope_managed_parent(&self) -> bool {
+        self.invocation != ExternalAgentInvocation::CodexSupervisor
+            && self.workspace_access == WorkspaceAccess::ReadOnly
+            && self
+                .agent_lifecycle
+                .as_ref()
+                .is_some_and(|identity| identity.role == AgentRole::ChildOrchestrator.as_str())
+    }
+
     pub(crate) fn uses_gemini_bridge(&self) -> bool {
         self.invocation == ExternalAgentInvocation::GeminiCli
     }
@@ -2206,6 +2254,47 @@ impl ExternalAgentCommand {
             "Claude managed-Worker reservation identity binding is missing".to_string()
         })?;
         Ok((bound.reservation_id, bound.claude_managed_launch.auth_mode))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn claude_read_only_broker_binding(&self) -> Result<(u64, ClaudeAuthMode), String> {
+        if !self.uses_live_claude_read_only_managed_oauth() {
+            return Err(
+                "Claude read-only broker binding requires the immutable read-only OAuth contract"
+                    .to_string(),
+            );
+        }
+        let adapter = self
+            .runtime_adapter
+            .as_ref()
+            .ok_or_else(|| "Claude read-only launch has no adapter binding".to_string())?;
+        adapter
+            .claude_read_only_launch_contract(&LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            })
+            .ok_or_else(|| {
+                "Claude read-only launch failed immutable --tools Read,Glob,Grep contract check"
+                    .to_string()
+            })?;
+        let lifecycle = self.agent_lifecycle.as_ref().ok_or_else(|| {
+            "Claude read-only managed OAuth launch requires a bound agent lifecycle".to_string()
+        })?;
+        let digest = sha256_hex(
+            format!(
+                "claude-read-only-oauth\n{}\n{}\n{}\n{}",
+                lifecycle.run_id,
+                lifecycle.task_id,
+                lifecycle.role,
+                self.cwd.display()
+            )
+            .as_bytes(),
+        );
+        let binding_id = u64::from_str_radix(&digest[..16], 16).unwrap_or(1).max(1);
+        Ok((binding_id, ClaudeAuthMode::ManagedOAuth))
     }
 }
 
@@ -2996,6 +3085,18 @@ pub(crate) const WRITABLE_VIBE_CONFINEMENT_PROOF_STALE: &str =
     "writable_vibe_confinement_proof_stale";
 pub(crate) const WRITABLE_VIBE_CONFINEMENT_UNVERIFIED: &str =
     "writable_vibe_confinement_unverified";
+pub(crate) const WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED: &str =
+    "writable_antigravity_terminal_worker_required";
+pub(crate) const WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING: &str =
+    "writable_antigravity_selection_evidence_missing";
+pub(crate) const WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE: &str =
+    "writable_antigravity_selection_evidence_stale";
+pub(crate) const WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED: &str =
+    "writable_antigravity_adapter_configuration_unverified";
+pub(crate) const WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_MISSING: &str =
+    "writable_antigravity_confinement_proof_missing";
+pub(crate) const WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_STALE: &str =
+    "writable_antigravity_confinement_proof_stale";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WritableRuntimeSelectionEvidence {
@@ -3024,10 +3125,7 @@ impl WritableRuntimeSelectionEvidence {
                 resolve_claude_native_program_identity(&command.program, &command.cwd)?;
             if !claude::admitted_native_executable(&resolved, &digest) {
                 bail!(
-                    "{WRITABLE_CLAUDE_ADAPTER_CONFIGURATION_UNVERIFIED}: writable Claude requires admitted native {} executable {} with SHA-256 {}",
-                    claude::CLAUDE_NATIVE_VERSION,
-                    claude::CLAUDE_NATIVE_EXECUTABLE,
-                    claude::CLAUDE_NATIVE_SHA256
+                    "{WRITABLE_CLAUDE_ADAPTER_CONFIGURATION_UNVERIFIED}: writable Claude requires a canonical executable path with a valid SHA-256 digest"
                 );
             }
             Some(digest)
@@ -3301,6 +3399,7 @@ pub enum ExternalAgentInvocation {
     GeminiCli,
     DeepSeek,
     Vibe,
+    Antigravity,
 }
 
 impl ExternalAgentInvocation {
@@ -3313,6 +3412,7 @@ impl ExternalAgentInvocation {
                 | Self::GeminiCli
                 | Self::DeepSeek
                 | Self::Vibe
+                | Self::Antigravity
         )
     }
 
@@ -3325,6 +3425,7 @@ impl ExternalAgentInvocation {
             Self::GeminiCli => Some(AdapterId::GeminiCli),
             Self::DeepSeek => Some(AdapterId::DeepSeek),
             Self::Vibe => Some(AdapterId::Vibe),
+            Self::Antigravity => Some(AdapterId::Antigravity),
         }
     }
 }
@@ -3970,7 +4071,9 @@ fn canonicalize_sandbox_denials(
 }
 
 impl ExternalAgentCommand {
-    pub fn codex(
+    /// Runtime-agnostic constructor for a supervised child or worker launch.
+    /// Call `.with_runtime_adapter(runtime, config)` to bind any non-Codex CLI adapter.
+    pub fn for_supervised_launch(
         program: impl Into<PathBuf>,
         cwd: impl Into<PathBuf>,
         prompt: impl Into<PathBuf>,
@@ -4020,6 +4123,7 @@ impl ExternalAgentCommand {
             codex_development_network_enabled: false,
             read_only_target_executable_pin: None,
             codex_managed_readonly_route: CodexManagedReadonlyRoute::Off,
+            captured_envelope_continuation: false,
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
@@ -4027,7 +4131,21 @@ impl ExternalAgentCommand {
         }
     }
 
-    pub fn codex_read_only_consultant(
+    /// Backwards-compatible alias for [`Self::for_supervised_launch`].
+    pub fn codex(
+        program: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+        prompt: impl Into<PathBuf>,
+        json_log: impl Into<PathBuf>,
+        output_last_message: impl Into<PathBuf>,
+        timeout: Duration,
+    ) -> Self {
+        Self::for_supervised_launch(program, cwd, prompt, json_log, output_last_message, timeout)
+    }
+
+    /// Runtime-agnostic constructor for a read-only consultant launch.
+    /// Preserves consultant invocation semantics distinct from supervised turns.
+    pub fn for_read_only_consultant(
         program: impl Into<PathBuf>,
         cwd: impl Into<PathBuf>,
         prompt: impl Into<PathBuf>,
@@ -4077,11 +4195,24 @@ impl ExternalAgentCommand {
             codex_development_network_enabled: false,
             read_only_target_executable_pin: None,
             codex_managed_readonly_route: CodexManagedReadonlyRoute::Off,
+            captured_envelope_continuation: false,
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
             cursor_run_account_binding: None,
         }
+    }
+
+    /// Backwards-compatible alias for [`Self::for_read_only_consultant`].
+    pub fn codex_read_only_consultant(
+        program: impl Into<PathBuf>,
+        cwd: impl Into<PathBuf>,
+        prompt: impl Into<PathBuf>,
+        json_log: impl Into<PathBuf>,
+        output_last_message: impl Into<PathBuf>,
+        timeout: Duration,
+    ) -> Self {
+        Self::for_read_only_consultant(program, cwd, prompt, json_log, output_last_message, timeout)
     }
 
     pub fn claude_consultant(
@@ -4134,6 +4265,7 @@ impl ExternalAgentCommand {
             codex_development_network_enabled: false,
             read_only_target_executable_pin: None,
             codex_managed_readonly_route: CodexManagedReadonlyRoute::Off,
+            captured_envelope_continuation: false,
             selected_merge_arbiter: None,
             claude_run_account_binding: None,
             gemini_run_account_binding: None,
@@ -4248,6 +4380,7 @@ impl ExternalAgentCommand {
                 RuntimeId::GeminiCli => ExternalAgentInvocation::GeminiCli,
                 RuntimeId::DeepSeek => ExternalAgentInvocation::DeepSeek,
                 RuntimeId::Vibe => ExternalAgentInvocation::Vibe,
+                RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
                 RuntimeId::Codex | RuntimeId::Fake => {
                     return self;
                 }
@@ -4310,6 +4443,7 @@ impl ExternalAgentCommand {
                 | RuntimeId::GeminiCli
                 | RuntimeId::Cursor
                 | RuntimeId::Vibe
+                | RuntimeId::Antigravity
         ) || !non_delegating_terminal_worker
         {
             let reason = if runtime == RuntimeId::ClaudeCode {
@@ -4318,6 +4452,8 @@ impl ExternalAgentCommand {
                 WRITABLE_GEMINI_TERMINAL_WORKER_REQUIRED
             } else if runtime == RuntimeId::Vibe {
                 WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+            } else if runtime == RuntimeId::Antigravity {
+                WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
             } else {
                 WRITABLE_GROK_TERMINAL_WORKER_REQUIRED
             };
@@ -4331,6 +4467,7 @@ impl ExternalAgentCommand {
             RuntimeId::GeminiCli => ExternalAgentInvocation::GeminiCli,
             RuntimeId::Cursor => ExternalAgentInvocation::Cursor,
             RuntimeId::Vibe => ExternalAgentInvocation::Vibe,
+            RuntimeId::Antigravity => ExternalAgentInvocation::Antigravity,
             _ => unreachable!("filtered above"),
         };
         if self.invocation != expected_invocation {
@@ -4340,22 +4477,33 @@ impl ExternalAgentCommand {
                 WRITABLE_GEMINI_SELECTION_EVIDENCE_STALE
             } else if runtime == RuntimeId::Vibe {
                 WRITABLE_VIBE_SELECTION_EVIDENCE_STALE
+            } else if runtime == RuntimeId::Antigravity {
+                WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE
             } else {
                 WRITABLE_GROK_SELECTION_EVIDENCE_STALE
             };
             bail!("{reason}: selected native runtime does not match the executable invocation");
         }
-        if runtime == RuntimeId::Vibe {
-            // Vibe is admitted only for the writable execution-phase terminal
-            // Worker: the exact Worker lifecycle role and the AssignmentChild
-            // process kind, never a ParentAuditor or any other phase.
+        if matches!(runtime, RuntimeId::Vibe | RuntimeId::Antigravity) {
+            let reason = if runtime == RuntimeId::Vibe {
+                WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+            } else {
+                WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
+            };
+            let label = if runtime == RuntimeId::Vibe {
+                "Vibe"
+            } else {
+                "Antigravity"
+            };
+            // Writable Vibe and Antigravity are admitted only for the writable
+            // execution-phase terminal Worker: the exact Worker lifecycle role
+            // and the AssignmentChild process kind, never a ParentAuditor or
+            // any other phase.
             let identity = self.agent_lifecycle.as_ref().with_context(|| {
-                format!("{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the exact Worker lifecycle binding")
+                format!("{reason}: writable {label} requires the exact Worker lifecycle binding")
             })?;
             if identity.role != "worker" {
-                bail!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the Worker lifecycle role"
-                );
+                bail!("{reason}: writable {label} requires the Worker lifecycle role");
             }
             // Selection precedes issuance of the assignment process grant.
             // The execution boundary requires AssignmentChild once the grant
@@ -4364,9 +4512,7 @@ impl ExternalAgentCommand {
                 .assignment_process_launch_kind
                 .is_some_and(|kind| kind != AssignmentProcessLaunchKind::AssignmentChild)
             {
-                bail!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the AssignmentChild process kind"
-                );
+                bail!("{reason}: writable {label} requires the AssignmentChild process kind");
             }
         }
         self.writable_runtime_selection = Some(WritableRuntimeSelectionEvidence::from_command(
@@ -4683,6 +4829,41 @@ impl ExternalAgentCommand {
                 .vibe_launch_contract(&context)
                 .with_context(|| WRITABLE_VIBE_ADAPTER_CONFIGURATION_UNVERIFIED.to_string());
         }
+        if runtime == RuntimeId::Antigravity {
+            if self.invocation != ExternalAgentInvocation::Antigravity
+                || self.workspace_access != WorkspaceAccess::ReadWrite
+                || self.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
+            {
+                bail!("writable Antigravity requires an admitted managed-child worktree launch");
+            }
+            let selected = self
+                .writable_runtime_selection
+                .as_ref()
+                .with_context(|| WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING.to_string())?;
+            if !selected.matches_command(self, RuntimeId::Antigravity)
+                || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
+            {
+                bail!("{WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_STALE}: writable Antigravity selection evidence is missing or stale");
+            }
+            let config = self.runtime_adapter.as_ref().with_context(|| {
+                format!("{WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED}: writable Antigravity requires the immutable adapter configuration")
+            })?;
+            if config.binary_path() != self.program {
+                bail!("{WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED}: Antigravity executable differs from its adapter");
+            }
+            let context = LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            };
+            return config
+                .antigravity_writable_launch_contract(&context)
+                .with_context(|| {
+                    WRITABLE_ANTIGRAVITY_ADAPTER_CONFIGURATION_UNVERIFIED.to_string()
+                });
+        }
         let capabilities = match runtime {
             RuntimeId::Grok => self.current_grok_writable_contract()?.capabilities(),
             RuntimeId::ClaudeCode => self.current_claude_writable_contract()?.capabilities(),
@@ -4747,11 +4928,13 @@ impl ExternalAgentCommand {
                 | RuntimeId::GeminiCli
                 | RuntimeId::Cursor
                 | RuntimeId::Vibe
+                | RuntimeId::Antigravity
         ) {
             return Ok(capabilities);
         }
         let gemini = runtime == RuntimeId::GeminiCli;
         let vibe = runtime == RuntimeId::Vibe;
+        let antigravity = runtime == RuntimeId::Antigravity;
         let selected = self.writable_runtime_selection.as_ref().with_context(|| {
             if runtime == RuntimeId::ClaudeCode {
                 format!("{WRITABLE_CLAUDE_SELECTION_EVIDENCE_MISSING}: writable Claude selection evidence disappeared before confinement verification")
@@ -4759,6 +4942,8 @@ impl ExternalAgentCommand {
                 format!("{WRITABLE_GEMINI_SELECTION_EVIDENCE_MISSING}: writable Gemini selection evidence disappeared before confinement verification")
             } else if vibe {
                 format!("{WRITABLE_VIBE_SELECTION_EVIDENCE_MISSING}: writable Vibe selection evidence disappeared before confinement verification")
+            } else if antigravity {
+                format!("{WRITABLE_ANTIGRAVITY_SELECTION_EVIDENCE_MISSING}: writable Antigravity selection evidence disappeared before confinement verification")
             } else {
                 format!("{WRITABLE_GROK_SELECTION_EVIDENCE_MISSING}: writable Grok selection evidence disappeared before confinement verification")
             }
@@ -4770,6 +4955,8 @@ impl ExternalAgentCommand {
                 format!("{WRITABLE_GEMINI_CONFINEMENT_PROOF_MISSING}: writable Gemini has no MARS-owned managed-worktree confinement proof")
             } else if vibe {
                 format!("{WRITABLE_VIBE_CONFINEMENT_PROOF_MISSING}: writable Vibe has no MARS-owned managed-worktree confinement proof")
+            } else if antigravity {
+                format!("{WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_MISSING}: writable Antigravity has no MARS-owned managed-worktree confinement proof")
             } else {
                 format!("{WRITABLE_GROK_CONFINEMENT_PROOF_MISSING}: writable Grok has no MARS-owned managed-worktree confinement proof")
             }
@@ -4789,6 +4976,8 @@ impl ExternalAgentCommand {
                 WRITABLE_GEMINI_CONFINEMENT_PROOF_STALE
             } else if vibe {
                 WRITABLE_VIBE_CONFINEMENT_PROOF_STALE
+            } else if antigravity {
+                WRITABLE_ANTIGRAVITY_CONFINEMENT_PROOF_STALE
             } else {
                 WRITABLE_GROK_CONFINEMENT_PROOF_STALE
             };
@@ -5095,6 +5284,85 @@ impl ExternalAgentCommand {
                     )?;
                 (contract.capabilities(), contract.subagents_disabled())
             }
+            AdapterId::ClaudeCode => {
+                if self.invocation != ExternalAgentInvocation::ClaudeCode {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                #[cfg(target_os = "linux")]
+                if crate::account_authority::claude_run_account_binding(&lifecycle.run_id).is_none()
+                {
+                    bail!("managed Claude parent requires an admitted CAM account binding");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed Claude parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed Claude parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .claude_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed Claude parent requires the immutable read-only --tools Read,Glob,Grep contract",
+                    )?;
+                (capabilities, true)
+            }
+            AdapterId::Vibe => {
+                if self.invocation != ExternalAgentInvocation::Vibe {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed Vibe parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed Vibe parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .vibe_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed Vibe parent requires the immutable read-only --enabled-tools read_file contract",
+                    )?;
+                (capabilities, true)
+            }
+            AdapterId::Antigravity => {
+                if self.invocation != ExternalAgentInvocation::Antigravity {
+                    bail!("managed parent runtime differs from its command invocation");
+                }
+                let config = self
+                    .runtime_adapter
+                    .as_ref()
+                    .context("managed Antigravity parent needs an adapter descriptor")?;
+                if config.binary_path() != self.program {
+                    bail!("managed Antigravity parent executable differs from descriptor");
+                }
+                let capabilities = config
+                    .antigravity_read_only_launch_contract(&LaunchContext {
+                        prompt: &self.prompt,
+                        model: self.model.as_deref(),
+                        effort: self.reasoning_effort.as_deref(),
+                        cwd: &self.cwd,
+                        output: &self.output_last_message,
+                    })
+                    .context(
+                        "managed Antigravity parent requires the immutable read-only --mode plan contract",
+                    )?;
+                return adapter
+                    .managed_parent_control_transport_with_post_turn_audit(capabilities)
+                    .map_err(anyhow::Error::msg);
+            }
             _ => bail!("managed parent lacks a verified account-bound native-off adapter contract"),
         };
         adapter
@@ -5123,6 +5391,17 @@ impl ExternalAgentCommand {
 
     pub(crate) fn codex_managed_readonly_continuation_enabled(&self) -> bool {
         self.codex_managed_readonly_route == CodexManagedReadonlyRoute::Continuation
+    }
+
+    /// Opt a non-Codex captured-envelope managed parent into continuation mode.
+    /// Carries no inbox endpoint and forbids initial worker-request instructions.
+    pub(crate) fn with_captured_envelope_continuation(mut self) -> Self {
+        self.captured_envelope_continuation = true;
+        self
+    }
+
+    pub(crate) fn captured_envelope_continuation_enabled(&self) -> bool {
+        self.captured_envelope_continuation
     }
 
     fn codex_managed_readonly_route_active(&self) -> bool {
@@ -5236,10 +5515,53 @@ impl ExternalAgentCommand {
     pub(crate) fn verify_assignment_messaging_protocol_instructions(&self) -> Result<()> {
         match self.codex_managed_readonly_route {
             CodexManagedReadonlyRoute::Off => {
+                const CAPTURED_ENVELOPE_MARKER: &[u8] =
+                    b"This transport has no dynamic worker-request tool and provides no acknowledgment during this turn.";
+                if self.captured_envelope_continuation {
+                    if self.assignment_messaging_launch.is_some() {
+                        bail!(
+                            "captured-envelope continuation must not bind an inbox endpoint at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    let existing = self.read_manifested_launch_prompt()?;
+                    if prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                        || prompt_includes_managed_worker_request_tool_appendix(&existing)
+                        || existing
+                            .windows(CAPTURED_ENVELOPE_MARKER.len())
+                            .any(|window| window == CAPTURED_ENVELOPE_MARKER)
+                    {
+                        bail!(
+                            "captured-envelope continuation prompt must not grant worker-request or loopback messaging instructions at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    return Ok(());
+                }
                 if self.assignment_messaging_launch.is_none() {
                     return Ok(());
                 }
                 let existing = self.read_manifested_launch_prompt()?;
+                if self.is_captured_envelope_managed_parent() {
+                    if prompt_includes_assignment_messaging_protocol_appendix(&existing)
+                        || prompt_includes_managed_worker_request_tool_appendix(&existing)
+                    {
+                        bail!(
+                            "captured-envelope managed parent prompt must not include Codex IPC or dynamic-tool appendices at {}",
+                            self.prompt.display()
+                        );
+                    }
+                    if existing
+                        .windows(CAPTURED_ENVELOPE_MARKER.len())
+                        .any(|window| window == CAPTURED_ENVELOPE_MARKER)
+                    {
+                        return Ok(());
+                    }
+                    bail!(
+                        "captured-envelope managed parent prompt is missing its captured-envelope contract at {}",
+                        self.prompt.display()
+                    );
+                }
                 if prompt_includes_assignment_messaging_protocol_appendix(&existing) {
                     return Ok(());
                 }
@@ -5944,6 +6266,315 @@ impl ExternalAgentRun {
 
     pub(crate) fn simulation_succeeded(&self) -> bool {
         self.exit_code == Some(0) && !self.timed_out && self.error.is_none() && !self.publishable
+    }
+
+    pub(crate) fn antigravity_research_paths(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<Vec<PathBuf>> {
+        if spec.invocation != ExternalAgentInvocation::Antigravity
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Antigravity researcher requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Antigravity researcher requires an Antigravity adapter binding")?;
+        adapter.validate_immutable_antigravity_read_only_descriptor()?;
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream(
+            self.stdout_bytes(),
+            spec.model.as_deref(),
+        )?;
+        let canonical_spec_cwd = std::fs::canonicalize(&spec.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity spec cwd {}",
+                spec.cwd.display()
+            )
+        })?;
+        let canonical_init_cwd = std::fs::canonicalize(&parsed.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity init cwd {}",
+                parsed.cwd.display()
+            )
+        })?;
+        if !parsed.completed
+            || parsed.model_contradicted
+            || canonical_init_cwd != canonical_spec_cwd
+            || parsed.final_text.as_deref().map(str::as_bytes) != self.output_last_message()
+        {
+            bail!("Antigravity completed report or workspace differs from its held stream");
+        }
+        parsed
+            .successful_reads
+            .iter()
+            .map(|path| {
+                crate::runtime_adapter::antigravity::verify_contained_source_path(
+                    path,
+                    &canonical_spec_cwd,
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn antigravity_writable_mutation_paths(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<Vec<PathBuf>> {
+        if spec.invocation != ExternalAgentInvocation::Antigravity
+            || spec.workspace_access != WorkspaceAccess::ReadWrite
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Antigravity writable worker requires complete successful captured stream");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Antigravity writable worker requires an Antigravity adapter binding")?;
+        adapter.validate_immutable_antigravity_writable_descriptor()?;
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            self.stdout_bytes(),
+            spec.model.as_deref(),
+            crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree,
+        )?;
+        let canonical_spec_cwd = std::fs::canonicalize(&spec.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity writable spec cwd {}",
+                spec.cwd.display()
+            )
+        })?;
+        let canonical_init_cwd = std::fs::canonicalize(&parsed.cwd).with_context(|| {
+            format!(
+                "failed to canonicalize Antigravity writable init cwd {}",
+                parsed.cwd.display()
+            )
+        })?;
+        if !parsed.completed
+            || parsed.model_contradicted
+            || canonical_init_cwd != canonical_spec_cwd
+            || parsed.final_text.as_deref().map(str::as_bytes) != self.output_last_message()
+        {
+            bail!(
+                "Antigravity writable completed report or workspace differs from its held stream"
+            );
+        }
+        parsed
+            .mutated_paths
+            .iter()
+            .map(|path| {
+                let target = if path.exists() {
+                    crate::runtime_adapter::antigravity::verify_contained_source_path(
+                        path,
+                        &canonical_spec_cwd,
+                    )?
+                } else {
+                    let parent = path.parent().with_context(|| {
+                        format!(
+                            "Antigravity mutated path {} has no parent directory",
+                            path.display()
+                        )
+                    })?;
+                    let canonical_parent =
+                        crate::runtime_adapter::antigravity::verify_contained_source_path(
+                            parent,
+                            &canonical_spec_cwd,
+                        )?;
+                    let file_name = path.file_name().with_context(|| {
+                        format!(
+                            "Antigravity mutated path {} has no file name",
+                            path.display()
+                        )
+                    })?;
+                    canonical_parent.join(file_name)
+                };
+                if !target.starts_with(&canonical_spec_cwd) {
+                    bail!(
+                        "Antigravity mutated path {} resolves outside workspace {}",
+                        path.display(),
+                        canonical_spec_cwd.display()
+                    );
+                }
+                Ok(target)
+            })
+            .collect()
+    }
+
+    pub(crate) fn antigravity_usage(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Option<crate::runtime_adapter::antigravity::AntigravityStreamUsage> {
+        if spec.invocation != ExternalAgentInvocation::Antigravity
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || self.stdout.raw_capture_truncated()
+        {
+            return None;
+        }
+        let adapter = spec.runtime_adapter.as_ref()?;
+        let mode = match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                adapter
+                    .validate_immutable_antigravity_read_only_descriptor()
+                    .ok()?;
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+            }
+            WorkspaceAccess::ReadWrite => {
+                adapter
+                    .validate_immutable_antigravity_writable_descriptor()
+                    .ok()?;
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+            }
+        };
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            self.stdout_bytes(),
+            spec.model.as_deref(),
+            mode,
+        )
+        .ok()?;
+        if !parsed.completed || parsed.model_contradicted {
+            return None;
+        }
+        parsed.usage
+    }
+
+    pub(crate) fn verify_claude_read_only_evidence(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<()> {
+        if spec.invocation != ExternalAgentInvocation::ClaudeCode
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Claude read-only custody requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Claude read-only custody requires a Claude adapter binding")?;
+        adapter
+            .claude_read_only_launch_contract(&LaunchContext {
+                prompt: &spec.prompt,
+                model: spec.model.as_deref(),
+                effort: spec.reasoning_effort.as_deref(),
+                cwd: &spec.cwd,
+                output: &spec.output_last_message,
+            })
+            .context(
+                "Claude read-only custody requires the immutable --tools Read,Glob,Grep contract",
+            )?;
+        let evidence = self
+            .authenticated_claude_native_evidence()
+            .context("Claude read-only custody requires authenticated native stream evidence")?;
+        if !evidence.complete() {
+            bail!(
+                "Claude read-only stream custody rejected: {:?}",
+                evidence.failures
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_vibe_read_only_evidence(&self, spec: &ExternalAgentCommand) -> Result<()> {
+        if spec.invocation != ExternalAgentInvocation::Vibe
+            || spec.workspace_access != WorkspaceAccess::ReadOnly
+            || self.cwd != spec.cwd
+            || self.exit_code != Some(0)
+            || self.timed_out
+            || self.error.is_some()
+            || !self.publishable
+            || !self.stdout.target_launch_attempted
+            || !self.scratch_quiescence_verified()
+            || self.stdout.raw_capture_truncated()
+        {
+            bail!("Vibe read-only custody requires complete successful read-only capture");
+        }
+        let adapter = spec
+            .runtime_adapter
+            .as_ref()
+            .context("Vibe read-only custody requires a Vibe adapter binding")?;
+        adapter.vibe_read_only_launch_contract(&LaunchContext {
+            prompt: &spec.prompt,
+            model: spec.model.as_deref(),
+            effort: spec.reasoning_effort.as_deref(),
+            cwd: &spec.cwd,
+            output: &spec.output_last_message,
+        })?;
+        let text = crate::runtime_adapter::vibe::verify_read_only_stream(self.stdout_bytes())?;
+        if self.output_last_message() != Some(text.as_bytes()) {
+            bail!("Vibe read-only final report differs from its held stream");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_antigravity_read_only_evidence(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Result<()> {
+        self.antigravity_research_paths(spec).map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_synthetic_capture(
+        cwd: PathBuf,
+        stdout_bytes: Vec<u8>,
+        last_message: Vec<u8>,
+    ) -> Self {
+        let stdout = CapturedOutput {
+            target_launch_attempted: true,
+            bytes: stdout_bytes,
+            ..Default::default()
+        };
+        Self {
+            command: vec!["agy".to_string()],
+            cwd,
+            timeout_seconds: 1,
+            exit_code: Some(0),
+            duration_ms: 1,
+            timed_out: false,
+            process_tree: Some(ProcessTreeEvidence::VerifiedEmpty(
+                ContainmentBackend::SystemdUserService,
+            )),
+            side_effects: Some(SideEffectConfinementEvidence::Verified(
+                SideEffectConfinementProfileKind::ExternalCodex,
+            )),
+            publishable: true,
+            program_trust: ExternalProgramTrust::ExplicitCustom,
+            codex_permissions: None,
+            stdout,
+            stderr: CapturedOutput::default(),
+            error: None,
+            output_last_message: Some(last_message),
+            grok_stream_usage_evidence: None,
+            grok_acp_parent_evidence: None,
+            cursor_managed_parent_evidence: None,
+            codex_parent_evidence: None,
+        }
     }
 
     pub(crate) fn output_last_message(&self) -> Option<&[u8]> {
@@ -7431,7 +8062,7 @@ impl CapturedOutput {
         self.raw_truncated.unwrap_or(self.truncated)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn from_captured_bytes_for_test(output: &CapturedBytes) -> Self {
         summarize_redacted_output(output, &CredentialRedactor::default())
     }
@@ -7839,9 +8470,11 @@ fn assignment_process_launch_kind_allowed_for_invocation(
         AssignmentProcessLaunchKind::AssignmentChild
         | AssignmentProcessLaunchKind::ParentAuditor => {
             if spec.invocation == ExternalAgentInvocation::Vibe {
-                // Vibe is admitted only for the execution-phase AssignmentChild;
-                // a ParentAuditor process kind is never a Vibe launch phase.
+                // Writable Vibe is admitted only for execution-phase AssignmentChild;
+                // read-only Vibe (--enabled-tools read_file) is also admitted for ParentAuditor.
                 kind == AssignmentProcessLaunchKind::AssignmentChild
+                    || (kind == AssignmentProcessLaunchKind::ParentAuditor
+                        && spec.workspace_access == WorkspaceAccess::ReadOnly)
             } else {
                 match spec.invocation {
                     ExternalAgentInvocation::CodexSupervisor
@@ -7849,7 +8482,8 @@ fn assignment_process_launch_kind_allowed_for_invocation(
                     | ExternalAgentInvocation::Cursor
                     | ExternalAgentInvocation::ClaudeCode
                     | ExternalAgentInvocation::GeminiCli
-                    | ExternalAgentInvocation::DeepSeek => true,
+                    | ExternalAgentInvocation::DeepSeek
+                    | ExternalAgentInvocation::Antigravity => true,
                     ExternalAgentInvocation::CodexConsultant
                     | ExternalAgentInvocation::ClaudeConsultant => false,
                     ExternalAgentInvocation::Vibe => unreachable!("filtered above"),
@@ -8173,33 +8807,50 @@ fn run_external_agent_runtime_inner(
         );
     }
     if spec.invocation == ExternalAgentInvocation::Vibe {
-        // Vibe is admitted only for the writable execution-phase non-delegating
-        // terminal Worker. Every other role or phase is refused at this boundary.
-        if spec.workspace_access != WorkspaceAccess::ReadWrite {
-            return failed_external_run(
-                spec,
-                started,
-                command_display(&spec.program, &[]),
-                false,
-                format!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: Vibe execution is admitted only for the writable execution-phase non-delegating terminal Worker"
-                ),
-            );
-        }
-        let identity = spec.agent_lifecycle.as_ref();
-        if identity.is_none_or(|identity| identity.role != "worker")
-            || spec.assignment_process_launch_kind
-                != Some(AssignmentProcessLaunchKind::AssignmentChild)
-        {
-            return failed_external_run(
-                spec,
-                started,
-                command_display(&spec.program, &[]),
-                false,
-                format!(
-                    "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the Worker lifecycle role and the AssignmentChild process kind"
-                ),
-            );
+        if spec.workspace_access == WorkspaceAccess::ReadWrite {
+            let identity = spec.agent_lifecycle.as_ref();
+            if identity.is_none_or(|identity| identity.role != "worker")
+                || spec.assignment_process_launch_kind
+                    != Some(AssignmentProcessLaunchKind::AssignmentChild)
+            {
+                return failed_external_run(
+                    spec,
+                    started,
+                    command_display(&spec.program, &[]),
+                    false,
+                    format!(
+                        "{WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED}: writable Vibe requires the Worker lifecycle role and the AssignmentChild process kind"
+                    ),
+                );
+            }
+        } else {
+            // Read-only Vibe requires the exact immutable --enabled-tools read_file contract.
+            let adapter_ok = spec.runtime_adapter.as_ref().is_some_and(|config| {
+                config
+                    .vibe_read_only_launch_contract(&LaunchContext {
+                        prompt: &spec.prompt,
+                        model: spec.model.as_deref(),
+                        effort: spec.reasoning_effort.as_deref(),
+                        cwd: &spec.cwd,
+                        output: &spec.output_last_message,
+                    })
+                    .is_ok()
+            });
+            let role_ok = spec.agent_lifecycle.as_ref().is_some_and(|identity| {
+                matches!(
+                    identity.role.as_str(),
+                    "researcher" | "auditor" | "gate_classifier" | "child_orchestrator"
+                )
+            });
+            if !adapter_ok || !role_ok {
+                return failed_external_run(
+                    spec,
+                    started,
+                    command_display(&spec.program, &[]),
+                    false,
+                    "read-only Vibe requires the immutable --enabled-tools read_file contract and a read-only role".to_string(),
+                );
+            }
         }
     }
     if spec.workspace_access == WorkspaceAccess::ReadWrite {
@@ -8211,6 +8862,7 @@ fn run_external_agent_runtime_inner(
                 AdapterId::Cursor => Some(RuntimeId::Cursor),
                 AdapterId::Vibe => Some(RuntimeId::Vibe),
                 AdapterId::DeepSeek => Some(RuntimeId::DeepSeek),
+                AdapterId::Antigravity => Some(RuntimeId::Antigravity),
                 _ => None,
             };
             let capabilities =
@@ -9025,36 +9677,35 @@ fn run_external_agent_runtime_inner(
     let grok_credentials: Option<&AdmittedGrokCredentials> = None;
 
     #[cfg(target_os = "linux")]
-    let mut claude_session = if runtime == ExternalExecutionRuntime::Verified
-        && spec.uses_live_claude_managed_worker_budget()
-    {
-        match prepare_verified_claude_account_session(
-            spec,
-            spec.timeout.saturating_sub(started.elapsed()),
-            started.checked_add(spec.timeout).unwrap_or(started),
-            &mut report.stdout.run_metadata.launch_lifecycle_handle,
-        ) {
-            Ok(session) => Some(session),
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_environment_failure(
-                    &mut report,
-                    EnvironmentFailureCategory::MissingCredential,
-                    Some(EnvironmentRequirement::credential(
-                        EnvironmentCredential::ClaudeManagedOAuth,
-                    )),
-                    format!("managed Claude OAuth authority failed closed: {error:#}"),
-                );
-                return report;
+    let mut claude_session =
+        if runtime == ExternalExecutionRuntime::Verified && spec.uses_live_claude_managed_oauth() {
+            match prepare_verified_claude_account_session(
+                spec,
+                spec.timeout.saturating_sub(started.elapsed()),
+                started.checked_add(spec.timeout).unwrap_or(started),
+                &mut report.stdout.run_metadata.launch_lifecycle_handle,
+            ) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::MissingCredential,
+                        Some(EnvironmentRequirement::credential(
+                            EnvironmentCredential::ClaudeManagedOAuth,
+                        )),
+                        format!("managed Claude OAuth authority failed closed: {error:#}"),
+                    );
+                    return report;
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     #[cfg(not(target_os = "linux"))]
     let claude_session: Option<()> = None;
     if runtime == ExternalExecutionRuntime::Verified
-        && spec.uses_live_claude_managed_worker_budget()
+        && spec.uses_live_claude_managed_oauth()
         && !cfg!(target_os = "linux")
     {
         report.duration_ms = duration_millis(started.elapsed());
@@ -9597,7 +10248,14 @@ fn run_external_agent_runtime_inner(
         &external_environment,
         codex_auth.as_ref(),
         claude_oauth_redaction,
-    ) {
+    )
+    .and_then(|redactor| {
+        if let Some(staged_vibe) = output_staging.vibe.as_ref() {
+            redactor.with_vibe_oidc_tokens(staged_vibe.oidc_redaction_tokens())
+        } else {
+            Ok(redactor)
+        }
+    }) {
         Ok(redactor) => redactor,
         Err(error) => {
             report.duration_ms = duration_millis(started.elapsed());
@@ -9609,7 +10267,7 @@ fn run_external_agent_runtime_inner(
         }
     };
     if runtime == ExternalExecutionRuntime::Verified
-        && spec.uses_live_claude_managed_worker_budget()
+        && spec.uses_live_claude_managed_oauth()
         && claude_session.is_none()
     {
         report.duration_ms = duration_millis(started.elapsed());
@@ -9746,8 +10404,8 @@ fn run_external_agent_runtime_inner(
             &codex_auth,
             &mut lease,
         ) {
-            consultant_app_server = codex_version
-                .is_some_and(|version| CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version));
+            consultant_app_server =
+                codex_version.is_some_and(is_supported_duplex_app_server_version);
             if !consultant_app_server {
                 if let Err(error) = lease.defer_refresh(auth, launch_deadline) {
                     record_environment_failure(
@@ -10076,12 +10734,24 @@ fn run_external_agent_runtime_inner(
     };
     #[cfg(target_os = "linux")]
     let mut claude_relay = if let Some(session) = claude_session.as_mut() {
-        let (reservation_id, auth_mode) = match target_spec.claude_managed_binding() {
-            Ok(binding) => binding,
-            Err(error) => {
-                report.duration_ms = duration_millis(started.elapsed());
-                record_external_error(&mut report, error);
-                return report;
+        let (reservation_id, auth_mode) = if target_spec.uses_live_claude_read_only_managed_oauth()
+        {
+            match target_spec.claude_read_only_broker_binding() {
+                Ok(binding) => binding,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_external_error(&mut report, error);
+                    return report;
+                }
+            }
+        } else {
+            match target_spec.claude_managed_binding() {
+                Ok(binding) => binding,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_external_error(&mut report, error);
+                    return report;
+                }
             }
         };
         if auth_mode != ClaudeAuthMode::ManagedOAuth {
@@ -10123,6 +10793,23 @@ fn run_external_agent_runtime_inner(
                 record_external_error(&mut report, error);
                 return report;
             }
+        };
+        let binding = if let Some(model) = target_spec.model.as_deref() {
+            match binding.with_requested_model(model) {
+                Ok(bound) => bound,
+                Err(error) => {
+                    report.duration_ms = duration_millis(started.elapsed());
+                    record_external_error(&mut report, error);
+                    return report;
+                }
+            }
+        } else {
+            binding
+        };
+        let binding = if target_spec.uses_live_claude_read_only_managed_oauth() {
+            binding.with_read_only_tools()
+        } else {
+            binding
         };
         let upstream_oauth_grant = match session.authority.take_oauth_grant() {
             Ok(grant) => grant,
@@ -10698,7 +11385,7 @@ fn run_external_agent_runtime_inner(
             }
             Err(error) => Err(error),
         }
-    } else if target_spec.uses_live_claude_managed_worker_budget() {
+    } else if target_spec.uses_live_claude_managed_oauth() {
         #[cfg(target_os = "linux")]
         let output = if let Some(session) = claude_session.as_ref() {
             run_managed_batch_process(
@@ -11742,17 +12429,18 @@ fn validate_universal_pre_action_coverage(target: WritableLaunchTarget) -> Resul
 }
 
 fn validate_duplex_app_server_version(version: EnvironmentVersion) -> Result<()> {
-    if !CODEX_DUPLEX_AUDITED_VERSIONS
-        .iter()
-        .any(|&(major, minor, patch)| version == EnvironmentVersion::new(major, minor, patch))
-    {
+    let tuple = (version.major, version.minor, version.patch);
+    if !is_supported_duplex_app_server_version(tuple) {
         let audited = CODEX_DUPLEX_AUDITED_VERSIONS
             .iter()
             .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
             .collect::<Vec<_>>()
             .join(", ");
         bail!(
-            "Codex {version} does not match the audited writable app-server protocol versions: {audited}"
+            "Codex {version} does not match the audited writable app-server protocol versions ({audited}, or >= {}.{}.{} < 1.0.0)",
+            CODEX_DUPLEX_MIN_FORWARD_VERSION.0,
+            CODEX_DUPLEX_MIN_FORWARD_VERSION.1,
+            CODEX_DUPLEX_MIN_FORWARD_VERSION.2,
         );
     }
     Ok(())
@@ -11764,7 +12452,16 @@ fn audited_codex_app_server_argv(
     version: EnvironmentVersion,
 ) -> Result<Vec<OsString>> {
     validate_duplex_app_server_version(version)?;
-    Ok(codex_app_server_argv(spec, controls))
+    let mut argv = codex_app_server_argv(spec, controls);
+    // Codex 0.177+ splits PTY allocation into `unified_exec_tty`; under rootless
+    // systemd `PrivateDevices=yes`, `openat("/dev/ptmx")` returns ENOENT, so
+    // disabling `unified_exec_tty` keeps `PrivateDevices=yes` intact while using
+    // non-PTY pipe execution.
+    if version >= EnvironmentVersion::new(0, 177, 0) {
+        argv.push(OsString::from("--disable"));
+        argv.push(OsString::from("unified_exec_tty"));
+    }
+    Ok(argv)
 }
 
 struct DuplexApprovalReviewer<'a> {
@@ -13045,6 +13742,26 @@ fn runtime_adapter_captured_output_with_claude_evidence(
             vibe::capture_report_text(stdout)?,
         ));
     }
+    if spec.invocation == ExternalAgentInvocation::Antigravity {
+        if !target_completed_successfully {
+            return Ok(RuntimeAdapterCapturedOutput::Unavailable);
+        }
+        let mode = match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+            }
+            WorkspaceAccess::ReadWrite => {
+                crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+            }
+        };
+        return Ok(RuntimeAdapterCapturedOutput::Captured(
+            crate::runtime_adapter::antigravity::capture_report_text_with_mode(
+                stdout,
+                spec.model.as_deref(),
+                mode,
+            )?,
+        ));
+    }
     if spec.invocation == ExternalAgentInvocation::Grok {
         if grok_acp_stdio_protocol_selected(spec) {
             return Ok(RuntimeAdapterCapturedOutput::ExistingStagedOutput);
@@ -13350,10 +14067,18 @@ fn record_completed_target(
             || !output.stdout.is_truncated());
     let mut claude_native_evidence =
         (context.spec.invocation == ExternalAgentInvocation::ClaudeCode).then(|| {
-            crate::runtime_adapter::claude::collect_native_stream(
-                output.stdout.as_bytes(),
-                output.stdout.is_truncated(),
-            )
+            if context.spec.uses_live_claude_read_only_managed_oauth() {
+                crate::runtime_adapter::claude::collect_native_stream_with_tools(
+                    output.stdout.as_bytes(),
+                    output.stdout.is_truncated(),
+                    &crate::runtime_adapter::claude::CLAUDE_READ_ONLY_TOOLS,
+                )
+            } else {
+                crate::runtime_adapter::claude::collect_native_stream(
+                    output.stdout.as_bytes(),
+                    output.stdout.is_truncated(),
+                )
+            }
         });
     if let (Some(evidence), Some((witness, binding))) =
         (&mut claude_native_evidence, context.claude_broker_witness)
@@ -13404,7 +14129,7 @@ fn record_completed_target(
     report.stdout.target_launch_attempted = true;
     report.stdout.run_metadata.claude_native_evidence = claude_native_evidence.clone();
     report.stdout.run_metadata.claude_managed_identity_required =
-        context.spec.uses_live_claude_managed_worker_budget();
+        context.spec.uses_live_claude_managed_oauth();
     report.stdout.run_metadata.claude_requested_effort = context.spec.reasoning_effort.clone();
     report.stdout.run_metadata.sandbox_denials = sandbox_denials;
     report.stderr = summarize_redacted_output(&output.stderr, credential_redactor);
@@ -14589,9 +15314,10 @@ fn retain_environment_preflight_process_evidence(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EnvironmentVersionProbe {
     version: EnvironmentVersion,
+    raw_version: Option<String>,
     verified_confinement: SideEffectConfinementProfileKind,
 }
 
@@ -14869,14 +15595,46 @@ fn run_environment_preflight(
         Ok(probe) => {
             report.codex_version = Some(probe.version);
             report.verified_confinement = Some(probe.verified_confinement);
-            report.results.push(EnvironmentPreflightResult {
-                requirement: implicit_codex,
-                status: EnvironmentPreflightStatus::Satisfied,
-                observation: Some(EnvironmentPreflightObservation::ExecutableVersion {
-                    executable: EnvironmentExecutable::Codex,
-                    version: probe.version,
-                }),
+            let observed_semver = probe
+                .raw_version
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| probe.version.to_string());
+            let model_floor_violation = spec.model.as_deref().and_then(|model| {
+                crate::selection::runtime_model_policy::check_cli_version_for_model(
+                    "codex",
+                    model,
+                    &observed_semver,
+                )
+                .err()
+                .map(|minimum| (model, minimum))
             });
+            if let Some((model, minimum)) = model_floor_violation {
+                report.results.push(EnvironmentPreflightResult {
+                    requirement: implicit_codex.clone(),
+                    status: EnvironmentPreflightStatus::Blocked,
+                    observation: Some(EnvironmentPreflightObservation::ExecutableVersion {
+                        executable: EnvironmentExecutable::Codex,
+                        version: probe.version,
+                    }),
+                });
+                report.failures.push(environment_failure(
+                    EnvironmentFailureCategory::VersionMismatch,
+                    Some(implicit_codex),
+                    format!(
+                        "Codex {observed_semver} is too old for model '{model}'; {minimum} or newer is required"
+                    ),
+                ));
+            } else {
+                report.results.push(EnvironmentPreflightResult {
+                    requirement: implicit_codex,
+                    status: EnvironmentPreflightStatus::Satisfied,
+                    observation: Some(EnvironmentPreflightObservation::ExecutableVersion {
+                        executable: EnvironmentExecutable::Codex,
+                        version: probe.version,
+                    }),
+                });
+            }
         }
         Err(failure) => {
             report.timed_out = failure.timed_out;
