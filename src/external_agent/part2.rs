@@ -9183,6 +9183,19 @@ fn codex_filesystem_permissions(
             path_permissions.insert(path.to_string(), "write");
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Under rootless systemd `ProtectKernelTunables=yes` / `ProtectKernelLogs=yes`,
+        // overmounts on `/proc/sys` and `/proc/kmsg` prevent inner `bwrap` from mounting
+        // a fresh procfs (`EPERM`), causing Codex's `:minimal` profile to omit `/proc`.
+        // Bind-mounting the already-hardened outer `/proc` read-only preserves all outer
+        // systemd kernel/log restrictions while keeping `/proc/self/{fd,fdinfo,exe}`
+        // available to `mars supervise journal-append` and Linux tools.
+        path_permissions.retain(|path, access| {
+            !(*access == "write" && (path == "/proc" || path.starts_with("/proc/")))
+        });
+        path_permissions.insert("/proc".to_string(), "read");
+    }
     if let Some(path) = &controls.codex_private_credential_path {
         path_permissions.insert(path.clone(), "deny");
     }

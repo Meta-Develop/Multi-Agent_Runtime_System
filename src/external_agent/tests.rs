@@ -1117,14 +1117,24 @@ fn read_only_researcher_app_server_selection_is_narrow_and_uses_read_permissions
     };
     let argv = codex_app_server_argv(&spec, &controls);
     assert_eq!(argv[0], "app-server");
-    assert!(argv.iter().any(|arg| arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\"}"));
+    #[cfg(target_os = "linux")]
+    let (expected_fs, expected_protected_fs) = (
+        "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/proc\"=\"read\",\"/run/private-output\"=\"write\"}",
+        "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/proc\"=\"read\",\"/run/private-output\"=\"write\",\"/run/private-output/codex-home\"=\"deny\"}",
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (expected_fs, expected_protected_fs) = (
+        "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\"}",
+        "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\",\"/run/private-output/codex-home\"=\"deny\"}",
+    );
+    assert!(argv.iter().any(|arg| arg == expected_fs));
     let protected = ProtectedWorktreeControls {
         codex_private_credential_path: Some("/run/private-output/codex-home".into()),
         ..controls.clone()
     };
-    assert!(codex_app_server_argv(&spec, &protected).iter().any(|arg| {
-        arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\",\"/run/private-output/codex-home\"=\"deny\"}"
-    }));
+    assert!(codex_app_server_argv(&spec, &protected)
+        .iter()
+        .any(|arg| arg == expected_protected_fs));
     assert!(argv
         .iter()
         .any(|arg| arg == "permissions.mars_external_codex.network={enabled=false}"));
@@ -3496,13 +3506,22 @@ fn worker_read_only_roots_reach_both_layers_with_exact_read_permission() -> Resu
     let controls = protected_worktree_controls_with_worker_roots(&command, Some(root.as_os_str()))?;
     let prefix = "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},";
     let baseline_permissions = codex_filesystem_permissions(&command, &baseline);
-    let expected = format!(
-        "{prefix}{}=\"read\",{}",
-        toml_basic_string(root.to_str().unwrap()),
-        baseline_permissions
-            .strip_prefix(prefix)
-            .context("legacy permission prefix")?,
-    );
+    let baseline_tail = baseline_permissions
+        .strip_prefix(prefix)
+        .context("legacy permission prefix")?
+        .strip_suffix('}')
+        .context("legacy permission suffix")?;
+    let mut expected_entries = baseline_tail
+        .split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    expected_entries.push(format!(
+        "{}=\"read\"",
+        toml_basic_string(root.to_str().unwrap())
+    ));
+    expected_entries.sort();
+    let expected = format!("{prefix}{}}}", expected_entries.join(","));
     assert_eq!(codex_filesystem_permissions(&command, &controls), expected);
     for argv in [
         command_argv_with_controls_and_service_tier_input(&command, &controls, None)?,
@@ -8935,6 +8954,9 @@ fn supervisor_argv_enables_multi_agent_without_ephemeral() {
             "-c",
             "permissions.mars_external_codex.network={enabled=false}",
             "-c",
+            #[cfg(target_os = "linux")]
+            "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/proc\"=\"read\",\"/run\"=\"write\"}",
+            #[cfg(not(target_os = "linux"))]
             "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
             "-c",
             "shell_environment_policy.inherit=\"all\"",
@@ -13372,6 +13394,9 @@ fn codex_app_server_argv_preserves_the_external_codex_ceiling() {
             "approvals_reviewer=\"user\"",
             "default_permissions=\"mars_external_codex\"",
             "permissions.mars_external_codex.network={enabled=false}",
+            #[cfg(target_os = "linux")]
+            "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/proc\"=\"read\",\"/run\"=\"write\"}",
+            #[cfg(not(target_os = "linux"))]
             "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
             "shell_environment_policy.inherit=\"all\"",
             "shell_environment_policy.ignore_default_excludes=false",
@@ -15249,12 +15274,55 @@ fn codex_inner_permissions_project_workspace_root_access_exactly() {
     ] {
         let permissions =
             codex_filesystem_permissions(&command.clone().with_workspace_access(access), &controls);
-        assert_eq!(
-            permissions,
-            format!(
-                "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"{permission}\"}}}}"
-            )
+        #[cfg(target_os = "linux")]
+        let expected = format!(
+            "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"{permission}\"}},\"/proc\"=\"read\"}}"
         );
+        #[cfg(not(target_os = "linux"))]
+        let expected = format!(
+            "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"{permission}\"}}}}"
+        );
+        assert_eq!(permissions, expected);
+    }
+}
+
+#[test]
+fn codex_inner_permissions_pin_proc_read_only_on_linux() {
+    let command = ExternalAgentCommand::codex(
+        "codex",
+        "/workspace",
+        "/run/prompt.md",
+        "/run/events.jsonl",
+        "/run/report.json",
+        Duration::from_secs(1),
+    )
+    .with_workspace_access(WorkspaceAccess::ReadWrite);
+    for writable_proc_path in ["/proc", "/proc/sys"] {
+        let controls = ProtectedWorktreeControls {
+            worker_read_only_roots: vec![PathBuf::from("/proc")],
+            writable_artifact_root: Some(PathBuf::from(writable_proc_path)),
+            ..ProtectedWorktreeControls::default()
+        };
+        let permissions = codex_filesystem_permissions(&command, &controls);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                permissions.contains("\"/proc\"=\"read\""),
+                "Linux profile must pin /proc read-only for {writable_proc_path}: {permissions}"
+            );
+            assert!(
+                !permissions.contains("\"/proc\"=\"write\"")
+                    && !permissions.contains("\"/proc/sys\"=\"write\""),
+                "Linux profile must not allow writable /proc or /proc/* entries for {writable_proc_path}: {permissions}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                permissions.contains(&format!("\"{writable_proc_path}\"=\"write\"")),
+                "non-Linux profile retains explicit controls without Linux /proc override: {permissions}"
+            );
+        }
     }
 }
 
