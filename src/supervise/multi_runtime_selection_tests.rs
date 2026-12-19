@@ -84,7 +84,7 @@ fn bind_custom_prior_models(
             "schema_version": 1,
             "dataset_id": "multi-runtime-controlled-fixture",
             "revision": "synthetic-v1",
-            "published_on": "2026-12-18",
+            "published_on": "2026-12-19",
             "models": models,
             "capability_policy": default_model_capability_policy(),
         }))?,
@@ -442,12 +442,12 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
     }
 
     // 3. Previously prohibited authorities now also admit Antigravity Neon xhigh
-    //    when stronger exact-evidence Codex candidates are absent.
+    //    when stronger exact-evidence Codex candidates are absent, while UnknownJudgment
+    //    always fails closed for every runtime.
     for authority in [
         AuthorityRole::GitPublication,
         AuthorityRole::ConflictResolution,
         AuthorityRole::Delegating,
-        AuthorityRole::UnknownJudgment,
     ] {
         let decision = selection::select(&make_judgment_input(authority, false)?)?;
         let choice = decision
@@ -459,6 +459,11 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
         assert_eq!(choice.candidate.model, "gemini-4-neon-high");
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
     }
+    let unknown_decision = selection::select(&make_judgment_input(AuthorityRole::UnknownJudgment, false)?)?;
+    assert!(
+        unknown_decision.choice.is_none(),
+        "UnknownJudgment must always fail closed"
+    );
 
     Ok(())
 }
@@ -477,6 +482,7 @@ fn researcher_with_declared_source_inputs_enforces_codex_only_over_antigravity_a
     let mut deepseek = codex_prior_for(|_| true)?;
     deepseek.runtime = "deepseek".into();
     deepseek.model = "deepseek-reasoner".into();
+    deepseek.observed_on = "2026-12-19".into();
     deepseek.source_id = "synthetic-cheap-deepseek-researcher".into();
     deepseek.prohibited_authority_roles = [
         AuthorityRole::Delegating,

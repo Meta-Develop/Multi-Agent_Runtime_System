@@ -383,8 +383,7 @@ fn public_benchmark_snapshot() -> Value {
         "task_classes" => set(nonempty_string()),
         "rows" => array(public_benchmark_row()),
     );
-    schema["properties"]["dimension"] =
-        enum_schema(&["task_quality", "completeness", "integrity"]);
+    schema["properties"]["dimension"] = enum_schema(&["task_quality", "completeness", "integrity"]);
     schema["properties"]["weight_bp"] = json!({"type": "integer", "minimum": 1, "maximum": 10_000});
     schema["properties"]["calibration_only"] = json!({"type": "boolean"});
     schema["properties"]["reference_lane"] = nullable(candidate_key());

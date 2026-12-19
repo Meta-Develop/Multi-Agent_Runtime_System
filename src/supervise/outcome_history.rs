@@ -1263,13 +1263,12 @@ pub(super) fn apply_parent_terminal_assignment_result_with_mode(
     stamped.parent_result = Some(result);
     stamped.parent_cause = Some(FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string());
     stamped.failure_class = failure_class;
-    stamped.quality_failure_mode = if result == OutcomeResult::Rejected
-        && failure_class == Some(FailureClass::ModelQuality)
-    {
-        quality_failure_mode
-    } else {
-        None
-    };
+    stamped.quality_failure_mode =
+        if result == OutcomeResult::Rejected && failure_class == Some(FailureClass::ModelQuality) {
+            quality_failure_mode
+        } else {
+            None
+        };
     Ok(stamped)
 }
 

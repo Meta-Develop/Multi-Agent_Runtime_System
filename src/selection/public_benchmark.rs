@@ -353,9 +353,9 @@ impl PublicBenchmarkSnapshot {
         {
             return None;
         }
-        let score_bp =
-            ((u128::from(lane.score.numerator) * 10_000) / u128::from(lane.score.denominator))
-                .min(10_000) as u16;
+        let score_bp = ((u128::from(lane.score.numerator) * 10_000)
+            / u128::from(lane.score.denominator))
+        .min(10_000) as u16;
         Some(10_000u16.saturating_sub(score_bp))
     }
 }

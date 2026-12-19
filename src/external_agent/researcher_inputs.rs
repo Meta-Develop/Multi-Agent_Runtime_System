@@ -315,7 +315,9 @@ pub(super) fn validate_command(spec: &ExternalAgentCommand) -> Result<Vec<Resear
             .as_ref()
             .is_none_or(|lifecycle| lifecycle.role != "researcher")
     {
-        bail!("source inputs require a read-only Researcher launch on a source-input-capable runtime");
+        bail!(
+            "source inputs require a read-only Researcher launch on a source-input-capable runtime"
+        );
     }
     let receipts = validate_snapshot(&spec.cwd, &spec.researcher_source_inputs)?;
     for receipt in &receipts {
@@ -1765,15 +1767,14 @@ pub(crate) mod tests {
         // conflict with the target's one-time containment owner binding, even
         // across multiple source inputs followed by the target launch.
         let target_owner = crate::process_runner::ClaudeContainmentOwnerBinding::new();
-        let target_profile = SideEffectConfinementProfile::ExternalClaude(
-            ExternalClaudeProfile::read_only(
+        let target_profile =
+            SideEffectConfinementProfile::ExternalClaude(ExternalClaudeProfile::read_only(
                 root.clone(),
                 root.join("relay.sock"),
                 1_900_000_000_000,
                 "a".repeat(64),
                 target_owner.clone(),
-            ),
-        );
+            ));
         let probe1 = target_profile.clone_for_independent_probe();
         let probe2 = target_profile.clone_for_independent_probe();
         probe1

@@ -98,7 +98,9 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
 
     // Antigravity CLI onboarding is reachable even before an in-app provider adapter is registered
     expect(
-      screen.getByRole('heading', { name: 'Additional Supported CLI Runtimes' }),
+      screen.getByRole('heading', {
+        name: 'Additional Supported CLI Runtimes',
+      }),
     ).toBeInTheDocument()
     expect(
       screen.getByText(

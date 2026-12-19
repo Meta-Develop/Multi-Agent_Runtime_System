@@ -150,19 +150,25 @@ fn catalog_cli_version(catalog: &selection::RuntimeCatalog) -> ObservedCliVersio
         };
     }
     if let Some((_, raw)) = catalog.revision.split_once(";client_version=") {
+        if raw == "unknown" {
+            return ObservedCliVersion::UnversionedPriorBacked;
+        }
         return match parse_semver_version(raw) {
             Some(version) => ObservedCliVersion::Verified(version),
             None => ObservedCliVersion::InvalidOrMissingObserved,
         };
     }
     if let Some(raw) = catalog.revision.strip_prefix("client_version=") {
+        if raw == "unknown" {
+            return ObservedCliVersion::UnversionedPriorBacked;
+        }
         return match parse_semver_version(raw) {
             Some(version) => ObservedCliVersion::Verified(version),
             None => ObservedCliVersion::InvalidOrMissingObserved,
         };
     }
     if catalog.revision.starts_with("account-observe-sha256:") {
-        return ObservedCliVersion::InvalidOrMissingObserved;
+        return ObservedCliVersion::UnversionedPriorBacked;
     }
     ObservedCliVersion::UnversionedPriorBacked
 }

@@ -166,7 +166,8 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
   },
   antigravity: {
     providerId: 'antigravity',
-    cliInstallCommand: 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    cliInstallCommand:
+      'curl -fsSL https://antigravity.google/cli/install.sh | bash',
     cliLoginCommand: 'agy login --no-browser',
     note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
   },

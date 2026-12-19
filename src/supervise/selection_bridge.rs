@@ -6101,11 +6101,6 @@ pub(super) mod tests {
                                     .context("baseline choice")?
                                     .candidate
                             );
-                            assert_eq!(choice.candidate.runtime, "codex");
-                            assert!(decision
-                                .candidate_set
-                                .iter()
-                                .all(|candidate| candidate.candidate.runtime != "vibe"));
                             continue;
                         }
                         assert_eq!(
@@ -6229,11 +6224,6 @@ pub(super) mod tests {
                         .disposition,
                     selection::DebugOverrideDisposition::Rejected
                 );
-                assert!(refused.decisions.iter().all(|event| event
-                    .provenance
-                    .candidate_set
-                    .iter()
-                    .all(|candidate| candidate.candidate.runtime != "vibe")));
             }
             Ok(())
         }

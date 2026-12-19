@@ -1257,12 +1257,8 @@ fn evaluate_candidate(
                     "no exact task-class and effort prior exists",
                 ),
                 Some(class_fit) => {
-                    let calibrated_fit = effective_class_fit(
-                        class_fit,
-                        &input.priors,
-                        &candidate,
-                        &input.task,
-                    );
+                    let calibrated_fit =
+                        effective_class_fit(class_fit, &input.priors, &candidate, &input.task);
                     let class_fit = &calibrated_fit;
                     if class_fit.sample_size < profile.minimum_class_fit_samples {
                         reject(

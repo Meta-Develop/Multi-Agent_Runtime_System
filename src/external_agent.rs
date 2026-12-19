@@ -8062,7 +8062,7 @@ impl CapturedOutput {
         self.raw_truncated.unwrap_or(self.truncated)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn from_captured_bytes_for_test(output: &CapturedBytes) -> Self {
         summarize_redacted_output(output, &CredentialRedactor::default())
     }
