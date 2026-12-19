@@ -940,10 +940,7 @@ impl RuntimeAdapterConfig {
                 "Antigravity writable launch contract refused: workspace must be an absolute path"
             );
         }
-        Ok(RuntimeCapabilities {
-            side_effect_confinement: SideEffectConfinement::Verified,
-            ..RuntimeCapabilities::ANTIGRAVITY
-        })
+        Ok(RuntimeCapabilities::ANTIGRAVITY_MANAGED)
     }
 
     fn replace_operator_argument_template(&mut self, adapter: AdapterId, args: &str) {
@@ -1097,10 +1094,7 @@ impl RuntimeAdapterConfig {
         if !context.cwd.is_absolute() {
             bail!("Vibe launch contract refused: workspace must be an absolute path");
         }
-        Ok(RuntimeCapabilities {
-            side_effect_confinement: SideEffectConfinement::Verified,
-            ..RuntimeCapabilities::VIBE
-        })
+        Ok(RuntimeCapabilities::VIBE_MANAGED)
     }
 
     pub const fn grok_interaction_protocol(&self) -> GrokInteractionProtocol {

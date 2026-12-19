@@ -4744,10 +4744,7 @@ impl ExternalAgentCommand {
                 "{WRITABLE_GEMINI_SELECTION_EVIDENCE_STALE}: writable Gemini launch no longer matches its selected adapter contract"
             );
         }
-        Ok(crate::runtime_adapter::RuntimeCapabilities {
-            side_effect_confinement: SideEffectConfinement::Verified,
-            ..crate::runtime_adapter::RuntimeCapabilities::GEMINI_CLI
-        })
+        Ok(crate::runtime_adapter::RuntimeCapabilities::GEMINI_MANAGED)
     }
 
     /// Concrete capabilities used by the supervisor while creating MARS-owned confinement
@@ -6414,10 +6411,10 @@ impl ExternalAgentRun {
             .collect()
     }
 
-    pub(crate) fn antigravity_usage(
+    fn verified_antigravity_stream(
         &self,
         spec: &ExternalAgentCommand,
-    ) -> Option<crate::runtime_adapter::antigravity::AntigravityStreamUsage> {
+    ) -> Option<crate::runtime_adapter::antigravity::ParsedAntigravityStream> {
         if spec.invocation != ExternalAgentInvocation::Antigravity
             || self.cwd != spec.cwd
             || self.exit_code != Some(0)
@@ -6453,7 +6450,31 @@ impl ExternalAgentRun {
         if !parsed.completed || parsed.model_contradicted {
             return None;
         }
-        parsed.usage
+        Some(parsed)
+    }
+
+    pub(crate) fn antigravity_usage(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Option<crate::runtime_adapter::antigravity::AntigravityStreamUsage> {
+        self.verified_antigravity_stream(spec)?.usage
+    }
+
+    pub(crate) fn antigravity_usage_and_model(
+        &self,
+        spec: &ExternalAgentCommand,
+    ) -> Option<(
+        crate::runtime_adapter::antigravity::AntigravityStreamUsage,
+        String,
+    )> {
+        let parsed = self.verified_antigravity_stream(spec)?;
+        let usage = parsed.usage?;
+        Some((usage, parsed.model))
+    }
+
+    pub(crate) fn antigravity_served_model(&self, spec: &ExternalAgentCommand) -> Option<String> {
+        let parsed = self.verified_antigravity_stream(spec)?;
+        Some(parsed.model)
     }
 
     pub(crate) fn verify_claude_read_only_evidence(

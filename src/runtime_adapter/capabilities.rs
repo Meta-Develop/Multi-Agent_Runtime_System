@@ -214,6 +214,24 @@ impl AdapterId {
         }
     }
 
+    /// Per-launch managed-worktree capabilities after contract, account, and
+    /// outer confinement proofs succeed. Never used as static launch authority;
+    /// [`Self::capabilities`] stays fail-closed until each launch proves this
+    /// contract.
+    pub const fn managed_worktree_capabilities(self) -> Option<RuntimeCapabilities> {
+        match self {
+            Self::Codex => Some(RuntimeCapabilities::CODEX),
+            Self::Grok => Some(RuntimeCapabilities::GROK_ACP),
+            Self::Cursor => Some(RuntimeCapabilities::CURSOR_MANAGED),
+            Self::ClaudeCode => Some(RuntimeCapabilities::CLAUDE_CODE_MANAGED),
+            Self::GeminiCli => Some(RuntimeCapabilities::GEMINI_MANAGED),
+            Self::DeepSeek => Some(RuntimeCapabilities::DEEPSEEK_WRITABLE_QUALIFICATION),
+            Self::Vibe => Some(RuntimeCapabilities::VIBE_MANAGED),
+            Self::Antigravity => Some(RuntimeCapabilities::ANTIGRAVITY_MANAGED),
+            Self::Fake => None,
+        }
+    }
+
     /// Current MARS trust posture. Only Codex is a trusted-system executable today.
     pub const fn trust_class(self) -> AdapterTrustClass {
         match self {
@@ -484,10 +502,11 @@ impl RuntimeCapabilities {
         ..Self::GROK
     };
 
-    /// Exact contained ACP leaf launches use parent identity/schema evidence.
+    /// Exact contained ACP leaf launches use parent identity/schema/usage evidence.
     /// This grants no all-tool callback, headless usage parser or session reuse.
-    pub(super) const GROK_ACP: Self = Self {
+    pub(crate) const GROK_ACP: Self = Self {
         side_effect_confinement: SideEffectConfinement::Verified,
+        usage_reporting: UsageReporting::PerTurn,
         session_resume: SessionResume::Unsupported,
         ..Self::GROK
     };
@@ -506,6 +525,7 @@ impl RuntimeCapabilities {
     /// The generic Cursor adapter never receives this row.
     pub(crate) const CURSOR_MANAGED: Self = Self {
         side_effect_confinement: SideEffectConfinement::Verified,
+        usage_reporting: UsageReporting::PerTurn,
         ..Self::CURSOR
     };
 
@@ -522,6 +542,15 @@ impl RuntimeCapabilities {
         session_resume: SessionResume::Supported,
     };
 
+    /// Managed bare Claude Code worker capabilities after the immutable launch
+    /// contract, private stream capture, and outer confinement are bound.
+    pub(crate) const CLAUDE_CODE_MANAGED: Self = Self {
+        side_effect_confinement: SideEffectConfinement::Verified,
+        usage_reporting: UsageReporting::PerTurn,
+        session_resume: SessionResume::Unsupported,
+        ..Self::CLAUDE_CODE
+    };
+
     pub const GEMINI_CLI: Self = Self {
         // `--approval-mode` is CLI-side, not a MARS-hosted callback.
         blocking_pre_action_callback: BlockingPreActionCallback::None,
@@ -530,6 +559,14 @@ impl RuntimeCapabilities {
         model_catalog: ModelCatalogSource::OperatorDeclared,
         usage_reporting: UsageReporting::None,
         session_resume: SessionResume::Supported,
+    };
+
+    /// Managed Gemini CLI worker capabilities after selection evidence, private
+    /// Code Assist bridge telemetry, and outer confinement are bound.
+    pub(crate) const GEMINI_MANAGED: Self = Self {
+        side_effect_confinement: SideEffectConfinement::Verified,
+        usage_reporting: UsageReporting::PerTurn,
+        ..Self::GEMINI_CLI
     };
 
     /// Static row. Side effects stay unverified until a launch proves the
@@ -552,6 +589,13 @@ impl RuntimeCapabilities {
         ..Self::DEEPSEEK
     };
 
+    /// Per-launch DeepSeek writable qualification contract (still gated by the
+    /// explicit qualification lane until real-account Linux qualification lands).
+    pub(crate) const DEEPSEEK_WRITABLE_QUALIFICATION: Self = Self {
+        writable_workspace: WorkspaceWritability::Partial,
+        ..Self::DEEPSEEK_HEADLESS_READ_ONLY
+    };
+
     /// Static Vibe row. Side effects stay unverified until a launch proves the
     /// exact immutable Vibe contract; writable admission stays closed.
     pub const VIBE: Self = Self {
@@ -561,6 +605,13 @@ impl RuntimeCapabilities {
         model_catalog: ModelCatalogSource::OperatorDeclared,
         usage_reporting: UsageReporting::Aggregate,
         session_resume: SessionResume::Unsupported,
+    };
+
+    /// Per-launch managed Vibe capabilities after the exact immutable launch
+    /// contract and outer confinement are proved.
+    pub(crate) const VIBE_MANAGED: Self = Self {
+        side_effect_confinement: SideEffectConfinement::Verified,
+        ..Self::VIBE
     };
 
     /// Static Antigravity (`agy`) row. Side effects stay unverified until a
@@ -574,6 +625,13 @@ impl RuntimeCapabilities {
         model_catalog: ModelCatalogSource::OperatorDeclared,
         usage_reporting: UsageReporting::PerTurn,
         session_resume: SessionResume::Supported,
+    };
+
+    /// Per-launch managed Antigravity capabilities after the exact immutable
+    /// writable launch contract and outer confinement are proved.
+    pub(crate) const ANTIGRAVITY_MANAGED: Self = Self {
+        side_effect_confinement: SideEffectConfinement::Verified,
+        ..Self::ANTIGRAVITY
     };
 
     pub const fn matrix_cells(self) -> [(&'static str, MatrixStatus); 6] {
@@ -684,6 +742,8 @@ pub struct CapabilityMatrix {
 pub struct CapabilityMatrixRow {
     pub adapter: AdapterId,
     pub capabilities: RuntimeCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_worktree_capabilities: Option<RuntimeCapabilities>,
     pub cells: Vec<CapabilityMatrixCell>,
     pub admits_writable_release: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -709,6 +769,7 @@ impl CapabilityMatrix {
                 let capabilities = adapter.capabilities();
                 CapabilityMatrixRow {
                     adapter,
+                    managed_worktree_capabilities: adapter.managed_worktree_capabilities(),
                     cells: capabilities
                         .matrix_cells()
                         .into_iter()
@@ -1201,6 +1262,72 @@ mod tests {
         assert_eq!(
             RuntimeCapabilities::DEEPSEEK_HEADLESS_READ_ONLY.worktree_writable_refusal(),
             Some("writable_workspace == unsupported")
+        );
+    }
+
+    #[test]
+    fn managed_worktree_capabilities_cover_all_real_runtimes_without_weakening_static_rows() {
+        let matrix = CapabilityMatrix::all_known();
+        for row in &matrix.adapters {
+            if row.adapter == AdapterId::Fake {
+                assert_eq!(row.managed_worktree_capabilities, None);
+                assert!(!row.admits_worktree_writable);
+                continue;
+            }
+            let managed = row
+                .managed_worktree_capabilities
+                .unwrap_or_else(|| panic!("{} missing managed_worktree_capabilities", row.adapter));
+            assert!(
+                managed.admits_worktree_writable(),
+                "{} managed contract must admit managed child worktree writes",
+                row.adapter
+            );
+            assert!(
+                !managed.admits_writable_release(),
+                "{} managed contract must never bypass primary-worktree callback gate",
+                row.adapter
+            );
+            assert_ne!(
+                managed.usage_reporting,
+                UsageReporting::None,
+                "{} managed contract must declare verified usage reporting",
+                row.adapter
+            );
+            if row.adapter != AdapterId::Codex {
+                assert!(
+                    !row.admits_worktree_writable,
+                    "{} static matrix row must remain fail-closed until per-launch proof",
+                    row.adapter
+                );
+            }
+        }
+        assert_eq!(
+            RuntimeCapabilities::CURSOR_MANAGED.usage_reporting,
+            UsageReporting::PerTurn
+        );
+        assert_eq!(
+            RuntimeCapabilities::GEMINI_MANAGED.usage_reporting,
+            UsageReporting::PerTurn
+        );
+        assert_eq!(
+            RuntimeCapabilities::GROK_ACP.usage_reporting,
+            UsageReporting::PerTurn
+        );
+        assert_eq!(
+            RuntimeCapabilities::CLAUDE_CODE_MANAGED.usage_reporting,
+            UsageReporting::PerTurn
+        );
+        assert_eq!(
+            RuntimeCapabilities::ANTIGRAVITY_MANAGED.usage_reporting,
+            UsageReporting::PerTurn
+        );
+        assert_eq!(
+            RuntimeCapabilities::VIBE_MANAGED.usage_reporting,
+            UsageReporting::Aggregate
+        );
+        assert_eq!(
+            RuntimeCapabilities::DEEPSEEK_WRITABLE_QUALIFICATION.usage_reporting,
+            UsageReporting::Aggregate
         );
     }
 }

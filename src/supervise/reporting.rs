@@ -2555,6 +2555,7 @@ pub(super) fn external_process_completed(
                 && !run.stdout.raw_capture_truncated()))
         && (runtime != SupervisorRuntime::Cursor
             || cursor_managed_usage(run).is_some_and(|(_, complete)| complete))
+        && (runtime != SupervisorRuntime::Antigravity || !run.stdout.raw_capture_truncated())
         && run
             .authenticated_app_server_evidence()
             .is_none_or(|evidence| {
@@ -2566,7 +2567,7 @@ pub(super) fn external_process_completed(
         && external_safety_verified(run, runtime)
 }
 
-fn cursor_managed_usage(run: &ExternalAgentRun) -> Option<(Usage, bool)> {
+pub(super) fn cursor_managed_usage(run: &ExternalAgentRun) -> Option<(Usage, bool)> {
     let evidence = run.cursor_managed_parent_evidence.as_ref()?;
     let counters = [
         evidence.input_tokens,
