@@ -160,6 +160,7 @@ fn local_observation_account() -> Account {
         is_stored: false,
         is_incomplete: false,
         expires_at: None,
+        account_incarnation: None,
     }
 }
 

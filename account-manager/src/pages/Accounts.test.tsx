@@ -1669,6 +1669,34 @@ describe('Accounts page', () => {
     expect(add).toHaveBeenCalledWith('gemini-cli', 'work', 'api-key')
     expect(callsOf('login_start')).toHaveLength(0)
   })
+
+  it('forwards the displayed accountIncarnation when confirming deletion', async () => {
+    const user = userEvent.setup()
+    const remove = vi.fn(async () => {})
+    stubInvoke({
+      providers: [provider()],
+      listings: [
+        listing('codex-cli', {
+          accounts: [
+            account({
+              id: 'work',
+              label: 'Work',
+              accountIncarnation: 'inc-original-1',
+            }),
+          ],
+        }),
+      ],
+      remove,
+    })
+
+    renderApp('/accounts?provider=codex-cli')
+    await user.click(await screen.findByRole('button', { name: 'Delete Work' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm deletion of Work' }),
+    )
+
+    expect(remove).toHaveBeenCalledWith('codex-cli', 'work', 'inc-original-1')
+  })
 })
 
 async function flushReactUpdates() {
@@ -1733,7 +1761,11 @@ function stubInvoke(options: {
     authKind?: string,
   ) => Promise<void>
   activate?: (providerId: string, accountId: string) => Promise<void>
-  remove?: (providerId: string, accountId: string) => Promise<void>
+  remove?: (
+    providerId: string,
+    accountId: string,
+    expectedIncarnation?: string | null,
+  ) => Promise<void>
   launch?: (providerId: string) => Promise<LaunchedProcess>
   loginStart?: (
     providerId: string,
@@ -1759,6 +1791,7 @@ function stubInvoke(options: {
     const payload = (args ?? {}) as {
       providerId?: string | null
       accountId?: string
+      expectedIncarnation?: string | null
       authKind?: string
       idempotencyKey?: string
       handle?: string
@@ -1794,10 +1827,18 @@ function stubInvoke(options: {
         return undefined
       case 'delete_account':
         if (options.remove) {
-          await options.remove(
-            payload.providerId ?? '',
-            payload.accountId ?? '',
-          )
+          if (payload.expectedIncarnation !== undefined) {
+            await options.remove(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+              payload.expectedIncarnation,
+            )
+          } else {
+            await options.remove(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+            )
+          }
         }
         return undefined
       case 'launch_provider':

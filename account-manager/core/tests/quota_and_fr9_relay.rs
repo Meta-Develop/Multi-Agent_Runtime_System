@@ -8,9 +8,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::post;
 use axum::{response::IntoResponse, Router};
 use coding_agent_manager_lib::model::{
-    AuthKind, ProviderQuotaList, QuotaListOutcome, QuotaSource, ReasoningBudgetConfig,
-    ReasoningEffort, RelaySettings, RouteRule, StoredAccountMaterial, StoredAccountMetadata,
-    StoredAccountState,
+    AuthKind, QuotaSource, ReasoningBudgetConfig, ReasoningEffort, RelaySettings, RouteRule,
+    StoredAccountMaterial, StoredAccountMetadata, StoredAccountState,
 };
 use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
 use coding_agent_manager_lib::providers::codex_cli::{
@@ -22,7 +21,7 @@ use coding_agent_manager_lib::providers::gemini_cli::{
 use coding_agent_manager_lib::providers::{launch_spec_for, ProviderAdapter};
 use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
 use coding_agent_manager_lib::relay::{
-    translate_request, CoreTranslator, RelayConfig, RelayQuotaSource, RelayServer, RelayTarget,
+    translate_request, AdapterQuotaSource, CoreTranslator, RelayConfig, RelayServer, RelayTarget,
     RoutedRelayTarget, TranslationContext, WireFormat,
 };
 use serde_json::{json, Value};
@@ -379,32 +378,6 @@ fn fr9_reasoning_precedence_applies_on_same_and_cross_dialect_requests() {
     );
 }
 
-struct CacheBackedQuotaSource {
-    cache: Arc<ObservedQuotaCache>,
-}
-
-impl RelayQuotaSource for CacheBackedQuotaSource {
-    fn snapshot(&self) -> Vec<ProviderQuotaList> {
-        ["codex-cli", "grok-cli"]
-            .into_iter()
-            .map(|provider_id| {
-                let snapshots = self.cache.snapshots_for_provider(provider_id);
-                let outcome = if snapshots.is_empty() {
-                    QuotaListOutcome::NoSignal
-                } else {
-                    QuotaListOutcome::Available
-                };
-                ProviderQuotaList {
-                    provider_id: provider_id.to_owned(),
-                    plan_label: None,
-                    snapshots,
-                    outcome,
-                }
-            })
-            .collect()
-    }
-}
-
 #[tokio::test]
 async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_overrides() {
     let seen_primary: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -548,9 +521,7 @@ async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_o
         rules,
         settings,
         targets,
-        Arc::new(CacheBackedQuotaSource {
-            cache: Arc::clone(&cache),
-        }),
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
         Arc::clone(&cache),
         Arc::new(CoreTranslator),
     )
@@ -673,9 +644,7 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
         RelaySettings::default(),
         resolved,
         Some(Arc::clone(&registry)),
-        Arc::new(CacheBackedQuotaSource {
-            cache: Arc::clone(&cache),
-        }),
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
         Arc::clone(&cache),
         Arc::new(CoreTranslator),
     )
@@ -829,4 +798,225 @@ fn claude_plan_label_for_account_reads_managed_home_not_ambient_home() {
         adapter.plan_label_for_account(&absent).expect("absent"),
         None
     );
+}
+
+#[test]
+fn codex_ambient_quota_probe_discards_results_when_live_auth_changes_mid_probe() {
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    let codex_dir = home.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).expect("mkdir .codex");
+    std::fs::write(
+        codex_dir.join("auth.json"),
+        br#"{"tokens":{"access_token":"tok-before","account_id":"acct-before"}}"#,
+    )
+    .expect("write initial auth");
+
+    fn mutating_probe(codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        // Simulate the live account changing while the subprocess probe is running.
+        std::fs::write(
+            codex_home.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-after","account_id":"acct-after"}}"#,
+        )?;
+        Ok(concat!(
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",\"planType\":\"pro\",",
+            "\"primary\":{\"usedPercent\":40,\"windowDurationMins\":300}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
+
+    let adapter = CodexCliAdapter::with_home(home.path())
+        .with_data_dir(data.path())
+        .with_quota_runner(mutating_probe);
+    let (snapshots, plan) = adapter.quota_and_plan().expect("quota_and_plan");
+    assert!(
+        snapshots.is_empty() && plan.is_none(),
+        "snapshots must be discarded when ambient auth changes mid-probe"
+    );
+}
+
+#[test]
+fn account_observe_uses_single_bounded_codex_probe_and_enforces_deadline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use coding_agent_manager_lib::account_authority::{
+        AccountObserveRequest, ObservationOutcome, ObserveCategory, StoredAccountRegistry,
+    };
+    use coding_agent_manager_lib::error::Error;
+    use coding_agent_manager_lib::model::{
+        Account, InstallState, ProviderDescriptor, QuotaSnapshot,
+    };
+    use coding_agent_manager_lib::providers::{
+        observe_selected_account, observe_selected_account_with_deadline,
+    };
+
+    static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn counting_probe(_codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        PROBE_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(concat!(
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",\"planType\":\"plus\",",
+            "\"primary\":{\"usedPercent\":35,\"windowDurationMins\":300}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let registry = StoredAccountRegistry::new(data.join("stored-accounts.json"));
+    registry
+        .begin_add(
+            "codex-cli",
+            "work",
+            "Work",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .expect("begin");
+    registry
+        .complete_add("codex-cli", "work")
+        .expect("complete");
+    registry
+        .select_complete("codex-cli", "work")
+        .expect("select");
+    let binding = registry
+        .selected_binding("codex-cli")
+        .expect("binding")
+        .expect("selected");
+
+    let adapter = CodexCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_quota_runner(counting_probe);
+
+    PROBE_CALLS.store(0, Ordering::SeqCst);
+    let observed = observe_selected_account(
+        &registry,
+        &adapter,
+        AccountObserveRequest {
+            binding: binding.clone(),
+            categories: vec![ObserveCategory::Quota],
+        },
+        None,
+    )
+    .expect("observe codex");
+    assert_eq!(
+        PROBE_CALLS.load(Ordering::SeqCst),
+        1,
+        "account.observe must run one combined Codex probe for both snapshots and plan label"
+    );
+    let quota = observed.quota.expect("quota category");
+    assert_eq!(quota.outcome, ObservationOutcome::Observed);
+    let content = quota.content.expect("quota content");
+    assert_eq!(content.snapshots.len(), 1);
+    assert_eq!(content.plan_label.as_deref(), Some("plus"));
+
+    // An exhausted authority request deadline must fail closed without launching the probe.
+    PROBE_CALLS.store(0, Ordering::SeqCst);
+    let timed_out = observe_selected_account_with_deadline(
+        &registry,
+        &adapter,
+        AccountObserveRequest {
+            binding,
+            categories: vec![ObserveCategory::Quota],
+        },
+        None,
+        Some(Instant::now() + Duration::from_millis(10)),
+    )
+    .expect("deadline exceeded surfaces as category failure");
+    assert_eq!(PROBE_CALLS.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        timed_out.quota.expect("quota").outcome,
+        ObservationOutcome::Failed { .. }
+    ));
+
+    // Generic adapters whose `plan_label_for_account` fails must surface Failed, not swallow it.
+    struct PlanFailureAdapter;
+    impl ProviderAdapter for PlanFailureAdapter {
+        fn id(&self) -> &'static str {
+            "plan-fail"
+        }
+        fn descriptor(&self) -> ProviderDescriptor {
+            unimplemented!("unused")
+        }
+        fn config_paths(&self) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+        fn detect(&self) -> InstallState {
+            InstallState::Unknown
+        }
+        fn list_accounts(&self) -> coding_agent_manager_lib::error::Result<Vec<Account>> {
+            Ok(Vec::new())
+        }
+        fn activate_account(
+            &self,
+            _account_id: &str,
+        ) -> coding_agent_manager_lib::error::Result<()> {
+            Err(Error::NotImplemented("activate"))
+        }
+        fn quota_for_account(
+            &self,
+            account: &StoredAccountMetadata,
+        ) -> coding_agent_manager_lib::error::Result<Vec<QuotaSnapshot>> {
+            Ok(vec![QuotaSnapshot {
+                account_id: account.id.clone(),
+                model: None,
+                utilization: 0.25,
+                window_label: Some("5h".to_owned()),
+                resets_at: None,
+                captured_at: fixed_time().format(&Rfc3339).expect("ts"),
+                source: QuotaSource::LocalFile,
+            }])
+        }
+        fn plan_label_for_account(
+            &self,
+            _account: &StoredAccountMetadata,
+        ) -> coding_agent_manager_lib::error::Result<Option<String>> {
+            Err(Error::ConfigRead {
+                provider: "plan-fail".to_owned(),
+                reason: "plan lookup failed".to_owned(),
+            })
+        }
+    }
+
+    let pf_registry = StoredAccountRegistry::new(dir.path().join("pf-accounts.json"));
+    pf_registry
+        .begin_add(
+            "plan-fail",
+            "work",
+            "Work",
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+        )
+        .expect("begin pf");
+    pf_registry
+        .complete_add("plan-fail", "work")
+        .expect("complete pf");
+    pf_registry
+        .select_complete("plan-fail", "work")
+        .expect("select pf");
+    let pf_binding = pf_registry
+        .selected_binding("plan-fail")
+        .expect("pf binding")
+        .expect("pf selected");
+    let pf_observed = observe_selected_account(
+        &pf_registry,
+        &PlanFailureAdapter,
+        AccountObserveRequest {
+            binding: pf_binding,
+            categories: vec![ObserveCategory::Quota],
+        },
+        None,
+    )
+    .expect("observe plan-fail");
+    assert!(matches!(
+        pf_observed.quota.expect("quota").outcome,
+        ObservationOutcome::Failed { .. }
+    ));
 }

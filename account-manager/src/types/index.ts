@@ -61,6 +61,8 @@ export interface Account {
    */
   isIncomplete: boolean
   expiresAt: string | null
+  /** Non-secret authority incarnation token used to fence destructive confirmations. */
+  accountIncarnation?: string | null
 }
 
 /** Durable lifecycle of application-owned, non-secret account metadata. */

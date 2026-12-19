@@ -405,6 +405,7 @@ fn account_from_credentials(
         is_stored,
         is_incomplete: false,
         expires_at,
+        account_incarnation: None,
     }
 }
 
@@ -420,6 +421,7 @@ fn incomplete_account(provider_id: &str, account_id: &str) -> Account {
         is_stored: true,
         is_incomplete: true,
         expires_at: None,
+        account_incarnation: None,
     }
 }
 
@@ -553,11 +555,17 @@ impl ClaudeCodeAdapter {
         };
         let registry_path = paths::stored_accounts_path(&data_dir);
         // Diagnostic read-only snapshot: never locks, creates files, or migrates v1.
-        let selected_id = StoredAccountRegistry::new(registry_path)
-            .selected_account_snapshot(self.id())
-            .ok()
-            .flatten()
-            .map(|account| account.id);
+        let registered_rows = StoredAccountRegistry::new(registry_path)
+            .provider_accounts_snapshot(self.id())
+            .unwrap_or_default();
+        let selected_id = registered_rows
+            .iter()
+            .find(|account| account.state == StoredAccountState::Complete && account.is_selected)
+            .map(|account| account.id.clone());
+        let incarnations_by_id: std::collections::HashMap<&str, &str> = registered_rows
+            .iter()
+            .map(|account| (account.id.as_str(), account.account_incarnation.as_str()))
+            .collect();
 
         let root = data_dir.join("accounts").join(self.id());
         let mut slots = Vec::new();
@@ -604,7 +612,11 @@ impl ClaudeCodeAdapter {
         for slot in slots {
             match slot {
                 ManagedSlot::Incomplete { account_id } => {
-                    accounts.push(incomplete_account(self.id(), &account_id));
+                    let mut account = incomplete_account(self.id(), &account_id);
+                    account.account_incarnation = incarnations_by_id
+                        .get(account_id.as_str())
+                        .map(|inc| (*inc).to_string());
+                    accounts.push(account);
                 }
                 ManagedSlot::Complete { account_id, pair } => {
                     let is_active = live_credentials.is_some_and(|credentials| {
@@ -623,6 +635,9 @@ impl ClaudeCodeAdapter {
                     );
                     account.is_selected_for_launch =
                         selected_id.as_deref() == Some(account_id.as_str());
+                    account.account_incarnation = incarnations_by_id
+                        .get(account_id.as_str())
+                        .map(|inc| (*inc).to_string());
                     accounts.push(account);
                 }
             }

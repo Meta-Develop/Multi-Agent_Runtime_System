@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::model::{
@@ -32,7 +33,7 @@ pub mod leased_launch;
 pub use leased_launch::{spawn_selected_launch, LeasedChild};
 pub mod launch_lifecycle;
 pub mod observe;
-pub use observe::observe_selected_account;
+pub use observe::{observe_selected_account, observe_selected_account_with_deadline};
 
 pub(crate) mod catalog_refresh;
 pub mod claude_code;
@@ -323,6 +324,43 @@ pub trait ProviderAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// Collect quota snapshots and optional plan label together for a single stored
+    /// account within an optional timeout, avoiding duplicate probes and preserving
+    /// explicit errors from either field.
+    fn quota_and_plan_for_account_with_timeout(
+        &self,
+        account: &StoredAccountMetadata,
+        timeout: Option<Duration>,
+    ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
+        let _ = timeout;
+        let snapshots = self.quota_for_account(account)?;
+        if snapshots.is_empty() {
+            return Ok((snapshots, None));
+        }
+        let plan_label = self.plan_label_for_account(account)?;
+        Ok((snapshots, plan_label))
+    }
+
+    /// Observe the exact selected binding within an optional request deadline.
+    fn observe_account_for_binding_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        binding: &SelectedAccountBinding,
+        categories: &BTreeSet<ObserveCategory>,
+        credential_store: Option<&dyn CredentialStore>,
+        deadline: Option<Instant>,
+    ) -> Result<observe::AdapterObservePayload> {
+        if deadline.is_none() {
+            return self.observe_account_for_binding(
+                account,
+                binding,
+                categories,
+                credential_store,
+            );
+        }
+        self.observe_account_with_deadline(account, categories, credential_store, deadline)
+    }
+
     /// Observe the exact selected binding, preserving legacy adapter overrides.
     fn observe_account_for_binding(
         &self,
@@ -341,6 +379,17 @@ pub trait ProviderAdapter: Send + Sync {
         categories: &BTreeSet<ObserveCategory>,
         credential_store: Option<&dyn CredentialStore>,
     ) -> Result<observe::AdapterObservePayload> {
+        self.observe_account_with_deadline(account, categories, credential_store, None)
+    }
+
+    /// Read-only observations for one stored account with an optional request deadline.
+    fn observe_account_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        categories: &BTreeSet<ObserveCategory>,
+        credential_store: Option<&dyn CredentialStore>,
+        deadline: Option<Instant>,
+    ) -> Result<observe::AdapterObservePayload> {
         let mut payload = observe::AdapterObservePayload::empty();
         if categories.contains(&ObserveCategory::Auth) {
             payload.auth = Some(self.observe_auth_for_account(account, credential_store)?);
@@ -349,27 +398,43 @@ pub trait ProviderAdapter: Send + Sync {
             payload.models = Some(self.observe_models_for_account(account)?);
         }
         if categories.contains(&ObserveCategory::Quota) {
-            payload.quota = Some(match self.quota_for_account(account) {
-                Ok(snapshots) if snapshots.is_empty() => CategoryObservation::unknown(),
-                Ok(snapshots) => {
-                    if let Some(message) = observe::invalid_quota_snapshot_message(&snapshots) {
-                        CategoryObservation::failed(ObservationError {
+            const RESPONSE_IO_RESERVE: Duration = Duration::from_millis(250);
+            let probe_timeout = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining <= RESPONSE_IO_RESERVE {
+                        payload.quota = Some(CategoryObservation::failed(ObservationError {
                             kind: ObservationErrorKind::Other,
-                            message: message.to_string(),
-                        })
-                    } else {
-                        let plan_label = self.plan_label_for_account(account).unwrap_or(None);
-                        CategoryObservation::observed(QuotaObservation {
-                            snapshots,
-                            plan_label,
-                        })
+                            message: "account observation deadline exceeded".to_string(),
+                        }));
+                        return Ok(payload);
                     }
+                    Some(remaining.saturating_sub(RESPONSE_IO_RESERVE))
                 }
-                Err(Error::NotImplemented(_)) => CategoryObservation::unavailable(),
-                Err(error) => {
-                    CategoryObservation::failed(observe::observation_error_from_core(&error))
-                }
-            });
+                None => None,
+            };
+            payload.quota = Some(
+                match self.quota_and_plan_for_account_with_timeout(account, probe_timeout) {
+                    Ok((snapshots, _)) if snapshots.is_empty() => CategoryObservation::unknown(),
+                    Ok((snapshots, plan_label)) => {
+                        if let Some(message) = observe::invalid_quota_snapshot_message(&snapshots) {
+                            CategoryObservation::failed(ObservationError {
+                                kind: ObservationErrorKind::Other,
+                                message: message.to_string(),
+                            })
+                        } else {
+                            CategoryObservation::observed(QuotaObservation {
+                                snapshots,
+                                plan_label,
+                            })
+                        }
+                    }
+                    Err(Error::NotImplemented(_)) => CategoryObservation::unavailable(),
+                    Err(error) => {
+                        CategoryObservation::failed(observe::observation_error_from_core(&error))
+                    }
+                },
+            );
         }
         Ok(payload)
     }
@@ -552,7 +617,7 @@ pub fn add_managed_account_for(
             .managed_account_plan()
             .ok_or(Error::NotImplemented("add_managed_account"))?,
     };
-    let account = registry.begin_add(
+    let (account, _pending_lease) = registry.begin_add_with_lease(
         adapter.id(),
         account_id,
         label,
@@ -560,14 +625,14 @@ pub fn add_managed_account_for(
         plan.material,
     )?;
     let provisioned = adapter.provision_stored_account(&account)?;
-    match (plan.material, provisioned) {
+    let secret_to_store = match (plan.material, provisioned) {
         (StoredAccountMaterial::CredentialStore, Some(secret)) => {
-            let store = credential_store.ok_or_else(|| {
-                Error::CredentialStoreUnavailable(
+            if credential_store.is_none() {
+                return Err(Error::CredentialStoreUnavailable(
                     "adding this account requires a credential store".to_string(),
-                )
-            })?;
-            store.put(&SecretRef::for_account(adapter.id(), account_id), &secret)?;
+                ));
+            }
+            Some(secret)
         }
         (StoredAccountMaterial::CredentialStore, None) => {
             return Err(metadata_write_error(
@@ -575,15 +640,32 @@ pub fn add_managed_account_for(
                 "provider did not return required credential material",
             ));
         }
-        (StoredAccountMaterial::VendorHome, None) => {}
+        (StoredAccountMaterial::VendorHome, None) => None,
         (StoredAccountMaterial::VendorHome, Some(_secret)) => {
             return Err(metadata_write_error(
                 adapter.id(),
                 "provider returned credential material for a vendor-home account",
             ));
         }
-    }
-    registry.complete_add(adapter.id(), account_id)
+    };
+    registry.complete_pending_with_commit(
+        adapter.id(),
+        account_id,
+        &account.account_incarnation,
+        plan.auth_kind,
+        plan.material,
+        |_| {
+            if let Some(secret) = secret_to_store.as_ref() {
+                let store = credential_store.ok_or_else(|| {
+                    Error::CredentialStoreUnavailable(
+                        "adding this account requires a credential store".to_string(),
+                    )
+                })?;
+                store.put(&SecretRef::for_account(adapter.id(), account_id), secret)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Complete a pending managed account after provider login succeeded.
@@ -623,7 +705,7 @@ pub fn delete_managed_account(
     account_id: &str,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<()> {
-    let _ = delete_managed_account_impl(registry, adapter, account_id, || {
+    let _ = delete_managed_account_impl(registry, adapter, account_id, None, || {
         let store = credential_store.ok_or_else(|| {
             Error::CredentialStoreUnavailable(
                 "deleting this account requires a credential store".to_string(),
@@ -641,9 +723,10 @@ pub fn delete_managed_account_fenced(
     registry: &StoredAccountRegistry,
     adapter: &dyn ProviderAdapter,
     account_id: &str,
+    expected_incarnation: Option<&str>,
     load_store: impl FnOnce() -> Result<Box<dyn CredentialStore>>,
 ) -> Result<String> {
-    delete_managed_account_impl(registry, adapter, account_id, || {
+    delete_managed_account_impl(registry, adapter, account_id, expected_incarnation, || {
         let store = load_store()?;
         store.delete(&SecretRef::for_account(adapter.id(), account_id))
     })
@@ -653,11 +736,13 @@ fn delete_managed_account_impl(
     registry: &StoredAccountRegistry,
     adapter: &dyn ProviderAdapter,
     account_id: &str,
+    expected_incarnation: Option<&str>,
     delete_secret: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
     registry.delete_hybrid_under_lock(
         adapter.id(),
         account_id,
+        expected_incarnation,
         |account| {
             let plan = adapter
                 .managed_account_plan_for(account.auth_kind)

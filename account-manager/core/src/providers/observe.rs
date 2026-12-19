@@ -1,6 +1,7 @@
 //! Account-scoped observation for one frozen selection binding.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -23,6 +24,18 @@ pub fn observe_selected_account(
     adapter: &dyn ProviderAdapter,
     request: AccountObserveRequest,
     credential_store: Option<&dyn CredentialStore>,
+) -> Result<AccountObserveResult> {
+    observe_selected_account_with_deadline(registry, adapter, request, credential_store, None)
+}
+
+/// Observe only the account named by `request.binding`, bounding provider probes
+/// to an optional caller request `deadline`.
+pub fn observe_selected_account_with_deadline(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    request: AccountObserveRequest,
+    credential_store: Option<&dyn CredentialStore>,
+    deadline: Option<Instant>,
 ) -> Result<AccountObserveResult> {
     if request.categories.is_empty() {
         return Err(Error::ConfigRead {
@@ -50,6 +63,7 @@ pub fn observe_selected_account(
         &request.binding,
         &categories,
         credential_store,
+        deadline,
     )?;
     let observed_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -74,9 +88,15 @@ fn observe_bound_account(
     binding: &SelectedAccountBinding,
     categories: &BTreeSet<ObserveCategory>,
     credential_store: Option<&dyn CredentialStore>,
+    deadline: Option<Instant>,
 ) -> Result<AdapterObservePayload> {
-    let payload =
-        adapter.observe_account_for_binding(account, binding, categories, credential_store)?;
+    let payload = adapter.observe_account_for_binding_with_deadline(
+        account,
+        binding,
+        categories,
+        credential_store,
+        deadline,
+    )?;
     if let Some(models) = &payload.models {
         if models.outcome == ObservationOutcome::Observed {
             let content = models.content.as_ref().ok_or_else(|| Error::ConfigRead {
@@ -397,6 +417,7 @@ mod tests {
             &fixture_account(),
             &fixture_binding(),
             &BTreeSet::from([ObserveCategory::Models]),
+            None,
             None,
         )
     }

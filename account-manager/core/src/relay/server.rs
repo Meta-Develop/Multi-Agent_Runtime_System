@@ -302,21 +302,38 @@ pub trait RelayQuotaSource: Send + Sync + 'static {
     }
 }
 
-/// Production quota source backed strictly by the in-memory disposable
+/// Production quota source backed strictly by an injected in-memory disposable
 /// [`ObservedQuotaCache`] (populated by account-scoped refreshes and live HTTP
 /// response headers). Never spawns blocking subprocesses on the async HTTP path.
-pub struct AdapterQuotaSource;
+pub struct AdapterQuotaSource {
+    cache: Arc<ObservedQuotaCache>,
+}
+
+impl Default for AdapterQuotaSource {
+    fn default() -> Self {
+        Self::new(global_observed_quota_cache())
+    }
+}
+
+impl AdapterQuotaSource {
+    /// Construct a production quota source reading from the exact shared
+    /// `cache` that receives relay response-header observations.
+    pub fn new(cache: Arc<ObservedQuotaCache>) -> Self {
+        Self { cache }
+    }
+}
 
 impl RelayQuotaSource for AdapterQuotaSource {
     fn snapshot(&self) -> Vec<ProviderQuotaList> {
-        let cache = global_observed_quota_cache();
         let now = OffsetDateTime::now_utc();
         providers::registry()
             .into_iter()
             .map(|adapter| {
                 let provider_id = adapter.id();
                 // Without incarnation bindings, only expose unbound observations (`None`).
-                let snapshots = cache.snapshots_for_provider_incarnations_at(provider_id, &[], now);
+                let snapshots =
+                    self.cache
+                        .snapshots_for_provider_incarnations_at(provider_id, &[], now);
                 ProviderQuotaList {
                     provider_id: provider_id.to_owned(),
                     plan_label: None,
@@ -335,11 +352,10 @@ impl RelayQuotaSource for AdapterQuotaSource {
         &self,
         bound_accounts: &[(String, String, Option<String>)],
     ) -> Vec<ProviderQuotaList> {
-        let cache = global_observed_quota_cache();
         let now = OffsetDateTime::now_utc();
         let mut by_provider: HashMap<&str, Vec<crate::model::QuotaSnapshot>> = HashMap::new();
         for (provider_id, account_id, incarnation) in bound_accounts {
-            let snapshots = cache.snapshots_for_account_incarnation_at(
+            let snapshots = self.cache.snapshots_for_account_incarnation_at(
                 provider_id,
                 account_id,
                 incarnation.as_deref(),
@@ -990,6 +1006,7 @@ pub async fn start_routed_relay_with_authority(
     });
     let rules_for_resolve = rules.clone();
     let authority_for_resolve = authority_arc.clone();
+    let data_dir_for_warm = data_dir.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         let credential_store = authority_for_resolve
             .as_ref()
@@ -1005,12 +1022,19 @@ pub async fn start_routed_relay_with_authority(
     .await
     .map_err(|_| relay_error("relay target resolution worker failed"))??;
 
-    // Warm account-scoped quota observations once outside the HTTP request path.
+    // Bind quota warming, production quota reads, and live response-header
+    // recording to the exact same cache and authority root.
+    let cache = global_observed_quota_cache();
     let accounts_to_warm = resolved.leased_accounts();
     if !accounts_to_warm.is_empty() {
-        let cache = global_observed_quota_cache();
+        let warm_cache = Arc::clone(&cache);
         let _ = tokio::task::spawn_blocking(move || {
-            warm_account_scoped_quotas(&accounts_to_warm, &cache);
+            warm_account_scoped_quotas_for_root(
+                &accounts_to_warm,
+                data_dir_for_warm.as_deref(),
+                &warm_cache,
+                None,
+            );
         })
         .await;
     }
@@ -1021,8 +1045,8 @@ pub async fn start_routed_relay_with_authority(
         settings,
         resolved,
         authority_arc,
-        Arc::new(AdapterQuotaSource),
-        global_observed_quota_cache(),
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+        cache,
         Arc::new(CoreTranslator),
     )
     .await?;
@@ -1031,14 +1055,29 @@ pub async fn start_routed_relay_with_authority(
     Ok(status)
 }
 
-fn warm_account_scoped_quotas(accounts: &[StoredAccountMetadata], cache: &ObservedQuotaCache) {
+type CodexQuotaProbeRunner = fn(&std::path::Path) -> std::io::Result<Vec<u8>>;
+
+fn warm_account_scoped_quotas_for_root(
+    accounts: &[StoredAccountMetadata],
+    authority_data_dir: Option<&std::path::Path>,
+    cache: &ObservedQuotaCache,
+    codex_runner: Option<CodexQuotaProbeRunner>,
+) {
+    let Some(data_dir) = authority_data_dir else {
+        return;
+    };
     for account in accounts {
+        // Only run probes that are explicitly bound to `authority_data_dir`.
+        // Skip unsupported root-bound providers instead of falling back to
+        // default application directories (`paths::project_dirs()`).
         let snapshots = if account.provider_id == "codex-cli" {
-            CodexCliAdapter::default()
+            let mut adapter = CodexCliAdapter::for_authority_root(data_dir);
+            if let Some(runner) = codex_runner {
+                adapter = adapter.with_quota_runner(runner);
+            }
+            adapter
                 .quota_and_plan_for_account(account)
                 .map(|(snapshots, _)| snapshots)
-        } else if let Some(adapter) = providers::find(&account.provider_id) {
-            adapter.quota_for_account(account)
         } else {
             continue;
         };
@@ -2679,7 +2718,7 @@ mod tests {
             RelaySettings::default(),
             resolved,
             Some(Arc::clone(&registry)),
-            Arc::new(AdapterQuotaSource),
+            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
             Arc::clone(&cache),
             Arc::new(CoreTranslator),
         )
@@ -2780,7 +2819,7 @@ mod tests {
             RelaySettings::default(),
             resolved_b,
             Some(Arc::clone(&registry)),
-            Arc::new(AdapterQuotaSource),
+            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
             Arc::clone(&cache),
             Arc::new(CoreTranslator),
         )
@@ -2865,5 +2904,84 @@ mod tests {
             reset_only_deadline,
             observed_at + TimeDuration::seconds(300)
         );
+    }
+
+    #[test]
+    fn warm_account_scoped_quotas_binds_strictly_to_each_authority_root() {
+        use crate::model::{AuthKind, StoredAccountMaterial, StoredAccountState};
+
+        let root_a = tempfile::tempdir().expect("root a");
+        let root_b = tempfile::tempdir().expect("root b");
+        let home_a = root_a.path().join("accounts/codex-cli/shared");
+        let home_b = root_b.path().join("accounts/codex-cli/shared");
+        std::fs::create_dir_all(&home_a).expect("mkdir a");
+        std::fs::create_dir_all(&home_b).expect("mkdir b");
+        std::fs::write(home_a.join("marker.txt"), b"20").expect("marker a");
+        std::fs::write(home_b.join("marker.txt"), b"85").expect("marker b");
+
+        fn marker_runner(codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            let pct = std::fs::read_to_string(codex_home.join("marker.txt"))?;
+            let line = format!(
+                "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{{\"usedPercent\":{},\"windowDurationMins\":300}}}}}}}}\n",
+                pct.trim()
+            );
+            Ok(line.into_bytes())
+        }
+
+        let account_a = StoredAccountMetadata {
+            id: "shared".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            label: "Shared".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: true,
+            account_incarnation: "inc-root-a".to_owned(),
+        };
+        let account_b = StoredAccountMetadata {
+            account_incarnation: "inc-root-b".to_owned(),
+            ..account_a.clone()
+        };
+
+        let cache = ObservedQuotaCache::new();
+        warm_account_scoped_quotas_for_root(
+            std::slice::from_ref(&account_a),
+            Some(root_a.path()),
+            &cache,
+            Some(marker_runner),
+        );
+        warm_account_scoped_quotas_for_root(
+            std::slice::from_ref(&account_b),
+            Some(root_b.path()),
+            &cache,
+            Some(marker_runner),
+        );
+
+        let snap_a = cache.snapshots_for_account_incarnation_at(
+            "codex-cli",
+            "shared",
+            Some("inc-root-a"),
+            OffsetDateTime::now_utc(),
+        );
+        let snap_b = cache.snapshots_for_account_incarnation_at(
+            "codex-cli",
+            "shared",
+            Some("inc-root-b"),
+            OffsetDateTime::now_utc(),
+        );
+        assert_eq!(snap_a.len(), 1);
+        assert_eq!(snap_b.len(), 1);
+        assert!((snap_a[0].utilization - 0.20).abs() < 1e-6);
+        assert!((snap_b[0].utilization - 0.85).abs() < 1e-6);
+
+        // Missing authority root must skip warming instead of falling back to default app dirs.
+        let skipped_cache = ObservedQuotaCache::new();
+        warm_account_scoped_quotas_for_root(
+            &[account_a],
+            None,
+            &skipped_cache,
+            Some(marker_runner),
+        );
+        assert!(skipped_cache.snapshots_for_provider("codex-cli").is_empty());
     }
 }

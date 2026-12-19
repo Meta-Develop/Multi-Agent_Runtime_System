@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ use crate::login::{
     LoginStatus,
 };
 use crate::model::{AuthKind, StoredAccountState};
-use crate::providers::{observe_selected_account, ProviderAdapter};
+use crate::providers::{observe_selected_account_with_deadline, ProviderAdapter};
 use crate::storage::CredentialStore;
 
 use super::launch_operation::LaunchOperationStore;
@@ -853,6 +853,16 @@ pub(crate) fn dispatch_for_peer(
     request: &DecodedRequest,
     caller: Option<&str>,
 ) -> AuthorityResponse {
+    dispatch_for_peer_with_deadline(ctx, request, caller, None)
+}
+
+/// Dispatch one decoded request with an optional socket request deadline.
+pub(crate) fn dispatch_for_peer_with_deadline(
+    ctx: &AuthorityContext,
+    request: &DecodedRequest,
+    caller: Option<&str>,
+    deadline: Option<Instant>,
+) -> AuthorityResponse {
     match &request.operation {
         DecodedOperation::LaunchStart {
             authority_id,
@@ -916,7 +926,7 @@ pub(crate) fn dispatch_for_peer(
         DecodedOperation::AccountObserve {
             authority_id,
             request: observe,
-        } => account_observe(ctx, &request.request_id, authority_id, observe),
+        } => account_observe(ctx, &request.request_id, authority_id, observe, deadline),
         DecodedOperation::LoginStart {
             provider_id,
             account_id,
@@ -1187,6 +1197,7 @@ fn account_observe(
     request_id: &str,
     authority_id: &str,
     request: &AccountObserveRequest,
+    deadline: Option<Instant>,
 ) -> AuthorityResponse {
     if authority_id != ctx.authority_id {
         return AuthorityResponse::error(
@@ -1200,7 +1211,13 @@ fn account_observe(
         Err(error) => return map_core_error(request_id, &error),
     };
     let store = ctx.credential_store.as_deref();
-    match observe_selected_account(&ctx.registry, adapter.as_ref(), request.clone(), store) {
+    match observe_selected_account_with_deadline(
+        &ctx.registry,
+        adapter.as_ref(),
+        request.clone(),
+        store,
+        deadline,
+    ) {
         Ok(result) => match serde_json::to_value(result) {
             Ok(value) => AuthorityResponse::result(request_id, value),
             Err(error) => map_core_error(request_id, &Error::from(error)),

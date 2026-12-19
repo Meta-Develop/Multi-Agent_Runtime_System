@@ -111,8 +111,14 @@ export function activateAccount(
 export function deleteAccount(
   providerId: string,
   accountId: string,
+  expectedIncarnation?: string | null,
 ): Promise<void> {
-  return invoke<void>('delete_account', { providerId, accountId })
+  return invoke<void>(
+    'delete_account',
+    expectedIncarnation === undefined || expectedIncarnation === null
+      ? { providerId, accountId }
+      : { providerId, accountId, expectedIncarnation },
+  )
 }
 
 /** Read the authority's current public selection tuple; never selects or resolves a secret. */
