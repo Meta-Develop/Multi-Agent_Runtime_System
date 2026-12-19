@@ -5381,6 +5381,36 @@ fn antigravity_settlement_keeps_served_model_unknown_and_refuses_truncated_or_mi
     assert_eq!(ok.observed_usage.map(|u| u.total_tokens), Some(25));
     // `init.model` lacks backend served-model provenance; served model stays unknown.
     assert_eq!(ok.model, None);
+    let sample = ok
+        .role_sample(AgentRole::Worker, None)
+        .expect("reliable Antigravity role sample");
+    assert_eq!(sample.model, None);
+    // Live invocation telemetry retains the known requested model from the launch
+    // command while leaving served/resolved identity unobserved.
+    let live_record = selection_bridge::record_supervisor_invocation_observation(
+        selection_bridge::LiveInvocationObservation {
+            run_id: "antigravity-telemetry-check",
+            assignment_id: "worker-1",
+            attempt: 1,
+            role: AgentRole::Worker,
+            runtime: SupervisorRuntime::Antigravity,
+            model: command.model.as_deref(),
+            effort: command.reasoning_effort.as_deref(),
+            worktree_id: "worker-1",
+            usage: Some(&sample.usage),
+            duration_ms: Some(100),
+            started_at_unix_millis: 1_000,
+        },
+    )?;
+    assert_eq!(
+        live_record
+            .requested_model
+            .as_ref()
+            .map(crate::optimizer::ids::RuntimeSlug::as_str),
+        Some("gemini-2.5-pro")
+    );
+    assert!(live_record.resolved_model.is_none());
+    selection_bridge::reset_live_switch_cost_session();
 
     let (missing, missing_completed) = settle(&missing_usage_stream, false)?;
     assert!(missing_completed);
