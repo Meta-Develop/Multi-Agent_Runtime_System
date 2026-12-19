@@ -48,90 +48,110 @@ impl std::fmt::Debug for LeasedRelayBinding {
     }
 }
 
+/// One resolved target bundled inseparably with its [`LeasedRelayBinding`]
+/// whenever it originated from an account authority.
+pub(super) enum ResolvedTargetEntry {
+    Explicit(RoutedRelayTarget),
+    Managed {
+        target: RoutedRelayTarget,
+        leased: LeasedRelayBinding,
+    },
+}
+
+impl ResolvedTargetEntry {
+    fn target(&self) -> &RoutedRelayTarget {
+        match self {
+            Self::Explicit(target) | Self::Managed { target, .. } => target,
+        }
+    }
+}
+
 /// Opaque bundle of resolved routed relay targets and their inseparable
 /// [`SelectedUseLease`] bindings.
 ///
-/// Fields are deliberately private so external callers cannot extract
-/// credential-bearing managed targets while discarding their authority leases.
+/// Fields are deliberately private and managed entries carry their target and
+/// lease in a single enum variant so managed credentials and leases cannot be
+/// separated anywhere in the crate.
 #[derive(Default)]
 pub struct ResolvedRoutedTargets {
-    targets: Vec<RoutedRelayTarget>,
-    leased_bindings: Vec<LeasedRelayBinding>,
-    env_target_providers: HashSet<String>,
+    entries: Vec<ResolvedTargetEntry>,
 }
 
 impl ResolvedRoutedTargets {
     /// Wrap explicit non-authority targets (for example environment overrides or
     /// caller-supplied test targets).
     pub fn from_explicit_targets(targets: Vec<RoutedRelayTarget>) -> Self {
-        let env_target_providers = targets
-            .iter()
-            .map(|target| target.provider_id().to_owned())
-            .collect();
         Self {
-            targets,
-            leased_bindings: Vec::new(),
-            env_target_providers,
+            entries: targets
+                .into_iter()
+                .map(ResolvedTargetEntry::Explicit)
+                .collect(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.targets.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.targets.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn leased_binding_count(&self) -> usize {
-        self.leased_bindings.len()
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry, ResolvedTargetEntry::Managed { .. }))
+            .count()
     }
 
     /// Non-secret `(provider_id, account_id)` identities of resolved targets.
     pub fn target_identities(&self) -> Vec<(&str, &str)> {
-        self.targets
+        self.entries
             .iter()
-            .map(|target| (target.provider_id(), target.account_id()))
+            .map(|entry| {
+                let target = entry.target();
+                (target.provider_id(), target.account_id())
+            })
             .collect()
     }
 
     /// Non-secret metadata for leased managed accounts (used for quota warming).
-    pub(crate) fn leased_accounts(&self) -> Vec<StoredAccountMetadata> {
-        self.leased_bindings
+    pub(super) fn leased_accounts(&self) -> Vec<StoredAccountMetadata> {
+        self.entries
             .iter()
-            .map(|leased| leased.account.clone())
+            .filter_map(|entry| match entry {
+                ResolvedTargetEntry::Managed { leased, .. } => Some(leased.account.clone()),
+                ResolvedTargetEntry::Explicit(_) => None,
+            })
             .collect()
     }
 
-    /// Crate-internal consumption by [`super::RelayServer::start_routed_with_authority`],
-    /// keeping managed targets and their leases together.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Vec<RoutedRelayTarget>,
-        Vec<LeasedRelayBinding>,
-        HashSet<String>,
-    ) {
-        (
-            self.targets,
-            self.leased_bindings,
-            self.env_target_providers,
-        )
+    /// Relay-module-only consumption keeping each managed target inseparable
+    /// from its live [`LeasedRelayBinding`].
+    pub(super) fn into_entries(self) -> Vec<ResolvedTargetEntry> {
+        self.entries
     }
 
     #[cfg(test)]
-    pub(crate) fn rebind_provider_target_for_test(
+    pub(super) fn rebind_provider_target_for_test(
         &mut self,
         provider_id: &str,
         replacement: RoutedRelayTarget,
     ) {
-        for target in &mut self.targets {
-            if target.provider_id() == provider_id {
-                *target = replacement;
-                return;
+        for entry in &mut self.entries {
+            match entry {
+                ResolvedTargetEntry::Explicit(target)
+                | ResolvedTargetEntry::Managed { target, .. }
+                    if target.provider_id() == provider_id =>
+                {
+                    *target = replacement;
+                    return;
+                }
+                _ => {}
             }
         }
-        self.targets.push(replacement);
+        self.entries
+            .push(ResolvedTargetEntry::Explicit(replacement));
     }
 }
 
@@ -167,11 +187,13 @@ pub fn resolve_routed_targets_from_authority(
         };
         let (lease, selected) = registry.acquire_selected_use_snapshot(&binding)?;
         if let Some(target) = target_for_selected_account(&selected, data_dir, credential_store)? {
-            resolved.targets.push(target);
-            resolved.leased_bindings.push(LeasedRelayBinding {
-                binding,
-                account: selected,
-                _lease: lease,
+            resolved.entries.push(ResolvedTargetEntry::Managed {
+                target,
+                leased: LeasedRelayBinding {
+                    binding,
+                    account: selected,
+                    _lease: lease,
+                },
             });
         }
     }

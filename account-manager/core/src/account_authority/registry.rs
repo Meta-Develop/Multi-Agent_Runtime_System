@@ -93,6 +93,16 @@ impl StoredAccountRegistry {
         self.with_locked(|document| Ok(document.accounts.clone()))
     }
 
+    /// Run `operation` while holding both the in-process guard and cross-process
+    /// registry file lock so callers can inspect current metadata and execute
+    /// fenced disk cleanup without racing concurrent account enrollment.
+    pub fn with_registry_lock<T>(
+        &self,
+        operation: impl FnOnce(&[StoredAccountMetadata]) -> Result<T>,
+    ) -> Result<T> {
+        self.with_locked(|document| operation(&document.accounts))
+    }
+
     pub fn begin_add(
         &self,
         provider_id: &str,

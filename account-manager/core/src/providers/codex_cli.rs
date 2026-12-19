@@ -724,6 +724,14 @@ impl CodexCliAdapter {
         let Some(data_dir) = self.resolved_data_dir() else {
             return Ok(Vec::new());
         };
+        // Diagnostic read-only snapshot: never locks, creates files, or migrates v1.
+        let selected_id = crate::account_authority::StoredAccountRegistry::new(
+            paths::stored_accounts_path(&data_dir),
+        )
+        .selected_account_snapshot(self.id())
+        .ok()
+        .flatten()
+        .map(|account| account.id);
         let root = data_dir.join("accounts").join(self.id());
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -799,14 +807,17 @@ impl CodexCliAdapter {
                     if is_active {
                         claimed_active = true;
                     }
-                    accounts.push(account_from_auth(
+                    let mut account = account_from_auth(
                         self.id(),
                         &account_id,
                         &account_id,
                         &object,
                         is_active,
                         true,
-                    ));
+                    );
+                    account.is_selected_for_launch =
+                        selected_id.as_deref() == Some(account_id.as_str());
+                    accounts.push(account);
                 }
             }
         }
@@ -1505,12 +1516,12 @@ fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
         let _ = done_tx.send(result);
     });
 
-    let terminate_probe_tree = |child: &mut std::process::Child| {
+    let terminate_probe_tree_bounded = |mut child: std::process::Child| {
         #[cfg(unix)]
         {
             if let Ok(pgid) = i32::try_from(child.id()) {
                 // SAFETY: `child` was spawned into its own process group (`process_group(0)`),
-                // and `child.wait()` has not yet reaped it, so `-pgid` exclusively targets
+                // and `child.try_wait()` has not yet reaped it, so `-pgid` exclusively targets
                 // this probe process group.
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
@@ -1518,26 +1529,42 @@ fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
             }
         }
         let _ = child.kill();
-        let _ = child.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    // Detach reaping onto a short-lived thread so the probe timeout
+                    // remains strictly bounded even if a child process is slow to exit.
+                    let _ = std::thread::Builder::new()
+                        .name("codex-probe-reaper".to_string())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
     };
 
     let output = match done_rx.recv_timeout(CODEX_QUOTA_PROBE_TIMEOUT) {
         Ok(Ok(bytes)) => {
-            terminate_probe_tree(&mut child);
+            terminate_probe_tree_bounded(child);
             let _ = worker.join();
             bytes
         }
         Ok(Err(error)) => {
-            terminate_probe_tree(&mut child);
+            terminate_probe_tree_bounded(child);
             let _ = worker.join();
             return Err(error);
         }
         Err(_) => {
-            terminate_probe_tree(&mut child);
+            terminate_probe_tree_bounded(child);
             // Bounded grace wait only: if an external grandchild retained stdout
             // despite process-group kill, never block the caller indefinitely.
             if done_rx
-                .recv_timeout(std::time::Duration::from_millis(200))
+                .recv_timeout(std::time::Duration::from_millis(150))
                 .is_ok()
             {
                 let _ = worker.join();
@@ -1615,8 +1642,14 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(1) {
-            if value.get("error").is_some() || value.get("result").is_none() {
-                return Err(std::io::Error::other(
+            if value.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+                || value.get("error").is_some()
+                || !value
+                    .get("result")
+                    .is_some_and(serde_json::Value::is_object)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
                     "codex app-server initialize rejected",
                 ));
             }
@@ -1652,8 +1685,14 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(2) {
-            if value.get("error").is_some() || value.get("result").is_none() {
-                return Err(std::io::Error::other(
+            if value.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+                || value.get("error").is_some()
+                || !value
+                    .get("result")
+                    .is_some_and(serde_json::Value::is_object)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
                     "codex app-server rate-limits request rejected",
                 ));
             }
@@ -1675,7 +1714,7 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
 /// Parse JSON-RPC lines emitted by `codex app-server` for `account/rateLimits/read`.
 ///
 /// Correlated `id: 2` responses always take precedence over any earlier
-/// `account/rateLimits/updated` notification; JSON-RPC errors fail closed.
+/// `account/rateLimits/updated` notification; malformed or error replies fail closed.
 pub fn parse_codex_rate_limits_lines(
     account_id: &str,
     bytes: &[u8],
@@ -1693,17 +1732,23 @@ pub fn parse_codex_rate_limits_lines(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
+        if let Some(version) = value.get("jsonrpc") {
+            if version.as_str() != Some("2.0") {
+                return Err("codex app-server returned unsupported jsonrpc version".to_string());
+            }
+        }
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(2) {
             if value.get("error").is_some() {
                 return Err("codex app-server returned rate-limits error".to_string());
             }
-            if let Some(result) = value.get("result") {
-                correlated_reply = Some(result.clone());
-            }
+            let Some(result) = value.get("result").filter(|v| v.is_object()) else {
+                return Err("codex app-server rate-limits result must be a JSON object".to_string());
+            };
+            correlated_reply = Some(result.clone());
         } else if value.get("method").and_then(serde_json::Value::as_str)
             == Some("account/rateLimits/updated")
         {
-            if let Some(params) = value.get("params") {
+            if let Some(params) = value.get("params").filter(|v| v.is_object()) {
                 latest_notice = Some(params.clone());
             }
         }
@@ -1714,7 +1759,7 @@ pub fn parse_codex_rate_limits_lines(
     if let Some(notice) = latest_notice {
         return parse_codex_rate_limits_response(account_id, &notice, captured_at);
     }
-    Ok((Vec::new(), None))
+    Err("codex rate-limit probe returned no rate-limits response".to_string())
 }
 
 /// Parse a validated `account/rateLimits/read` or `account/rateLimits/updated` payload.
@@ -1730,6 +1775,9 @@ pub fn parse_codex_rate_limits_response(
         .format(&Rfc3339)
         .map_err(|_| "failed to format capture timestamp".to_string())?;
 
+    if !payload.is_object() {
+        return Err("codex rate-limit payload must be a JSON object".to_string());
+    }
     let mut buckets: Vec<(Option<String>, &serde_json::Value)> = Vec::new();
     let mut seen_limit_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(by_id) = payload
@@ -1774,6 +1822,10 @@ pub fn parse_codex_rate_limits_response(
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         buckets.push((root_id, payload));
+    }
+
+    if buckets.is_empty() {
+        return Err("codex rate-limit payload contained no rate-limit buckets".to_string());
     }
 
     let mut snapshots = Vec::new();

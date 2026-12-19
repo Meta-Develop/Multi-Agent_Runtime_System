@@ -347,14 +347,9 @@ export default function Dashboard() {
               const providerHasSelected = providerRows.some(
                 (candidate) => candidate.isSelectedForLaunch,
               )
-              const providerHasActive = providerRows.some(
-                (candidate) => candidate.isActive,
-              )
               const showPlanLabel = providerHasSelected
                 ? row.isSelectedForLaunch
-                : providerHasActive
-                  ? row.isActive
-                  : providerRows.length === 1
+                : row.isActive
               return (
                 <li key={row.key}>
                   <AccountQuotaCard
