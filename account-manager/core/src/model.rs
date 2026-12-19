@@ -246,6 +246,11 @@ pub struct QuotaSnapshot {
     pub resets_at: Option<String>,
     pub captured_at: String,
     pub source: QuotaSource,
+    /// Authority-assigned incarnation of the account that produced this snapshot,
+    /// when known (non-secret). Lets UI surfaces reject predecessor observations
+    /// after concurrent account replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_incarnation: Option<String>,
 }
 
 /// Per-provider result of quota collection.
@@ -257,6 +262,13 @@ pub struct QuotaSnapshot {
 pub struct ProviderQuotaList {
     pub provider_id: String,
     pub plan_label: Option<String>,
+    /// Explicit owner account ID of `plan_label`, when established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_account_id: Option<String>,
+    /// Authority incarnation of `plan_account_id`, when `plan_label` belongs to a
+    /// registered stored account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_account_incarnation: Option<String>,
     pub snapshots: Vec<QuotaSnapshot>,
     pub outcome: QuotaListOutcome,
 }
@@ -568,6 +580,8 @@ mod tests {
         let quota = ProviderQuotaList {
             provider_id: "codex-cli".to_string(),
             plan_label: None,
+            plan_account_id: None,
+            plan_account_incarnation: None,
             snapshots: Vec::new(),
             outcome: QuotaListOutcome::NoSignal,
         };
@@ -587,6 +601,8 @@ mod tests {
         let quota = ProviderQuotaList {
             provider_id: "example".to_string(),
             plan_label: Some("Example plan".to_string()),
+            plan_account_id: None,
+            plan_account_incarnation: None,
             snapshots: vec![QuotaSnapshot {
                 account_id: "work".to_string(),
                 model: Some("example-model".to_string()),
@@ -595,6 +611,7 @@ mod tests {
                 resets_at: Some("2030-01-01T00:00:00Z".to_string()),
                 captured_at: "2029-12-31T23:00:00Z".to_string(),
                 source: QuotaSource::LocalFile,
+                account_incarnation: None,
             }],
             outcome: QuotaListOutcome::Available,
         };

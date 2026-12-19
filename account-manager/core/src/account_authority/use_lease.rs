@@ -255,13 +255,13 @@ fn check_provider_use_leases(
 }
 
 fn use_lock_identity<'a>(name: &'a str, provider_id: &str) -> Option<(&'a str, &'a str)> {
-    let stem = name.strip_suffix(".lock").unwrap_or(name);
-    let mut parts = stem.splitn(3, "__");
-    let file_provider = parts.next()?;
-    let account_id = parts.next()?;
-    let incarnation = parts.next()?;
-    (file_provider == provider_id
-        && account_id_is_safe_in_use_lease(account_id)
+    let stem = name.strip_suffix(".lock")?;
+    let after_provider = stem.strip_prefix(provider_id)?.strip_prefix("__")?;
+    // Canonical incarnations are fixed-width lowercase hex (`[0-9a-f]{32}`) and
+    // never contain underscores, so splitting from the right preserves account IDs
+    // with consecutive or trailing underscores (e.g. `work__team`, `work_`).
+    let (account_id, incarnation) = after_provider.rsplit_once("__")?;
+    (account_id_is_safe_in_use_lease(account_id)
         && validate_account_incarnation(incarnation).is_ok())
     .then_some((account_id, incarnation))
 }
@@ -291,5 +291,33 @@ mod tests {
             selection_revision: 1,
         };
         assert!(use_lock_path(Path::new("/tmp/stored-accounts.json"), &binding).is_err());
+    }
+
+    #[test]
+    fn use_lock_identity_preserves_consecutive_and_trailing_underscores() {
+        let incarnation = "0123456789abcdef0123456789abcdef";
+        for account_id in ["work__team", "work_", "work__", "a__b__c_"] {
+            let binding = SelectedAccountBinding {
+                provider_id: "codex-cli".to_string(),
+                account_id: account_id.to_string(),
+                account_incarnation: incarnation.to_string(),
+                selection_revision: 1,
+            };
+            let path =
+                use_lock_path(Path::new("/tmp/stored-accounts.json"), &binding).expect("lock path");
+            let file_name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .expect("utf-8 name");
+            assert_eq!(
+                use_lock_identity(file_name, "codex-cli"),
+                Some((account_id, incarnation)),
+                "round-trip failed for `{account_id}`"
+            );
+        }
+        assert_eq!(
+            use_lock_identity("codex-cli__unknown.lock", "codex-cli"),
+            None
+        );
     }
 }

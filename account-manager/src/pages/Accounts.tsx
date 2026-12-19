@@ -657,6 +657,7 @@ function AccountTable({
                     <td className="py-2 pr-3">
                       <AccountWindow
                         accountId={account.id}
+                        accountIncarnation={account.accountIncarnation}
                         result={quota}
                         state={quotaState}
                       />

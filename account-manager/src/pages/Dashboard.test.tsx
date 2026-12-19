@@ -301,6 +301,50 @@ describe('Dashboard quota visibility', () => {
     expect(within(personalCard).queryByText('Max')).toBeNull()
   })
 
+  it('rejects predecessor incarnation snapshots and mismatched planLabel owners', async () => {
+    const provider = CODEX_PROVIDER
+    const capturedAt = new Date(Date.now() - 60_000).toISOString()
+    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
+    vi.mocked(listProviders).mockResolvedValue([provider])
+    vi.mocked(listAccounts).mockResolvedValue([
+      listing(provider, [
+        account(provider, {
+          id: 'work',
+          label: 'Work',
+          isSelectedForLaunch: true,
+          accountIncarnation: 'inc-new-2',
+        }),
+      ]),
+    ])
+    vi.mocked(listQuota).mockResolvedValue([
+      {
+        providerId: provider.id,
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-old-1',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-old-1',
+            model: 'gpt-5',
+            utilization: 0.8,
+            windowLabel: '5h',
+            resetsAt,
+            capturedAt,
+            source: 'api',
+          },
+        ],
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    const card = await screen.findByRole('article', { name: 'Work quota' })
+    expect(within(card).getByText('No quota signal available')).toBeVisible()
+    expect(within(card).queryByText(/% remaining/)).not.toBeInTheDocument()
+    expect(within(card).queryByText('Pro')).toBeNull()
+  })
+
   it('renders collection failures distinctly from no-signal states', async () => {
     const failedProvider = CLAUDE_PROVIDER
     const emptyProvider = CODEX_PROVIDER

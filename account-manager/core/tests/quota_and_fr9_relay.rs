@@ -56,8 +56,17 @@ fn codex_quota_runner_parses_primary_secondary_and_plan_label() {
         .with_data_dir(data.path())
         .with_quota_runner(stub_probe);
 
+    // Without a verified live `~/.codex/auth.json`, ambient quota must fail closed
+    // with no signal rather than attributing an unverified identity.
+    assert!(adapter.quota().expect("no live auth").is_empty());
+
+    let auth_bytes = br#"{"tokens":{"access_token":"tok","account_id":"acct_123456"}}"#;
+    std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir live");
+    std::fs::write(home.path().join(".codex/auth.json"), auth_bytes).expect("write live");
+
     let snapshots = adapter.quota().expect("codex quota");
     assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].account_id, "codex-cli-on-disk");
     assert_eq!(snapshots[0].window_label.as_deref(), Some("codex:5h"));
     assert!((snapshots[0].utilization - 0.24).abs() < 1e-6);
     assert_eq!(snapshots[0].source, QuotaSource::Api);
@@ -72,9 +81,6 @@ fn codex_quota_runner_parses_primary_secondary_and_plan_label() {
     // When live `~/.codex/auth.json` matches a stored copy ("work"), ambient
     // quota attribution matches that active stored account ID instead of the
     // suppressed `codex-cli-on-disk` ID.
-    let auth_bytes = br#"{"tokens":{"access_token":"tok","account_id":"acct_123456"}}"#;
-    std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir live");
-    std::fs::write(home.path().join(".codex/auth.json"), auth_bytes).expect("write live");
     let stored_dir = data.path().join("accounts/codex-cli/work");
     std::fs::create_dir_all(&stored_dir).expect("mkdir stored");
     std::fs::write(stored_dir.join("auth.json"), auth_bytes).expect("write stored");
@@ -82,6 +88,10 @@ fn codex_quota_runner_parses_primary_secondary_and_plan_label() {
     let active_snapshots = adapter.quota().expect("active stored quota");
     assert_eq!(active_snapshots.len(), 2);
     assert_eq!(active_snapshots[0].account_id, "work");
+
+    // Damaged live auth.json must fail closed instead of substituting ON_DISK_ACCOUNT_ID.
+    std::fs::write(home.path().join(".codex/auth.json"), b"{not valid json").expect("corrupt");
+    assert!(adapter.quota().is_err());
 }
 
 #[test]
@@ -463,6 +473,7 @@ async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_o
                 .format(&Rfc3339)
                 .expect("seed timestamp"),
             source: QuotaSource::Header,
+            account_incarnation: None,
         }],
     );
 
@@ -880,6 +891,13 @@ fn account_observe_uses_single_bounded_codex_probe_and_enforces_deadline() {
             StoredAccountMaterial::VendorHome,
         )
         .expect("begin");
+    let managed_dir = data.join("accounts/codex-cli/work");
+    std::fs::create_dir_all(&managed_dir).expect("mkdir managed");
+    std::fs::write(
+        managed_dir.join("auth.json"),
+        br#"{"tokens":{"access_token":"tok-managed","account_id":"acct-managed"}}"#,
+    )
+    .expect("write managed auth");
     registry
         .complete_add("codex-cli", "work")
         .expect("complete");
@@ -972,6 +990,7 @@ fn account_observe_uses_single_bounded_codex_probe_and_enforces_deadline() {
                 resets_at: None,
                 captured_at: fixed_time().format(&Rfc3339).expect("ts"),
                 source: QuotaSource::LocalFile,
+                account_incarnation: None,
             }])
         }
         fn plan_label_for_account(

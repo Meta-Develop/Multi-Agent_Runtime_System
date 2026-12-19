@@ -53,9 +53,9 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value};
 
 use super::{
-    account_id_is_safe, binary_on_path, home_dir, managed_account_dir, process_named_is_running,
-    ActivationMechanism, LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan,
-    PreparedPendingOAuthHome, ProviderAdapter,
+    account_id_is_safe, binary_on_path, home_dir, legacy_slot_identity_token, managed_account_dir,
+    process_named_is_running, ActivationMechanism, LaunchSpec, ManagedAccountPlan,
+    PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
 };
 use crate::account_authority::StoredAccountRegistry;
 use crate::backup::BackupStore;
@@ -615,7 +615,13 @@ impl ClaudeCodeAdapter {
                     let mut account = incomplete_account(self.id(), &account_id);
                     account.account_incarnation = incarnations_by_id
                         .get(account_id.as_str())
-                        .map(|inc| (*inc).to_string());
+                        .map(|inc| (*inc).to_string())
+                        .or_else(|| {
+                            legacy_slot_identity_token(
+                                &managed_account_dir(&data_dir, self.id(), &account_id),
+                                &[".credentials.json", ".claude.json"],
+                            )
+                        });
                     accounts.push(account);
                 }
                 ManagedSlot::Complete { account_id, pair } => {
@@ -637,7 +643,13 @@ impl ClaudeCodeAdapter {
                         selected_id.as_deref() == Some(account_id.as_str());
                     account.account_incarnation = incarnations_by_id
                         .get(account_id.as_str())
-                        .map(|inc| (*inc).to_string());
+                        .map(|inc| (*inc).to_string())
+                        .or_else(|| {
+                            legacy_slot_identity_token(
+                                &managed_account_dir(&data_dir, self.id(), &account_id),
+                                &[".credentials.json", ".claude.json"],
+                            )
+                        });
                     accounts.push(account);
                 }
             }

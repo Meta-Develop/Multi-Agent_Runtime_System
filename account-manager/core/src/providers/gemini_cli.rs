@@ -941,6 +941,7 @@ pub fn parse_gemini_user_quota_response(
             resets_at,
             captured_at: captured_at_str.clone(),
             source: QuotaSource::Api,
+            account_incarnation: None,
         });
     }
     Ok(snapshots)

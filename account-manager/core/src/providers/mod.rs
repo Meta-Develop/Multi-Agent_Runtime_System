@@ -325,14 +325,14 @@ pub trait ProviderAdapter: Send + Sync {
     }
 
     /// Collect quota snapshots and optional plan label together for a single stored
-    /// account within an optional timeout, avoiding duplicate probes and preserving
-    /// explicit errors from either field.
-    fn quota_and_plan_for_account_with_timeout(
+    /// account within an optional absolute deadline, avoiding duplicate probes
+    /// and preserving explicit errors from either field.
+    fn quota_and_plan_for_account_with_deadline(
         &self,
         account: &StoredAccountMetadata,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
-        let _ = timeout;
+        let _ = deadline;
         let snapshots = self.quota_for_account(account)?;
         if snapshots.is_empty() {
             return Ok((snapshots, None));
@@ -342,6 +342,10 @@ pub trait ProviderAdapter: Send + Sync {
     }
 
     /// Observe the exact selected binding within an optional request deadline.
+    ///
+    /// Preserves binding-aware adapter overrides (`observe_account_for_binding`)
+    /// by default; adapters with deadline-bounded probes (such as Codex) override
+    /// this method to honor `deadline` while keeping binding validation intact.
     fn observe_account_for_binding_with_deadline(
         &self,
         account: &StoredAccountMetadata,
@@ -350,15 +354,8 @@ pub trait ProviderAdapter: Send + Sync {
         credential_store: Option<&dyn CredentialStore>,
         deadline: Option<Instant>,
     ) -> Result<observe::AdapterObservePayload> {
-        if deadline.is_none() {
-            return self.observe_account_for_binding(
-                account,
-                binding,
-                categories,
-                credential_store,
-            );
-        }
-        self.observe_account_with_deadline(account, categories, credential_store, deadline)
+        let _ = deadline;
+        self.observe_account_for_binding(account, binding, categories, credential_store)
     }
 
     /// Observe the exact selected binding, preserving legacy adapter overrides.
@@ -382,7 +379,8 @@ pub trait ProviderAdapter: Send + Sync {
         self.observe_account_with_deadline(account, categories, credential_store, None)
     }
 
-    /// Read-only observations for one stored account with an optional request deadline.
+    /// Read-only observations for one stored account with an optional absolute
+    /// request deadline covering spawning, probing, and cleanup.
     fn observe_account_with_deadline(
         &self,
         account: &StoredAccountMetadata,
@@ -398,23 +396,29 @@ pub trait ProviderAdapter: Send + Sync {
             payload.models = Some(self.observe_models_for_account(account)?);
         }
         if categories.contains(&ObserveCategory::Quota) {
-            const RESPONSE_IO_RESERVE: Duration = Duration::from_millis(250);
-            let probe_timeout = match deadline {
+            const RESPONSE_IO_RESERVE: Duration = Duration::from_millis(350);
+            let probe_deadline = match deadline {
                 Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining <= RESPONSE_IO_RESERVE {
+                    let Some(bounded) = deadline.checked_sub(RESPONSE_IO_RESERVE) else {
+                        payload.quota = Some(CategoryObservation::failed(ObservationError {
+                            kind: ObservationErrorKind::Other,
+                            message: "account observation deadline exceeded".to_string(),
+                        }));
+                        return Ok(payload);
+                    };
+                    if Instant::now() >= bounded {
                         payload.quota = Some(CategoryObservation::failed(ObservationError {
                             kind: ObservationErrorKind::Other,
                             message: "account observation deadline exceeded".to_string(),
                         }));
                         return Ok(payload);
                     }
-                    Some(remaining.saturating_sub(RESPONSE_IO_RESERVE))
+                    Some(bounded)
                 }
                 None => None,
             };
             payload.quota = Some(
-                match self.quota_and_plan_for_account_with_timeout(account, probe_timeout) {
+                match self.quota_and_plan_for_account_with_deadline(account, probe_deadline) {
                     Ok((snapshots, _)) if snapshots.is_empty() => CategoryObservation::unknown(),
                     Ok((snapshots, plan_label)) => {
                         if let Some(message) = observe::invalid_quota_snapshot_message(&snapshots) {
@@ -849,12 +853,132 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
-/// `true` when the named executable resolves on `PATH`.
+/// `true` when the named executable resolves on `PATH` (including `PATHEXT`
+/// extensions such as `.exe` and `.cmd` on Windows).
 pub(crate) fn binary_on_path(binary: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
+    resolve_binary_on_path(binary).is_some()
+}
+
+/// Resolve an executable on `PATH`, honoring `PATHEXT` on Windows.
+pub(crate) fn resolve_binary_on_path(binary: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let pathext = std::env::var_os("PATHEXT");
+    resolve_binary_in_path_list(binary, &path, pathext.as_deref(), cfg!(windows))
+}
+
+fn resolve_binary_in_path_list(
+    binary: &str,
+    path_env: &std::ffi::OsStr,
+    pathext_env: Option<&std::ffi::OsStr>,
+    windows_mode: bool,
+) -> Option<PathBuf> {
+    if binary.is_empty() {
+        return None;
+    }
+    let extensions: Vec<String> = if windows_mode && Path::new(binary).extension().is_none() {
+        let raw = pathext_env
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        raw.split(';')
+            .map(str::trim)
+            .filter(|ext| ext.starts_with('.') && ext.len() > 1)
+            .map(|ext| ext.to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
     };
-    std::env::split_paths(&path).any(|dir| dir.join(binary).is_file())
+
+    for dir in std::env::split_paths(path_env) {
+        let direct = dir.join(binary);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if windows_mode {
+            for ext in &extensions {
+                let lower = dir.join(format!("{binary}{ext}"));
+                if lower.is_file() {
+                    return Some(lower);
+                }
+                let upper = dir.join(format!("{binary}{}", ext.to_ascii_uppercase()));
+                if upper.is_file() {
+                    return Some(upper);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Non-secret filesystem identity token for an unregistered legacy disk slot.
+///
+/// Captures both directory identity (`(dev, ino)` on Unix, canonical path and
+/// timestamps elsewhere) and the SHA-256 digests of its credential files without
+/// exposing or retaining secret bytes. Re-evaluated under the registry lock at
+/// deletion time so a deleted-and-recreated legacy slot fails closed with
+/// [`Error::StaleAccount`].
+pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"cam-legacy-slot-v1\0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(dir_meta.dev().to_le_bytes());
+        hasher.update(dir_meta.ino().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        let canonical = std::fs::canonicalize(dir).ok()?;
+        hasher.update(canonical.to_string_lossy().as_bytes());
+        if let Ok(created) = dir_meta.created() {
+            if let Ok(dur) = created.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(dur.as_nanos().to_le_bytes());
+            }
+        }
+        if let Ok(modified) = dir_meta.modified() {
+            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(dur.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    for rel in credential_files {
+        hasher.update(b"\0file:");
+        hasher.update(rel.as_bytes());
+        let file_path = dir.join(rel);
+        match std::fs::symlink_metadata(&file_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                hasher.update(b":present:");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    hasher.update(meta.dev().to_le_bytes());
+                    hasher.update(meta.ino().to_le_bytes());
+                }
+                hasher.update(meta.len().to_le_bytes());
+                let bytes = std::fs::read(&file_path).ok()?;
+                let file_digest = Sha256::digest(&bytes);
+                hasher.update(file_digest);
+            }
+            Ok(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(b":absent");
+            }
+            Err(_) => return None,
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(format!("legacy:{hex}"))
 }
 
 /// Directory that holds one managed account's vendor-issued files.
@@ -863,7 +987,7 @@ pub(crate) fn binary_on_path(binary: &str) -> bool {
 /// `paths::project_dirs().data_dir()` in production so the identity triple
 /// is never spelled a second time. The live tool home (`~/.codex` and
 /// friends) is not one of these directories.
-pub(crate) fn managed_account_dir(data_dir: &Path, provider_id: &str, account_id: &str) -> PathBuf {
+pub fn managed_account_dir(data_dir: &Path, provider_id: &str, account_id: &str) -> PathBuf {
     data_dir.join("accounts").join(provider_id).join(account_id)
 }
 
@@ -1008,5 +1132,41 @@ mod tests {
     #[test]
     fn process_named_is_running_cannot_tell_off_linux() {
         assert!(process_named_is_running("codex").is_err());
+    }
+
+    #[test]
+    fn resolve_binary_in_path_list_honors_windows_pathext_and_unix_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe_path = dir.path().join("codex.cmd");
+        std::fs::write(&exe_path, b"@echo off\r\n").expect("write codex.cmd");
+        let path_env = std::env::join_paths([dir.path()]).expect("join paths");
+
+        assert_eq!(
+            resolve_binary_in_path_list("codex", &path_env, None, false),
+            None,
+            "Unix discovery requires literal name"
+        );
+        assert_eq!(
+            resolve_binary_in_path_list(
+                "codex",
+                &path_env,
+                Some(std::ffi::OsStr::new(".EXE;.CMD")),
+                true,
+            ),
+            Some(exe_path.clone()),
+            "Windows discovery must find codex.cmd via PATHEXT"
+        );
+        let exe_bin = dir.path().join("codex.exe");
+        std::fs::write(&exe_bin, b"MZ").expect("write codex.exe");
+        assert_eq!(
+            resolve_binary_in_path_list(
+                "codex",
+                &path_env,
+                Some(std::ffi::OsStr::new(".EXE;.CMD")),
+                true,
+            ),
+            Some(exe_bin),
+            "Windows discovery must honor PATHEXT precedence (.exe before .cmd)"
+        );
     }
 }

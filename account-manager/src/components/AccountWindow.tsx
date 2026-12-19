@@ -1,13 +1,15 @@
-import { useFreshSnapshots } from '@/lib/quotaExpiry'
+import { snapshotMatchesAccount, useFreshSnapshots } from '@/lib/quotaExpiry'
 import type { ProviderQuotaList, QuotaSnapshot } from '@/types'
 
 /** A compact gauge for the most consumed reported window of this account. */
 export default function AccountWindow({
   accountId,
+  accountIncarnation,
   result,
   state,
 }: {
   accountId: string
+  accountIncarnation?: string | null | undefined
   result: ProviderQuotaList | undefined
   state: 'loading' | 'ready' | 'failed'
 }) {
@@ -15,7 +17,7 @@ export default function AccountWindow({
     state === 'ready' && result?.outcome.kind === 'available'
       ? result.snapshots.filter(
           (snapshot) =>
-            snapshot.accountId === accountId &&
+            snapshotMatchesAccount(snapshot, accountId, accountIncarnation) &&
             Number.isFinite(snapshot.utilization) &&
             snapshot.utilization >= 0 &&
             snapshot.utilization <= 1,
