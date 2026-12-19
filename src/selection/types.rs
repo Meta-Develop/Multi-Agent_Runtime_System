@@ -566,6 +566,14 @@ pub enum FailureClass {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityFailureMode {
+    Omission,
+    RewardHack,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentFailure {
@@ -595,6 +603,10 @@ pub struct OutcomeRecord {
     pub candidate: CandidateKey,
     pub result: OutcomeResult,
     pub failure_class: Option<FailureClass>,
+    /// Optional observed defect mode for a `ModelQuality` rejection, used by
+    /// the selector's Bayesian posterior behavioral-risk estimator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_failure_mode: Option<QualityFailureMode>,
     pub execution_cost_microunits: u64,
     pub review_cost_microunits: u64,
     pub rework_cost_microunits: u64,

@@ -383,6 +383,9 @@ fn public_benchmark_snapshot() -> Value {
         "task_classes" => set(nonempty_string()),
         "rows" => array(public_benchmark_row()),
     );
+    schema["properties"]["dimension"] =
+        enum_schema(&["task_quality", "completeness", "integrity"]);
+    schema["properties"]["weight_bp"] = json!({"type": "integer", "minimum": 1, "maximum": 10_000});
     schema["properties"]["reference_lane"] = nullable(candidate_key());
     schema["properties"]["max_age_days"] = json!({"type": "integer", "minimum": 1, "maximum": 90});
     schema
@@ -435,6 +438,8 @@ fn outcome_record() -> Value {
     );
     schema["properties"]["assignment_shape_identity"] = assignment_shape_identity();
     schema["properties"]["pricing"] = array(crate::supervise::outcome_charge_schema_value());
+    schema["properties"]["quality_failure_mode"] =
+        nullable(enum_schema(&["omission", "reward_hack", "other"]));
     schema
 }
 
@@ -1028,7 +1033,7 @@ mod tests {
                     } else if path == "$/properties/provenance/properties/normalized_input" {
                         &["assignment_shape_identity"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/outcomes/items" {
-                        &["assignment_shape_identity", "pricing"][..]
+                        &["assignment_shape_identity", "pricing", "quality_failure_mode"][..]
                     } else if path
                         == "$/properties/provenance/properties/normalized_input/properties/catalogs/items/properties/models/items"
                     {
@@ -1050,7 +1055,7 @@ mod tests {
                     } else if path == format!("{priors_path}/properties/models/items") {
                         &["omission_risk_bp", "reward_hack_risk_bp"][..]
                     } else if path == benchmark_path {
-                        &["reference_lane", "max_age_days"][..]
+                        &["dimension", "weight_bp", "reference_lane", "max_age_days"][..]
                     } else if path == benchmark_row_path {
                         &["requested_effort", "cost_per_task_microunits"][..]
                     } else if path == policy_path {

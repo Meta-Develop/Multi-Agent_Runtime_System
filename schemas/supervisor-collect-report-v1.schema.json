@@ -19632,6 +19632,10 @@
                                       ],
                                       "type": "string"
                                     },
+                                    "cross_family_audit_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "degrade_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -20066,6 +20070,10 @@
                                       "type": "integer"
                                     },
                                     "total_score_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "trait_risk_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     }
@@ -21625,6 +21633,21 @@
                                   },
                                   "type": "array"
                                 },
+                                "quality_failure_mode": {
+                                  "oneOf": [
+                                    {
+                                      "enum": [
+                                        "omission",
+                                        "reward_hack",
+                                        "other"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
                                 "rereview_cost_microunits": {
                                   "minimum": 0,
                                   "type": "integer"
@@ -22130,6 +22153,11 @@
                                       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
                                       "type": "string"
                                     },
+                                    "omission_risk_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "one_shot_environment_fallbacks": {
                                       "items": {
                                         "additionalProperties": false,
@@ -22205,6 +22233,11 @@
                                           "type": "null"
                                         }
                                       ]
+                                    },
+                                    "reward_hack_risk_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
                                     },
                                     "runtime": {
                                       "minLength": 1,
@@ -22319,6 +22352,10 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "cross_family_audit_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "degrade_effort_rank_penalty_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -22352,11 +22389,19 @@
                                       "minimum": 0,
                                       "type": "integer"
                                     },
+                                    "omission_risk_full_cost_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "pool_pressure_full_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
                                     "retry_penalty_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "reward_hack_risk_full_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
@@ -22386,6 +22431,14 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "dimension": {
+                                      "enum": [
+                                        "task_quality",
+                                        "completeness",
+                                        "integrity"
+                                      ],
+                                      "type": "string"
+                                    },
                                     "max_age_days": {
                                       "maximum": 90,
                                       "minimum": 1,
@@ -22540,6 +22593,11 @@
                                       },
                                       "type": "array",
                                       "uniqueItems": true
+                                    },
+                                    "weight_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 1,
+                                      "type": "integer"
                                     }
                                   },
                                   "required": [
@@ -22890,6 +22948,18 @@
                               "retry_count": {
                                 "minimum": 0,
                                 "type": "integer"
+                              },
+                              "review_author_runtime": {
+                                "oneOf": [
+                                  {
+                                    "minLength": 1,
+                                    "pattern": "^\\S(.*\\S)?$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
                               }
                             },
                             "required": [
