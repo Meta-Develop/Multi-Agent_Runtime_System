@@ -5392,6 +5392,53 @@ fn antigravity_settlement_attributes_verified_stream_model_and_refuses_truncated
     assert_eq!(trunc.reliability, DispatchUsageReliability::Missing);
     assert_eq!(trunc.observed_usage, None);
     assert_eq!(trunc.model, None);
+
+    // Stream identifying a different workspace must never settle as Reliable or attest model.
+    let other_workspace = tempfile::tempdir()?;
+    let wrong_cwd_stream = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "init",
+            "conversation_id": "conv-ag-3",
+            "init": {"model": "gemini-2.5-pro", "cwd": other_workspace.path().to_string_lossy()}
+        }),
+        json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-ag-3",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25}
+            }
+        })
+    );
+    let (wrong_cwd, _) = settle(&wrong_cwd_stream, false)?;
+    assert_eq!(wrong_cwd.reliability, DispatchUsageReliability::Missing);
+    assert_eq!(wrong_cwd.observed_usage, None);
+    assert_eq!(wrong_cwd.model, None);
+
+    // Stream with a contradicted model must never settle as Reliable or attest model.
+    let contradicted_stream = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "init",
+            "conversation_id": "conv-ag-4",
+            "init": {"model": "gemini-2.5-flash", "cwd": cwd_str}
+        }),
+        json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-ag-4",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25}
+            }
+        })
+    );
+    let (contradicted, _) = settle(&contradicted_stream, false)?;
+    assert_eq!(contradicted.reliability, DispatchUsageReliability::Missing);
+    assert_eq!(contradicted.observed_usage, None);
+    assert_eq!(contradicted.model, None);
     Ok(())
 }
 
