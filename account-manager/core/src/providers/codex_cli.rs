@@ -1425,6 +1425,31 @@ impl ProviderAdapter for CodexCliAdapter {
         Ok(snapshots)
     }
 
+    fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
+        if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
+            return Err(self.config_write("account metadata is invalid for deletion"));
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_write(
+                "application data directory is unavailable; cannot validate deletion",
+            ));
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(self.config_write(format!(
+                        "{} is not a managed account directory",
+                        dir.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(self.config_write(format!("{} ({})", dir.display(), error.kind()))),
+        }
+    }
+
     fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
         if account.provider_id != self.id()
             || !account_id_is_safe(&account.id)
@@ -1445,8 +1470,6 @@ const CODEX_QUOTA_PROBE_MAX_BYTES: usize = 512 * 1024;
 const CODEX_QUOTA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Write};
-
     let mut child = Command::new("codex")
         .arg("app-server")
         .env("CODEX_HOME", codex_home)
@@ -1455,41 +1478,125 @@ fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let requests = concat!(
-            "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"coding-agent-manager\",\"version\":\"0.1.0\"}}}\n",
-            "{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
-        );
-        let _ = stdin.write_all(requests.as_bytes());
-        let _ = stdin.flush();
-        drop(stdin);
-    }
-
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("codex app-server stdin unavailable"))?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("codex app-server stdout unavailable"))?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(CODEX_QUOTA_PROBE_MAX_BYTES as u64);
-        let _ = limited.read_to_end(&mut buf);
-        buf
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = run_codex_rate_limits_handshake(stdin, stdout);
+        let _ = done_tx.send(result);
     });
 
-    let deadline = std::time::Instant::now() + CODEX_QUOTA_PROBE_TIMEOUT;
-    loop {
-        if let Some(_status) = child.try_wait()? {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
+    let output = match done_rx.recv_timeout(CODEX_QUOTA_PROBE_TIMEOUT) {
+        Ok(Ok(bytes)) => {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = worker.join();
+            bytes
+        }
+        Ok(Err(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = worker.join();
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = worker.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "codex app-server rate-limit probe timed out",
+            ));
+        }
+    };
+
+    Ok(output)
+}
+
+/// Execute the JSON-RPC 2.0 `initialize` -> `initialized` -> `account/rateLimits/read`
+/// handshake against a `codex app-server` transport without closing stdin early.
+pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
+    mut stdin: W,
+    stdout: R,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::BufRead;
+
+    let init_req = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":",
+        "{\"clientInfo\":{\"name\":\"coding-agent-manager\",\"version\":\"0.1.0\"}}}\n"
+    );
+    stdin.write_all(init_req.as_bytes())?;
+    stdin.flush()?;
+
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut collected = Vec::new();
+    let mut line = String::new();
+    let mut initialized_ack = false;
+
+    while collected.len() < CODEX_QUOTA_PROBE_MAX_BYTES {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        if collected.len().saturating_add(read) > CODEX_QUOTA_PROBE_MAX_BYTES {
+            break;
+        }
+        collected.extend_from_slice(line.as_bytes());
+        let trimmed = line.trim();
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(1) {
+            if value.get("error").is_some() {
+                return Err(std::io::Error::other(
+                    "codex app-server initialize rejected",
+                ));
+            }
+            initialized_ack = true;
+            break;
+        }
     }
 
-    Ok(reader.join().unwrap_or_default())
+    if !initialized_ack {
+        return Ok(collected);
+    }
+
+    let rate_limits_req = concat!(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
+    );
+    stdin.write_all(rate_limits_req.as_bytes())?;
+    stdin.flush()?;
+
+    while collected.len() < CODEX_QUOTA_PROBE_MAX_BYTES {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        if collected.len().saturating_add(read) > CODEX_QUOTA_PROBE_MAX_BYTES {
+            break;
+        }
+        collected.extend_from_slice(line.as_bytes());
+        let trimmed = line.trim();
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(2) {
+            break;
+        }
+    }
+
+    drop(stdin);
+    Ok(collected)
 }
 
 /// Parse JSON-RPC lines emitted by `codex app-server` for `account/rateLimits/read`.
@@ -1538,30 +1645,56 @@ pub fn parse_codex_rate_limits_response(
         .format(&Rfc3339)
         .map_err(|_| "failed to format capture timestamp".to_string())?;
 
-    let mut buckets: Vec<&serde_json::Value> = Vec::new();
-    if let Some(single) = payload.get("rateLimits").filter(|v| v.is_object()) {
-        buckets.push(single);
-    }
+    let mut buckets: Vec<(Option<String>, &serde_json::Value)> = Vec::new();
+    let mut seen_limit_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(by_id) = payload
         .get("rateLimitsByLimitId")
         .and_then(serde_json::Value::as_object)
     {
-        for value in by_id.values() {
+        for (limit_key, value) in by_id {
             if value.is_object() {
-                buckets.push(value);
+                let effective_id = value
+                    .get("limitId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(limit_key.as_str())
+                    .to_owned();
+                seen_limit_ids.insert(effective_id.clone());
+                buckets.push((Some(effective_id), value));
             }
+        }
+    }
+    if let Some(single) = payload.get("rateLimits").filter(|v| v.is_object()) {
+        let single_id = single
+            .get("limitId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let duplicate = single_id
+            .as_ref()
+            .is_some_and(|id| seen_limit_ids.contains(id));
+        if !duplicate {
+            buckets.push((single_id, single));
         }
     }
     if buckets.is_empty()
         && (payload.get("primary").is_some() || payload.get("secondary").is_some())
     {
-        buckets.push(payload);
+        let root_id = payload
+            .get("limitId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        buckets.push((root_id, payload));
     }
 
     let mut snapshots = Vec::new();
     let mut plan_label = None;
 
-    for bucket in buckets {
+    for (limit_id, bucket) in buckets {
         if plan_label.is_none() {
             if let Some(plan) = bucket
                 .get("planType")
@@ -1595,7 +1728,7 @@ pub fn parse_codex_rate_limits_response(
                 ));
             }
             let utilization = (used_percent / 100.0) as f32;
-            let window_label = match window
+            let base_label = match window
                 .get("windowDurationMins")
                 .and_then(serde_json::Value::as_i64)
             {
@@ -1606,6 +1739,10 @@ pub fn parse_codex_rate_limits_response(
                 Some(mins) if mins > 0 && mins % 60 == 0 => format!("{}h", mins / 60),
                 Some(mins) if mins > 0 => format!("{mins}m"),
                 _ => fallback_label.to_owned(),
+            };
+            let window_label = match limit_id.as_deref() {
+                Some(id) if !id.is_empty() => format!("{id}:{base_label}"),
+                _ => base_label,
             };
             let resets_at = match window.get("resetsAt").filter(|v| !v.is_null()) {
                 Some(raw) => {

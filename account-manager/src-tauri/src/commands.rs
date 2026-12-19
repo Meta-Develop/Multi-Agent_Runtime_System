@@ -397,15 +397,48 @@ fn delete_account_with_authority(
     if matches!(authority, AccountAuthority::Remote(_)) {
         return Err(Error::NotImplemented("remote delete_account"));
     }
-    if adapter.managed_account_plan().is_none() {
+    let supports_managed = adapter.managed_account_plan().is_some()
+        || adapter.managed_account_plan_for(AuthKind::OAuth).is_some()
+        || adapter.managed_account_plan_for(AuthKind::ApiKey).is_some();
+    if !supports_managed {
         return adapter.delete_account(account_id);
     }
     let registry = authority.in_process_registry()?;
-    let account = registry.account(provider_id, account_id)?;
-    let store = (account.material == crate::model::StoredAccountMaterial::CredentialStore)
-        .then(storage::default_store)
-        .transpose()?;
-    providers::delete_managed_account(registry, adapter, account_id, store.as_deref())
+    if adapter.managed_account_plan().is_some() {
+        let account = registry.account(provider_id, account_id)?;
+        let store = (account.material == crate::model::StoredAccountMaterial::CredentialStore)
+            .then(storage::default_store)
+            .transpose()?;
+        return providers::delete_managed_account(registry, adapter, account_id, store.as_deref());
+    }
+    // Hybrid adapters (Codex / Claude) list managed directories on disk while
+    // participating in `StoredAccountRegistry` selection and `SelectedUseLease`
+    // protection. Fence deletion through `begin_delete` before touching disk so
+    // an active relay or launch lease blocks removal cleanly, then remove the
+    // backing material and finish the registry transaction.
+    match registry.account(provider_id, account_id) {
+        Ok(account) => {
+            if account.material == crate::model::StoredAccountMaterial::VendorHome {
+                adapter.validate_stored_account_delete(&account)?;
+            }
+            registry.begin_delete(provider_id, account_id)?;
+            if account.material == crate::model::StoredAccountMaterial::CredentialStore {
+                let store = storage::default_store()?;
+                store.delete(&crate::storage::SecretRef::for_account(
+                    provider_id,
+                    account_id,
+                ))?;
+            } else {
+                match adapter.delete_account(account_id) {
+                    Ok(()) | Err(Error::UnknownAccount(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            registry.finish_delete(provider_id, account_id)
+        }
+        Err(Error::UnknownAccount(_)) => adapter.delete_account(account_id),
+        Err(error) => Err(error),
+    }
 }
 
 /// Start a provider tool with the environment of its selected stored account.
@@ -484,7 +517,10 @@ fn quota_listing_for(
 ) -> ProviderQuotaList {
     let cache = quota_cache::global_observed_quota_cache();
     let observed = cache.snapshots_for_provider(adapter.id());
-    let selected = registry.selected(adapter.id()).ok().flatten();
+    let selected = match registry.selected(adapter.id()) {
+        Ok(selected) => selected,
+        Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+    };
 
     let (primary_snapshots, plan_label) = if adapter.id() == "codex-cli" {
         let codex = CodexCliAdapter::default();
@@ -1548,5 +1584,76 @@ mod tests {
 
         fs::write(&path, b"{not valid json").expect("corrupt");
         assert!(save_relay_settings_at(&path, RelaySettings::default()).is_err());
+    }
+
+    #[test]
+    fn delete_account_blocks_while_leased_and_removes_hybrid_codex_disk_and_metadata() {
+        let temp = tempfile::tempdir().expect("isolated codex delete");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin codex");
+        let managed_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&managed_dir).expect("mkdir managed");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok"}}"#,
+        )
+        .expect("write auth");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+        let binding = registry
+            .selected_binding("codex-cli")
+            .expect("binding")
+            .expect("selected");
+        let lease = registry
+            .acquire_selected_use(&binding)
+            .expect("acquire lease");
+
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        let busy = delete_account_with_authority("codex-cli", "work", &adapter, &authority)
+            .expect_err("active lease must block delete");
+        assert!(
+            matches!(busy, Error::AccountAuthorityBusy { .. }),
+            "expected AccountAuthorityBusy, got {busy:?}"
+        );
+        assert!(managed_dir.is_dir(), "managed dir must remain while leased");
+        assert!(
+            registry.account("codex-cli", "work").is_ok(),
+            "registry entry must remain while leased"
+        );
+
+        drop(lease);
+
+        delete_account_with_authority("codex-cli", "work", &adapter, &authority)
+            .expect("delete after lease release");
+        assert!(
+            !managed_dir.exists(),
+            "hybrid codex delete must remove managed dir"
+        );
+        assert!(
+            matches!(
+                registry.account("codex-cli", "work"),
+                Err(Error::UnknownAccount(_))
+            ),
+            "registry entry must be removed after delete"
+        );
     }
 }

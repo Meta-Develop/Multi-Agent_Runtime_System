@@ -552,31 +552,12 @@ impl ClaudeCodeAdapter {
             return Ok(Vec::new());
         };
         let registry_path = paths::stored_accounts_path(&data_dir);
-        let (selected_id, registered_api_keys): (Option<String>, Vec<StoredAccountMetadata>) =
-            if fs::symlink_metadata(&registry_path)
-                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
-            {
-                let registry = StoredAccountRegistry::new(registry_path);
-                let selected_id = registry
-                    .selected_binding(self.id())
-                    .ok()
-                    .flatten()
-                    .map(|binding| binding.account_id);
-                let api_keys = registry
-                    .load()
-                    .ok()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|account| {
-                        account.provider_id == self.id()
-                            && account.auth_kind == AuthKind::ApiKey
-                            && account.material == StoredAccountMaterial::CredentialStore
-                    })
-                    .collect();
-                (selected_id, api_keys)
-            } else {
-                (None, Vec::new())
-            };
+        // Diagnostic read-only snapshot: never locks, creates files, or migrates v1.
+        let selected_id = StoredAccountRegistry::new(registry_path)
+            .selected_account_snapshot(self.id())
+            .ok()
+            .flatten()
+            .map(|account| account.id);
 
         let root = data_dir.join("accounts").join(self.id());
         let mut slots = Vec::new();
@@ -619,12 +600,10 @@ impl ClaudeCodeAdapter {
         slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
 
         let mut claimed_active = false;
-        let mut accounts = Vec::with_capacity(slots.len() + registered_api_keys.len());
-        let mut seen_ids = std::collections::HashSet::new();
+        let mut accounts = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
                 ManagedSlot::Incomplete { account_id } => {
-                    seen_ids.insert(account_id.clone());
                     accounts.push(incomplete_account(self.id(), &account_id));
                 }
                 ManagedSlot::Complete { account_id, pair } => {
@@ -634,7 +613,6 @@ impl ClaudeCodeAdapter {
                     if is_active {
                         claimed_active = true;
                     }
-                    seen_ids.insert(account_id.clone());
                     let mut account = account_from_credentials(
                         self.id(),
                         &account_id,
@@ -649,26 +627,6 @@ impl ClaudeCodeAdapter {
                 }
             }
         }
-        for stored in registered_api_keys {
-            if !seen_ids.insert(stored.id.clone()) {
-                continue;
-            }
-            let complete = stored.state == StoredAccountState::Complete;
-            accounts.push(Account {
-                id: stored.id.clone(),
-                provider_id: self.id().to_string(),
-                label: stored.label,
-                masked_identity: None,
-                auth_kind: AuthKind::ApiKey,
-                is_active: false,
-                is_selected_for_launch: complete
-                    && selected_id.as_deref() == Some(stored.id.as_str()),
-                is_stored: true,
-                is_incomplete: !complete,
-                expires_at: None,
-            });
-        }
-        accounts.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(accounts)
     }
 
@@ -1137,11 +1095,35 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 auth_kind: AuthKind::OAuth,
                 material: StoredAccountMaterial::VendorHome,
             }),
-            AuthKind::ApiKey => Some(ManagedAccountPlan {
-                auth_kind: AuthKind::ApiKey,
-                material: StoredAccountMaterial::CredentialStore,
-            }),
-            AuthKind::Unknown => None,
+            // API-key provisioning is not implemented on ClaudeCodeAdapter yet;
+            // keep plan honest (`None`) so add_managed_account_for never persists
+            // pending metadata against an unimplemented provisioner (NFR-8).
+            AuthKind::ApiKey | AuthKind::Unknown => None,
+        }
+    }
+
+    fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
+        if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
+            return Err(self.config_write("account metadata is invalid for deletion"));
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_write(
+                "application data directory is unavailable; cannot validate deletion",
+            ));
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(self.config_write(format!(
+                        "{} is not a managed account directory",
+                        dir.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(self.config_write(format!("{} ({})", dir.display(), error.kind()))),
         }
     }
 

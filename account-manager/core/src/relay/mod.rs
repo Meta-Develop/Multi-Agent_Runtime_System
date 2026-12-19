@@ -105,7 +105,9 @@ pub use server::{
     RelayUpstreamAuth, RoutedRelayTarget,
 };
 pub use stream::{SourceEvent, StreamTranslator, TranslatedEvent};
-pub use targets::resolve_routed_targets_from_accounts;
+pub use targets::{
+    resolve_routed_targets_from_authority, LeasedRelayBinding, ResolvedRoutedTargets,
+};
 pub use translate::{
     translate_image_request, translate_image_response, translate_request, translate_response,
     TranslatedRequest, TranslationContext,
