@@ -480,15 +480,10 @@ impl DispatchBudgetReservation<'_> {
                 run.stdout_bytes(),
                 command.model.as_deref(),
             ),
-            // Vibe's held export attests token counters only. The served model
-            // stays unknown; the requested model is never promoted to served.
-            SupervisorRuntime::Vibe => None,
-            // Antigravity stream-json attests both `init.model` and terminal
-            // `result.usage`; only bind the observed stream model when usage is
-            // validated on the matching non-contradicted stream.
-            SupervisorRuntime::Antigravity => run
-                .antigravity_usage_and_model(command)
-                .map(|(_, served_model)| served_model),
+            // Vibe's held export and Antigravity's stream-json attest token
+            // counters only; neither proves backend served-model provenance, so
+            // the served model stays unknown and requested model is never promoted.
+            SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity => None,
             _ => command.model.clone(),
         };
         let pricing = match launch_runtime {
