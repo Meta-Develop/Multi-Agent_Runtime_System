@@ -15,13 +15,19 @@ export default function AccountWindow({
     return <>Unavailable</>
   if (result?.outcome.kind !== 'available') return <>Unknown</>
 
+  const nowMs = Date.now()
   let tightest: QuotaSnapshot | undefined
   for (const snapshot of result.snapshots) {
+    const resetMs =
+      snapshot.resetsAt !== null && snapshot.resetsAt !== ''
+        ? Date.parse(snapshot.resetsAt)
+        : Number.NaN
     if (
       snapshot.accountId !== accountId ||
       !Number.isFinite(snapshot.utilization) ||
       snapshot.utilization < 0 ||
-      snapshot.utilization > 1
+      snapshot.utilization > 1 ||
+      (Number.isFinite(resetMs) && resetMs <= nowMs)
     )
       continue
     if (!tightest || snapshot.utilization > tightest.utilization)

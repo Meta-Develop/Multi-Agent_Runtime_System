@@ -261,7 +261,9 @@ fn extract_reasoning(from: WireFormat, body: &[u8]) -> Result<(Vec<u8>, Option<R
                 .map(|value| parse_anthropic_reasoning(&value))
                 .transpose()?;
             if let Some(Reasoning::Budget(budget)) = &reasoning {
-                let budget = budget.as_u64().expect("validated reasoning budget");
+                let budget = budget.as_u64().ok_or_else(|| {
+                    reject("thinking.budget_tokens", "must be a positive integer")
+                })?;
                 let max_tokens = root
                     .get("max_tokens")
                     .and_then(Value::as_u64)
@@ -591,16 +593,20 @@ fn responses_input_to_chat(items: &[Value], messages: &mut Vec<Value>) -> Result
                     "type": "function",
                     "function": { "name": name, "arguments": arguments },
                 });
-                if let Some(last) = messages.last_mut().filter(|message| {
-                    message.get("role").and_then(Value::as_str) == Some("assistant")
-                }) {
-                    last.as_object_mut()
-                        .expect("message object")
-                        .entry("tool_calls")
-                        .or_insert_with(|| json!([]))
-                        .as_array_mut()
-                        .expect("tool_calls array")
-                        .push(call);
+                if let Some(tool_calls) = messages
+                    .last_mut()
+                    .filter(|message| {
+                        message.get("role").and_then(Value::as_str) == Some("assistant")
+                    })
+                    .and_then(Value::as_object_mut)
+                    .and_then(|object| {
+                        object
+                            .entry("tool_calls")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                    })
+                {
+                    tool_calls.push(call);
                 } else {
                     messages.push(
                         json!({ "role": "assistant", "content": null, "tool_calls": [call] }),
@@ -2226,18 +2232,15 @@ fn usage_counts(
             "input and output token counts overflow",
         )
     })?;
-    let total = match total_field.and_then(|field| usage.get(field)) {
-        None | Some(Value::Null) => sum,
-        Some(value) => {
+    let total = match total_field.and_then(|field| usage.get(field).map(|value| (field, value))) {
+        None | Some((_, Value::Null)) => sum,
+        Some((field, value)) => {
             let total = value.as_u64().ok_or_else(|| {
-                reject(
-                    &format!("{path}.{}", total_field.expect("present total field")),
-                    "must be a non-negative integer",
-                )
+                reject(&format!("{path}.{field}"), "must be a non-negative integer")
             })?;
             if total != sum {
                 return Err(reject(
-                    &format!("{path}.{}", total_field.expect("present total field")),
+                    &format!("{path}.{field}"),
                     "must equal input tokens plus output tokens",
                 ));
             }

@@ -160,6 +160,44 @@ describe('Dashboard quota visibility', () => {
     )
   })
 
+  it('shows provider planLabel only on the launch-selected account card, not sibling cards', async () => {
+    const provider = CLAUDE_PROVIDER
+    vi.mocked(listProviders).mockResolvedValue([provider])
+    vi.mocked(listAccounts).mockResolvedValue([
+      listing(provider, [
+        account(provider, {
+          id: 'work',
+          label: 'Work',
+          isSelectedForLaunch: true,
+        }),
+        account(provider, {
+          id: 'personal',
+          label: 'Personal',
+          isSelectedForLaunch: false,
+        }),
+      ]),
+    ])
+    vi.mocked(listQuota).mockResolvedValue([
+      {
+        providerId: provider.id,
+        planLabel: 'Max',
+        outcome: { kind: 'no-signal' },
+        snapshots: [],
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const workCard = await screen.findByRole('article', {
+      name: 'Work quota',
+    })
+    const personalCard = await screen.findByRole('article', {
+      name: 'Personal quota',
+    })
+    expect(within(workCard).getByText('Max')).toBeVisible()
+    expect(within(personalCard).queryByText('Max')).toBeNull()
+  })
+
   it('renders collection failures distinctly from no-signal states', async () => {
     const failedProvider = CLAUDE_PROVIDER
     const emptyProvider = CODEX_PROVIDER

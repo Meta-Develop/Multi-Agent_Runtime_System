@@ -192,7 +192,13 @@ impl CodexCliAdapter {
             }
             match run_codex_rate_limits_probe(codex_home) {
                 Ok(bytes) => bytes,
-                Err(_) => return Ok((Vec::new(), None)),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok((Vec::new(), None));
+                }
+                Err(error) => {
+                    return Err(self
+                        .config_read(format!("codex rate-limit probe failed ({})", error.kind())));
+                }
             }
         };
         if output.is_empty() {
@@ -1470,13 +1476,19 @@ const CODEX_QUOTA_PROBE_MAX_BYTES: usize = 512 * 1024;
 const CODEX_QUOTA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
-    let mut child = Command::new("codex")
+    let mut command = Command::new("codex");
+    command
         .arg("app-server")
         .env("CODEX_HOME", codex_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
 
     let stdin = child
         .stdin
@@ -1493,23 +1505,43 @@ fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
         let _ = done_tx.send(result);
     });
 
+    let terminate_probe_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                // SAFETY: `child` was spawned into its own process group (`process_group(0)`),
+                // and `child.wait()` has not yet reaped it, so `-pgid` exclusively targets
+                // this probe process group.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
     let output = match done_rx.recv_timeout(CODEX_QUOTA_PROBE_TIMEOUT) {
         Ok(Ok(bytes)) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_probe_tree(&mut child);
             let _ = worker.join();
             bytes
         }
         Ok(Err(error)) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_probe_tree(&mut child);
             let _ = worker.join();
             return Err(error);
         }
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = worker.join();
+            terminate_probe_tree(&mut child);
+            // Bounded grace wait only: if an external grandchild retained stdout
+            // despite process-group kill, never block the caller indefinitely.
+            if done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok()
+            {
+                let _ = worker.join();
+            }
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "codex app-server rate-limit probe timed out",
@@ -1520,14 +1552,45 @@ fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
     Ok(output)
 }
 
+/// Read one newline-terminated line while enforcing a strict cumulative byte
+/// budget at the transport layer before allocating.
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    remaining: &mut usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(line))
+            };
+        }
+        let newline_pos = available.iter().position(|&byte| byte == b'\n');
+        let take = newline_pos.map_or(available.len(), |idx| idx + 1);
+        if take > *remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "codex app-server response exceeded byte limit",
+            ));
+        }
+        line.extend_from_slice(&available[..take]);
+        *remaining -= take;
+        reader.consume(take);
+        if newline_pos.is_some() {
+            return Ok(Some(line));
+        }
+    }
+}
+
 /// Execute the JSON-RPC 2.0 `initialize` -> `initialized` -> `account/rateLimits/read`
 /// handshake against a `codex app-server` transport without closing stdin early.
 pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
     mut stdin: W,
     stdout: R,
 ) -> std::io::Result<Vec<u8>> {
-    use std::io::BufRead;
-
     let init_req = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":",
         "{\"clientInfo\":{\"name\":\"coding-agent-manager\",\"version\":\"0.1.0\"}}}\n"
@@ -1537,25 +1600,22 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
 
     let mut reader = std::io::BufReader::new(stdout);
     let mut collected = Vec::new();
-    let mut line = String::new();
+    let mut remaining = CODEX_QUOTA_PROBE_MAX_BYTES;
     let mut initialized_ack = false;
 
-    while collected.len() < CODEX_QUOTA_PROBE_MAX_BYTES {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
-        }
-        if collected.len().saturating_add(read) > CODEX_QUOTA_PROBE_MAX_BYTES {
-            break;
-        }
-        collected.extend_from_slice(line.as_bytes());
-        let trimmed = line.trim();
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    while let Some(raw_line) = read_bounded_line(&mut reader, &mut remaining)? {
+        collected.extend_from_slice(&raw_line);
+        let Ok(text) = std::str::from_utf8(&raw_line) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "codex app-server returned non-UTF-8 output",
+            ));
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(1) {
-            if value.get("error").is_some() {
+            if value.get("error").is_some() || value.get("result").is_none() {
                 return Err(std::io::Error::other(
                     "codex app-server initialize rejected",
                 ));
@@ -1566,7 +1626,10 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
     }
 
     if !initialized_ack {
-        return Ok(collected);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "codex app-server closed before initialize response",
+        ));
     }
 
     let rate_limits_req = concat!(
@@ -1576,30 +1639,43 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
     stdin.write_all(rate_limits_req.as_bytes())?;
     stdin.flush()?;
 
-    while collected.len() < CODEX_QUOTA_PROBE_MAX_BYTES {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
-        }
-        if collected.len().saturating_add(read) > CODEX_QUOTA_PROBE_MAX_BYTES {
-            break;
-        }
-        collected.extend_from_slice(line.as_bytes());
-        let trimmed = line.trim();
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+    let mut rate_limits_ack = false;
+    while let Some(raw_line) = read_bounded_line(&mut reader, &mut remaining)? {
+        collected.extend_from_slice(&raw_line);
+        let Ok(text) = std::str::from_utf8(&raw_line) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "codex app-server returned non-UTF-8 output",
+            ));
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(2) {
+            if value.get("error").is_some() || value.get("result").is_none() {
+                return Err(std::io::Error::other(
+                    "codex app-server rate-limits request rejected",
+                ));
+            }
+            rate_limits_ack = true;
             break;
         }
     }
 
     drop(stdin);
+    if !rate_limits_ack {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "codex app-server closed before rate-limits response",
+        ));
+    }
     Ok(collected)
 }
 
 /// Parse JSON-RPC lines emitted by `codex app-server` for `account/rateLimits/read`.
+///
+/// Correlated `id: 2` responses always take precedence over any earlier
+/// `account/rateLimits/updated` notification; JSON-RPC errors fail closed.
 pub fn parse_codex_rate_limits_lines(
     account_id: &str,
     bytes: &[u8],
@@ -1607,6 +1683,8 @@ pub fn parse_codex_rate_limits_lines(
 ) -> std::result::Result<(Vec<crate::model::QuotaSnapshot>, Option<String>), String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "codex rate-limit probe returned non-UTF-8 output".to_string())?;
+    let mut correlated_reply: Option<serde_json::Value> = None;
+    let mut latest_notice: Option<serde_json::Value> = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1615,19 +1693,26 @@ pub fn parse_codex_rate_limits_lines(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        let is_rate_limits_reply = value.get("id").and_then(serde_json::Value::as_u64) == Some(2)
-            && value.get("result").is_some();
-        let is_rate_limits_notice = value.get("method").and_then(serde_json::Value::as_str)
-            == Some("account/rateLimits/updated");
-        if is_rate_limits_reply {
-            if let Some(result) = value.get("result") {
-                return parse_codex_rate_limits_response(account_id, result, captured_at);
+        if value.get("id").and_then(serde_json::Value::as_u64) == Some(2) {
+            if value.get("error").is_some() {
+                return Err("codex app-server returned rate-limits error".to_string());
             }
-        } else if is_rate_limits_notice {
+            if let Some(result) = value.get("result") {
+                correlated_reply = Some(result.clone());
+            }
+        } else if value.get("method").and_then(serde_json::Value::as_str)
+            == Some("account/rateLimits/updated")
+        {
             if let Some(params) = value.get("params") {
-                return parse_codex_rate_limits_response(account_id, params, captured_at);
+                latest_notice = Some(params.clone());
             }
         }
+    }
+    if let Some(reply) = correlated_reply {
+        return parse_codex_rate_limits_response(account_id, &reply, captured_at);
+    }
+    if let Some(notice) = latest_notice {
+        return parse_codex_rate_limits_response(account_id, &notice, captured_at);
     }
     Ok((Vec::new(), None))
 }

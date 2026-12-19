@@ -368,8 +368,119 @@ fn activate_account_with_authority(
     match adapter.activation_mechanism() {
         ActivationMechanism::ToolConfiguration => adapter.activate_account(account_id),
         ActivationMechanism::LaunchEnvironment => {
+            if adapter.managed_account_plan().is_none()
+                && adapter.managed_account_plan_for(AuthKind::OAuth).is_some()
+            {
+                let registry = authority.in_process_registry()?;
+                enroll_legacy_oauth_slot_if_absent(registry, adapter, account_id)?;
+            }
             select_launch_account(authority, adapter, account_id)
         }
+    }
+}
+
+/// Explicitly enroll a pre-existing complete disk-only OAuth slot (for hybrid
+/// adapters such as Claude Code) into `StoredAccountRegistry` when the user
+/// selects it for launch, keeping `list_accounts()` strictly read-only.
+fn enroll_legacy_oauth_slot_if_absent(
+    registry: &crate::account_authority::StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+) -> Result<()> {
+    match registry.account(adapter.id(), account_id) {
+        Ok(_) => return Ok(()),
+        Err(Error::UnknownAccount(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let registered = registry.load()?;
+    ensure_no_registered_path_alias(registry, &registered, adapter.id(), account_id)?;
+    let Some(legacy) = adapter.list_accounts()?.into_iter().find(|account| {
+        account.id == account_id
+            && account.is_stored
+            && !account.is_incomplete
+            && account.auth_kind == AuthKind::OAuth
+    }) else {
+        return Ok(());
+    };
+    let candidate = crate::model::StoredAccountMetadata {
+        id: account_id.to_owned(),
+        provider_id: adapter.id().to_owned(),
+        label: legacy.label.clone(),
+        auth_kind: AuthKind::OAuth,
+        state: crate::model::StoredAccountState::Complete,
+        material: crate::model::StoredAccountMaterial::VendorHome,
+        is_selected: false,
+        account_incarnation: "legacy-probe".to_owned(),
+    };
+    // Validate the slot's on-disk credential pair and safe path before persisting metadata.
+    let _ = adapter.launch_spec(&candidate)?;
+    registry.begin_add(
+        adapter.id(),
+        account_id,
+        &legacy.label,
+        AuthKind::OAuth,
+        crate::model::StoredAccountMaterial::VendorHome,
+    )?;
+    registry.complete_add(adapter.id(), account_id)
+}
+
+/// Refuse legacy fallback when `account_id` aliases a registered account under
+/// case-insensitive or Unicode-folding filesystems (such as macOS APFS or Windows NTFS).
+fn ensure_no_registered_path_alias(
+    registry: &crate::account_authority::StoredAccountRegistry,
+    registered: &[crate::model::StoredAccountMetadata],
+    provider_id: &str,
+    account_id: &str,
+) -> Result<()> {
+    let provider_accounts: Vec<&crate::model::StoredAccountMetadata> = registered
+        .iter()
+        .filter(|account| account.provider_id == provider_id)
+        .collect();
+    if provider_accounts
+        .iter()
+        .any(|existing| existing.id.eq_ignore_ascii_case(account_id))
+    {
+        return Err(Error::ConfigWrite {
+            provider: provider_id.to_owned(),
+            reason: "account id differs only by letter case from a registered account; use the exact registered id".to_owned(),
+        });
+    }
+    if let Some(data_dir) = registry.metadata_path().parent() {
+        let candidate_dir = data_dir.join("accounts").join(provider_id).join(account_id);
+        for existing in provider_accounts {
+            let existing_dir = data_dir
+                .join("accounts")
+                .join(provider_id)
+                .join(&existing.id);
+            if directories_refer_to_same_inode(&candidate_dir, &existing_dir) {
+                return Err(Error::ConfigWrite {
+                    provider: provider_id.to_owned(),
+                    reason: "account path aliases a registered account directory; use the exact registered id".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn directories_refer_to_same_inode(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(left_meta), Ok(right_meta)) =
+            (fs::symlink_metadata(left), fs::symlink_metadata(right))
+        else {
+            return false;
+        };
+        left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let (Ok(left_canon), Ok(right_canon)) = (fs::canonicalize(left), fs::canonicalize(right))
+        else {
+            return false;
+        };
+        left_canon == right_canon
     }
 }
 
@@ -409,7 +520,9 @@ fn delete_account_with_authority(
         let store = (account.material == crate::model::StoredAccountMaterial::CredentialStore)
             .then(storage::default_store)
             .transpose()?;
-        return providers::delete_managed_account(registry, adapter, account_id, store.as_deref());
+        providers::delete_managed_account(registry, adapter, account_id, store.as_deref())?;
+        quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
+        return Ok(());
     }
     // Hybrid adapters (Codex / Claude) list managed directories on disk while
     // participating in `StoredAccountRegistry` selection and `SelectedUseLease`
@@ -434,9 +547,17 @@ fn delete_account_with_authority(
                     Err(error) => return Err(error),
                 }
             }
-            registry.finish_delete(provider_id, account_id)
+            registry.finish_delete(provider_id, account_id)?;
+            quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
+            Ok(())
         }
-        Err(Error::UnknownAccount(_)) => adapter.delete_account(account_id),
+        Err(Error::UnknownAccount(_)) => {
+            let registered = registry.load()?;
+            ensure_no_registered_path_alias(registry, &registered, provider_id, account_id)?;
+            adapter.delete_account(account_id)?;
+            quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -516,11 +637,26 @@ fn quota_listing_for(
     registry: &crate::account_authority::StoredAccountRegistry,
 ) -> ProviderQuotaList {
     let cache = quota_cache::global_observed_quota_cache();
-    let observed = cache.snapshots_for_provider(adapter.id());
+    let registered = match registry.load() {
+        Ok(accounts) => accounts,
+        Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+    };
+    let live_incarnations: Vec<(String, String)> = registered
+        .into_iter()
+        .filter(|account| {
+            account.provider_id == adapter.id()
+                && account.state == crate::model::StoredAccountState::Complete
+        })
+        .map(|account| (account.id, account.account_incarnation))
+        .collect();
+    let observed = cache.snapshots_for_provider_incarnations(adapter.id(), &live_incarnations);
     let selected = match registry.selected(adapter.id()) {
         Ok(selected) => selected,
         Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
     };
+    let selected_incarnation = selected
+        .as_ref()
+        .map(|account| account.account_incarnation.as_str());
 
     let (primary_snapshots, plan_label) = if adapter.id() == "codex-cli" {
         let codex = CodexCliAdapter::default();
@@ -543,7 +679,7 @@ fn quota_listing_for(
 
     let merged = primary_snapshots.map(|primary| {
         if !primary.is_empty() {
-            cache.record_all(adapter.id(), primary.clone());
+            cache.record_all_for_incarnation(adapter.id(), selected_incarnation, primary.clone());
         }
         quota_cache::merge_quota_snapshots(primary, observed)
     });
@@ -860,7 +996,10 @@ pub async fn start_relay() -> Result<RelayStatus> {
         Ok::<_, Error>((rules, settings, local_registry))
     })
     .await
-    .expect("start_relay setup worker")?;
+    .map_err(|_| Error::ConfigRead {
+        provider: "relay".to_owned(),
+        reason: "relay setup worker failed".to_owned(),
+    })??;
     relay::start_routed_relay_with_authority(rules, settings, local_registry).await
 }
 
@@ -1634,6 +1773,13 @@ mod tests {
             matches!(busy, Error::AccountAuthorityBusy { .. }),
             "expected AccountAuthorityBusy, got {busy:?}"
         );
+        // Case-insensitive alias must never bypass the lease check on macOS/Windows FS.
+        let alias_err = delete_account_with_authority("codex-cli", "WORK", &adapter, &authority)
+            .expect_err("case alias must be refused while registered");
+        assert!(
+            matches!(alias_err, Error::ConfigWrite { .. }),
+            "expected ConfigWrite for case alias, got {alias_err:?}"
+        );
         assert!(managed_dir.is_dir(), "managed dir must remain while leased");
         assert!(
             registry.account("codex-cli", "work").is_ok(),
@@ -1654,6 +1800,55 @@ mod tests {
                 Err(Error::UnknownAccount(_))
             ),
             "registry entry must be removed after delete"
+        );
+    }
+
+    #[test]
+    fn activate_account_enrolls_legacy_disk_only_claude_slot_for_launch_selection() {
+        let temp = tempfile::tempdir().expect("isolated legacy claude");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/legacy-work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-legacy","subscriptionType":"max"}}"#,
+        )
+        .expect("write creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"legacy@example.com","billingType":"max"}}"#,
+        )
+        .expect("write identity");
+
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        let adapter =
+            providers::claude_code::ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        // Before selection, legacy disk slot is not yet in stored-accounts.json.
+        assert!(matches!(
+            registry.account("claude-code", "legacy-work"),
+            Err(Error::UnknownAccount(_))
+        ));
+
+        activate_account_with_authority(&adapter, &authority, "legacy-work")
+            .expect("explicit launch selection enrolls legacy slot");
+
+        let selected = registry
+            .selected("claude-code")
+            .expect("selected lookup")
+            .expect("legacy slot selected");
+        assert_eq!(selected.id, "legacy-work");
+        assert_eq!(
+            adapter
+                .plan_label_for_account(&selected)
+                .expect("plan label")
+                .as_deref(),
+            Some("max")
         );
     }
 }

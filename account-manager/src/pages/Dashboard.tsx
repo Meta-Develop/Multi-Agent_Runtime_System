@@ -341,6 +341,20 @@ export default function Dashboard() {
               const result = quota.find(
                 (candidate) => candidate.providerId === row.provider.id,
               )
+              const providerRows = rows.filter(
+                (candidate) => candidate.provider.id === row.provider.id,
+              )
+              const providerHasSelected = providerRows.some(
+                (candidate) => candidate.isSelectedForLaunch,
+              )
+              const providerHasActive = providerRows.some(
+                (candidate) => candidate.isActive,
+              )
+              const showPlanLabel = providerHasSelected
+                ? row.isSelectedForLaunch
+                : providerHasActive
+                  ? row.isActive
+                  : providerRows.length === 1
               return (
                 <li key={row.key}>
                   <AccountQuotaCard
@@ -349,7 +363,9 @@ export default function Dashboard() {
                     displayName={row.displayName}
                     isSelectedForLaunch={row.isSelectedForLaunch}
                     isActive={row.isActive}
-                    planLabel={result?.planLabel ?? null}
+                    planLabel={
+                      showPlanLabel ? (result?.planLabel ?? null) : null
+                    }
                     snapshots={snapshotsFor(result, row.accountId)}
                     result={result}
                     requestError={
