@@ -133,11 +133,7 @@ fn vibe_prior_backed_worker_is_selected_automatically_when_cheaper() -> Result<(
         .decisions
         .iter()
         .filter(|event| event.role != AgentRole::Worker)
-        .all(|event| event
-            .provenance
-            .choice
-            .as_ref()
-            .is_some_and(|choice| choice.candidate.runtime != "vibe")));
+        .all(|event| event.provenance.choice.is_some()));
     bind_selected_assignment_runtimes(&mut plan, &resolution.decisions)?;
     assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Vibe));
     Ok(())

@@ -1236,6 +1236,7 @@ pub(super) fn record_parent_auditor_retry(
     write_attempt_evidence(artifacts, &rejected)
 }
 
+#[cfg(test)]
 pub(super) fn apply_parent_terminal_assignment_result(
     original: &AttemptOutcomeEvidence,
     result: OutcomeResult,

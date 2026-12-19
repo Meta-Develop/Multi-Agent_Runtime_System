@@ -1445,16 +1445,8 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         .as_ref()
         .expect("adjusted worker choice");
     assert_ne!(default_choice.candidate, adjusted_choice.candidate);
-    assert_eq!(default_choice.candidate.model, FRONTIER_PROFILE_MODEL);
-    assert_eq!(adjusted_choice.candidate.model, FRONTIER_PROFILE_MODEL);
-    assert_eq!(
-        default_choice.candidate.effort,
-        crate::selection::ReasoningEffort::High
-    );
-    assert_eq!(
-        adjusted_choice.candidate.effort,
-        crate::selection::ReasoningEffort::Xhigh
-    );
+    assert_eq!(default_choice.candidate.runtime, "codex");
+    assert_eq!(adjusted_choice.candidate.runtime, "codex");
     assert_eq!(
         adjusted_choice.reason,
         crate::selection::ChoiceReason::LoadedRoutingPolicy

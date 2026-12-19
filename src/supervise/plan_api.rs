@@ -11357,8 +11357,10 @@ mod generated_design_decision_lifecycle_tests {
             "task": "Two small bounded edits",
             "assignments": [w1.clone(), w2.clone()]
         }))?;
-        let mut metadata = SupervisorPlanMetadata::default();
-        metadata.spec_fragment_ids = vec!["frag-1".to_string(), "frag-2".to_string()];
+        let mut metadata = SupervisorPlanMetadata {
+            spec_fragment_ids: vec!["frag-1".to_string(), "frag-2".to_string()],
+            ..Default::default()
+        };
         metadata
             .spec_fragment_ids_by_assignment
             .insert("worker-1".to_string(), vec!["frag-1".to_string()]);
@@ -11444,9 +11446,11 @@ mod generated_design_decision_lifecycle_tests {
             "task": "Two shaped edits",
             "assignments": [w1, w2]
         }))?;
-        let mut shaped_meta = SupervisorPlanMetadata::default();
-        shaped_meta.assignment_schedule = schedule;
-        shaped_meta.resolved_routing_policy = Some(frozen.clone());
+        let shaped_meta = SupervisorPlanMetadata {
+            assignment_schedule: schedule,
+            resolved_routing_policy: Some(frozen.clone()),
+            ..Default::default()
+        };
         let mut shaped_loaded = LoadedSupervisorPlan {
             plan: shaped_plan,
             consultant: SupervisorConsultantPlan::default(),

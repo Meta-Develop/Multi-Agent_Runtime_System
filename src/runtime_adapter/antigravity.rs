@@ -491,6 +491,7 @@ pub(crate) fn parse_event_stream_with_mode(
 }
 
 /// Extract the terminal response text from a valid, completed read-only Antigravity stream.
+#[allow(dead_code)]
 pub(crate) fn capture_report_text(bytes: &[u8], requested_model: Option<&str>) -> Result<Vec<u8>> {
     capture_report_text_with_mode(bytes, requested_model, AntigravityStreamMode::ReadOnly)
 }
