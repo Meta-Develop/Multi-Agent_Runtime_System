@@ -2,67 +2,122 @@
 //!
 //! Explicit `CODING_AGENT_MANAGER_RELAY_TARGET_<PROVIDER>_*` environment
 //! bindings always take precedence when present. For any provider in the
-//! routing rules without an environment override, this module looks up the
-//! single **selected complete** account in [`StoredAccountRegistry`] and
-//! constructs a [`RoutedRelayTarget`] using credentials loaded strictly inside
-//! native Rust core (never crossing IPC or entering diagnostics).
+//! routing rules without an environment override, this module resolves ONLY
+//! through the configured [`StoredAccountRegistry`] authority, acquires a live
+//! [`SelectedUseLease`] bound to the exact [`SelectedAccountBinding`], and
+//! loads credentials from verified no-follow file handles or `CredentialStore`
+//! strictly inside native Rust core (never crossing IPC or diagnostics).
 
 use std::collections::HashSet;
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 use super::server::{RelayTarget, RelayUpstreamAuth, RoutedRelayTarget};
 use super::WireFormat;
-use crate::account_authority::StoredAccountRegistry;
+use crate::account_authority::{
+    open_file_identity_matches_path, SelectedAccountBinding, SelectedUseLease,
+    StoredAccountRegistry,
+};
 use crate::error::{Error, Result};
 use crate::model::{AuthKind, RouteRule, StoredAccountMaterial, StoredAccountMetadata};
+use crate::providers::account_id_is_safe;
 use crate::storage::{CredentialStore, Secret, SecretRef};
 
-const MAX_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 256 * 1024;
 const CODEX_DIALECT_ENV: &str = "CODING_AGENT_MANAGER_RELAY_CODEX_DIALECT";
+const GROK_RESERVED_API_KEY: &str = "xai::api_key";
 
-/// Resolve targets by combining explicit environment overrides with managed
-/// selected accounts in `data_dir` and `credential_store`.
+/// Live selected-account binding + cross-process shared use lease held by a
+/// running routed relay for the lifetime of its upstream targets.
+pub struct LeasedRelayBinding {
+    pub binding: SelectedAccountBinding,
+    pub account: StoredAccountMetadata,
+    _lease: SelectedUseLease,
+}
+
+impl std::fmt::Debug for LeasedRelayBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LeasedRelayBinding")
+            .field("binding", &self.binding)
+            .finish()
+    }
+}
+
+/// Output of resolving routed relay targets against an account authority.
+#[derive(Default)]
+pub struct ResolvedRoutedTargets {
+    pub targets: Vec<RoutedRelayTarget>,
+    pub leased_bindings: Vec<LeasedRelayBinding>,
+}
+
+/// Resolve targets strictly through the configured account authority.
 ///
-/// Providers with neither an environment target nor a usable selected managed
-/// account are simply omitted so [`crate::router::RouterState`] fails closed
-/// with `MissingRouteAccount` (no implicit fallback to unselected accounts).
+/// Explicit environment targets always win. When `registry` is `None` (for
+/// example under a remote authority that exposes no local credentials), only
+/// explicit environment targets are returned — local disk/keychain state is
+/// never consulted.
+pub fn resolve_routed_targets_from_authority(
+    rules: &[RouteRule],
+    env_targets: Vec<RoutedRelayTarget>,
+    registry: Option<&StoredAccountRegistry>,
+    data_dir: Option<&Path>,
+    credential_store: Option<&dyn CredentialStore>,
+) -> Result<ResolvedRoutedTargets> {
+    let mut covered: HashSet<String> = env_targets
+        .iter()
+        .map(|target| target.provider_id().to_owned())
+        .collect();
+    let mut resolved = ResolvedRoutedTargets {
+        targets: env_targets,
+        leased_bindings: Vec::new(),
+    };
+
+    let (Some(registry), Some(data_dir)) = (registry, data_dir) else {
+        return Ok(resolved);
+    };
+
+    for rule in rules {
+        if !covered.insert(rule.provider_id.clone()) {
+            continue;
+        }
+        let Some(binding) = registry.selected_binding(&rule.provider_id)? else {
+            continue;
+        };
+        let (lease, selected) = registry.acquire_selected_use_snapshot(&binding)?;
+        if let Some(target) = target_for_selected_account(&selected, data_dir, credential_store)? {
+            resolved.targets.push(target);
+            resolved.leased_bindings.push(LeasedRelayBinding {
+                binding,
+                account: selected,
+                _lease: lease,
+            });
+        }
+    }
+
+    Ok(resolved)
+}
+
+/// Convenience wrapper for callers rooted at a local `data_dir`.
 pub fn resolve_routed_targets_from_accounts(
     rules: &[RouteRule],
     env_targets: Vec<RoutedRelayTarget>,
     data_dir: Option<&Path>,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Vec<RoutedRelayTarget>> {
-    let mut covered: HashSet<String> = env_targets
-        .iter()
-        .map(|target| target.provider_id().to_owned())
-        .collect();
-    let mut targets = env_targets;
-
-    let Some(data_dir) = data_dir else {
-        return Ok(targets);
-    };
-    let registry_path = data_dir.join("stored-accounts.json");
-    let registry = StoredAccountRegistry::new(&registry_path);
-
-    for rule in rules {
-        if !covered.insert(rule.provider_id.clone()) {
-            continue;
-        }
-        let selected = match registry.selected(&rule.provider_id) {
-            Ok(Some(account)) => account,
-            Ok(None) => continue,
-            Err(error) => return Err(error),
-        };
-        if let Some(target) = target_for_selected_account(&selected, data_dir, credential_store)? {
-            targets.push(target);
-        }
-    }
-
-    Ok(targets)
+    let registry = data_dir.map(|dir| StoredAccountRegistry::new(dir.join("stored-accounts.json")));
+    let resolved = resolve_routed_targets_from_authority(
+        rules,
+        env_targets,
+        registry.as_ref(),
+        data_dir,
+        credential_store,
+    )?;
+    Ok(resolved.targets)
 }
 
 fn target_for_selected_account(
@@ -70,6 +125,12 @@ fn target_for_selected_account(
     data_dir: &Path,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<RoutedRelayTarget>> {
+    if !account_id_is_safe(&account.id) {
+        return Err(Error::ConfigRead {
+            provider: account.provider_id.clone(),
+            reason: "selected account id is not a safe path component".to_owned(),
+        });
+    }
     let (endpoint, dialect, auth) = match account.provider_id.as_str() {
         "codex-cli" => {
             let dialect = match std::env::var(CODEX_DIALECT_ENV).ok().as_deref() {
@@ -130,7 +191,7 @@ fn target_for_selected_account(
             )
         }
         "cursor" => {
-            let Some(secret) = load_credential_store_secret(account, credential_store)? else {
+            let Some(secret) = load_cursor_secret(account, data_dir, credential_store)? else {
                 return Ok(None);
             };
             (
@@ -150,13 +211,18 @@ fn target_for_selected_account(
     )?))
 }
 
+fn unsupported_auth_material(account: &StoredAccountMetadata) -> Error {
+    Error::ConfigRead {
+        provider: account.provider_id.clone(),
+        reason: "selected account has an unsupported or ambiguous auth/material combination"
+            .to_owned(),
+    }
+}
+
 fn load_credential_store_secret(
     account: &StoredAccountMetadata,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<Secret>> {
-    if account.material != StoredAccountMaterial::CredentialStore {
-        return Ok(None);
-    }
     let Some(store) = credential_store else {
         return Ok(None);
     };
@@ -167,33 +233,68 @@ fn load_credential_store_secret(
     }
 }
 
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
 fn load_codex_secret(
     account: &StoredAccountMetadata,
     data_dir: &Path,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<Secret>> {
-    if account.material == StoredAccountMaterial::CredentialStore {
-        return load_credential_store_secret(account, credential_store);
+    match (account.auth_kind, account.material) {
+        (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+            load_credential_store_secret(account, credential_store)
+        }
+        (AuthKind::ApiKey, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[],
+                "auth.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            let api_key = non_empty_str(doc.get("OPENAI_API_KEY"));
+            let oauth = non_empty_str(
+                doc.get("tokens")
+                    .and_then(Value::as_object)
+                    .and_then(|tokens| tokens.get("access_token")),
+            );
+            if oauth.is_some() {
+                return Err(unsupported_auth_material(account));
+            }
+            Ok(api_key.map(|value| Secret::new(value.as_bytes().to_vec())))
+        }
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[],
+                "auth.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            let api_key = non_empty_str(doc.get("OPENAI_API_KEY"));
+            let oauth = non_empty_str(
+                doc.get("tokens")
+                    .and_then(Value::as_object)
+                    .and_then(|tokens| tokens.get("access_token")),
+            );
+            if api_key.is_some() {
+                return Err(unsupported_auth_material(account));
+            }
+            Ok(oauth.map(|value| Secret::new(value.as_bytes().to_vec())))
+        }
+        _ => Err(unsupported_auth_material(account)),
     }
-    let auth_path =
-        managed_account_path(data_dir, &account.provider_id, &account.id).join("auth.json");
-    let Some(doc) = read_optional_json_object(&auth_path)? else {
-        return Ok(None);
-    };
-    let token = doc
-        .get("OPENAI_API_KEY")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            doc.get("tokens")
-                .and_then(Value::as_object)
-                .and_then(|tokens| tokens.get("access_token"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        });
-    Ok(token.map(|value| Secret::new(value.as_bytes().to_vec())))
 }
 
 fn load_claude_secret(
@@ -201,26 +302,31 @@ fn load_claude_secret(
     data_dir: &Path,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<(Secret, bool)>> {
-    if account.material == StoredAccountMaterial::CredentialStore
-        && account.auth_kind == AuthKind::ApiKey
-    {
-        return Ok(
-            load_credential_store_secret(account, credential_store)?.map(|secret| (secret, true))
-        );
+    match (account.auth_kind, account.material) {
+        (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+            Ok(load_credential_store_secret(account, credential_store)?
+                .map(|secret| (secret, true)))
+        }
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[],
+                ".credentials.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            let token = non_empty_str(
+                doc.get("claudeAiOauth")
+                    .and_then(Value::as_object)
+                    .and_then(|oauth| oauth.get("accessToken")),
+            );
+            Ok(token.map(|value| (Secret::new(value.as_bytes().to_vec()), false)))
+        }
+        _ => Err(unsupported_auth_material(account)),
     }
-    let dir = managed_account_path(data_dir, &account.provider_id, &account.id);
-    let credentials_path = dir.join(".credentials.json");
-    let Some(doc) = read_optional_json_object(&credentials_path)? else {
-        return Ok(None);
-    };
-    let token = doc
-        .get("claudeAiOauth")
-        .and_then(Value::as_object)
-        .and_then(|oauth| oauth.get("accessToken"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    Ok(token.map(|value| (Secret::new(value.as_bytes().to_vec()), false)))
 }
 
 fn load_gemini_secret(
@@ -228,25 +334,27 @@ fn load_gemini_secret(
     data_dir: &Path,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<(Secret, bool)>> {
-    if account.material == StoredAccountMaterial::CredentialStore
-        && account.auth_kind == AuthKind::ApiKey
-    {
-        return Ok(
-            load_credential_store_secret(account, credential_store)?.map(|secret| (secret, true))
-        );
+    match (account.auth_kind, account.material) {
+        (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+            Ok(load_credential_store_secret(account, credential_store)?
+                .map(|secret| (secret, true)))
+        }
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[".gemini"],
+                "oauth_creds.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            let token = non_empty_str(doc.get("access_token"));
+            Ok(token.map(|value| (Secret::new(value.as_bytes().to_vec()), false)))
+        }
+        _ => Err(unsupported_auth_material(account)),
     }
-    let oauth_path = managed_account_path(data_dir, &account.provider_id, &account.id)
-        .join(".gemini")
-        .join("oauth_creds.json");
-    let Some(doc) = read_optional_json_object(&oauth_path)? else {
-        return Ok(None);
-    };
-    let token = doc
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    Ok(token.map(|value| (Secret::new(value.as_bytes().to_vec()), false)))
 }
 
 fn load_grok_secret(
@@ -254,39 +362,219 @@ fn load_grok_secret(
     data_dir: &Path,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<Secret>> {
-    if account.material == StoredAccountMaterial::CredentialStore {
-        return load_credential_store_secret(account, credential_store);
+    match (account.auth_kind, account.material) {
+        (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+            load_credential_store_secret(account, credential_store)
+        }
+        (AuthKind::ApiKey, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[],
+                "auth.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            let has_oauth = has_grok_oauth_material(&doc);
+            if has_oauth {
+                return Err(unsupported_auth_material(account));
+            }
+            let api_key = grok_api_key_from_doc(&doc)?;
+            Ok(api_key.map(|value| Secret::new(value.into_bytes())))
+        }
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[],
+                "auth.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            if grok_api_key_from_doc(&doc)?.is_some() {
+                return Err(unsupported_auth_material(account));
+            }
+            let token = grok_oauth_token_from_doc(&doc, account)?;
+            Ok(token.map(|value| Secret::new(value.into_bytes())))
+        }
+        _ => Err(unsupported_auth_material(account)),
     }
-    let auth_path =
-        managed_account_path(data_dir, &account.provider_id, &account.id).join("auth.json");
-    let Some(doc) = read_optional_json_object(&auth_path)? else {
-        return Ok(None);
-    };
-    let token = doc
-        .get("access_token")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            doc.get("tokens")
-                .and_then(Value::as_object)
-                .and_then(|tokens| tokens.get("access_token"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| doc.get("api_key").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    Ok(token.map(|value| Secret::new(value.as_bytes().to_vec())))
 }
 
-fn managed_account_path(
+fn grok_api_key_from_doc(doc: &Map<String, Value>) -> Result<Option<String>> {
+    let mut keys = Vec::new();
+    if let Some(entry) = doc.get(GROK_RESERVED_API_KEY) {
+        if let Some(value) = non_empty_str(Some(entry)) {
+            keys.push(value.to_owned());
+        } else if let Some(obj) = entry.as_object() {
+            if let Some(value) =
+                non_empty_str(obj.get("key")).or_else(|| non_empty_str(obj.get("api_key")))
+            {
+                keys.push(value.to_owned());
+            }
+        }
+    }
+    if let Some(value) = non_empty_str(doc.get("api_key")) {
+        keys.push(value.to_owned());
+    }
+    keys.sort();
+    keys.dedup();
+    match keys.len() {
+        0 => Ok(None),
+        1 => Ok(keys.into_iter().next()),
+        _ => Err(Error::ConfigRead {
+            provider: "grok-cli".to_owned(),
+            reason: "managed Grok auth.json contains multiple conflicting API keys".to_owned(),
+        }),
+    }
+}
+
+fn has_grok_oauth_material(doc: &Map<String, Value>) -> bool {
+    if non_empty_str(doc.get("access_token")).is_some()
+        || non_empty_str(
+            doc.get("tokens")
+                .and_then(Value::as_object)
+                .and_then(|tokens| tokens.get("access_token")),
+        )
+        .is_some()
+    {
+        return true;
+    }
+    doc.iter().any(|(scope_key, value)| {
+        scope_key != GROK_RESERVED_API_KEY
+            && scope_key.contains("::")
+            && value.as_object().is_some_and(|obj| {
+                non_empty_str(obj.get("key")).is_some()
+                    || non_empty_str(obj.get("access_token")).is_some()
+            })
+    })
+}
+
+fn grok_oauth_token_from_doc(
+    doc: &Map<String, Value>,
+    account: &StoredAccountMetadata,
+) -> Result<Option<String>> {
+    let mut tokens = Vec::new();
+    for (scope_key, value) in doc {
+        if scope_key == GROK_RESERVED_API_KEY || !scope_key.contains("::") {
+            continue;
+        }
+        if let Some(obj) = value.as_object() {
+            let entry_key = non_empty_str(obj.get("key"));
+            let entry_access = non_empty_str(obj.get("access_token"));
+            match (entry_key, entry_access) {
+                (Some(k), Some(a)) if k != a => return Err(unsupported_auth_material(account)),
+                (Some(k), _) => tokens.push(k.to_owned()),
+                (None, Some(a)) => tokens.push(a.to_owned()),
+                (None, None) => {}
+            }
+        }
+    }
+    if tokens.is_empty() {
+        if let Some(top) = non_empty_str(doc.get("access_token")) {
+            tokens.push(top.to_owned());
+        }
+        if let Some(nested) = non_empty_str(
+            doc.get("tokens")
+                .and_then(Value::as_object)
+                .and_then(|tokens| tokens.get("access_token")),
+        ) {
+            tokens.push(nested.to_owned());
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    match tokens.len() {
+        0 => Ok(None),
+        1 => Ok(tokens.into_iter().next()),
+        _ => Err(unsupported_auth_material(account)),
+    }
+}
+
+fn load_cursor_secret(
+    account: &StoredAccountMetadata,
+    data_dir: &Path,
+    credential_store: Option<&dyn CredentialStore>,
+) -> Result<Option<Secret>> {
+    match (account.auth_kind, account.material) {
+        (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+            load_credential_store_secret(account, credential_store)
+        }
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+            let Some(doc) = read_verified_managed_json(
+                data_dir,
+                &account.provider_id,
+                &account.id,
+                &[],
+                "auth.json",
+            )?
+            else {
+                return Ok(None);
+            };
+            if non_empty_str(doc.get("apiKey")).is_some()
+                || non_empty_str(doc.get("api_key")).is_some()
+            {
+                return Err(unsupported_auth_material(account));
+            }
+            let token = non_empty_str(doc.get("accessToken"))
+                .or_else(|| non_empty_str(doc.get("access_token")));
+            Ok(token.map(|value| Secret::new(value.as_bytes().to_vec())))
+        }
+        _ => Err(unsupported_auth_material(account)),
+    }
+}
+
+fn verify_managed_dir_chain(
     data_dir: &Path,
     provider_id: &str,
     account_id: &str,
-) -> std::path::PathBuf {
-    data_dir.join("accounts").join(provider_id).join(account_id)
+    extra_dirs: &[&str],
+) -> Result<Option<PathBuf>> {
+    let mut current = data_dir.to_path_buf();
+    let mut segments = Vec::with_capacity(3 + extra_dirs.len());
+    segments.push("accounts");
+    segments.push(provider_id);
+    segments.push(account_id);
+    segments.extend_from_slice(extra_dirs);
+
+    for segment in segments {
+        current = current.join(segment);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Error::Io(io::Error::new(
+                    error.kind(),
+                    "managed account directory could not be inspected",
+                )));
+            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "managed account directory chain contains a symlink or non-directory",
+            )));
+        }
+    }
+    Ok(Some(current))
 }
 
-fn read_optional_json_object(path: &Path) -> Result<Option<serde_json::Map<String, Value>>> {
-    let metadata = match fs::symlink_metadata(path) {
+fn read_verified_managed_json(
+    data_dir: &Path,
+    provider_id: &str,
+    account_id: &str,
+    extra_dirs: &[&str],
+    file_name: &str,
+) -> Result<Option<Map<String, Value>>> {
+    let Some(dir) = verify_managed_dir_chain(data_dir, provider_id, account_id, extra_dirs)? else {
+        return Ok(None);
+    };
+    let path = dir.join(file_name);
+    let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -308,12 +596,43 @@ fn read_optional_json_object(path: &Path) -> Result<Option<serde_json::Map<Strin
             "managed account credential file exceeds size bound",
         )));
     }
-    let bytes = fs::read(path).map_err(|error| {
+
+    let file = File::open(&path).map_err(|error| {
         Error::Io(io::Error::new(
             error.kind(),
-            "managed account credential file could not be read",
+            "managed account credential file could not be opened",
         ))
     })?;
+    if !open_file_identity_matches_path(&file, &path, "managed relay credential")? {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "managed account credential file changed during open",
+        )));
+    }
+
+    let mut bytes = Zeroizing::new(Vec::new());
+    (&file)
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            Error::Io(io::Error::new(
+                error.kind(),
+                "managed account credential file could not be read",
+            ))
+        })?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "managed account credential file exceeds size bound",
+        )));
+    }
+    if !open_file_identity_matches_path(&file, &path, "managed relay credential")? {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "managed account credential file changed during read",
+        )));
+    }
+
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
         Error::Io(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -335,6 +654,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::model::{AuthKind, StoredAccountMaterial};
 
     #[derive(Default)]
     struct MemoryStore {
@@ -343,11 +663,16 @@ mod tests {
 
     impl CredentialStore for MemoryStore {
         fn id(&self) -> &'static str {
-            "memory"
+            "memory-test"
         }
 
         fn is_available(&self) -> bool {
             true
+        }
+
+        fn get(&self, key: &SecretRef) -> Result<Option<Secret>> {
+            let guard = self.entries.lock().expect("lock");
+            Ok(guard.get(key).cloned().map(Secret::new))
         }
 
         fn put(&self, key: &SecretRef, secret: &Secret) -> Result<()> {
@@ -356,15 +681,6 @@ mod tests {
                 .expect("lock")
                 .insert(key.clone(), secret.expose().to_vec());
             Ok(())
-        }
-
-        fn get(&self, key: &SecretRef) -> Result<Option<Secret>> {
-            Ok(self
-                .entries
-                .lock()
-                .expect("lock")
-                .get(key)
-                .map(|bytes| Secret::new(bytes.clone())))
         }
 
         fn delete(&self, key: &SecretRef) -> Result<()> {
@@ -377,14 +693,14 @@ mod tests {
         RouteRule {
             match_model: "*".to_owned(),
             provider_id: provider_id.to_owned(),
-            target_model: "test-model".to_owned(),
+            target_model: "target-1".to_owned(),
             max_utilization: None,
             reasoning_budget: None,
         }
     }
 
     #[test]
-    fn resolves_selected_gemini_api_key_and_codex_vendor_home_without_env() {
+    fn resolves_selected_complete_accounts_with_leases_and_skips_unselected_providers() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = StoredAccountRegistry::new(dir.path().join("stored-accounts.json"));
         let store = MemoryStore::default();
@@ -401,7 +717,7 @@ mod tests {
         store
             .put(
                 &SecretRef::for_account("gemini-cli", "gem-work"),
-                &Secret::new(b"FAKE-gemini-key".to_vec()),
+                &Secret::new(b"gem-secret".to_vec()),
             )
             .expect("put gemini");
         registry
@@ -414,77 +730,159 @@ mod tests {
         registry
             .begin_add(
                 "codex-cli",
-                "cdx-work",
+                "codex-work",
                 "Codex Work",
                 AuthKind::OAuth,
                 StoredAccountMaterial::VendorHome,
             )
             .expect("begin codex");
-        let codex_dir = dir.path().join("accounts/codex-cli/cdx-work");
+        let codex_dir = dir.path().join("accounts/codex-cli/codex-work");
         fs::create_dir_all(&codex_dir).expect("mkdir codex");
         fs::write(
             codex_dir.join("auth.json"),
-            r#"{"tokens":{"access_token":"FAKE-codex-oauth"}}"#,
+            br#"{"tokens":{"access_token":"codex-oauth-tok"}}"#,
         )
         .expect("write codex auth");
         registry
-            .complete_add("codex-cli", "cdx-work")
+            .complete_add("codex-cli", "codex-work")
             .expect("complete codex");
         registry
-            .select_complete("codex-cli", "cdx-work")
+            .select_complete("codex-cli", "codex-work")
             .expect("select codex");
 
-        let rules = vec![rule("gemini-cli"), rule("codex-cli"), rule("claude-code")];
-        let resolved = resolve_routed_targets_from_accounts(
+        // Provider-scoped Grok OAuth layout (`{issuer}::{client_id}`).
+        registry
+            .begin_add(
+                "grok-cli",
+                "grok-work",
+                "Grok Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin grok");
+        let grok_dir = dir.path().join("accounts/grok-cli/grok-work");
+        fs::create_dir_all(&grok_dir).expect("mkdir grok");
+        fs::write(
+            grok_dir.join("auth.json"),
+            br#"{"https://accounts.x.ai::client-1":{"key":"grok-scoped-tok","auth_mode":"oidc"}}"#,
+        )
+        .expect("write grok auth");
+        registry
+            .complete_add("grok-cli", "grok-work")
+            .expect("complete grok");
+        registry
+            .select_complete("grok-cli", "grok-work")
+            .expect("select grok");
+
+        let rules = vec![
+            rule("gemini-cli"),
+            rule("codex-cli"),
+            rule("grok-cli"),
+            rule("claude-code"),
+        ];
+        let resolved = resolve_routed_targets_from_authority(
             &rules,
             Vec::new(),
+            Some(&registry),
             Some(dir.path()),
             Some(&store),
         )
         .expect("resolve");
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].provider_id(), "gemini-cli");
-        assert_eq!(resolved[0].account_id(), "gem-work");
-        assert_eq!(resolved[1].provider_id(), "codex-cli");
-        assert_eq!(resolved[1].account_id(), "cdx-work");
+        assert_eq!(resolved.targets.len(), 3);
+        assert_eq!(resolved.leased_bindings.len(), 3);
+        assert_eq!(resolved.targets[0].provider_id(), "gemini-cli");
+        assert_eq!(resolved.targets[0].account_id(), "gem-work");
+        assert_eq!(resolved.targets[1].provider_id(), "codex-cli");
+        assert_eq!(resolved.targets[1].account_id(), "codex-work");
+        assert_eq!(resolved.targets[2].provider_id(), "grok-cli");
+        assert_eq!(resolved.targets[2].account_id(), "grok-work");
     }
 
     #[test]
-    fn explicit_env_target_takes_precedence_over_managed_account() {
+    fn refuses_ambiguous_dual_material_codex_file_and_remote_none_registry_stays_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = StoredAccountRegistry::new(dir.path().join("stored-accounts.json"));
         registry
             .begin_add(
                 "codex-cli",
-                "cdx-managed",
-                "Codex Managed",
+                "codex-mixed",
+                "Codex Mixed",
                 AuthKind::OAuth,
                 StoredAccountMaterial::VendorHome,
             )
+            .expect("begin codex");
+        let codex_dir = dir.path().join("accounts/codex-cli/codex-mixed");
+        fs::create_dir_all(&codex_dir).expect("mkdir codex");
+        fs::write(
+            codex_dir.join("auth.json"),
+            br#"{"OPENAI_API_KEY":"sk-conflict","tokens":{"access_token":"codex-oauth-tok"}}"#,
+        )
+        .expect("write codex auth");
+        registry
+            .complete_add("codex-cli", "codex-mixed")
+            .expect("complete codex");
+        registry
+            .select_complete("codex-cli", "codex-mixed")
+            .expect("select codex");
+
+        let rules = vec![rule("codex-cli")];
+        assert!(resolve_routed_targets_from_authority(
+            &rules,
+            Vec::new(),
+            Some(&registry),
+            Some(dir.path()),
+            None,
+        )
+        .is_err());
+
+        // Passing `None` registry (remote authority mode) never reads local files.
+        let remote =
+            resolve_routed_targets_from_authority(&rules, Vec::new(), None, Some(dir.path()), None)
+                .expect("remote none");
+        assert!(remote.targets.is_empty());
+        assert!(remote.leased_bindings.is_empty());
+    }
+
+    #[test]
+    fn env_target_override_wins_over_managed_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = StoredAccountRegistry::new(dir.path().join("stored-accounts.json"));
+        registry
+            .begin_add(
+                "codex-cli",
+                "codex-work",
+                "Codex Work",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
             .expect("begin");
         registry
-            .complete_add("codex-cli", "cdx-managed")
+            .complete_add("codex-cli", "codex-work")
             .expect("complete");
         registry
-            .select_complete("codex-cli", "cdx-managed")
+            .select_complete("codex-cli", "codex-work")
             .expect("select");
 
         let env_target = RoutedRelayTarget::new(
             "codex-cli",
-            "cdx-env",
-            RelayTarget::new("http://127.0.0.1:9999/", WireFormat::OpenAiChatCompletions)
-                .expect("target"),
+            "env-account",
+            RelayTarget::new(
+                "https://override.example/",
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("target"),
         )
         .expect("routed");
-
-        let resolved = resolve_routed_targets_from_accounts(
+        let resolved = resolve_routed_targets_from_authority(
             &[rule("codex-cli")],
             vec![env_target],
+            Some(&registry),
             Some(dir.path()),
             None,
         )
         .expect("resolve");
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].account_id(), "cdx-env");
+        assert_eq!(resolved.targets.len(), 1);
+        assert_eq!(resolved.targets[0].account_id(), "env-account");
+        assert!(resolved.leased_bindings.is_empty());
     }
 }

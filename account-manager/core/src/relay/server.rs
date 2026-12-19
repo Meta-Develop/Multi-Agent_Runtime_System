@@ -31,21 +31,23 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use super::targets::resolve_routed_targets_from_accounts;
+use super::targets::{resolve_routed_targets_from_authority, LeasedRelayBinding};
 use super::{
     translate_request, translate_response, RelayConfig, SourceEvent,
     StreamTranslator as CoreStreamTranslator, TranslatedEvent, TranslatedRequest,
     TranslationContext, WireFormat,
 };
+use crate::account_authority::StoredAccountRegistry;
 use crate::error::{Error, Result};
 use crate::model::{
-    ProviderQuotaList, QuotaListError, QuotaListErrorKind, QuotaListOutcome, RelaySettings,
-    RelayStatus, RouteRule,
+    ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule,
+    StoredAccountMetadata,
 };
 use crate::paths;
 use crate::providers;
+use crate::providers::codex_cli::CodexCliAdapter;
 use crate::quota_cache::{
-    global_observed_quota_cache, merge_quota_snapshots, parse_rate_limit_headers,
+    global_observed_quota_cache, parse_rate_limit_headers, parse_retry_after_deadline,
     ObservedQuotaCache,
 };
 use crate::router::{
@@ -286,54 +288,32 @@ pub trait RelayQuotaSource: Send + Sync + 'static {
     fn snapshot(&self) -> Vec<ProviderQuotaList>;
 }
 
-/// Production quota source backed by the compiled provider registry merged with
-/// live HTTP rate-limit header observations captured by the local relay.
+/// Production quota source backed strictly by the in-memory disposable
+/// [`ObservedQuotaCache`] (populated by account-scoped refreshes and live HTTP
+/// response headers). Never spawns blocking subprocesses on the async HTTP path.
 pub struct AdapterQuotaSource;
 
 impl RelayQuotaSource for AdapterQuotaSource {
     fn snapshot(&self) -> Vec<ProviderQuotaList> {
         let cache = global_observed_quota_cache();
+        let now = OffsetDateTime::now_utc();
         providers::registry()
             .into_iter()
             .map(|adapter| {
                 let provider_id = adapter.id();
-                let observed = cache.snapshots_for_provider(provider_id);
-                let merged = adapter
-                    .quota()
-                    .map(|primary| merge_quota_snapshots(primary, observed));
-                quota_listing(provider_id, merged)
+                let snapshots = cache.snapshots_for_provider_at(provider_id, now);
+                ProviderQuotaList {
+                    provider_id: provider_id.to_owned(),
+                    plan_label: None,
+                    outcome: if snapshots.is_empty() {
+                        QuotaListOutcome::NoSignal
+                    } else {
+                        QuotaListOutcome::Available
+                    },
+                    snapshots,
+                }
             })
             .collect()
-    }
-}
-
-fn quota_listing(
-    provider_id: &str,
-    result: Result<Vec<crate::model::QuotaSnapshot>>,
-) -> ProviderQuotaList {
-    match result {
-        Ok(snapshots) => ProviderQuotaList {
-            provider_id: provider_id.to_owned(),
-            plan_label: None,
-            outcome: if snapshots.is_empty() {
-                QuotaListOutcome::NoSignal
-            } else {
-                QuotaListOutcome::Available
-            },
-            snapshots,
-        },
-        Err(_) => ProviderQuotaList {
-            provider_id: provider_id.to_owned(),
-            plan_label: None,
-            snapshots: Vec::new(),
-            outcome: QuotaListOutcome::Failed {
-                error: QuotaListError {
-                    kind: QuotaListErrorKind::Other,
-                    path: None,
-                    message: "provider quota collection failed".to_owned(),
-                },
-            },
-        },
     }
 }
 
@@ -490,16 +470,21 @@ struct RoutedServerState {
     settings: RelaySettings,
     accounts: Vec<RouteAccount>,
     targets: HashMap<(String, String), Arc<RelayTarget>>,
+    authority_registry: Option<Arc<StoredAccountRegistry>>,
+    leased_bindings: HashMap<String, LeasedRelayBinding>,
     quota_source: Arc<dyn RelayQuotaSource>,
     observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
 }
 
 impl RoutedServerState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rules: Vec<RouteRule>,
         settings: RelaySettings,
         targets: Vec<RoutedRelayTarget>,
+        authority_registry: Option<Arc<StoredAccountRegistry>>,
+        leased_bindings: Vec<LeasedRelayBinding>,
         quota_source: Arc<dyn RelayQuotaSource>,
         observed_quotas: Arc<ObservedQuotaCache>,
     ) -> Result<Self> {
@@ -541,11 +526,18 @@ impl RoutedServerState {
             ));
         }
 
+        let leased_map = leased_bindings
+            .into_iter()
+            .map(|leased| (leased.binding.provider_id.clone(), leased))
+            .collect();
+
         Ok(Self {
             rules,
             settings,
             accounts,
             targets: target_map,
+            authority_registry,
+            leased_bindings: leased_map,
             quota_source,
             observed_quotas,
             router: Mutex::new(RouterState::default()),
@@ -556,6 +548,27 @@ impl RoutedServerState {
         self.targets
             .get(&(selection.provider_id.clone(), selection.account_id.clone()))
             .cloned()
+    }
+
+    /// Revalidate that a leased managed account binding still matches the live
+    /// configured authority (`account_id`, `account_incarnation`, and
+    /// `selection_revision`) before issuing an upstream request.
+    async fn verify_active_binding(&self, provider_id: &str) -> bool {
+        let Some(leased) = self.leased_bindings.get(provider_id) else {
+            return true;
+        };
+        let Some(registry) = self.authority_registry.as_ref() else {
+            return false;
+        };
+        let registry = Arc::clone(registry);
+        let expected = leased.binding.clone();
+        let provider_id = provider_id.to_owned();
+        tokio::task::spawn_blocking(move || match registry.selected_binding(&provider_id) {
+            Ok(Some(current)) => current == expected,
+            _ => false,
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -631,8 +644,45 @@ impl RelayServer {
         observed_quotas: Arc<ObservedQuotaCache>,
         translator: Arc<dyn RelayTranslator>,
     ) -> Result<Self> {
-        let routed =
-            RoutedServerState::new(rules, settings, targets, quota_source, observed_quotas)?;
+        let routed = RoutedServerState::new(
+            rules,
+            settings,
+            targets,
+            None,
+            Vec::new(),
+            quota_source,
+            observed_quotas,
+        )?;
+        Self::start_with_mode(
+            config,
+            RelayRequestMode::Routed(routed),
+            RelayModeKind::Routed,
+            translator,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_routed_with_authority(
+        config: RelayConfig,
+        rules: Vec<RouteRule>,
+        settings: RelaySettings,
+        targets: Vec<RoutedRelayTarget>,
+        authority_registry: Option<Arc<StoredAccountRegistry>>,
+        leased_bindings: Vec<LeasedRelayBinding>,
+        quota_source: Arc<dyn RelayQuotaSource>,
+        observed_quotas: Arc<ObservedQuotaCache>,
+        translator: Arc<dyn RelayTranslator>,
+    ) -> Result<Self> {
+        let routed = RoutedServerState::new(
+            rules,
+            settings,
+            targets,
+            authority_registry,
+            leased_bindings,
+            quota_source,
+            observed_quotas,
+        )?;
         Self::start_with_mode(
             config,
             RelayRequestMode::Routed(routed),
@@ -762,15 +812,29 @@ pub async fn start_routed_relay(rules: Vec<RouteRule>) -> Result<RelayStatus> {
     start_routed_relay_with_settings(rules, RelaySettings::default()).await
 }
 
-/// Start the desktop-core relay in explicit rule-driven mode with FR-9 user defaults.
-///
-/// Explicit provider-namespaced environment targets take precedence; any
-/// remaining rule providers resolve strictly to their selected complete managed
-/// account in [`crate::account_authority::StoredAccountRegistry`]. The legacy
-/// singleton target variables are intentionally never consulted.
+/// Start the desktop-core relay in explicit rule-driven mode with FR-9 user defaults,
+/// resolving managed targets strictly through the local default account registry.
 pub async fn start_routed_relay_with_settings(
     rules: Vec<RouteRule>,
     settings: RelaySettings,
+) -> Result<RelayStatus> {
+    let registry = paths::project_dirs()
+        .map(|dirs| StoredAccountRegistry::new(paths::stored_accounts_path(dirs.data_dir())));
+    start_routed_relay_with_authority(rules, settings, registry).await
+}
+
+/// Start the desktop-core relay in explicit rule-driven mode bound to an
+/// explicit account authority.
+///
+/// Explicit provider-namespaced environment targets take precedence. Remaining
+/// providers resolve strictly through `authority_registry`, acquiring live
+/// selected-use leases and warming account-scoped quota snapshots outside the
+/// async request path. Passing `None` (for example under a remote authority)
+/// permits only explicit environment targets and never reads local account state.
+pub async fn start_routed_relay_with_authority(
+    rules: Vec<RouteRule>,
+    settings: RelaySettings,
+    authority_registry: Option<StoredAccountRegistry>,
 ) -> Result<RelayStatus> {
     let mut relay = relay_instance().lock().await;
     if let Some(server) = relay.as_ref() {
@@ -785,19 +849,46 @@ pub async fn start_routed_relay_with_settings(
     }
 
     let env_targets = routed_targets_from_environment(&rules)?;
+    let authority_arc = authority_registry.map(Arc::new);
     let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
-    let credential_store = storage::default_store().ok();
-    let targets = resolve_routed_targets_from_accounts(
-        &rules,
-        env_targets,
-        data_dir.as_deref(),
-        credential_store.as_deref(),
-    )?;
-    let server = RelayServer::start_routed_with_settings(
+    let rules_for_resolve = rules.clone();
+    let authority_for_resolve = authority_arc.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let credential_store = authority_for_resolve
+            .as_ref()
+            .and_then(|_| storage::default_store().ok());
+        resolve_routed_targets_from_authority(
+            &rules_for_resolve,
+            env_targets,
+            authority_for_resolve.as_deref(),
+            data_dir.as_deref(),
+            credential_store.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| relay_error("relay target resolution worker failed"))??;
+
+    // Warm account-scoped quota observations once outside the HTTP request path.
+    let accounts_to_warm: Vec<StoredAccountMetadata> = resolved
+        .leased_bindings
+        .iter()
+        .map(|leased| leased.account.clone())
+        .collect();
+    if !accounts_to_warm.is_empty() {
+        let cache = global_observed_quota_cache();
+        let _ = tokio::task::spawn_blocking(move || {
+            warm_account_scoped_quotas(&accounts_to_warm, &cache);
+        })
+        .await;
+    }
+
+    let server = RelayServer::start_routed_with_authority(
         RelayConfig::default(),
         rules,
         settings,
-        targets,
+        resolved.targets,
+        authority_arc,
+        resolved.leased_bindings,
         Arc::new(AdapterQuotaSource),
         global_observed_quota_cache(),
         Arc::new(CoreTranslator),
@@ -806,6 +897,25 @@ pub async fn start_routed_relay_with_settings(
     let status = server.status();
     *relay = Some(server);
     Ok(status)
+}
+
+fn warm_account_scoped_quotas(accounts: &[StoredAccountMetadata], cache: &ObservedQuotaCache) {
+    for account in accounts {
+        let snapshots = if account.provider_id == "codex-cli" {
+            CodexCliAdapter::default()
+                .quota_and_plan_for_account(account)
+                .map(|(snapshots, _)| snapshots)
+        } else if let Some(adapter) = providers::find(&account.provider_id) {
+            adapter.quota_for_account(account)
+        } else {
+            continue;
+        };
+        if let Ok(snapshots) = snapshots {
+            if !snapshots.is_empty() {
+                cache.record_all(&account.provider_id, snapshots);
+            }
+        }
+    }
 }
 
 /// Stop the desktop relay. Repeated stops are harmless.
@@ -999,6 +1109,24 @@ async fn handle_routed_request(
                 "selected routing target is unavailable",
             );
         };
+        if let Some(throttle_until) = routed.observed_quotas.throttle_until_at(
+            &selection.provider_id,
+            &selection.account_id,
+            now,
+        ) {
+            {
+                let mut router = routed.router.lock().await;
+                router.record_rate_limit(&selection, throttle_until);
+            }
+            start_index = selection.rule_index.saturating_add(1);
+            continue;
+        }
+        if !routed.verify_active_binding(&selection.provider_id).await {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "selected account binding changed; restart relay to refresh credentials",
+            );
+        }
 
         let translated = match state.translator.request(
             inbound.dialect,
@@ -1048,6 +1176,16 @@ async fn handle_routed_request(
             routed
                 .observed_quotas
                 .record_all(&selection.provider_id, header_snapshots);
+        }
+
+        if let Some(retry_after_deadline) =
+            parse_retry_after_deadline(upstream.headers(), upstream.status(), observed_at)
+        {
+            routed.observed_quotas.record_throttle_until(
+                &selection.provider_id,
+                &selection.account_id,
+                retry_after_deadline,
+            );
         }
 
         if upstream.status() != StatusCode::TOO_MANY_REQUESTS {

@@ -146,6 +146,34 @@ impl CodexCliAdapter {
         self
     }
 
+    /// Collect rate-limit snapshots and plan label in one bounded probe for the
+    /// live/on-disk Codex home, avoiding duplicate subprocess spawns.
+    pub fn quota_and_plan(&self) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        let Some(codex_home) = self.codex_home() else {
+            return Ok((Vec::new(), None));
+        };
+        self.probe_rate_limits_at(ON_DISK_ACCOUNT_ID, &codex_home)
+    }
+
+    /// Collect rate-limit snapshots and plan label in one bounded probe for a
+    /// complete managed Codex account, keyed under `account.id`.
+    pub fn quota_and_plan_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+        {
+            return Ok((Vec::new(), None));
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok((Vec::new(), None));
+        };
+        let home = managed_account_dir(&data_dir, self.id(), &account.id);
+        self.probe_rate_limits_at(&account.id, &home)
+    }
+
     fn probe_rate_limits_at(
         &self,
         account_id: &str,
@@ -155,8 +183,8 @@ impl CodexCliAdapter {
             runner(codex_home).map_err(|error| {
                 self.config_read(format!("codex rate-limit probe failed ({})", error.kind()))
             })?
-        } else if self.home.is_some() {
-            // Injected fixture home stays strictly offline unless a quota runner is supplied.
+        } else if self.home.is_some() || self.data_dir.is_some() {
+            // Injected fixture home or data_dir stays strictly offline unless a quota runner is supplied.
             return Ok((Vec::new(), None));
         } else {
             if !codex_home.join("auth.json").is_file() || !binary_on_path("codex") {

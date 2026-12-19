@@ -22,10 +22,12 @@ struct CacheKey {
     window_label: Option<String>,
 }
 
-/// Process-local, secret-free, disposable cache of observed quota snapshots.
+/// Process-local, secret-free, disposable cache of observed quota snapshots
+/// and explicit upstream HTTP 429 `Retry-After` cooldown deadlines.
 #[derive(Debug, Default)]
 pub struct ObservedQuotaCache {
     entries: Mutex<BTreeMap<CacheKey, QuotaSnapshot>>,
+    throttles: Mutex<BTreeMap<(String, String), OffsetDateTime>>,
 }
 
 impl ObservedQuotaCache {
@@ -68,24 +70,136 @@ impl ObservedQuotaCache {
         }
     }
 
-    /// Return all observed snapshots currently held for `provider_id`.
-    pub fn snapshots_for_provider(&self, provider_id: &str) -> Vec<QuotaSnapshot> {
+    /// Record an explicit upstream HTTP 429 `Retry-After` cooldown without
+    /// fabricating a numeric utilization snapshot (FR-5, NFR-8).
+    pub fn record_throttle_until(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        resets_at: OffsetDateTime,
+    ) {
+        if provider_id.trim().is_empty() || account_id.trim().is_empty() {
+            return;
+        }
+        let Ok(mut throttles) = self.throttles.lock() else {
+            return;
+        };
+        let key = (provider_id.to_owned(), account_id.to_owned());
+        if let Some(existing) = throttles.get(&key) {
+            if *existing >= resets_at {
+                return;
+            }
+        }
+        throttles.insert(key, resets_at);
+    }
+
+    /// Return the active cooldown deadline for `(provider_id, account_id)` at `now`,
+    /// pruning expired deadlines automatically.
+    pub fn throttle_until_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        let Ok(mut throttles) = self.throttles.lock() else {
+            return None;
+        };
+        let key = (provider_id.to_owned(), account_id.to_owned());
+        match throttles.get(&key).copied() {
+            Some(deadline) if deadline > now => Some(deadline),
+            Some(_) => {
+                throttles.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Return whether `(provider_id, account_id)` is currently within an active
+    /// upstream HTTP 429 `Retry-After` cooldown window.
+    pub fn is_throttled_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        now: OffsetDateTime,
+    ) -> bool {
+        self.throttle_until_at(provider_id, account_id, now)
+            .is_some()
+    }
+
+    /// Return non-expired observed snapshots currently held for `provider_id` at `now`.
+    pub fn snapshots_for_provider_at(
+        &self,
+        provider_id: &str,
+        now: OffsetDateTime,
+    ) -> Vec<QuotaSnapshot> {
         let Ok(entries) = self.entries.lock() else {
             return Vec::new();
         };
         entries
             .iter()
-            .filter(|(key, _)| key.provider_id == provider_id)
+            .filter(|(key, snapshot)| {
+                key.provider_id == provider_id && !snapshot_is_expired_at(snapshot, now)
+            })
             .map(|(_, snapshot)| snapshot.clone())
             .collect()
     }
 
-    /// Clear all cached observations.
+    /// Return all non-expired observed snapshots currently held for `provider_id`.
+    pub fn snapshots_for_provider(&self, provider_id: &str) -> Vec<QuotaSnapshot> {
+        self.snapshots_for_provider_at(provider_id, OffsetDateTime::now_utc())
+    }
+
+    /// Return all provider IDs currently present in the cache.
+    pub fn provider_ids(&self) -> Vec<String> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries.keys().map(|key| key.provider_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Clear all cached observations and throttle deadlines.
     pub fn clear(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.clear();
         }
+        if let Ok(mut throttles) = self.throttles.lock() {
+            throttles.clear();
+        }
     }
+}
+
+/// Returns `true` when `snapshot` carries an RFC 3339 `resets_at` that is at or
+/// before `now`. Snapshots without `resets_at` do not expire by reset clock.
+pub fn snapshot_is_expired_at(snapshot: &QuotaSnapshot, now: OffsetDateTime) -> bool {
+    snapshot
+        .resets_at
+        .as_deref()
+        .is_some_and(|raw| OffsetDateTime::parse(raw, &Rfc3339).map_or(true, |reset| reset <= now))
+}
+
+/// Extract an explicit upstream HTTP 429 `Retry-After` cooldown deadline.
+///
+/// Only parses explicit positive `Retry-After` headers on HTTP 429; never
+/// fabricates a utilization percentage or an unbounded permanent block.
+pub fn parse_retry_after_deadline(
+    headers: &HeaderMap,
+    status: StatusCode,
+    observed_at: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    if status != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let raw = header_str(headers, "retry-after")?;
+    let trimmed = raw.trim();
+    let seconds: u64 = trimmed.parse().ok()?;
+    if seconds == 0 || seconds > 7 * 24 * 3600 {
+        return None;
+    }
+    observed_at.checked_add(TimeDuration::seconds(seconds as i64))
 }
 
 /// Shared process-wide disposable cache linking the local relay and dashboard.
@@ -228,21 +342,7 @@ pub fn parse_rate_limit_headers(
         observed_at,
     );
 
-    // 4. Generic HTTP 429 observation when no finer ratio header was present.
-    if snapshots.is_empty() && status == StatusCode::TOO_MANY_REQUESTS {
-        let resets_at = header_str(headers, "retry-after")
-            .and_then(|raw| parse_retry_after_seconds(raw, observed_at));
-        snapshots.push(QuotaSnapshot {
-            account_id: account_id.to_owned(),
-            model,
-            utilization: 1.0,
-            window_label: Some("rate-limit".to_owned()),
-            resets_at,
-            captured_at,
-            source: QuotaSource::Header,
-        });
-    }
-
+    let _ = status;
     snapshots
 }
 
@@ -309,13 +409,6 @@ fn parse_u64(raw: Option<&str>) -> Option<u64> {
 
 fn parse_positive_u64(raw: Option<&str>) -> Option<u64> {
     parse_u64(raw).filter(|value| *value > 0)
-}
-
-fn parse_retry_after_seconds(raw: &str, observed_at: OffsetDateTime) -> Option<String> {
-    let seconds = parse_u64(Some(raw))?;
-    let seconds = i64::try_from(seconds).ok()?;
-    let reset = observed_at.checked_add(TimeDuration::seconds(seconds))?;
-    reset.format(&Rfc3339).ok()
 }
 
 /// Parse RFC3339 timestamp, Unix epoch seconds, or OpenAI Go-style relative duration (`1h2m3s`, `500ms`).
@@ -521,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_ratios_and_records_429_fallback() {
+    fn rejects_invalid_ratios_and_keeps_429_throttling_separate_from_numeric_quota() {
         let mut bad = HeaderMap::new();
         bad.insert("x-ratelimit-limit-requests", HeaderValue::from_static("0"));
         bad.insert(
@@ -536,32 +629,44 @@ mod tests {
             parse_rate_limit_headers(&bad, "acct-1", None, StatusCode::OK, fixed_time()).is_empty()
         );
 
+        // HTTP 429 without numeric rate-limit headers must never fabricate 1.0 utilization.
         bad.insert("retry-after", HeaderValue::from_static("45"));
-        let throttled = parse_rate_limit_headers(
+        let numeric = parse_rate_limit_headers(
             &bad,
             "acct-1",
             Some("m1"),
             StatusCode::TOO_MANY_REQUESTS,
             fixed_time(),
         );
-        assert_eq!(throttled.len(), 1);
-        assert!((throttled[0].utilization - 1.0).abs() < 1e-6);
-        assert_eq!(throttled[0].window_label.as_deref(), Some("rate-limit"));
+        assert!(numeric.is_empty());
+
+        let deadline =
+            parse_retry_after_deadline(&bad, StatusCode::TOO_MANY_REQUESTS, fixed_time())
+                .expect("retry-after deadline");
         assert_eq!(
-            throttled[0].resets_at.as_deref(),
-            Some("2026-12-20T00:00:45Z")
+            deadline.format(&Rfc3339).expect("rfc3339"),
+            "2026-12-20T00:00:45Z"
         );
+
+        let cache = ObservedQuotaCache::new();
+        cache.record_throttle_until("codex-cli", "acct-1", deadline);
+        assert!(cache.is_throttled_at("codex-cli", "acct-1", fixed_time()));
+        assert!(!cache.is_throttled_at(
+            "codex-cli",
+            "acct-1",
+            fixed_time() + TimeDuration::seconds(45),
+        ));
     }
 
     #[test]
-    fn cache_keeps_newest_observation_and_merges_without_duplicates() {
+    fn cache_keeps_newest_observation_filters_expired_and_merges_without_duplicates() {
         let cache = ObservedQuotaCache::new();
         let older = QuotaSnapshot {
             account_id: "acct-1".to_owned(),
             model: Some("m1".to_owned()),
             utilization: 0.25,
             window_label: Some("requests".to_owned()),
-            resets_at: None,
+            resets_at: Some("2026-12-20T00:05:00Z".to_owned()),
             captured_at: "2026-12-20T00:00:00Z".to_owned(),
             source: QuotaSource::Header,
         };
@@ -573,11 +678,15 @@ mod tests {
         cache.record_all("codex-cli", [newer.clone()]);
         cache.record_all("codex-cli", [older.clone()]);
 
-        let stored = cache.snapshots_for_provider("codex-cli");
-        assert_eq!(stored.len(), 1);
-        assert!((stored[0].utilization - 0.75).abs() < 1e-6);
+        let active = cache.snapshots_for_provider_at("codex-cli", fixed_time());
+        assert_eq!(active.len(), 1);
+        assert!((active[0].utilization - 0.75).abs() < 1e-6);
 
-        let merged = merge_quota_snapshots(vec![older], stored);
+        let after_reset =
+            cache.snapshots_for_provider_at("codex-cli", fixed_time() + TimeDuration::minutes(6));
+        assert!(after_reset.is_empty());
+
+        let merged = merge_quota_snapshots(vec![older], active);
         assert_eq!(merged.len(), 1);
         assert!((merged[0].utilization - 0.75).abs() < 1e-6);
     }

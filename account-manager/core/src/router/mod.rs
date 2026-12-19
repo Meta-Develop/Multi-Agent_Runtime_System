@@ -325,7 +325,11 @@ fn applicable_quota(
         .snapshots
         .iter()
         .filter(|snapshot| {
-            snapshot.account_id == account_id
+            let not_expired = snapshot.resets_at.as_deref().is_none_or(|value| {
+                OffsetDateTime::parse(value, &Rfc3339).is_ok_and(|reset| reset > now)
+            });
+            not_expired
+                && snapshot.account_id == account_id
                 && snapshot
                     .model
                     .as_deref()

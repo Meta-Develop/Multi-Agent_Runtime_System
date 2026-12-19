@@ -26,6 +26,7 @@ pub use binding::SelectedAccountBinding;
 pub use catalog_lease::ModelCatalogLease;
 pub use incarnation::new_account_incarnation;
 pub use launch_operation::{LaunchOperationState, LaunchOperationStatus};
+pub(crate) use lock::open_file_identity_matches_path;
 pub(crate) use observe::model_has_selectable_efforts;
 pub use observe::{
     validate_observed_models, validate_observed_models_for_binding, AccountObserveRequest,

@@ -309,6 +309,35 @@ fn ungated_rule_is_eligible_without_a_quota_signal() {
 }
 
 #[test]
+fn expired_quota_snapshot_is_excluded_from_routing_ceiling() {
+    let rules = vec![
+        gated_rule("model", "provider-a", "upstream-a", 0.8),
+        rule("model", "provider-b", "upstream-b"),
+    ];
+    let accounts = vec![
+        account("provider-a", "account-a"),
+        account("provider-b", "account-b"),
+    ];
+    let expired = snapshot(
+        "account-a",
+        Some("upstream-a"),
+        0.95,
+        Some("2029-12-31T23:59:00Z"),
+    );
+    let fresh = snapshot(
+        "account-a",
+        Some("upstream-a"),
+        0.30,
+        Some("2030-01-01T01:00:00Z"),
+    );
+    let quotas = vec![available("provider-a", vec![expired, fresh])];
+    let selection = RouterState::default()
+        .select_next(&rules, &accounts, &quotas, "model", 0, now())
+        .expect("fresh snapshot under ceiling must win over expired high utilization");
+    assert_eq!(selection.provider_id, "provider-a");
+}
+
+#[test]
 fn selection_returns_the_latest_applicable_future_reset() {
     let rules = [rule("model", "provider-a", "upstream-a")];
     let accounts = [account("provider-a", "account-a")];
