@@ -41,81 +41,222 @@ fn policy() -> &'static RuntimeModelPolicy {
     })
 }
 
+fn parse_numeric_identifier(part: &str) -> Option<u32> {
+    if part.is_empty()
+        || (part.len() > 1 && part.starts_with('0'))
+        || !part.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    part.parse().ok()
+}
+
 fn parse_version_tuple(version: &str) -> Option<[u32; 3]> {
     let mut parts = version.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
+    let major = parse_numeric_identifier(parts.next()?)?;
+    let minor = parse_numeric_identifier(parts.next()?)?;
+    let patch = parse_numeric_identifier(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
     Some([major, minor, patch])
 }
 
-fn catalog_cli_version(catalog: &selection::RuntimeCatalog) -> Option<[u32; 3]> {
-    let prefix = format!("{}-", catalog.runtime);
-    if let Some(version) = catalog
-        .revision
-        .strip_prefix(&prefix)
-        .and_then(parse_version_tuple)
-    {
-        return Some(version);
-    }
-    for segment in catalog.revision.split(';') {
-        if let Some(raw) = segment.strip_prefix("client_version=") {
-            let core = raw.split(['-', '+']).next().unwrap_or(raw);
-            if let Some(version) = parse_version_tuple(core) {
-                return Some(version);
-            }
-        }
-    }
-    None
-}
-
-fn entry_satisfies_cli_version(entry: &RequiredModel, observed_version: Option<[u32; 3]>) -> bool {
-    match (
-        observed_version,
-        parse_version_tuple(&entry.minimum_cli_version),
-    ) {
-        (Some(observed), Some(minimum)) => observed >= minimum,
-        _ => true,
-    }
-}
-
-fn usable_required<'a>(
-    catalog: &selection::RuntimeCatalog,
-    list: &'a [RequiredModel],
-) -> Option<&'a RequiredModel> {
-    let observed_version = catalog_cli_version(catalog);
-    list.iter().find(|entry| {
-        if !entry_satisfies_cli_version(entry, observed_version) {
-            return false;
-        }
-        catalog.models.iter().any(|model| {
-            model.model == entry.model
-                && model.available
-                && model.access != Some(selection::ModelAccessOutcome::Unavailable)
+fn is_valid_build_metadata(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+fn is_valid_prerelease(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix.split('.').all(|segment| {
+            if segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            {
+                return false;
+            }
+            let all_digits = segment.bytes().all(|byte| byte.is_ascii_digit());
+            !(all_digits && segment.len() > 1 && segment.starts_with('0'))
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ParsedCliVersion {
+    core: [u32; 3],
+    /// Stable releases (`true`) sort strictly higher than prereleases (`false`) with the same core tuple.
+    stable: bool,
+}
+
+fn parse_semver_version(raw: &str) -> Option<ParsedCliVersion> {
+    let (without_build, build) = match raw.split_once('+') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (raw, None),
+    };
+    if let Some(build) = build {
+        if !is_valid_build_metadata(build) {
+            return None;
+        }
+    }
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (without_build, None),
+    };
+    if let Some(prerelease) = prerelease {
+        if !is_valid_prerelease(prerelease) {
+            return None;
+        }
+    }
+    Some(ParsedCliVersion {
+        core: parse_version_tuple(core)?,
+        stable: prerelease.is_none(),
     })
 }
 
+/// Minimum `codex-cli` version enforced at launch by `src/external_agent.rs`.
+/// Models whose `minimum_cli_version` exceeds this baseline (e.g. `gpt-6.3-astra`
+/// requiring `0.177.0`) require explicit verified CLI version evidence even on
+/// prior-backed catalogs.
+const BASELINE_AUDITED_CLI_VERSION: ParsedCliVersion = ParsedCliVersion {
+    core: [0, 169, 1],
+    stable: true,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservedCliVersion {
+    /// A valid SemVer CLI version parsed from the catalog revision.
+    Verified(ParsedCliVersion),
+    /// A CLI-observed catalog (`account-observe-sha256:...` or explicit `client_version=`)
+    /// whose version is missing, `unknown`, or malformed — always fail closed.
+    InvalidOrMissingObserved,
+    /// A non-`account-observe` in-memory/prior-backed catalog without `client_version=`.
+    /// Admits only models at or below `BASELINE_AUDITED_CLI_VERSION` and fails closed
+    /// for any model requiring a newer CLI floor.
+    UnversionedPriorBacked,
+}
+
+fn catalog_cli_version(catalog: &selection::RuntimeCatalog) -> ObservedCliVersion {
+    let prefix = format!("{}-", catalog.runtime);
+    if let Some(raw) = catalog.revision.strip_prefix(&prefix) {
+        return match parse_semver_version(raw) {
+            Some(version) => ObservedCliVersion::Verified(version),
+            None => ObservedCliVersion::InvalidOrMissingObserved,
+        };
+    }
+    if let Some((_, raw)) = catalog.revision.split_once(";client_version=") {
+        return match parse_semver_version(raw) {
+            Some(version) => ObservedCliVersion::Verified(version),
+            None => ObservedCliVersion::InvalidOrMissingObserved,
+        };
+    }
+    if let Some(raw) = catalog.revision.strip_prefix("client_version=") {
+        return match parse_semver_version(raw) {
+            Some(version) => ObservedCliVersion::Verified(version),
+            None => ObservedCliVersion::InvalidOrMissingObserved,
+        };
+    }
+    if catalog.revision.starts_with("account-observe-sha256:") {
+        return ObservedCliVersion::InvalidOrMissingObserved;
+    }
+    ObservedCliVersion::UnversionedPriorBacked
+}
+
+fn entry_satisfies_cli_version(
+    entry: &RequiredModel,
+    observed_version: ObservedCliVersion,
+) -> bool {
+    let Some(minimum) = parse_semver_version(&entry.minimum_cli_version) else {
+        return false;
+    };
+    match observed_version {
+        ObservedCliVersion::Verified(observed) => observed >= minimum,
+        ObservedCliVersion::InvalidOrMissingObserved => false,
+        ObservedCliVersion::UnversionedPriorBacked => minimum <= BASELINE_AUDITED_CLI_VERSION,
+    }
+}
+
+/// Returns `Ok(())` when `observed_raw_version` satisfies the policy-declared
+/// minimum CLI version for `(runtime, model)` using full SemVer precedence
+/// (including prerelease ordering), or `Err(minimum_cli_version)` when the
+/// version is below the floor or unparseable.
+pub(crate) fn check_cli_version_for_model(
+    runtime: &str,
+    model: &str,
+    observed_raw_version: &str,
+) -> Result<(), &'static str> {
+    let Some(list) = policy().required_models.get(runtime) else {
+        return Ok(());
+    };
+    let Some(entry) = list.iter().find(|entry| entry.model == model) else {
+        return Ok(());
+    };
+    let Some(minimum) = parse_semver_version(&entry.minimum_cli_version) else {
+        return Err(entry.minimum_cli_version.as_str());
+    };
+    match parse_semver_version(observed_raw_version) {
+        Some(observed) if observed >= minimum => Ok(()),
+        _ => Err(entry.minimum_cli_version.as_str()),
+    }
+}
+
+/// Returns the policy-declared minimum CLI version `(major, minor, patch)` for
+/// `(runtime, model)`, if any.
+#[cfg(test)]
+pub(crate) fn minimum_cli_version_for_model(runtime: &str, model: &str) -> Option<(u64, u64, u64)> {
+    let list = policy().required_models.get(runtime)?;
+    let entry = list.iter().find(|entry| entry.model == model)?;
+    let parsed = parse_semver_version(&entry.minimum_cli_version)?;
+    Some((
+        u64::from(parsed.core[0]),
+        u64::from(parsed.core[1]),
+        u64::from(parsed.core[2]),
+    ))
+}
+
+/// Enforces only CLI minimum-version compatibility gates.
+///
+/// Never hard-locks a runtime to a single preferred model: all compatible,
+/// non-prohibited models remain eligible so the objective function picks the
+/// optimal `(runtime, model, effort)` based on cost, quality, quota/usage
+/// pressure, reset timing, switch cost, and local outcome history.
 pub(crate) fn constrain(input: &mut selection::SelectionInput) {
+    let trusted_codex = crate::codex_catalog::current_trusted_version();
+    constrain_with_trusted_codex_version(input, trusted_codex.as_deref());
+}
+
+pub(crate) fn constrain_with_trusted_codex_version(
+    input: &mut selection::SelectionInput,
+    trusted_codex_version: Option<&str>,
+) {
+    let trusted_codex = trusted_codex_version.map(|raw| match parse_semver_version(raw) {
+        Some(version) => ObservedCliVersion::Verified(version),
+        None => ObservedCliVersion::InvalidOrMissingObserved,
+    });
     let mut forbidden = Vec::new();
     for catalog in &input.catalogs {
         let Some(list) = policy().required_models.get(&catalog.runtime) else {
             continue;
         };
         let observed_version = catalog_cli_version(catalog);
-        let permitted = usable_required(catalog, list).map(|required| required.model.as_str());
+        let trusted_override = if catalog.runtime == "codex" {
+            trusted_codex
+        } else {
+            None
+        };
         for model in &catalog.models {
-            let allowed = match permitted {
-                Some(required) => model.model == required,
-                None => list.iter().any(|entry| {
-                    entry.model == model.model
-                        && entry_satisfies_cli_version(entry, observed_version)
-                }),
-            };
-            if !allowed {
+            let incompatible_cli = list.iter().any(|entry| {
+                entry.model == model.model
+                    && (!entry_satisfies_cli_version(entry, observed_version)
+                        || trusted_override
+                            .is_some_and(|trusted| !entry_satisfies_cli_version(entry, trusted)))
+            });
+            if incompatible_cli {
                 for effort in &model.supported_efforts {
                     forbidden.push(selection::CandidateKey {
                         runtime: catalog.runtime.clone(),
@@ -130,32 +271,59 @@ pub(crate) fn constrain(input: &mut selection::SelectionInput) {
 }
 
 pub(crate) fn missing_model_guidance(input: &selection::SelectionInput) -> String {
+    let priors = selection::built_in_prior_dataset().ok();
     let mut guidance = String::new();
     for catalog in &input.catalogs {
         let Some(list) = policy().required_models.get(&catalog.runtime) else {
             continue;
         };
-        if usable_required(catalog, list).is_some() {
+        let observed_version = catalog_cli_version(catalog);
+        let any_usable = catalog.models.iter().any(|model| {
+            let incompatible_cli = list.iter().any(|entry| {
+                entry.model == model.model && !entry_satisfies_cli_version(entry, observed_version)
+            });
+            let prohibited_by_prior = priors.as_ref().is_some_and(|dataset| {
+                dataset.models.iter().any(|prior| {
+                    prior.runtime == catalog.runtime
+                        && prior.model == model.model
+                        && (prior.prohibited
+                            || prior
+                                .prohibited_authority_roles
+                                .contains(&input.task.authority_role))
+                })
+            });
+            let has_non_forbidden_effort = model.supported_efforts.iter().any(|effort| {
+                !input
+                    .constraints
+                    .forbidden_candidates
+                    .contains(&selection::CandidateKey {
+                        runtime: catalog.runtime.clone(),
+                        model: model.model.clone(),
+                        effort: *effort,
+                    })
+            });
+            model.available
+                && model.access != Some(selection::ModelAccessOutcome::Unavailable)
+                && !incompatible_cli
+                && !prohibited_by_prior
+                && has_non_forbidden_effort
+        });
+        if any_usable {
             continue;
         }
-        let accepted = list
+        let known = list
             .iter()
             .map(|entry| {
                 format!(
-                    "'{}' (codex-cli >= {})",
-                    entry.model, entry.minimum_cli_version
+                    "'{}' ({}-cli >= {})",
+                    entry.model, catalog.runtime, entry.minimum_cli_version
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let oldest = list
-            .last()
-            .expect("policy list must not be empty")
-            .minimum_cli_version
-            .clone();
         guidance.push_str(&format!(
-            "; required {} model is absent or unavailable in the observed catalog; accepted models in preference order: {}; install codex-cli >= {} at the trusted path, validate the selected account, and rerun catalog preflight; no other model fallback is permitted",
-            catalog.runtime, accepted, oldest
+            "; no usable {} model is available in the observed catalog (known CLI version floors: {}); validate the selected account and rerun catalog preflight",
+            catalog.runtime, known
         ));
     }
     guidance

@@ -814,11 +814,36 @@ where
     S: Into<String>,
 {
     handle_intake_event_with_catalog_loader(envelope, authenticator, provider, None, None, || {
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)?;
+        catalog.client_version = crate::codex_catalog::current_trusted_version()
+            .or_else(|| crate::codex_catalog::trusted_version(Path::new(".")));
         Ok(vec![(
             SupervisorRuntime::Codex,
-            RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
-                observed_available_model_slugs,
-            )?),
+            RuntimeModelCatalog::Codex(catalog),
+        )])
+    })
+}
+
+/// Authenticate one event with explicit trusted CLI version evidence.
+pub fn handle_intake_event_with_cli_version<A, P, I, S>(
+    envelope: &IntakeEventEnvelope,
+    observed_available_model_slugs: I,
+    cli_version: Option<&str>,
+    authenticator: &A,
+    provider: &mut P,
+) -> PrIntakeReport
+where
+    A: IntakeAuthenticator,
+    P: MergeAuditorLaneProvider,
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    handle_intake_event_with_catalog_loader(envelope, authenticator, provider, None, None, || {
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)?;
+        catalog.client_version = cli_version.map(ToString::to_string);
+        Ok(vec![(
+            SupervisorRuntime::Codex,
+            RuntimeModelCatalog::Codex(catalog),
         )])
     })
 }
@@ -1053,12 +1078,23 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    let repo = options.repo.clone();
     let mut provider = InboxMergeAuditorLaneProvider { options };
-    handle_intake_event(
+    handle_intake_event_with_catalog_loader(
         envelope,
-        observed_available_model_slugs,
         authenticator,
         &mut provider,
+        None,
+        None,
+        || {
+            let mut catalog = CodexRuntimeModelCatalog::from_slugs(observed_available_model_slugs)?;
+            catalog.client_version = crate::codex_catalog::trusted_version(&repo)
+                .or_else(crate::codex_catalog::current_trusted_version);
+            Ok(vec![(
+                SupervisorRuntime::Codex,
+                RuntimeModelCatalog::Codex(catalog),
+            )])
+        },
     )
 }
 
@@ -1208,14 +1244,18 @@ fn load_pr_intake_codex_runtime_model_catalog(
     if grant.origin() != CatalogPreflightOrigin::PrIntake {
         return Err(catalog_preflight_grant_origin_mismatch_failure().summary);
     }
-    load_codex_runtime_model_catalog_authorized(
+    let mut catalog = load_codex_runtime_model_catalog_authorized(
         program,
         repo,
         PRODUCTION_CATALOG_TIMEOUT,
         grant,
         CatalogPreflightOrigin::PrIntake,
     )
-    .map_err(|failure| failure.summary)
+    .map_err(|failure| failure.summary)?;
+    if let Some(trusted) = crate::codex_catalog::trusted_version(repo) {
+        catalog.client_version = Some(trusted);
+    }
+    Ok(catalog)
 }
 
 /// Produce one durable repository-authenticated event from an exact
@@ -2656,7 +2696,10 @@ mod tests {
     }
 
     fn loaded_sol_catalog() -> Result<CodexRuntimeModelCatalog, String> {
-        CodexRuntimeModelCatalog::from_slugs(sol_catalog()).map_err(|error| error.to_string())
+        let mut catalog = CodexRuntimeModelCatalog::from_slugs(sol_catalog())
+            .map_err(|error| error.to_string())?;
+        catalog.client_version = Some("0.169.1".to_string());
+        Ok(catalog)
     }
 
     fn repository() -> (TempDir, PathBuf) {
@@ -3403,9 +3446,11 @@ mod tests {
             None,
             Some(&mut persist),
             || {
+                let mut catalog = CodexRuntimeModelCatalog::from_slugs(sol_catalog())?;
+                catalog.client_version = Some("0.169.1".to_string());
                 Ok(vec![(
                     SupervisorRuntime::Codex,
-                    RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(sol_catalog())?),
+                    RuntimeModelCatalog::Codex(catalog),
                 )])
             },
         );

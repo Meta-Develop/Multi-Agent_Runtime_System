@@ -346,20 +346,30 @@ fn run_fixed_version_probe(
     let stdout = output.stdout.summarize_chars(4096).text;
     let stderr = output.stderr.summarize_chars(4096).text;
     let version_text = format!("{stdout}\n{stderr}");
-    let parsed = if executable == EnvironmentExecutable::Codex {
-        parse_codex_version(&version_text)
-            .map(|(major, minor, patch)| EnvironmentVersion::new(major, minor, patch))
+    let (version, raw_version) = if executable == EnvironmentExecutable::Codex {
+        let (version, raw) =
+            parse_codex_version_with_raw(&version_text).ok_or_else(|| EnvironmentProbeFailure {
+                category: EnvironmentFailureCategory::ProbeFailed,
+                summary: format!(
+                    "{} version preflight returned an unknown version",
+                    executable.program_name()
+                ),
+                timed_out: false,
+            })?;
+        (version, Some(raw))
     } else {
-        parse_environment_version(executable, &version_text)
+        let version = parse_environment_version(executable, &version_text).ok_or_else(|| {
+            EnvironmentProbeFailure {
+                category: EnvironmentFailureCategory::ProbeFailed,
+                summary: format!(
+                    "{} version preflight returned an unknown version",
+                    executable.program_name()
+                ),
+                timed_out: false,
+            }
+        })?;
+        (version, None)
     };
-    let version = parsed.ok_or_else(|| EnvironmentProbeFailure {
-        category: EnvironmentFailureCategory::ProbeFailed,
-        summary: format!(
-            "{} version preflight returned an unknown version",
-            executable.program_name()
-        ),
-        timed_out: false,
-    })?;
     let SideEffectConfinementEvidence::Verified(verified_confinement) = output.side_effects else {
         return Err(EnvironmentProbeFailure {
             category: EnvironmentFailureCategory::SandboxUnavailable,
@@ -372,6 +382,7 @@ fn run_fixed_version_probe(
     };
     Ok(EnvironmentVersionProbe {
         version,
+        raw_version,
         verified_confinement,
     })
 }
@@ -811,11 +822,27 @@ fn parse_environment_version(
     )
 }
 
+fn parse_codex_version_with_raw(text: &str) -> Option<(EnvironmentVersion, String)> {
+    let mut matches = text.lines().filter_map(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let prefix = ["codex-cli ", "codex "]
+            .iter()
+            .find(|prefix| lower.starts_with(**prefix))?;
+        let version_word = trimmed[prefix.len()..].split_whitespace().next()?;
+        let version = parse_version_candidate(version_word)?;
+        let raw = version_word
+            .trim_start_matches('v')
+            .trim_start_matches('V')
+            .to_string();
+        Some((version, raw))
+    });
+    let matched = matches.next()?;
+    matches.next().is_none().then_some(matched)
+}
+
 fn parse_codex_version(text: &str) -> Option<(u64, u64, u64)> {
-    let version = unique_version_candidate(
-        text.lines()
-            .filter_map(|line| parse_prefixed_version(line, &["codex-cli ", "codex "])),
-    )?;
+    let (version, _) = parse_codex_version_with_raw(text)?;
     Some((version.major, version.minor, version.patch))
 }
 
@@ -1533,6 +1560,11 @@ fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCa
         slugs.push(slug.to_string());
     }
     let mut catalog = CodexRuntimeModelCatalog::from_slugs(slugs)?;
+    catalog.client_version = object
+        .get("client_version")
+        .and_then(serde_json::Value::as_str)
+        .filter(|raw| !raw.contains(';') && !raw.bytes().any(|b| b.is_ascii_whitespace()))
+        .map(ToString::to_string);
     for model in models {
         let slug = model["slug"]
             .as_str()
@@ -10654,5 +10686,34 @@ mod output_summary_tests {
         assert!(summary.text.starts_with('\u{3042}'));
         assert!(summary.text.ends_with('\u{3042}'));
         assert!(summary.truncated);
+    }
+
+    #[test]
+    fn codex_version_raw_token_ignores_unrelated_warning_versions_and_rejects_prerelease_below_floor(
+    ) {
+        let output = "warning: helper 99.98.97\ncodex-cli 0.177.0-rc.1\n";
+        let (version, raw) = parse_codex_version_with_raw(output).expect("matched codex-cli line");
+        assert_eq!(version, EnvironmentVersion::new(0, 177, 0));
+        assert_eq!(raw, "0.177.0-rc.1");
+        assert_eq!(
+            crate::selection::runtime_model_policy::check_cli_version_for_model(
+                "codex",
+                "gpt-6.3-astra",
+                &raw
+            ),
+            Err("0.177.0")
+        );
+
+        let stable = "warning: helper 0.1.0\ncodex-cli 0.179.0+001\n";
+        let (_, stable_raw) = parse_codex_version_with_raw(stable).expect("matched stable line");
+        assert_eq!(stable_raw, "0.179.0+001");
+        assert_eq!(
+            crate::selection::runtime_model_policy::check_cli_version_for_model(
+                "codex",
+                "gpt-6.3-astra",
+                &stable_raw
+            ),
+            Ok(())
+        );
     }
 }
