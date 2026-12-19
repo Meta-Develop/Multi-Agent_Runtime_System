@@ -316,6 +316,14 @@ pub struct SelectorCalibrationRef {
 /// preference-bearing objective is [`ResolvedObjectiveProfile`].
 pub type ObjectiveProfileRef = SelectorCalibrationRef;
 
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectorCalibration {
@@ -330,6 +338,16 @@ pub struct SelectorCalibration {
     pub entitlement_scarcity_full_cost_microunits: u64,
     pub retry_penalty_microunits: u64,
     pub degrade_effort_rank_penalty_microunits: u64,
+    /// Cost penalty at 100% omission risk (10,000 bp) on high-risk tasks.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub omission_risk_full_cost_microunits: u64,
+    /// Cost penalty at 100% reward-hacking risk (10,000 bp) on high-risk tasks.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reward_hack_risk_full_cost_microunits: u64,
+    /// Bounded cost discount granted when an independent auditor/reviewer belongs
+    /// to a different runtime family than `DynamicSignals::review_author_runtime`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cross_family_audit_discount_microunits: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -383,6 +401,12 @@ pub struct ModelPrior {
     pub task_shape_ceiling: Option<TaskShapeCeiling>,
     pub strong_gate_fallback_efforts: BTreeSet<ReasoningEffort>,
     pub strength_rank: u16,
+    /// Prior omission / incomplete-diff risk in basis points (0..=10_000).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub omission_risk_bp: u16,
+    /// Prior reward-hacking / specification-gaming risk in basis points (0..=10_000).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub reward_hack_risk_bp: u16,
     pub class_fit: Vec<ClassFitPrior>,
     pub authority_evidence: Vec<AuthorityEvidencePrior>,
     pub one_shot_environment_fallbacks: Vec<OneShotEnvironmentFallback>,
@@ -636,6 +660,10 @@ pub struct DynamicSignals {
     pub previous_choice: Option<CandidateKey>,
     pub previous_catalog_digest: Option<String>,
     pub environment_rejections: Vec<EnvironmentRejectionState>,
+    /// Runtime family that authored the diff under review/audit, enabling
+    /// cross-family mutual audit preference when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_author_runtime: Option<String>,
     /// A missing target shape never matches an observation. Absent on the wire.
     #[serde(skip)]
     pub accepted_task_cost_context: Option<AcceptedTaskCostContext>,
@@ -798,6 +826,14 @@ pub struct ScoreBreakdown {
     pub marginal_cost_microunits: u64,
     pub retry_cost_microunits: u64,
     pub degrade_cost_microunits: u64,
+    /// Risk-scaled behavioral trait penalty (omission + reward-hacking risk)
+    /// normalized per accepted task.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub trait_risk_cost_microunits: u64,
+    /// Discount applied when a reviewer/auditor belongs to a different runtime
+    /// family than the author of the diff under review.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cross_family_audit_discount_microunits: u64,
     /// Source-compatible scalar mirror of `switch_cost_estimate.class`.
     pub switch_transition: TransitionClass,
     pub switch_cost_origin: SwitchCostEvidenceOrigin,

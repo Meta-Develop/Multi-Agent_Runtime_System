@@ -330,6 +330,7 @@ impl PriorDataset {
                         AuthorityRole::FailureClassification, AuthorityRole::GitPublication, AuthorityRole::UnknownJudgment].into_iter().collect(),
                     long_context_eligible: false, task_shape_ceiling: Some(TaskShapeCeiling::bounded_terminal()),
                     strong_gate_fallback_efforts: BTreeSet::new(), strength_rank: 0,
+                    omission_risk_bp: 0, reward_hack_risk_bp: 0,
                     class_fit: Vec::new(), authority_evidence: Vec::new(), one_shot_environment_fallbacks: Vec::new(),
                 });
             }
