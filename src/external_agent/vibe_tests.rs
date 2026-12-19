@@ -1968,6 +1968,90 @@ fn vibe_oidc_session_loader_enforces_owner_only_0600_and_stages_private_files() 
     assert!(staged_dup_bytes.contains("validated-final-secret-111111"));
     dup_staging.cleanup()?;
 
+    // Vibe 3.2+ nested `entries` envelope with JSON-encoded string tokens and 0664 auth_mechanism.
+    let envelope_dir = temp.path().join("vibe-envelope");
+    fs::create_dir(&envelope_dir)?;
+    let env_access = "synthetic-envelope-access-token-123456";
+    let env_refresh = "synthetic-envelope-refresh-token-654321";
+    let inner_json = serde_json::json!({
+        "version": 1,
+        "access_token": env_access,
+        "refresh_token": env_refresh,
+        "id_token": null,
+    })
+    .to_string();
+    let envelope_json = serde_json::json!({
+        "version": 1,
+        "entries": {
+            "cli-oidc:v1:tokens": inner_json,
+        }
+    })
+    .to_string();
+    let env_tokens_path = envelope_dir.join("oidc_tokens.json");
+    fs::write(&env_tokens_path, envelope_json)?;
+    fs::set_permissions(&env_tokens_path, fs::Permissions::from_mode(0o600))?;
+    let env_mech_path = envelope_dir.join("auth_mechanism.json");
+    fs::write(&env_mech_path, r#"{"version":1,"mechanism":"oidc"}"#)?;
+    // World-writable auth_mechanism.json (0666) must fail closed.
+    fs::set_permissions(&env_mech_path, fs::Permissions::from_mode(0o666))?;
+    assert!(
+        vibe::load_oidc_session_from_dir(&envelope_dir).is_err(),
+        "world-writable auth_mechanism.json must fail closed"
+    );
+    fs::set_permissions(&env_mech_path, fs::Permissions::from_mode(0o664))?;
+    let env_session = vibe::load_oidc_session_from_dir(&envelope_dir)?
+        .expect("Vibe 3.2+ entries envelope OIDC session should load");
+    assert_eq!(
+        env_session.redaction_tokens,
+        vec![env_access.to_string(), env_refresh.to_string()]
+    );
+
+    // Nested malformed token inside entries must fail closed.
+    let bad_inner = serde_json::json!({
+        "entries": {
+            "cli-oidc:v1:tokens": r#"{"access_token":"synthetic-valid-access-token-123456","refresh_token":{"nested":"bad"}}"#
+        }
+    })
+    .to_string();
+    fs::write(&env_tokens_path, bad_inner)?;
+    assert!(vibe::load_oidc_session_from_dir(&envelope_dir).is_err());
+
+    // Nested duplicate key inside entries must canonicalize out the smuggled value.
+    let dup_inner = serde_json::json!({
+        "entries": {
+            "cli-oidc:v1:tokens": r#"{"access_token":"smuggled-nested-secret-999999","access_token":"validated-nested-secret-222222"}"#
+        }
+    })
+    .to_string();
+    fs::write(&env_tokens_path, dup_inner)?;
+    let dup_env_session = vibe::load_oidc_session_from_dir(&envelope_dir)?
+        .expect("canonicalized nested envelope should load");
+    assert_eq!(
+        dup_env_session.redaction_tokens,
+        vec!["validated-nested-secret-222222".to_string()]
+    );
+    let dup_env_stage_dir = temp.path().join("staging-dup-env");
+    fs::create_dir(&dup_env_stage_dir)?;
+    fs::set_permissions(&dup_env_stage_dir, fs::Permissions::from_mode(0o700))?;
+    let mut dup_env_root = SecureOutputRoot::open_private(&dup_env_stage_dir)?;
+    let dup_env_output = dup_env_stage_dir.join("last-message.raw");
+    let mut dup_env_spec = ExternalAgentCommand::codex(
+        "/usr/local/bin/vibe",
+        temp.path(),
+        temp.path().join("prompt.md"),
+        temp.path().join("events.jsonl"),
+        &dup_env_output,
+        Duration::from_secs(10),
+    );
+    dup_env_spec.model = Some("devstral-2".to_string());
+    let dup_env_staging = vibe::stage(&dup_env_spec, &mut dup_env_root, &dup_env_output)?;
+    vibe::write_staged_oidc_session(&dup_env_staging.home, &dup_env_session)?;
+    let staged_dup_env_bytes =
+        fs::read_to_string(dup_env_staging.home.path().join("oidc_tokens.json"))?;
+    assert!(!staged_dup_env_bytes.contains("smuggled-nested-secret-999999"));
+    assert!(staged_dup_env_bytes.contains("validated-nested-secret-222222"));
+    dup_env_staging.cleanup()?;
+
     staging.cleanup()?;
     assert!(
         !staged_tokens.exists(),

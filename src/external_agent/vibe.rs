@@ -503,7 +503,40 @@ pub(super) struct VibeOidcSession {
     pub(super) redaction_tokens: Vec<String>,
 }
 
+#[cfg(unix)]
+fn collect_and_validate_oidc_token_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+    redaction_tokens: &mut Vec<String>,
+) -> Result<bool> {
+    let mut has_usable_token = false;
+    for field in ["access_token", "refresh_token", "id_token"] {
+        match object.get(field) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(raw)) => {
+                let value = raw.trim();
+                if !value.is_empty() {
+                    if !(MIN_CREDENTIAL_BYTES..=MAX_CREDENTIAL_BYTES).contains(&value.len()) {
+                        bail!("Vibe OIDC session token length is outside bounded redaction limits");
+                    }
+                    if !redaction_tokens.iter().any(|existing| existing == value) {
+                        redaction_tokens.push(value.to_string());
+                    }
+                    if matches!(field, "access_token" | "refresh_token") {
+                        has_usable_token = true;
+                    }
+                }
+            }
+            Some(_) => {
+                bail!("Vibe OIDC session {field} must be a string or null");
+            }
+        }
+    }
+    Ok(has_usable_token)
+}
+
 /// Validates and reads an owner-only `0600` Vibe OIDC session from `vibe_dir`.
+/// Supports both top-level token objects and Vibe 3.2+ `entries` envelopes
+/// (`{"version": 1, "entries": { "<key>": "<json>" }}`).
 /// Returns `Ok(None)` when `oidc_tokens.json` does not exist.
 #[cfg(unix)]
 pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeOidcSession>> {
@@ -521,37 +554,44 @@ pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeO
         }
     }
     let tokens = read_credential_source(&tokens_path)?;
-    let parsed: serde_json::Value =
+    let mut parsed: serde_json::Value =
         serde_json::from_slice(&tokens).context("Vibe OIDC session file is not valid JSON")?;
     let object = parsed
-        .as_object()
+        .as_object_mut()
         .context("Vibe OIDC session file must be a JSON object")?;
     let mut redaction_tokens = Vec::new();
-    for field in ["access_token", "refresh_token", "id_token"] {
-        match object.get(field) {
-            None | Some(serde_json::Value::Null) => {}
-            Some(serde_json::Value::String(raw)) => {
-                let value = raw.trim();
-                if !value.is_empty() {
-                    if !(MIN_CREDENTIAL_BYTES..=MAX_CREDENTIAL_BYTES).contains(&value.len()) {
-                        bail!("Vibe OIDC session token length is outside bounded redaction limits");
+    let mut has_token = collect_and_validate_oidc_token_object(object, &mut redaction_tokens)?;
+    if let Some(entries_value) = object.get_mut("entries") {
+        let entries = entries_value
+            .as_object_mut()
+            .context("Vibe OIDC session entries field must be a JSON object")?;
+        for entry_value in entries.values_mut() {
+            match entry_value {
+                serde_json::Value::String(raw_inner) => {
+                    let inner_parsed: serde_json::Value = serde_json::from_str(raw_inner)
+                        .context("Vibe OIDC session entry string is not valid JSON")?;
+                    let inner_object = inner_parsed
+                        .as_object()
+                        .context("Vibe OIDC session entry JSON must be an object")?;
+                    if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
+                    {
+                        has_token = true;
                     }
-                    if !redaction_tokens.iter().any(|existing| existing == value) {
-                        redaction_tokens.push(value.to_string());
+                    *raw_inner = serde_json::to_string(&inner_parsed)
+                        .context("failed to canonicalize Vibe OIDC session entry")?;
+                }
+                serde_json::Value::Object(inner_object) => {
+                    if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
+                    {
+                        has_token = true;
                     }
                 }
-            }
-            Some(_) => {
-                bail!("Vibe OIDC session {field} must be a string or null");
+                _ => {
+                    bail!("Vibe OIDC session entry must be a JSON object or JSON-encoded string");
+                }
             }
         }
     }
-    let has_token = ["access_token", "refresh_token"].into_iter().any(|field| {
-        object
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    });
     if !has_token {
         bail!("Vibe OIDC session file has no usable access_token or refresh_token");
     }
@@ -591,8 +631,8 @@ fn read_non_secret_vibe_file(path: &Path) -> Result<Vec<u8>> {
         bail!("Vibe auth metadata is not a regular file");
     }
     let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o022 != 0 {
-        bail!("Vibe auth metadata must not be group/world-writable");
+    if mode & 0o002 != 0 {
+        bail!("Vibe auth metadata must not be world-writable");
     }
     if metadata.uid() != unsafe { libc::getuid() } {
         bail!("Vibe auth metadata must be owned by the current user");
