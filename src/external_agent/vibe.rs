@@ -765,6 +765,13 @@ pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` when `MARS_VIBE_CREDENTIAL_FILE` resolves to a valid,
+/// owner-only, non-symlink credential file accepted by Vibe launch.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_usable_credential() -> bool {
+    load_credential().ok().flatten().is_some()
+}
+
 /// Applies the private Vibe environment to the sanitized child environment map.
 /// The credential travels only as `MISTRAL_API_KEY`; it never reaches argv,
 /// the prompt, or public evidence. Production requires the operator credential
