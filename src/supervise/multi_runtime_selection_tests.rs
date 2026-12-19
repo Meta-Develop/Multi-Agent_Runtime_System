@@ -1046,11 +1046,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         "reselection must shift away from degraded candidate A"
     );
     assert!(
-        matches!(
-            candidate_b.runtime.as_str(),
-            "vibe" | "antigravity" | "codex"
-        ),
-        "unexpected shifted Worker runtime: {}",
+        matches!(candidate_b.runtime.as_str(), "vibe" | "antigravity"),
+        "reselection must shift across runtimes away from codex: {}",
         candidate_b.runtime
     );
 

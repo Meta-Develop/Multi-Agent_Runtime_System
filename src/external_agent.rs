@@ -13807,12 +13807,36 @@ fn runtime_adapter_captured_output_with_claude_evidence(
                 crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
             }
         };
+        let parsed = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            stdout,
+            spec.model.as_deref(),
+            mode,
+        )?;
+        let canonical_spec_cwd = std::fs::canonicalize(&spec.cwd)
+            .context("Antigravity target workspace could not be canonicalized")?;
+        let canonical_init_cwd = std::fs::canonicalize(&parsed.cwd)
+            .context("Antigravity init cwd could not be canonicalized")?;
+        if canonical_init_cwd != canonical_spec_cwd {
+            bail!(
+                "Antigravity init cwd '{}' does not match target workspace '{}'",
+                canonical_init_cwd.display(),
+                canonical_spec_cwd.display()
+            );
+        }
+        if parsed.model_contradicted {
+            bail!(
+                "Antigravity stream model '{}' contradicted requested model",
+                parsed.model
+            );
+        }
+        if !parsed.completed {
+            bail!("Antigravity stream did not terminate with status SUCCESS");
+        }
         return Ok(RuntimeAdapterCapturedOutput::Captured(
-            crate::runtime_adapter::antigravity::capture_report_text_with_mode(
-                stdout,
-                spec.model.as_deref(),
-                mode,
-            )?,
+            parsed
+                .final_text
+                .context("Antigravity completed result has no response text")?
+                .into_bytes(),
         ));
     }
     if spec.invocation == ExternalAgentInvocation::Grok {
@@ -14117,6 +14141,8 @@ fn record_completed_target(
         && (context.spec.invocation != ExternalAgentInvocation::DeepSeek
             || !output.stdout.is_truncated())
         && (context.spec.invocation != ExternalAgentInvocation::Vibe
+            || !output.stdout.is_truncated())
+        && (context.spec.invocation != ExternalAgentInvocation::Antigravity
             || !output.stdout.is_truncated());
     let mut claude_native_evidence =
         (context.spec.invocation == ExternalAgentInvocation::ClaudeCode).then(|| {
@@ -14414,7 +14440,9 @@ fn record_completed_target(
         && !report
             .grok_acp_parent_evidence
             .as_ref()
-            .is_some_and(|evidence| evidence.permission_escalation_refused);
+            .is_some_and(|evidence| evidence.permission_escalation_refused)
+        && (context.spec.invocation != ExternalAgentInvocation::Antigravity
+            || (!output.stdout.is_truncated() && report.antigravity_completed_for_cwd()));
     // Identity acceptance must not degrade complete usage or verified process safety.
     if report.stdout.run_metadata.claude_managed_identity_required
         && claude_native_identity_publication_refusal(context.spec, claude_native_evidence.as_ref())
