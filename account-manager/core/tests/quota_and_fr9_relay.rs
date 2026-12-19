@@ -59,11 +59,11 @@ fn codex_quota_runner_parses_primary_secondary_and_plan_label() {
 
     let snapshots = adapter.quota().expect("codex quota");
     assert_eq!(snapshots.len(), 2);
-    assert_eq!(snapshots[0].window_label.as_deref(), Some("5h"));
+    assert_eq!(snapshots[0].window_label.as_deref(), Some("codex:5h"));
     assert!((snapshots[0].utilization - 0.24).abs() < 1e-6);
     assert_eq!(snapshots[0].source, QuotaSource::Api);
     assert!(snapshots[0].resets_at.is_some());
-    assert_eq!(snapshots[1].window_label.as_deref(), Some("7d"));
+    assert_eq!(snapshots[1].window_label.as_deref(), Some("codex:7d"));
     assert!((snapshots[1].utilization - 0.60).abs() < 1e-6);
     assert_eq!(adapter.plan_label().expect("plan").as_deref(), Some("pro"));
 
@@ -198,7 +198,7 @@ fn claude_code_launch_spec_validates_isolated_oauth_and_api_key_accounts() {
     let api_removals = api_spec.environment_removals();
     assert!(api_removals.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
     assert!(api_removals.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_owned()));
-    assert!(adapter.managed_account_plan_for(AuthKind::ApiKey).is_some());
+    assert!(adapter.managed_account_plan_for(AuthKind::ApiKey).is_none());
 
     let incomplete = StoredAccountMetadata {
         state: StoredAccountState::Pending,
@@ -605,17 +605,13 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
                 "codex-cli",
                 id,
                 id,
-                AuthKind::OAuth,
+                AuthKind::ApiKey,
                 StoredAccountMaterial::VendorHome,
             )
             .expect("begin");
         let home = dir.path().join("accounts/codex-cli").join(id);
         std::fs::create_dir_all(&home).expect("mkdir");
-        std::fs::write(
-            home.join("auth.json"),
-            br#"{"tokens":{"access_token":"tok"}}"#,
-        )
-        .expect("auth");
+        std::fs::write(home.join("auth.json"), br#"{"OPENAI_API_KEY":"sk-test"}"#).expect("auth");
         registry.complete_add("codex-cli", id).expect("complete");
     }
     registry
@@ -725,4 +721,45 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
 
     let _ = server.stop().await;
     upstream_task.abort();
+}
+
+#[test]
+fn codex_quota_handshake_awaits_initialize_sends_initialized_and_preserves_distinct_limit_ids() {
+    use coding_agent_manager_lib::providers::codex_cli::run_codex_rate_limits_handshake;
+
+    let server_replies = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-app-server\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"rateLimitsByLimitId\":{",
+        "\"codex\":{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":82,\"windowDurationMins\":300}},",
+        "\"codex_mini\":{\"limitId\":\"codex_mini\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":15,\"windowDurationMins\":300}}",
+        "}}}\n"
+    );
+    let mut sent = Vec::new();
+    let received =
+        run_codex_rate_limits_handshake(&mut sent, server_replies.as_bytes()).expect("handshake");
+    let sent_text = String::from_utf8(sent).expect("utf8");
+    let sent_lines: Vec<Value> = sent_text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert_eq!(sent_lines.len(), 3);
+    assert_eq!(sent_lines[0]["method"], "initialize");
+    assert_eq!(sent_lines[1]["method"], "initialized");
+    assert_eq!(sent_lines[2]["method"], "account/rateLimits/read");
+
+    let (snapshots, plan) =
+        parse_codex_rate_limits_lines("work", &received, fixed_time()).expect("parse");
+    assert_eq!(plan.as_deref(), Some("pro"));
+    assert_eq!(snapshots.len(), 2);
+
+    let cache = ObservedQuotaCache::new();
+    cache.record_all("codex-cli", snapshots);
+    let cached = cache.snapshots_for_provider_at("codex-cli", fixed_time());
+    assert_eq!(cached.len(), 2);
+    let labels: Vec<&str> = cached
+        .iter()
+        .filter_map(|s| s.window_label.as_deref())
+        .collect();
+    assert!(labels.contains(&"codex:5h"));
+    assert!(labels.contains(&"codex_mini:5h"));
 }

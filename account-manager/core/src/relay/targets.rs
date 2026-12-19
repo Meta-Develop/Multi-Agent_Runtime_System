@@ -102,24 +102,6 @@ pub fn resolve_routed_targets_from_authority(
     Ok(resolved)
 }
 
-/// Convenience wrapper for callers rooted at a local `data_dir`.
-pub fn resolve_routed_targets_from_accounts(
-    rules: &[RouteRule],
-    env_targets: Vec<RoutedRelayTarget>,
-    data_dir: Option<&Path>,
-    credential_store: Option<&dyn CredentialStore>,
-) -> Result<Vec<RoutedRelayTarget>> {
-    let registry = data_dir.map(|dir| StoredAccountRegistry::new(dir.join("stored-accounts.json")));
-    let resolved = resolve_routed_targets_from_authority(
-        rules,
-        env_targets,
-        registry.as_ref(),
-        data_dir,
-        credential_store,
-    )?;
-    Ok(resolved.targets)
-}
-
 fn target_for_selected_account(
     account: &StoredAccountMetadata,
     data_dir: &Path,
@@ -271,28 +253,11 @@ fn load_codex_secret(
             }
             Ok(api_key.map(|value| Secret::new(value.as_bytes().to_vec())))
         }
-        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
-            let Some(doc) = read_verified_managed_json(
-                data_dir,
-                &account.provider_id,
-                &account.id,
-                &[],
-                "auth.json",
-            )?
-            else {
-                return Ok(None);
-            };
-            let api_key = non_empty_str(doc.get("OPENAI_API_KEY"));
-            let oauth = non_empty_str(
-                doc.get("tokens")
-                    .and_then(Value::as_object)
-                    .and_then(|tokens| tokens.get("access_token")),
-            );
-            if api_key.is_some() {
-                return Err(unsupported_auth_material(account));
-            }
-            Ok(oauth.map(|value| Secret::new(value.as_bytes().to_vec())))
-        }
+        // ChatGPT OAuth tokens in Codex managed homes are session credentials for
+        // the ChatGPT/Codex CLI backend, not OpenAI Platform API (`https://api.openai.com/`)
+        // bearer tokens. Fail closed by omitting an upstream target unless an
+        // API key account or explicit env relay target is configured.
+        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => Ok(None),
         _ => Err(unsupported_auth_material(account)),
     }
 }
@@ -509,7 +474,7 @@ fn load_cursor_secret(
                 data_dir,
                 &account.provider_id,
                 &account.id,
-                &[],
+                &[".cursor"],
                 "auth.json",
             )?
             else {
@@ -732,7 +697,7 @@ mod tests {
                 "codex-cli",
                 "codex-work",
                 "Codex Work",
-                AuthKind::OAuth,
+                AuthKind::ApiKey,
                 StoredAccountMaterial::VendorHome,
             )
             .expect("begin codex");
@@ -740,7 +705,7 @@ mod tests {
         fs::create_dir_all(&codex_dir).expect("mkdir codex");
         fs::write(
             codex_dir.join("auth.json"),
-            br#"{"tokens":{"access_token":"codex-oauth-tok"}}"#,
+            br#"{"OPENAI_API_KEY":"sk-codex-work"}"#,
         )
         .expect("write codex auth");
         registry
@@ -749,6 +714,30 @@ mod tests {
         registry
             .select_complete("codex-cli", "codex-work")
             .expect("select codex");
+
+        // Managed Cursor OAuth credentials live under `.cursor/auth.json`.
+        registry
+            .begin_add(
+                "cursor",
+                "cursor-work",
+                "Cursor Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin cursor");
+        let cursor_dir = dir.path().join("accounts/cursor/cursor-work/.cursor");
+        fs::create_dir_all(&cursor_dir).expect("mkdir cursor");
+        fs::write(
+            cursor_dir.join("auth.json"),
+            br#"{"accessToken":"cursor-oauth-tok"}"#,
+        )
+        .expect("write cursor auth");
+        registry
+            .complete_add("cursor", "cursor-work")
+            .expect("complete cursor");
+        registry
+            .select_complete("cursor", "cursor-work")
+            .expect("select cursor");
 
         // Provider-scoped Grok OAuth layout (`{issuer}::{client_id}`).
         registry
@@ -777,6 +766,7 @@ mod tests {
         let rules = vec![
             rule("gemini-cli"),
             rule("codex-cli"),
+            rule("cursor"),
             rule("grok-cli"),
             rule("claude-code"),
         ];
@@ -788,26 +778,63 @@ mod tests {
             Some(&store),
         )
         .expect("resolve");
-        assert_eq!(resolved.targets.len(), 3);
-        assert_eq!(resolved.leased_bindings.len(), 3);
+        assert_eq!(resolved.targets.len(), 4);
+        assert_eq!(resolved.leased_bindings.len(), 4);
         assert_eq!(resolved.targets[0].provider_id(), "gemini-cli");
         assert_eq!(resolved.targets[0].account_id(), "gem-work");
         assert_eq!(resolved.targets[1].provider_id(), "codex-cli");
         assert_eq!(resolved.targets[1].account_id(), "codex-work");
-        assert_eq!(resolved.targets[2].provider_id(), "grok-cli");
-        assert_eq!(resolved.targets[2].account_id(), "grok-work");
+        assert_eq!(resolved.targets[2].provider_id(), "cursor");
+        assert_eq!(resolved.targets[2].account_id(), "cursor-work");
+        assert_eq!(resolved.targets[3].provider_id(), "grok-cli");
+        assert_eq!(resolved.targets[3].account_id(), "grok-work");
     }
 
     #[test]
-    fn refuses_ambiguous_dual_material_codex_file_and_remote_none_registry_stays_closed() {
+    fn omits_codex_chatgpt_oauth_and_refuses_ambiguous_dual_material_codex_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = StoredAccountRegistry::new(dir.path().join("stored-accounts.json"));
         registry
             .begin_add(
                 "codex-cli",
+                "codex-oauth",
+                "Codex OAuth",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin codex oauth");
+        let oauth_dir = dir.path().join("accounts/codex-cli/codex-oauth");
+        fs::create_dir_all(&oauth_dir).expect("mkdir codex oauth");
+        fs::write(
+            oauth_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"codex-oauth-tok"}}"#,
+        )
+        .expect("write codex oauth");
+        registry
+            .complete_add("codex-cli", "codex-oauth")
+            .expect("complete codex oauth");
+        registry
+            .select_complete("codex-cli", "codex-oauth")
+            .expect("select codex oauth");
+
+        let rules = vec![rule("codex-cli")];
+        let oauth_resolved = resolve_routed_targets_from_authority(
+            &rules,
+            Vec::new(),
+            Some(&registry),
+            Some(dir.path()),
+            None,
+        )
+        .expect("codex oauth omits upstream cleanly");
+        assert!(oauth_resolved.targets.is_empty());
+        assert!(oauth_resolved.leased_bindings.is_empty());
+
+        registry
+            .begin_add(
+                "codex-cli",
                 "codex-mixed",
                 "Codex Mixed",
-                AuthKind::OAuth,
+                AuthKind::ApiKey,
                 StoredAccountMaterial::VendorHome,
             )
             .expect("begin codex");
@@ -825,7 +852,6 @@ mod tests {
             .select_complete("codex-cli", "codex-mixed")
             .expect("select codex");
 
-        let rules = vec![rule("codex-cli")];
         assert!(resolve_routed_targets_from_authority(
             &rules,
             Vec::new(),
