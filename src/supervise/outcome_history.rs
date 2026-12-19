@@ -1579,6 +1579,7 @@ fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
         candidate: observed.clone(),
         result,
         failure_class: row.failure_class,
+        quality_failure_mode: None,
         execution_cost_microunits: execution,
         review_cost_microunits: review,
         rework_cost_microunits: rework,

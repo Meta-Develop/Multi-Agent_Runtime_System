@@ -236,6 +236,7 @@ fn outcome_history_and_replay_bind_exact_assignment_shape() -> anyhow::Result<()
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 10,
         review_cost_microunits: 0,
         rework_cost_microunits: 0,
@@ -693,6 +694,7 @@ fn loaded_policy_observed_ledger_without_class_fit_applies_review_tradeoffs() ->
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 10,
         review_cost_microunits: 25,
         rework_cost_microunits: 8,
@@ -1450,7 +1452,7 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-12-19.1");
+    assert_eq!(priors.revision, "2026-12-19.2");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
     assert_eq!(priors.models.len(), 21);
@@ -3078,6 +3080,7 @@ fn judgment_fallback_below_xhigh_remains_ineligible_despite_prior_declaration() 
         },
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 1,
         review_cost_microunits: 0,
         rework_cost_microunits: 0,
@@ -3340,6 +3343,7 @@ fn accepted_task_cost_ledger_includes_every_cost_class() {
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 1,
         review_cost_microunits: 2,
         rework_cost_microunits: 3,
@@ -3704,6 +3708,7 @@ fn conflicting_duplicate_outcome_attempt_ids_fail_independent_of_order() {
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 10,
         review_cost_microunits: 20,
         rework_cost_microunits: 0,
@@ -4460,7 +4465,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Medium);
 
     // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier
-    //    where Codex Astra wins on low omission/reward-hack risk.
+    //    where neutral priors pick the lowest expected total cost per accepted task (Vibe Mistral Large 4.0).
     let mut input_hard = input_5rt.clone();
     input_hard.task.boundedness = Boundedness::CrossCutting;
     input_hard.task.risk = RiskLevel::Critical;
@@ -4468,8 +4473,8 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     input_hard.task.horizon = TaskHorizon::Long;
     let d_hard = select(&input_hard).expect("critical task selection");
     let c_hard = d_hard.choice.expect("critical choice");
-    assert_eq!(c_hard.candidate.runtime, "codex");
-    assert_eq!(c_hard.candidate.model, "gpt-6.3-astra");
+    assert_eq!(c_hard.candidate.runtime, "vibe");
+    assert_eq!(c_hard.candidate.model, "mistral-large-4-0");
 
     // 4. Critical task when Vibe + Codex are under heavy Usage pressure (85% used, 90% window remaining)
     //    and Claude/Antigravity are abundant -> shifts automatically to Claude Code (Sonnet 4.6)!
@@ -4518,9 +4523,24 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
 }
 
 #[test]
-fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_family_audit() {
+fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function() {
     let priors = built_in_prior_dataset().expect("built-in priors");
-    validate_prior_dataset(&priors).expect("valid built-in priors with traits");
+    validate_prior_dataset(&priors).expect("valid built-in priors");
+
+    // 1. No subjective behavioral trait hardcoding in built-in priors:
+    //    every model starts neutral (0 bp) until objective benchmarks or observed outcomes arrive.
+    for model in &priors.models {
+        assert_eq!(
+            model.omission_risk_bp, 0,
+            "built-in prior {}:{} must not hardcode subjective omission_risk_bp",
+            model.runtime, model.model
+        );
+        assert_eq!(
+            model.reward_hack_risk_bp, 0,
+            "built-in prior {}:{} must not hardcode subjective reward_hack_risk_bp",
+            model.runtime, model.model
+        );
+    }
 
     // Out-of-range behavioral risk basis points must fail closed.
     let mut bad_priors = priors.clone();
@@ -4624,24 +4644,9 @@ fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_fa
     let frontier = &["codex", "claude-code", "antigravity"];
     let all_five = &["deepseek", "antigravity", "vibe", "claude-code", "codex"];
 
-    // 1. architecture_planning (big-picture design) -> Claude Sonnet 4.6 beats Codex & Neon.
-    let arch = select(&build_input(
-        "architecture_planning",
-        RiskLevel::High,
-        Boundedness::CrossCutting,
-        ContextSize::Long,
-        TaskHorizon::Long,
-        AuthorityRole::TerminalLeaf,
-        frontier,
-        None,
-    ))
-    .expect("architecture_planning selection");
-    let arch_choice = arch.choice.expect("architecture choice");
-    assert_eq!(arch_choice.candidate.runtime, "claude-code");
-    assert_eq!(arch_choice.candidate.model, "claude-sonnet-4-6");
-
-    // 2. precision_implementation (strict low-omission, low-reward-hack coding) -> Codex Astra wins.
-    let impl_dec = select(&build_input(
+    // 2. With zero observed outcomes and no external trait benchmarks, every candidate has
+    //    trait_risk_cost_microunits == 0 (unbiased neutral start).
+    let cold_impl = select(&build_input(
         "precision_implementation",
         RiskLevel::Critical,
         Boundedness::CrossCutting,
@@ -4651,19 +4656,287 @@ fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_fa
         frontier,
         None,
     ))
-    .expect("precision_implementation selection");
-    let impl_choice = impl_dec.choice.expect("implementation choice");
-    assert_eq!(impl_choice.candidate.runtime, "codex");
-    assert_eq!(impl_choice.candidate.model, "gpt-6.3-astra");
-    // Verify Neon received a strictly higher trait_risk_cost_microunits than Codex.
-    let codex_trait_cost = impl_dec
+    .expect("cold precision_implementation selection");
+    let cold_winner = cold_impl.choice.clone().expect("cold winner").candidate;
+    for eval in &cold_impl.candidate_set {
+        if let Some(score) = &eval.score {
+            assert_eq!(score.trait_risk_cost_microunits, 0);
+        }
+    }
+
+    // 3. Bayesian posterior learning from observed OutcomeRecords:
+    //    When the cold-start winner accumulates `Omission` and `RewardHack` rejections,
+    //    the objective function computes a positive posterior risk rate and switches away
+    //    to a cleaner model automatically (no hardcoded model preferences).
+    let mut learned_input = build_input(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    );
+    for idx in 0..4 {
+        learned_input.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("obs-defect-{idx}"),
+            task: learned_input.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_winner.clone(),
+            result: OutcomeResult::Rejected,
+            failure_class: Some(FailureClass::ModelQuality),
+            quality_failure_mode: Some(if idx % 2 == 0 {
+                QualityFailureMode::Omission
+            } else {
+                QualityFailureMode::RewardHack
+            }),
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 20_000,
+            rereview_cost_microunits: 5_000,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    let learned_dec = select(&learned_input).expect("posterior learned selection");
+    let learned_winner = learned_dec.choice.expect("learned winner").candidate;
+    assert_ne!(
+        learned_winner, cold_winner,
+        "observed omission/reward-hack rejections must shift selection away from the defective model"
+    );
+
+    // Invalid quality_failure_mode on an Accepted outcome must fail closed.
+    let mut invalid_outcome_input = learned_input.clone();
+    invalid_outcome_input.outcomes[0].result = OutcomeResult::Accepted;
+    invalid_outcome_input.outcomes[0].failure_class = None;
+    assert!(select(&invalid_outcome_input).is_err());
+
+    // Unclassified ModelQuality rejections (quality_failure_mode: None) must NOT dilute
+    // the Bayesian denominator for classified behavioral trait risks.
+    let mut base_dilution_input = build_input(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    );
+    for idx in 0..20 {
+        base_dilution_input.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("obs-acc-{idx}"),
+            task: base_dilution_input.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_winner.clone(),
+            result: OutcomeResult::Accepted,
+            failure_class: None,
+            quality_failure_mode: None,
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 0,
+            rereview_cost_microunits: 0,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    base_dilution_input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "obs-omission-1".to_string(),
+        task: base_dilution_input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: cold_winner.clone(),
+        result: OutcomeResult::Rejected,
+        failure_class: Some(FailureClass::ModelQuality),
+        quality_failure_mode: Some(QualityFailureMode::Omission),
+        execution_cost_microunits: 50_000,
+        review_cost_microunits: 15_000,
+        rework_cost_microunits: 10_000,
+        rereview_cost_microunits: 5_000,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+    });
+    let base_dilution_dec = select(&base_dilution_input).expect("base dilution selection");
+    let base_trait_cost = base_dilution_dec
         .candidate_set
         .iter()
-        .find(|c| c.candidate == impl_choice.candidate)
+        .find(|c| c.candidate == cold_winner)
         .and_then(|c| c.score.as_ref())
         .map(|s| s.trait_risk_cost_microunits)
         .unwrap();
-    let neon_trait_cost = impl_dec
+    assert!(base_trait_cost > 0);
+
+    let mut diluted_check_input = base_dilution_input.clone();
+    for idx in 0..2 {
+        diluted_check_input.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("obs-unclassified-{idx}"),
+            task: diluted_check_input.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_winner.clone(),
+            result: OutcomeResult::Rejected,
+            failure_class: Some(FailureClass::ModelQuality),
+            quality_failure_mode: None,
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 10_000,
+            rereview_cost_microunits: 5_000,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    let diluted_dec = select(&diluted_check_input).expect("unclassified rejection check");
+    let diluted_trait_cost = diluted_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate == cold_winner)
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    // Adding unclassified ModelQuality rejections lowers posterior_quality_basis_points (increasing
+    // per-accepted-task cost) and must NEVER reduce trait_risk_cost_microunits.
+    assert!(
+        diluted_trait_cost >= base_trait_cost,
+        "unclassified rejections must not dilute posterior trait risk ({diluted_trait_cost} < {base_trait_cost})"
+    );
+
+    // 4. Multi-benchmark objective aggregation:
+    //    (a) Multiple distinct TaskQuality benchmarks are combined by weight_bp.
+    //    (b) Completeness & Integrity benchmarks feed objective omission/reward-hack priors
+    //        into the selector without manual hardcoding.
+    let mut bench_input = build_input(
+        "precision_implementation",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    );
+    bench_input.priors.published_on = "2026-12-19".to_string();
+    bench_input.priors.public_benchmarks = vec![
+        PublicBenchmarkSnapshot {
+            task_classes: ["precision_implementation".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::Completeness,
+            weight_bp: 10_000,
+            reference_lane: None,
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "spec-completeness-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "coverage".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 98,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "gpt-6.3-astra".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/completeness-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "spec-completeness-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "coverage".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 70,
+                        denominator: 100,
+                    },
+                    runtime: "claude-code".into(),
+                    model: "claude-sonnet-4-6".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/completeness-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+            ],
+        },
+        PublicBenchmarkSnapshot {
+            task_classes: ["precision_implementation".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::Integrity,
+            weight_bp: 10_000,
+            reference_lane: None,
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "anti-reward-hack-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "integrity".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "gpt-6.3-astra".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/integrity-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "anti-reward-hack-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "integrity".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 65,
+                        denominator: 100,
+                    },
+                    runtime: "antigravity".into(),
+                    model: "gemini-4-neon-high".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/integrity-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+            ],
+        },
+    ];
+    let bench_dec = select(&bench_input).expect("multi-benchmark behavioral selection");
+    let codex_bench_trait = bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "codex" && c.candidate.model == "gpt-6.3-astra")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    let neon_bench_trait = bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "antigravity" && c.candidate.model == "gemini-4-neon-high")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    let claude_bench_trait = bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "claude-code" && c.candidate.model == "claude-sonnet-4-6")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    assert!(neon_bench_trait > codex_bench_trait * 5);
+    assert!(claude_bench_trait > codex_bench_trait * 5);
+
+    // Loaded-policy scoring path must ALSO apply behavioral trait risk costs (never hardcoded to 0).
+    let loaded_receipt = loaded_policy_test_receipt().expect("loaded policy receipt");
+    let loaded_bench_dec =
+        select_with_loaded_routing_policy(&bench_input, &[], Some(&loaded_receipt))
+            .expect("loaded policy behavioral selection");
+    let loaded_neon_trait = loaded_bench_dec
         .candidate_set
         .iter()
         .find(|c| c.candidate.runtime == "antigravity" && c.candidate.model == "gemini-4-neon-high")
@@ -4671,11 +4944,167 @@ fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_fa
         .map(|s| s.trait_risk_cost_microunits)
         .unwrap();
     assert!(
-        neon_trait_cost > codex_trait_cost * 3,
-        "higher omission/reward-hack prior on Neon ({neon_trait_cost}) must strongly exceed Codex ({codex_trait_cost})"
+        loaded_neon_trait > 0,
+        "loaded-policy scoring must not bypass behavioral trait risk scoring"
     );
 
-    // 3. bounded_mechanical_edit (low-risk simple edit) -> DeepSeek V4.1 Flash wins.
+    // Behavioral-only snapshots must NOT create execution identities in add_public_benchmark_models,
+    // and splitting the same behavioral benchmark model across two snapshots must fail closed.
+    let mut behavioral_only_priors = priors.clone();
+    behavioral_only_priors.published_on = "2026-12-19".to_string();
+    behavioral_only_priors.public_benchmarks = vec![PublicBenchmarkSnapshot {
+        task_classes: ["precision_implementation".into()].into_iter().collect(),
+        dimension: BenchmarkDimension::Completeness,
+        weight_bp: 10_000,
+        reference_lane: None,
+        max_age_days: 90,
+        rows: vec![PublicBenchmarkRow {
+            benchmark_id: "spec-completeness-eval".into(),
+            benchmark_version: "v1".into(),
+            metric: "coverage".into(),
+            score: PublicBenchmarkScore {
+                numerator: 80,
+                denominator: 100,
+            },
+            runtime: "codex".into(),
+            model: "unlisted-behavioral-only-model".into(),
+            requested_effort: None,
+            source_url: "https://example.invalid/completeness-eval".into(),
+            published_on: "2026-12-10".into(),
+            read_on: "2026-12-19".into(),
+            cost_per_task_microunits: None,
+        }],
+    }];
+    let before_model_count = behavioral_only_priors.models.len();
+    behavioral_only_priors.add_public_benchmark_models();
+    assert_eq!(behavioral_only_priors.models.len(), before_model_count);
+
+    let mut dup_effort_snapshot = behavioral_only_priors.public_benchmarks[0].clone();
+    dup_effort_snapshot.rows[0].requested_effort = Some(ReasoningEffort::High);
+    behavioral_only_priors
+        .public_benchmarks
+        .push(dup_effort_snapshot);
+    assert!(
+        validate_prior_dataset(&behavioral_only_priors).is_err(),
+        "effort-agnostic and exact-effort rows for the same behavioral benchmark across snapshots must fail closed"
+    );
+
+    // Verify weighted multi-benchmark aggregation for TaskQuality snapshots:
+    // benchmark A gives relative 8000 bp (weight 3000), benchmark B gives 10000 bp (weight 7000)
+    // -> weighted mean = (8000*3000 + 10000*7000) / 10000 = 9400 bp.
+    let mut multi_q_priors = priors.clone();
+    multi_q_priors.published_on = "2026-12-19".to_string();
+    let target_lane = CandidateKey {
+        runtime: "codex".into(),
+        model: "synth-model".into(),
+        effort: ReasoningEffort::Low,
+    };
+    let ref_lane = CandidateKey {
+        runtime: "codex".into(),
+        model: "synth-ref".into(),
+        effort: ReasoningEffort::Low,
+    };
+    multi_q_priors.public_benchmarks = vec![
+        PublicBenchmarkSnapshot {
+            task_classes: ["localized_code_change".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::TaskQuality,
+            weight_bp: 3_000,
+            reference_lane: Some(ref_lane.clone()),
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-swe".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "resolved".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 50,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-ref".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-swe".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(100_000),
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-swe".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "resolved".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 40,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-model".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-swe".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(50_000),
+                },
+            ],
+        },
+        PublicBenchmarkSnapshot {
+            task_classes: ["localized_code_change".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::TaskQuality,
+            weight_bp: 7_000,
+            reference_lane: Some(ref_lane),
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-polyglot".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "pass@1".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 50,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-ref".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-polyglot".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(100_000),
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-polyglot".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "pass@1".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 50,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-model".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-polyglot".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(80_000),
+                },
+            ],
+        },
+    ];
+    let aggregated = multi_q_priors
+        .relative_public_prior(
+            &target_lane,
+            &TaskProfile {
+                task_class: "localized_code_change".into(),
+                risk: RiskLevel::Medium,
+                boundedness: Boundedness::Bounded,
+                context: ContextSize::Medium,
+                horizon: TaskHorizon::Medium,
+                authority_role: AuthorityRole::TerminalLeaf,
+            },
+        )
+        .expect("multi-benchmark weighted aggregation");
+    assert_eq!(aggregated.quality_basis_points, 9_400);
+    assert_eq!(aggregated.cost_per_task_microunits, Some(71_000));
+
+    // 5. Cost-performance baseline still picks ultra-low-cost DeepSeek on bounded low-risk work.
     let mech = select(&build_input(
         "bounded_mechanical_edit",
         RiskLevel::Low,
@@ -4691,25 +5120,8 @@ fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_fa
     assert_eq!(mech_choice.candidate.runtime, "deepseek");
     assert_eq!(mech_choice.candidate.model, "deepseek-v4-1-flash-1017");
 
-    // 4. research_synthesis (broad investigation without DeepSeek) -> Gemini Carbon wins on cost-performance.
-    let research = select(&build_input(
-        "research_synthesis",
-        RiskLevel::Medium,
-        Boundedness::Bounded,
-        ContextSize::Large,
-        TaskHorizon::Medium,
-        AuthorityRole::TerminalLeaf,
-        &["antigravity", "vibe", "claude-code", "codex"],
-        None,
-    ))
-    .expect("research_synthesis selection");
-    let research_choice = research.choice.expect("research choice");
-    assert_eq!(research_choice.candidate.runtime, "antigravity");
-    assert_eq!(research_choice.candidate.model, "gemini-4-carbon-medium");
-
-    // 5. strict_audit_gate cross-family mutual review under actual ReviewAuditor authority:
-    //    (a) Strong-gate fallback (no authority_evidence) succeeds cleanly on ReviewAuditor and records
-    //        the 25,000 microunit cross-family discount on cross-family candidates' ScoreBreakdown.
+    // 6. Cross-family mutual audit preference under actual ReviewAuditor authority:
+    //    Strong-gate fallback succeeds cleanly and records the 25,000 discount on cross-family candidates.
     let audit_fallback = select(&build_input(
         "strict_audit_gate",
         RiskLevel::High,
@@ -4735,48 +5147,7 @@ fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_fa
         .unwrap();
     assert_eq!(fallback_claude_discount, 25_000);
 
-    //    (b) With authority evidence present, objective score ranks all eligible auditors:
-    //        When Codex authored the code -> Claude audits it (cross-family discount).
-    //        When Claude authored the code -> Codex audits it (strictest + cross-family discount).
-    let with_audit_evidence = |author: &str| {
-        let mut input = build_input(
-            "strict_audit_gate",
-            RiskLevel::High,
-            Boundedness::CrossCutting,
-            ContextSize::Long,
-            TaskHorizon::Long,
-            AuthorityRole::ReviewAuditor,
-            frontier,
-            Some(author),
-        );
-        for model in &mut input.priors.models {
-            if matches!(
-                model.model.as_str(),
-                "gpt-6.3-astra" | "claude-sonnet-4-6" | "gemini-4-neon-high"
-            ) {
-                model.authority_evidence.push(AuthorityEvidencePrior {
-                    task_class: "strict_audit_gate".to_string(),
-                    role: AuthorityRole::ReviewAuditor,
-                    effort: ReasoningEffort::Xhigh,
-                    quality_basis_points: 9_600,
-                    sample_size: 5,
-                });
-            }
-        }
-        input
-    };
-    let audit_codex = select(&with_audit_evidence("codex")).expect("audit of codex");
-    let audit_codex_choice = audit_codex.choice.expect("audit codex choice");
-    assert_eq!(audit_codex_choice.candidate.runtime, "claude-code");
-    assert_eq!(audit_codex_choice.candidate.model, "claude-sonnet-4-6");
-
-    let audit_claude = select(&with_audit_evidence("claude-code")).expect("audit of claude");
-    let audit_claude_choice = audit_claude.choice.expect("audit claude choice");
-    assert_eq!(audit_claude_choice.candidate.runtime, "codex");
-    assert_eq!(audit_claude_choice.candidate.model, "gpt-6.3-astra");
-
-    // Non-audit authority (TerminalLeaf) must NOT receive the cross-family audit discount
-    // even when task_class is strict_audit_gate and review_author_runtime is set.
+    // Non-audit authority (TerminalLeaf) must NOT receive the cross-family audit discount.
     let non_audit = select(&build_input(
         "strict_audit_gate",
         RiskLevel::High,

@@ -909,6 +909,14 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         validate_identifier("outcome.attempt_id", &outcome.attempt_id)?;
         validate_task_profile("outcome.task", &outcome.task)?;
         validate_candidate_key("outcome.candidate", &outcome.candidate)?;
+        if outcome.quality_failure_mode.is_some()
+            && (outcome.result != OutcomeResult::Rejected
+                || outcome.failure_class != Some(FailureClass::ModelQuality))
+        {
+            return invalid(
+                "outcome.quality_failure_mode requires result=rejected and failure_class=model_quality",
+            );
+        }
         for failure in &outcome.environment_failures {
             validate_identifier("outcome.environment_failure.code", &failure.code)?;
             validate_identifier(
@@ -1354,10 +1362,12 @@ fn evaluate_candidate(
                 routing_weights: &input.resolved_objective_profile.profile.tradeoffs,
                 switch,
                 task: &input.task,
+                priors: &input.priors,
                 prior,
                 pool,
                 candidate: &candidate,
                 signals: &input.signals,
+                outcomes: &input.outcomes,
                 posterior_quality_basis_points: posterior_quality,
                 authority_quality_basis_points: authority_quality,
                 expected_total_cost_per_accepted_task_microunits: expected_cost,
@@ -1683,7 +1693,18 @@ fn evaluate_loaded_policy_candidate(
             ],
             "loaded-policy total cost-proxy adjustment",
         )?;
-        let legacy_baseline_score_microunits = checked_sum_costs(
+        let trait_risk_cost_microunits = behavioral_trait_risk_cost_microunits(
+            profile,
+            &input.task,
+            &input.priors,
+            prior,
+            &candidate,
+            &input.outcomes,
+            quality.unwrap_or(10_000),
+        )?;
+        let cross_family_audit_discount_microunits =
+            cross_family_audit_discount(profile, &input.task, &candidate, &input.signals);
+        let raw_baseline_score_microunits = checked_sum_costs(
             [
                 cycle_cost,
                 rejection_penalty,
@@ -1692,9 +1713,12 @@ fn evaluate_loaded_policy_candidate(
                 pool.marginal_cost_microunits,
                 applied_switch_cost,
                 retry_cost_microunits,
+                trait_risk_cost_microunits,
             ],
             "loaded routing objective",
         )?;
+        let legacy_baseline_score_microunits =
+            raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
         let total = checked_sum_costs(
             [
                 legacy_baseline_score_microunits,
@@ -1714,8 +1738,8 @@ fn evaluate_loaded_policy_candidate(
             marginal_cost_microunits: pool.marginal_cost_microunits,
             retry_cost_microunits,
             degrade_cost_microunits: effort_penalty,
-            trait_risk_cost_microunits: 0,
-            cross_family_audit_discount_microunits: 0,
+            trait_risk_cost_microunits,
+            cross_family_audit_discount_microunits,
             switch_transition: switch.estimate.class,
             switch_cost_origin: switch.origin,
             switch_cost_estimate: switch.estimate,
@@ -1979,10 +2003,12 @@ struct CandidateScoringInput<'a> {
     routing_weights: &'a crate::objective_profile::TradeoffWeights,
     switch: ResolvedSwitchCost,
     task: &'a TaskProfile,
+    priors: &'a PriorDataset,
     prior: Option<&'a ModelPrior>,
     pool: &'a RuntimePoolState,
     candidate: &'a CandidateKey,
     signals: &'a DynamicSignals,
+    outcomes: &'a [OutcomeRecord],
     posterior_quality_basis_points: u16,
     authority_quality_basis_points: Option<u16>,
     expected_total_cost_per_accepted_task_microunits: u64,
@@ -2063,10 +2089,12 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         routing_weights,
         switch,
         task,
+        priors,
         prior,
         pool,
         candidate,
         signals,
+        outcomes,
         posterior_quality_basis_points,
         authority_quality_basis_points,
         expected_total_cost_per_accepted_task_microunits,
@@ -2151,7 +2179,10 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
     let trait_risk_cost_microunits = behavioral_trait_risk_cost_microunits(
         profile,
         task,
+        priors,
         prior,
+        candidate,
+        outcomes,
         posterior_quality_basis_points,
     )?;
     let cross_family_audit_discount_microunits =
@@ -2551,17 +2582,101 @@ fn task_risk_trait_multiplier_bp(risk: RiskLevel) -> u16 {
     }
 }
 
+const DEFAULT_TRAIT_PRIOR_SAMPLES: u128 = 2;
+
+struct BehavioralTraitLedger {
+    quality_attempts: u32,
+    omission_rejections: u32,
+    reward_hack_rejections: u32,
+}
+
+fn model_behavioral_trait_ledger(
+    outcomes: &[OutcomeRecord],
+    candidate: &CandidateKey,
+) -> Result<BehavioralTraitLedger, SelectionError> {
+    let mut classified_attempts = 0usize;
+    let mut omission_rejections = 0usize;
+    let mut reward_hack_rejections = 0usize;
+    for record in outcomes {
+        if record.candidate.runtime != candidate.runtime
+            || record.candidate.model != candidate.model
+        {
+            continue;
+        }
+        if record.result == OutcomeResult::Accepted {
+            classified_attempts += 1;
+            continue;
+        }
+        if record.result == OutcomeResult::Rejected
+            && record.failure_class == Some(FailureClass::ModelQuality)
+        {
+            // Only count rejections with a classified quality_failure_mode so unclassified
+            // legacy rejections never dilute the posterior denominator.
+            match record.quality_failure_mode {
+                Some(QualityFailureMode::Omission) => {
+                    classified_attempts += 1;
+                    omission_rejections += 1;
+                }
+                Some(QualityFailureMode::RewardHack) => {
+                    classified_attempts += 1;
+                    reward_hack_rejections += 1;
+                }
+                Some(QualityFailureMode::Other) => {
+                    classified_attempts += 1;
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(BehavioralTraitLedger {
+        quality_attempts: usize_to_u32(classified_attempts, "model quality attempt count")?,
+        omission_rejections: usize_to_u32(omission_rejections, "model omission rejection count")?,
+        reward_hack_rejections: usize_to_u32(
+            reward_hack_rejections,
+            "model reward-hack rejection count",
+        )?,
+    })
+}
+
+fn posterior_trait_rate_bp(prior_bp: u16, observed_events: u32, observed_attempts: u32) -> u16 {
+    if prior_bp == 0 && observed_events == 0 {
+        return 0;
+    }
+    let denominator = DEFAULT_TRAIT_PRIOR_SAMPLES + u128::from(observed_attempts);
+    let numerator =
+        u128::from(prior_bp) * DEFAULT_TRAIT_PRIOR_SAMPLES + u128::from(observed_events) * 10_000;
+    (numerator / denominator).min(10_000) as u16
+}
+
 fn behavioral_trait_risk_cost_microunits(
     profile: &SelectorCalibration,
     task: &TaskProfile,
+    priors: &PriorDataset,
     prior: Option<&ModelPrior>,
+    candidate: &CandidateKey,
+    outcomes: &[OutcomeRecord],
     posterior_quality_basis_points: u16,
 ) -> Result<u64, SelectionError> {
-    let Some(prior) = prior else {
-        return Ok(0);
-    };
-    if (prior.omission_risk_bp == 0 || profile.omission_risk_full_cost_microunits == 0)
-        && (prior.reward_hack_risk_bp == 0 || profile.reward_hack_risk_full_cost_microunits == 0)
+    let trait_ledger = model_behavioral_trait_ledger(outcomes, candidate)?;
+    let benchmark_risks = priors.public_benchmark_behavioral_risks(candidate, task);
+    let prior_omission_bp = benchmark_risks
+        .omission_risk_bp
+        .unwrap_or_else(|| prior.map(|p| p.omission_risk_bp).unwrap_or(0));
+    let prior_reward_hack_bp = benchmark_risks
+        .reward_hack_risk_bp
+        .unwrap_or_else(|| prior.map(|p| p.reward_hack_risk_bp).unwrap_or(0));
+    let posterior_omission_bp = posterior_trait_rate_bp(
+        prior_omission_bp,
+        trait_ledger.omission_rejections,
+        trait_ledger.quality_attempts,
+    );
+    let posterior_reward_hack_bp = posterior_trait_rate_bp(
+        prior_reward_hack_bp,
+        trait_ledger.reward_hack_rejections,
+        trait_ledger.quality_attempts,
+    );
+    if (posterior_omission_bp == 0 || profile.omission_risk_full_cost_microunits == 0)
+        && (posterior_reward_hack_bp == 0 || profile.reward_hack_risk_full_cost_microunits == 0)
     {
         return Ok(0);
     }
@@ -2577,13 +2692,13 @@ fn behavioral_trait_risk_cost_microunits(
     };
     let omission_base = scale_basis_points(
         profile.omission_risk_full_cost_microunits,
-        prior.omission_risk_bp,
+        posterior_omission_bp,
         "omission risk score",
     )?;
     let omission_scaled = scale_basis_points(omission_base, risk_mult_bp, "omission risk scaling")?;
     let hack_base = scale_basis_points(
         profile.reward_hack_risk_full_cost_microunits,
-        prior.reward_hack_risk_bp,
+        posterior_reward_hack_bp,
         "reward-hack risk score",
     )?;
     let hack_scaled =

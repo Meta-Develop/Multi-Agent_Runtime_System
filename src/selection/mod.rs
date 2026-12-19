@@ -15,7 +15,8 @@ mod selector;
 mod types;
 
 pub use public_benchmark::{
-    PublicBenchmarkRow, PublicBenchmarkScore, PublicBenchmarkSnapshot, RelativePublicBenchmarkPrior,
+    BenchmarkDimension, PublicBenchmarkBehavioralRisks, PublicBenchmarkRow, PublicBenchmarkScore,
+    PublicBenchmarkSnapshot, RelativePublicBenchmarkPrior,
 };
 pub use quota_input::{
     apply_fail_closed_quota_pools, fail_closed_quota_selector_input, runtime_pool_states,

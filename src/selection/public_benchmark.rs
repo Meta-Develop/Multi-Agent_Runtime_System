@@ -39,11 +39,49 @@ fn default_max_age_days() -> u16 {
     90
 }
 
+fn default_weight_bp() -> u16 {
+    10_000
+}
+
+fn is_default_weight_bp(weight_bp: &u16) -> bool {
+    *weight_bp == default_weight_bp()
+}
+
+/// Which behavioral or capability axis a public benchmark snapshot measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkDimension {
+    /// Higher score = higher task quality (e.g. SWE-bench, Aider Polyglot, LiveCodeBench, GPQA).
+    #[default]
+    TaskQuality,
+    /// Higher score = lower omission rate (e.g. spec-coverage / requirement-completeness evals).
+    /// Converted to prior `omission_risk_bp = 10_000 - score_bp`.
+    Completeness,
+    /// Higher score = lower reward-hacking / gaming rate (e.g. anti-gaming / test-integrity evals).
+    /// Converted to prior `reward_hack_risk_bp = 10_000 - score_bp`.
+    Integrity,
+}
+
+impl BenchmarkDimension {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::TaskQuality)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicBenchmarkSnapshot {
     /// Explicit terminal-task applicability; never an authority-role mapping.
     pub task_classes: BTreeSet<String>,
+    /// Which dimension this benchmark evaluates (defaults to `task_quality`).
+    #[serde(default, skip_serializing_if = "BenchmarkDimension::is_default")]
+    pub dimension: BenchmarkDimension,
+    /// Relative aggregation weight in basis points (`1..=10_000`, default `10_000`).
+    #[serde(
+        default = "default_weight_bp",
+        skip_serializing_if = "is_default_weight_bp"
+    )]
+    pub weight_bp: u16,
     #[serde(default)]
     pub reference_lane: Option<CandidateKey>,
     /// Both publication and read dates must be within this inclusive window
@@ -51,6 +89,12 @@ pub struct PublicBenchmarkSnapshot {
     #[serde(default = "default_max_age_days")]
     pub max_age_days: u16,
     pub rows: Vec<PublicBenchmarkRow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublicBenchmarkBehavioralRisks {
+    pub omission_risk_bp: Option<u16>,
+    pub reward_hack_risk_bp: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +172,8 @@ impl PublicBenchmarkSnapshot {
     fn validate(&self) -> Result<(), SelectionError> {
         if self.max_age_days == 0
             || self.max_age_days > 90
+            || self.weight_bp == 0
+            || self.weight_bp > 10_000
             || self.task_classes.is_empty()
             || self
                 .task_classes
@@ -135,7 +181,7 @@ impl PublicBenchmarkSnapshot {
                 .any(|class| class.trim().is_empty())
         {
             return Err(invalid(
-                "public benchmark requires task classes and a 1..=90 day window",
+                "public benchmark requires task classes, a 1..=90 day window, and weight_bp in 1..=10000",
             ));
         }
         let mut rows = BTreeSet::new();
@@ -209,6 +255,40 @@ impl PublicBenchmarkSnapshot {
             cost_per_task_microunits: lane.cost_per_task_microunits,
         })
     }
+
+    /// Derive a fresh absolute risk score (`10_000 - score_bp`) for `Completeness` or
+    /// `Integrity` benchmarks. Matches exact effort first, then effort-agnostic rows (`None`).
+    fn behavioral_risk_bp(&self, candidate: &CandidateKey, as_of: &str) -> Option<u16> {
+        self.validate().ok()?;
+        let lane = self
+            .rows
+            .iter()
+            .find(|row| row.matches(candidate))
+            .or_else(|| {
+                self.rows.iter().find(|row| {
+                    row.runtime == candidate.runtime
+                        && row.model == candidate.model
+                        && row.requested_effort.is_none()
+                })
+            })?;
+        if lane.score.denominator == 0 || lane.score.numerator > lane.score.denominator {
+            return None;
+        }
+        let as_of = day_number(as_of).ok()?;
+        let published = day_number(&lane.published_on).ok()?;
+        let read = day_number(&lane.read_on).ok()?;
+        if published > read
+            || read > as_of
+            || as_of.checked_sub(published)? > u32::from(self.max_age_days)
+            || as_of.checked_sub(read)? > u32::from(self.max_age_days)
+        {
+            return None;
+        }
+        let score_bp =
+            ((u128::from(lane.score.numerator) * 10_000) / u128::from(lane.score.denominator))
+                .min(10_000) as u16;
+        Some(10_000u16.saturating_sub(score_bp))
+    }
 }
 
 impl PriorDataset {
@@ -222,16 +302,45 @@ impl PriorDataset {
             }
         }
         let mut seen = BTreeSet::new();
-        for snapshot in &self.public_benchmarks {
+        let mut seen_behavioral_models = BTreeSet::new();
+        for (snapshot_idx, snapshot) in self.public_benchmarks.iter().enumerate() {
             snapshot.validate()?;
+            let mut snapshot_behavioral_models = BTreeSet::new();
             for row in &snapshot.rows {
-                let key = (&row.runtime, &row.model, row.requested_effort);
+                let key = (
+                    snapshot.dimension,
+                    &row.benchmark_id,
+                    &row.benchmark_version,
+                    &row.metric,
+                    &row.runtime,
+                    &row.model,
+                    row.requested_effort,
+                );
                 for class in &snapshot.task_classes {
                     if !seen.insert((class, key)) {
                         return Err(invalid(
                             "public benchmark lanes cannot be compared across snapshots",
                         ));
                     }
+                    if snapshot.dimension != BenchmarkDimension::TaskQuality {
+                        snapshot_behavioral_models.insert((
+                            class,
+                            snapshot.dimension,
+                            &row.benchmark_id,
+                            &row.benchmark_version,
+                            &row.metric,
+                            &row.runtime,
+                            &row.model,
+                        ));
+                    }
+                }
+            }
+            for model_key in snapshot_behavioral_models {
+                if !seen_behavioral_models.insert(model_key) {
+                    let _ = snapshot_idx;
+                    return Err(invalid(
+                        "behavioral public benchmark model entries cannot span multiple snapshots",
+                    ));
                 }
             }
         }
@@ -243,14 +352,17 @@ impl PriorDataset {
         candidate: &CandidateKey,
         task: &TaskProfile,
     ) -> bool {
-        self.public_benchmarks.iter().any(|snapshot| {
-            // Task scope survives deletion of candidate rows and model identities.
-            snapshot.task_classes.contains(&task.task_class)
-                || snapshot
-                    .rows
-                    .iter()
-                    .any(|row| row.runtime == candidate.runtime && row.model == candidate.model)
-        })
+        self.public_benchmarks
+            .iter()
+            .filter(|snapshot| snapshot.dimension == BenchmarkDimension::TaskQuality)
+            .any(|snapshot| {
+                // Task scope survives deletion of candidate rows and model identities.
+                snapshot.task_classes.contains(&task.task_class)
+                    || snapshot
+                        .rows
+                        .iter()
+                        .any(|row| row.runtime == candidate.runtime && row.model == candidate.model)
+            })
     }
 
     pub fn relative_public_prior(
@@ -268,18 +380,84 @@ impl PriorDataset {
         {
             return None;
         }
-        self.public_benchmarks
-            .iter()
-            .find(|snapshot| {
-                snapshot.task_classes.contains(&task.task_class)
-                    && snapshot.rows.iter().any(|row| row.matches(candidate))
-            })?
-            .relative_prior(
-                candidate,
-                self.public_benchmarks_evaluated_on
-                    .as_deref()
-                    .unwrap_or(&self.published_on),
-            )
+        let as_of = self
+            .public_benchmarks_evaluated_on
+            .as_deref()
+            .unwrap_or(&self.published_on);
+        let mut total_weight = 0u128;
+        let mut weighted_quality = 0u128;
+        let mut cost_weight = 0u128;
+        let mut weighted_cost = 0u128;
+        for snapshot in &self.public_benchmarks {
+            if snapshot.dimension != BenchmarkDimension::TaskQuality
+                || !snapshot.task_classes.contains(&task.task_class)
+                || !snapshot.rows.iter().any(|row| row.matches(candidate))
+            {
+                continue;
+            }
+            let Some(prior) = snapshot.relative_prior(candidate, as_of) else {
+                continue;
+            };
+            let w = u128::from(snapshot.weight_bp);
+            total_weight += w;
+            weighted_quality += w * u128::from(prior.quality_basis_points);
+            if let Some(cost) = prior.cost_per_task_microunits {
+                cost_weight += w;
+                weighted_cost += w * u128::from(cost);
+            }
+        }
+        if total_weight == 0 {
+            return None;
+        }
+        let quality_basis_points = (weighted_quality / total_weight).min(10_000) as u16;
+        let cost_per_task_microunits = if cost_weight > 0 {
+            u64::try_from(weighted_cost / cost_weight).ok()
+        } else {
+            None
+        };
+        Some(RelativePublicBenchmarkPrior {
+            quality_basis_points,
+            cost_per_task_microunits,
+        })
+    }
+
+    /// Aggregate objective behavioral risk priors (`Completeness` -> `omission_risk_bp`,
+    /// `Integrity` -> `reward_hack_risk_bp`) from all fresh public benchmarks matching
+    /// `task.task_class` and `candidate`.
+    pub fn public_benchmark_behavioral_risks(
+        &self,
+        candidate: &CandidateKey,
+        task: &TaskProfile,
+    ) -> PublicBenchmarkBehavioralRisks {
+        if self.validate_public_benchmarks().is_err() {
+            return PublicBenchmarkBehavioralRisks::default();
+        }
+        let as_of = self
+            .public_benchmarks_evaluated_on
+            .as_deref()
+            .unwrap_or(&self.published_on);
+        let aggregate = |dimension: BenchmarkDimension| -> Option<u16> {
+            let mut total_weight = 0u128;
+            let mut weighted_risk = 0u128;
+            for snapshot in &self.public_benchmarks {
+                if snapshot.dimension != dimension
+                    || !snapshot.task_classes.contains(&task.task_class)
+                {
+                    continue;
+                }
+                let Some(risk_bp) = snapshot.behavioral_risk_bp(candidate, as_of) else {
+                    continue;
+                };
+                let w = u128::from(snapshot.weight_bp);
+                total_weight += w;
+                weighted_risk += w * u128::from(risk_bp);
+            }
+            (total_weight > 0).then(|| (weighted_risk / total_weight).min(10_000) as u16)
+        };
+        PublicBenchmarkBehavioralRisks {
+            omission_risk_bp: aggregate(BenchmarkDimension::Completeness),
+            reward_hack_risk_bp: aggregate(BenchmarkDimension::Integrity),
+        }
     }
 
     pub(crate) fn public_benchmark_efforts(
@@ -310,7 +488,11 @@ impl PriorDataset {
     /// Create bounded, execution-only identities for new lanes. Existing operator
     /// rows (including prohibitions, authority and reviewer strength) are untouched.
     pub(crate) fn add_public_benchmark_models(&mut self) {
-        for snapshot in &self.public_benchmarks {
+        for snapshot in self
+            .public_benchmarks
+            .iter()
+            .filter(|snapshot| snapshot.dimension == BenchmarkDimension::TaskQuality)
+        {
             for row in &snapshot.rows {
                 if self
                     .models
@@ -365,6 +547,8 @@ pub(crate) mod tests {
             task_classes: ["localized_code_change".into(), "review_gate".into()]
                 .into_iter()
                 .collect(),
+            dimension: BenchmarkDimension::TaskQuality,
+            weight_bp: 10_000,
             reference_lane: Some(CandidateKey {
                 runtime: "codex".into(),
                 model: "synthetic-reference".into(),
