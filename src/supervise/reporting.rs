@@ -3835,9 +3835,13 @@ mod cursor_managed_usage_evidence {
                     .unwrap();
                 held
             };
-            let settled = held
-                .settle_bound_runtime(&fixture(&command), &command)
-                .unwrap();
+            let mut priced_run = fixture(&command);
+            priced_run
+                .cursor_managed_parent_evidence
+                .as_mut()
+                .expect("Cursor parent evidence")
+                .actual_provider_model = Some("synthetic-cursor-model".to_string());
+            let settled = held.settle_bound_runtime(&priced_run, &command).unwrap();
             let expected_cost = (!expired_at_settlement).then_some(0.000029);
             assert_eq!(settled.reliability, DispatchUsageReliability::Reliable);
             assert_eq!(settled.reliable_usage().unwrap().total_tokens, 13);
@@ -3863,6 +3867,44 @@ mod cursor_managed_usage_evidence {
                 report.reasons.contains(&BudgetReason::MissingActualCost),
                 expired_at_settlement
             );
+            if !expired_at_settlement {
+                // Without verified `actual_provider_model`, settlement must never
+                // promote the requested model to served or fabricate contract USD cost.
+                let mut unserved_ledger = RunBudgetLedger::new(budget.limits).unwrap();
+                unserved_ledger.operator_pricing = Some(view.clone());
+                let DispatchBudgetAdmission::Admitted(mut unserved_held) = reserve_dispatch_budget(
+                    &plan,
+                    &budget,
+                    &unserved_ledger,
+                    (AgentRole::Worker, SupervisorRuntime::Cursor),
+                    &command,
+                )
+                .unwrap() else {
+                    panic!("matching Cursor contract admission for unserved model check")
+                };
+                unserved_held
+                    .mark_invoked_for_runtime(SupervisorRuntime::Cursor)
+                    .unwrap();
+                let unserved_settled = unserved_held
+                    .settle_bound_runtime(&fixture(&command), &command)
+                    .unwrap();
+                assert_eq!(
+                    unserved_settled.reliability,
+                    DispatchUsageReliability::Reliable
+                );
+                assert_eq!(unserved_settled.model, None);
+                assert_eq!(unserved_settled.cost_usd, None);
+                let unserved_report = unserved_ledger.report().unwrap();
+                assert!(!unserved_report.cost_complete);
+                assert!(unserved_report
+                    .reasons
+                    .contains(&BudgetReason::MissingActualCost));
+                assert_eq!(
+                    unserved_report.charges[0].pricing.basis,
+                    ChargePricingBasis::Unpriced
+                );
+                assert_eq!(unserved_report.charges[0].pricing.model, None);
+            }
             drop(held);
             drop(ledger);
             let history = WorkspaceBudgetLedger::open_or_create(temp.path()).unwrap();
