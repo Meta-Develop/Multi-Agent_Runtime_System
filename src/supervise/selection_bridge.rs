@@ -1918,6 +1918,12 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .filter(|rejection| rejection.role == role)
             .map(|rejection| rejection.rejection.clone())
             .collect();
+        if role == AgentRole::Auditor {
+            input.signals.review_author_runtime = next_decisions
+                .get(&AgentRole::Worker)
+                .and_then(|decision| decision.choice.as_ref())
+                .map(|choice| choice.candidate.runtime.clone());
+        }
         input.signals.accepted_task_cost_context =
             input
                 .assignment_shape_identity
