@@ -85,10 +85,10 @@ fn validate_task_shape_ceiling(ceiling: &TaskShapeCeiling) -> Result<(), Selecti
 /// Validate an operator-provided prior snapshot before it can enter a run.
 /// The selector validates the same fields again on each normalized decision.
 pub fn validate_prior_dataset(priors: &PriorDataset) -> Result<(), SelectionError> {
-    priors.validate_public_benchmarks()?;
     validate_identifier("priors.dataset_id", &priors.dataset_id)?;
     validate_identifier("priors.revision", &priors.revision)?;
     validate_calendar_date("priors.published_on", &priors.published_on)?;
+    priors.validate_public_benchmarks()?;
     if priors.schema_version != PRIOR_DATASET_SCHEMA_VERSION {
         return invalid("operator prior dataset has an unsupported schema version");
     }
@@ -551,7 +551,6 @@ fn normalize_input(input: &mut SelectionInput) {
 }
 
 fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
-    input.priors.validate_public_benchmarks()?;
     validate_identifier("task.task_class", &input.task.task_class)?;
     if input.task.risk == RiskLevel::Unknown {
         return invalid("task.risk must be known before candidate evaluation");
@@ -576,6 +575,7 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         ));
     }
     validate_calendar_date("priors.published_on", &input.priors.published_on)?;
+    input.priors.validate_public_benchmarks()?;
     validate_identifier("objective_profile.name", &input.objective_profile.name)?;
     if let Some(expected_digest) = &input.objective_profile.expected_digest {
         validate_sha256_digest("objective_profile.expected_digest", expected_digest)?;
@@ -1257,6 +1257,13 @@ fn evaluate_candidate(
                     "no exact task-class and effort prior exists",
                 ),
                 Some(class_fit) => {
+                    let calibrated_fit = effective_class_fit(
+                        class_fit,
+                        &input.priors,
+                        &candidate,
+                        &input.task,
+                    );
+                    let class_fit = &calibrated_fit;
                     if class_fit.sample_size < profile.minimum_class_fit_samples {
                         reject(
                             &mut reasons,
@@ -1464,7 +1471,9 @@ fn evaluate_loaded_policy_candidate(
             .class_fit
             .iter()
             .find(|fit| fit.task_class == input.task.task_class && fit.effort == candidate.effort)
+            .map(|fit| effective_class_fit(fit, &input.priors, &candidate, &input.task))
     });
+    let fit = fit.as_ref();
     let public_applies = fit.is_none()
         && input
             .priors
@@ -2545,6 +2554,24 @@ fn ledger_summary(
             "outcome ledger total cycle cost",
         )?,
     })
+}
+
+/// Calibrate provisional (`sample_size == 1`) class-fit priors with weighted multi-benchmark
+/// relative quality when fresh `TaskQuality` public benchmarks match the lane and task class.
+/// Measured operator priors (`sample_size > 1`) are preserved verbatim.
+fn effective_class_fit(
+    class_fit: &ClassFitPrior,
+    priors: &PriorDataset,
+    candidate: &CandidateKey,
+    task: &TaskProfile,
+) -> ClassFitPrior {
+    let mut calibrated = class_fit.clone();
+    if calibrated.sample_size == 1 {
+        if let Some(bench_quality_bp) = priors.benchmark_calibrated_quality_bp(candidate, task) {
+            calibrated.quality_basis_points = bench_quality_bp;
+        }
+    }
+    calibrated
 }
 
 fn posterior_quality_basis_points(

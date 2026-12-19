@@ -1452,7 +1452,7 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-12-19.2");
+    assert_eq!(priors.revision, "2026-12-19.3");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
     assert_eq!(priors.models.len(), 21);
@@ -4827,6 +4827,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             task_classes: ["precision_implementation".into()].into_iter().collect(),
             dimension: BenchmarkDimension::Completeness,
             weight_bp: 10_000,
+            calibration_only: false,
             reference_lane: None,
             max_age_days: 90,
             rows: vec![
@@ -4868,6 +4869,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             task_classes: ["precision_implementation".into()].into_iter().collect(),
             dimension: BenchmarkDimension::Integrity,
             weight_bp: 10_000,
+            calibration_only: false,
             reference_lane: None,
             max_age_days: 90,
             rows: vec![
@@ -4956,6 +4958,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
         task_classes: ["precision_implementation".into()].into_iter().collect(),
         dimension: BenchmarkDimension::Completeness,
         weight_bp: 10_000,
+        calibration_only: false,
         reference_lane: None,
         max_age_days: 90,
         rows: vec![PublicBenchmarkRow {
@@ -5009,6 +5012,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             task_classes: ["localized_code_change".into()].into_iter().collect(),
             dimension: BenchmarkDimension::TaskQuality,
             weight_bp: 3_000,
+            calibration_only: false,
             reference_lane: Some(ref_lane.clone()),
             max_age_days: 90,
             rows: vec![
@@ -5050,6 +5054,7 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             task_classes: ["localized_code_change".into()].into_iter().collect(),
             dimension: BenchmarkDimension::TaskQuality,
             weight_bp: 7_000,
+            calibration_only: false,
             reference_lane: Some(ref_lane),
             max_age_days: 90,
             rows: vec![
@@ -5164,4 +5169,262 @@ fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function
             assert_eq!(score.cross_family_audit_discount_microunits, 0);
         }
     }
+}
+
+#[test]
+fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    assert_eq!(priors.public_benchmarks.len(), 4);
+
+    let all_five = &["deepseek", "antigravity", "vibe", "claude-code", "codex"];
+    let build = |task_class: &str,
+                 risk: RiskLevel,
+                 boundedness: Boundedness,
+                 context: ContextSize,
+                 horizon: TaskHorizon,
+                 authority: AuthorityRole,
+                 runtimes: &[&str],
+                 author: Option<&str>| {
+        let mut input = base_input();
+        input.priors = priors.clone();
+        input.task = TaskProfile {
+            task_class: task_class.to_string(),
+            risk,
+            boundedness,
+            context,
+            horizon,
+            authority_role: authority,
+        };
+        input.signals.review_author_runtime = author.map(str::to_string);
+        input.catalogs = runtimes
+            .iter()
+            .map(|&rt| {
+                let models = priors
+                    .models
+                    .iter()
+                    .filter(|p| p.runtime == rt && !p.prohibited)
+                    .map(|p| {
+                        let mut efforts: Vec<ReasoningEffort> =
+                            p.class_fit.iter().map(|f| f.effort).collect();
+                        efforts.sort();
+                        efforts.dedup();
+                        let ceiling = p.task_shape_ceiling.as_ref().unwrap();
+                        CatalogModel {
+                            model: p.model.clone(),
+                            available: true,
+                            access: None,
+                            supported_efforts: efforts,
+                            capabilities: CandidateCapabilities {
+                                task_classes: p
+                                    .class_fit
+                                    .iter()
+                                    .map(|f| f.task_class.clone())
+                                    .collect(),
+                                authority_roles: [authority].into_iter().collect(),
+                                boundedness: ceiling.boundedness.clone(),
+                                maximum_risk: ceiling.maximum_risk,
+                                maximum_context: ceiling.maximum_context,
+                                maximum_horizon: ceiling.maximum_horizon,
+                                long_context: p.long_context_eligible,
+                            },
+                        }
+                    })
+                    .collect();
+                RuntimeCatalog {
+                    runtime: rt.to_string(),
+                    revision: format!("verify-{rt}"),
+                    advertised_at: "2026-12-19T00:00:00Z".to_string(),
+                    models,
+                }
+            })
+            .collect();
+        input.pools = runtimes
+            .iter()
+            .map(|&rt| RuntimePoolState {
+                runtime: rt.to_string(),
+                admission_open: true,
+                pool_reference: None,
+                pool_kind: None,
+                entitlement_bounded: false,
+                entitlement_capacity_units: 0,
+                entitlement_remaining_units: 0,
+                pool_pressure_basis_points: 0,
+                reset_remaining_basis_points: None,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: false,
+                exhaustion_behavior: None,
+                authorized_alternatives: Vec::new(),
+                observation_revision: format!("verify-pool-{rt}"),
+                observation_source: None,
+                admission_provenance: "verify".to_string(),
+                failover_provenance: None,
+            })
+            .collect();
+        input.constraints.allowed_runtimes = runtimes.iter().map(|&s| s.to_string()).collect();
+        input
+    };
+
+    let print_top3 = |label: &str, dec: &SelectionProvenance| {
+        let mut eligible: Vec<_> = dec
+            .candidate_set
+            .iter()
+            .filter(|c| c.eligible && c.score.is_some())
+            .collect();
+        eligible.sort_by_key(|c| c.score.as_ref().unwrap().total_score_microunits);
+        eprintln!("=== {label} ===");
+        if let Some(choice) = &dec.choice {
+            eprintln!(
+                "  WINNER: {}/{}/{:?} (total={})",
+                choice.candidate.runtime,
+                choice.candidate.model,
+                choice.candidate.effort,
+                choice.total_score_microunits
+            );
+        }
+        for (i, c) in eligible.iter().take(3).enumerate() {
+            let s = c.score.as_ref().unwrap();
+            eprintln!(
+                "  #{}: {}/{}/{:?} | qual={}bp | cost={} | pool={} | trait={} | audit_disc=-{} | total={}",
+                i + 1,
+                c.candidate.runtime,
+                c.candidate.model,
+                c.candidate.effort,
+                s.posterior_quality_basis_points,
+                s.expected_total_cost_per_accepted_task_microunits,
+                s.pool_pressure_cost_microunits,
+                s.trait_risk_cost_microunits,
+                s.cross_family_audit_discount_microunits,
+                s.total_score_microunits
+            );
+        }
+    };
+
+    // 1. bounded_mechanical_edit (Low/Bounded, all 5 runtimes)
+    let d1 = select(&build(
+        "bounded_mechanical_edit",
+        RiskLevel::Low,
+        Boundedness::Bounded,
+        ContextSize::Medium,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    ))
+    .unwrap();
+    print_top3("1. bounded_mechanical_edit (Low/Bounded, 5 runtimes)", &d1);
+    assert_eq!(d1.choice.as_ref().unwrap().candidate.runtime, "deepseek");
+
+    // 2. research_synthesis (Medium/Large, 4 runtimes without DeepSeek)
+    let d2 = select(&build(
+        "research_synthesis",
+        RiskLevel::Medium,
+        Boundedness::Bounded,
+        ContextSize::Large,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        &["antigravity", "vibe", "claude-code", "codex"],
+        None,
+    ))
+    .unwrap();
+    print_top3("2. research_synthesis (Medium/Large, 4 runtimes)", &d2);
+    assert_eq!(d2.choice.as_ref().unwrap().candidate.runtime, "antigravity");
+
+    // 3. architecture_planning (High/CrossCutting/Long, 5 runtimes -> GPQA Diamond calibrated)
+    let d3 = select(&build(
+        "architecture_planning",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    ))
+    .unwrap();
+    print_top3("3. architecture_planning (High/CrossCutting/Long, GPQA calibrated)", &d3);
+    assert!(d3.choice.is_some());
+
+    // 4. precision_implementation (Critical/CrossCutting/Long, 5 runtimes -> SWE-bench + Terminal-Bench calibrated)
+    let mut impl_in = build(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    );
+    let d4 = select(&impl_in).unwrap();
+    print_top3("4. precision_implementation (Critical/CrossCutting/Long, cold start)", &d4);
+    let cold_impl_winner = d4.choice.as_ref().unwrap().candidate.clone();
+
+    // 5. Same precision_implementation after 3 observed Omission/RewardHack rejections on cold winner -> self-learning switches model
+    for idx in 0..3 {
+        impl_in.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("self-learn-{idx}"),
+            task: impl_in.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_impl_winner.clone(),
+            result: OutcomeResult::Rejected,
+            failure_class: Some(FailureClass::ModelQuality),
+            quality_failure_mode: Some(if idx == 0 {
+                QualityFailureMode::RewardHack
+            } else {
+                QualityFailureMode::Omission
+            }),
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 20_000,
+            rereview_cost_microunits: 5_000,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    let d5 = select(&impl_in).unwrap();
+    print_top3("5. precision_implementation (after 3 Omission/RewardHack outcomes -> self-learned)", &d5);
+    assert_ne!(d5.choice.as_ref().unwrap().candidate, cold_impl_winner);
+
+    // 6. Quota pressure (85% used, 90% reset window remaining on vibe + codex)
+    let mut press_in = build(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    );
+    for pool in &mut press_in.pools {
+        if matches!(pool.runtime.as_str(), "vibe" | "codex") {
+            pool.pool_pressure_basis_points = 8_500;
+            pool.reset_remaining_basis_points = Some(9_000);
+        }
+    }
+    let d6 = select(&press_in).unwrap();
+    print_top3("6. precision_implementation (vibe+codex 85% used, 90% window left)", &d6);
+    assert_eq!(d6.choice.as_ref().unwrap().candidate.runtime, "claude-code");
+
+    // 7. Reset-imminent vs distant reset (both 85% used, codex resets in 5% window, claude has 90% left)
+    let mut reset_in = build(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        &["codex", "claude-code"],
+        None,
+    );
+    for pool in &mut reset_in.pools {
+        pool.pool_pressure_basis_points = 8_500;
+        pool.reset_remaining_basis_points = Some(if pool.runtime == "codex" { 500 } else { 9_000 });
+    }
+    let d7 = select(&reset_in).unwrap();
+    print_top3("7. Reset-timing aware (both 85% used; codex resets soon 5% vs claude 90% left)", &d7);
+    assert_eq!(d7.choice.as_ref().unwrap().candidate.runtime, "codex");
 }

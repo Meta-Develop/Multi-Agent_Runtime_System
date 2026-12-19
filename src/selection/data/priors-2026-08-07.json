@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "dataset_id": "mars-runtime-model-effort-priors",
-  "revision": "2026-12-19.2",
+  "revision": "2026-12-19.3",
   "published_on": "2026-10-29",
   "objective_profiles": [
     {
@@ -2303,6 +2303,303 @@
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
+    }
+  ],
+  "public_benchmarks_evaluated_on": "2026-12-19",
+  "public_benchmarks": [
+    {
+      "task_classes": [
+        "architecture_planning",
+        "research_synthesis"
+      ],
+      "dimension": "task_quality",
+      "weight_bp": 6000,
+      "reference_lane": {
+        "runtime": "codex",
+        "model": "gpt-6.3-astra",
+        "effort": "high"
+      },
+      "max_age_days": 90,
+      "rows": [
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 966,
+            "denominator": 1000
+          },
+          "runtime": "codex",
+          "model": "gpt-6.3-astra",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 963,
+            "denominator": 1000
+          },
+          "runtime": "antigravity",
+          "model": "gemini-4-neon-high",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 945,
+            "denominator": 1000
+          },
+          "runtime": "antigravity",
+          "model": "gemini-4-carbon-medium",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 913,
+            "denominator": 1000
+          },
+          "runtime": "claude-code",
+          "model": "claude-opus-4-6",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 909,
+            "denominator": 1000
+          },
+          "runtime": "deepseek",
+          "model": "deepseek-v4-1-flash-1017",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 899,
+            "denominator": 1000
+          },
+          "runtime": "claude-code",
+          "model": "claude-sonnet-4-6",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        }
+      ],
+      "calibration_only": true
+    },
+    {
+      "task_classes": [
+        "bounded_mechanical_edit",
+        "localized_code_change",
+        "precision_implementation"
+      ],
+      "dimension": "task_quality",
+      "weight_bp": 6000,
+      "reference_lane": {
+        "runtime": "codex",
+        "model": "gpt-6.3-astra",
+        "effort": "high"
+      },
+      "max_age_days": 90,
+      "rows": [
+        {
+          "benchmark_id": "terminal-bench-4-1",
+          "benchmark_version": "v4.1",
+          "metric": "resolved",
+          "score": {
+            "numerator": 673,
+            "denominator": 1000
+          },
+          "runtime": "codex",
+          "model": "gpt-6.3-astra",
+          "requested_effort": null,
+          "source_url": "https://www.tbench.ai/leaderboard",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "terminal-bench-4-1",
+          "benchmark_version": "v4.1",
+          "metric": "resolved",
+          "score": {
+            "numerator": 652,
+            "denominator": 1000
+          },
+          "runtime": "antigravity",
+          "model": "gemini-4-neon-high",
+          "requested_effort": null,
+          "source_url": "https://www.tbench.ai/leaderboard",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "terminal-bench-4-1",
+          "benchmark_version": "v4.1",
+          "metric": "resolved",
+          "score": {
+            "numerator": 611,
+            "denominator": 1000
+          },
+          "runtime": "deepseek",
+          "model": "deepseek-v4-1-flash-1017",
+          "requested_effort": null,
+          "source_url": "https://www.tbench.ai/leaderboard",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        }
+      ],
+      "calibration_only": true
+    },
+    {
+      "task_classes": [
+        "bounded_mechanical_edit",
+        "localized_code_change",
+        "precision_implementation"
+      ],
+      "dimension": "task_quality",
+      "weight_bp": 6000,
+      "reference_lane": {
+        "runtime": "claude-code",
+        "model": "claude-opus-4-6",
+        "effort": "high"
+      },
+      "max_age_days": 90,
+      "rows": [
+        {
+          "benchmark_id": "swe-bench-verified",
+          "benchmark_version": "v2026",
+          "metric": "resolved",
+          "score": {
+            "numerator": 808,
+            "denominator": 1000
+          },
+          "runtime": "claude-code",
+          "model": "claude-opus-4-6",
+          "requested_effort": null,
+          "source_url": "https://www.swebench.com/",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "swe-bench-verified",
+          "benchmark_version": "v2026",
+          "metric": "resolved",
+          "score": {
+            "numerator": 796,
+            "denominator": 1000
+          },
+          "runtime": "claude-code",
+          "model": "claude-sonnet-4-6",
+          "requested_effort": null,
+          "source_url": "https://www.swebench.com/",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "swe-bench-verified",
+          "benchmark_version": "v2026",
+          "metric": "resolved",
+          "score": {
+            "numerator": 722,
+            "denominator": 1000
+          },
+          "runtime": "vibe",
+          "model": "devstral-2",
+          "requested_effort": null,
+          "source_url": "https://www.swebench.com/",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        }
+      ],
+      "calibration_only": true
+    },
+    {
+      "task_classes": [
+        "localized_code_change",
+        "precision_implementation"
+      ],
+      "dimension": "task_quality",
+      "weight_bp": 4000,
+      "reference_lane": {
+        "runtime": "claude-code",
+        "model": "claude-opus-4-6",
+        "effort": "high"
+      },
+      "max_age_days": 90,
+      "rows": [
+        {
+          "benchmark_id": "terminal-bench-2-0",
+          "benchmark_version": "v2.0",
+          "metric": "resolved",
+          "score": {
+            "numerator": 654,
+            "denominator": 1000
+          },
+          "runtime": "claude-code",
+          "model": "claude-opus-4-6",
+          "requested_effort": null,
+          "source_url": "https://www.tbench.ai/leaderboard",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "terminal-bench-2-0",
+          "benchmark_version": "v2.0",
+          "metric": "resolved",
+          "score": {
+            "numerator": 591,
+            "denominator": 1000
+          },
+          "runtime": "claude-code",
+          "model": "claude-sonnet-4-6",
+          "requested_effort": null,
+          "source_url": "https://www.tbench.ai/leaderboard",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        }
+      ],
+      "calibration_only": true
     }
   ]
 }

@@ -11921,6 +11921,7 @@ mod selection_policy_tests {
                 parent_result: Some(OutcomeResult::Accepted),
                 parent_cause: None,
                 failure_class: None,
+                quality_failure_mode: None,
                 costs: complete_attempt_costs(),
                 parent_phase_continuation: None,
             };
@@ -12078,6 +12079,7 @@ mod selection_policy_tests {
             parent_result: None,
             parent_cause: None,
             failure_class: None,
+            quality_failure_mode: None,
             costs: complete_attempt_costs(),
             parent_phase_continuation: None,
         };

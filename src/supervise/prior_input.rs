@@ -383,6 +383,8 @@ fn bind_from_bytes(
     priors.public_benchmarks = snapshot.public_benchmarks;
     if !priors.public_benchmarks.is_empty() {
         priors.public_benchmarks_evaluated_on = evaluated_on.map(str::to_string);
+    } else {
+        priors.public_benchmarks_evaluated_on = None;
     }
     priors.dataset_id = snapshot.dataset_id;
     priors.revision = snapshot.revision;

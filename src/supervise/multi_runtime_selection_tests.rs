@@ -852,6 +852,7 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
             parent_result: None,
             parent_cause: None,
             failure_class: None,
+            quality_failure_mode: None,
             costs: super::super::outcome_history::AttemptAttributableCosts {
                 execution_cost_microunits: Some(execution_cost_microunits),
                 review_cost_microunits: Some(25_000),
