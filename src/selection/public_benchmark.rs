@@ -47,6 +47,10 @@ fn is_default_weight_bp(weight_bp: &u16) -> bool {
     *weight_bp == default_weight_bp()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Which behavioral or capability axis a public benchmark snapshot measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +86,10 @@ pub struct PublicBenchmarkSnapshot {
         skip_serializing_if = "is_default_weight_bp"
     )]
     pub weight_bp: u16,
+    /// When true, this snapshot only calibrates provisional (`sample_size == 1`) class-fit priors
+    /// and never participates in unknown-model eligibility gates or synthetic model creation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub calibration_only: bool,
     #[serde(default)]
     pub reference_lane: Option<CandidateKey>,
     /// Both publication and read dates must be within this inclusive window
@@ -256,6 +264,67 @@ impl PublicBenchmarkSnapshot {
         })
     }
 
+    /// Relative quality ratio for calibrating provisional (`sample_size == 1`) class-fit priors.
+    /// Matches exact effort first, then effort-agnostic (`requested_effort: None`) model rows.
+    fn relative_quality_for_calibration(
+        &self,
+        candidate: &CandidateKey,
+        as_of: &str,
+    ) -> Option<u16> {
+        self.validate().ok()?;
+        let reference_key = self.reference_lane.as_ref()?;
+        let reference = self
+            .rows
+            .iter()
+            .find(|row| row.matches(reference_key))
+            .or_else(|| {
+                self.rows.iter().find(|row| {
+                    row.runtime == reference_key.runtime
+                        && row.model == reference_key.model
+                        && row.requested_effort.is_none()
+                })
+            })?;
+        let lane = self
+            .rows
+            .iter()
+            .find(|row| row.matches(candidate))
+            .or_else(|| {
+                self.rows.iter().find(|row| {
+                    row.runtime == candidate.runtime
+                        && row.model == candidate.model
+                        && row.requested_effort.is_none()
+                })
+            })?;
+        if lane.benchmark_id != reference.benchmark_id
+            || lane.benchmark_version != reference.benchmark_version
+            || lane.metric != reference.metric
+            || reference.score.numerator == 0
+            || self.max_age_days == 0
+            || self.max_age_days > 90
+        {
+            return None;
+        }
+        let as_of = day_number(as_of).ok()?;
+        for row in [lane, reference] {
+            if row.score.denominator == 0 || row.score.numerator > row.score.denominator {
+                return None;
+            }
+            let published = day_number(&row.published_on).ok()?;
+            let read = day_number(&row.read_on).ok()?;
+            if published > read
+                || read > as_of
+                || as_of.checked_sub(published)? > u32::from(self.max_age_days)
+                || as_of.checked_sub(read)? > u32::from(self.max_age_days)
+            {
+                return None;
+            }
+        }
+        let numerator = u128::from(lane.score.numerator) * u128::from(reference.score.denominator);
+        let denominator =
+            u128::from(lane.score.denominator) * u128::from(reference.score.numerator);
+        Some(((numerator * 10_000 / denominator).min(10_000)) as u16)
+    }
+
     /// Derive a fresh absolute risk score (`10_000 - score_bp`) for `Completeness` or
     /// `Integrity` benchmarks. Matches exact effort first, then effort-agnostic rows (`None`).
     fn behavioral_risk_bp(&self, candidate: &CandidateKey, as_of: &str) -> Option<u16> {
@@ -354,7 +423,9 @@ impl PriorDataset {
     ) -> bool {
         self.public_benchmarks
             .iter()
-            .filter(|snapshot| snapshot.dimension == BenchmarkDimension::TaskQuality)
+            .filter(|snapshot| {
+                !snapshot.calibration_only && snapshot.dimension == BenchmarkDimension::TaskQuality
+            })
             .any(|snapshot| {
                 // Task scope survives deletion of candidate rows and model identities.
                 snapshot.task_classes.contains(&task.task_class)
@@ -389,7 +460,8 @@ impl PriorDataset {
         let mut cost_weight = 0u128;
         let mut weighted_cost = 0u128;
         for snapshot in &self.public_benchmarks {
-            if snapshot.dimension != BenchmarkDimension::TaskQuality
+            if snapshot.calibration_only
+                || snapshot.dimension != BenchmarkDimension::TaskQuality
                 || !snapshot.task_classes.contains(&task.task_class)
                 || !snapshot.rows.iter().any(|row| row.matches(candidate))
             {
@@ -460,6 +532,38 @@ impl PriorDataset {
         }
     }
 
+    /// Weighted multi-benchmark relative quality (`0..=10_000` bp) used to calibrate
+    /// provisional (`sample_size == 1`) class-fit priors across all fresh `TaskQuality`
+    /// snapshots matching `task.task_class` and `candidate`.
+    pub fn benchmark_calibrated_quality_bp(
+        &self,
+        candidate: &CandidateKey,
+        task: &TaskProfile,
+    ) -> Option<u16> {
+        self.validate_public_benchmarks().ok()?;
+        let as_of = self
+            .public_benchmarks_evaluated_on
+            .as_deref()
+            .unwrap_or(&self.published_on);
+        let mut total_weight = 0u128;
+        let mut weighted_quality = 0u128;
+        for snapshot in &self.public_benchmarks {
+            if snapshot.dimension != BenchmarkDimension::TaskQuality
+                || !snapshot.task_classes.contains(&task.task_class)
+            {
+                continue;
+            }
+            let Some(quality_bp) = snapshot.relative_quality_for_calibration(candidate, as_of)
+            else {
+                continue;
+            };
+            let w = u128::from(snapshot.weight_bp);
+            total_weight += w;
+            weighted_quality += w * u128::from(quality_bp);
+        }
+        (total_weight > 0).then(|| (weighted_quality / total_weight).min(10_000) as u16)
+    }
+
     pub(crate) fn public_benchmark_efforts(
         &self,
         runtime: &str,
@@ -488,11 +592,9 @@ impl PriorDataset {
     /// Create bounded, execution-only identities for new lanes. Existing operator
     /// rows (including prohibitions, authority and reviewer strength) are untouched.
     pub(crate) fn add_public_benchmark_models(&mut self) {
-        for snapshot in self
-            .public_benchmarks
-            .iter()
-            .filter(|snapshot| snapshot.dimension == BenchmarkDimension::TaskQuality)
-        {
+        for snapshot in self.public_benchmarks.iter().filter(|snapshot| {
+            !snapshot.calibration_only && snapshot.dimension == BenchmarkDimension::TaskQuality
+        }) {
             for row in &snapshot.rows {
                 if self
                     .models
@@ -549,6 +651,7 @@ pub(crate) mod tests {
                 .collect(),
             dimension: BenchmarkDimension::TaskQuality,
             weight_bp: 10_000,
+            calibration_only: false,
             reference_lane: Some(CandidateKey {
                 runtime: "codex".into(),
                 model: "synthetic-reference".into(),
@@ -562,6 +665,7 @@ pub(crate) mod tests {
     fn input() -> selection::SelectionInput {
         let mut input = selection::selection_test_base_input();
         input.priors.published_on = "2026-11-03".into();
+        input.priors.public_benchmarks_evaluated_on = None;
         input.priors.public_benchmarks = vec![synthetic_snapshot()];
         input.priors.add_public_benchmark_models();
         input.catalogs.truncate(1);

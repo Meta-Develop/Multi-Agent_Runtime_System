@@ -386,6 +386,7 @@ fn public_benchmark_snapshot() -> Value {
     schema["properties"]["dimension"] =
         enum_schema(&["task_quality", "completeness", "integrity"]);
     schema["properties"]["weight_bp"] = json!({"type": "integer", "minimum": 1, "maximum": 10_000});
+    schema["properties"]["calibration_only"] = json!({"type": "boolean"});
     schema["properties"]["reference_lane"] = nullable(candidate_key());
     schema["properties"]["max_age_days"] = json!({"type": "integer", "minimum": 1, "maximum": 90});
     schema
@@ -1055,7 +1056,7 @@ mod tests {
                     } else if path == format!("{priors_path}/properties/models/items") {
                         &["omission_risk_bp", "reward_hack_risk_bp"][..]
                     } else if path == benchmark_path {
-                        &["dimension", "weight_bp", "reference_lane", "max_age_days"][..]
+                        &["dimension", "weight_bp", "calibration_only", "reference_lane", "max_age_days"][..]
                     } else if path == benchmark_row_path {
                         &["requested_effort", "cost_per_task_microunits"][..]
                     } else if path == policy_path {

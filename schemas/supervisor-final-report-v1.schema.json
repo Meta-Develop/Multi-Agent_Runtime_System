@@ -22054,6 +22054,9 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "calibration_only": {
+                                      "type": "boolean"
+                                    },
                                     "dimension": {
                                       "enum": [
                                         "task_quality",

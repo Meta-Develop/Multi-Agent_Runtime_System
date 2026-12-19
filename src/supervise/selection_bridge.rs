@@ -8896,6 +8896,7 @@ pub(super) mod tests {
             parent_result: Some(result),
             parent_cause: Some("parent_terminal_result".to_string()),
             failure_class,
+            quality_failure_mode: None,
             costs: AttemptAttributableCosts {
                 execution_cost_microunits: Some(50_000),
                 review_cost_microunits: Some(10_000),

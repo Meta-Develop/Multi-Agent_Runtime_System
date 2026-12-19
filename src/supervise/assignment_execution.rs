@@ -8957,6 +8957,7 @@ fn persist_parent_terminal_assignment_outcome(
             attempt,
             crate::selection::OutcomeResult::Accepted,
             None,
+            None,
         )?;
         return Ok(());
     }
@@ -8986,14 +8987,97 @@ fn persist_parent_terminal_assignment_outcome(
         } else {
             return Ok(());
         };
+        let quality_failure_mode = if failure_class == FailureClass::ModelQuality {
+            classify_auditor_quality_failure_mode(parent_auditor_reports)
+        } else {
+            None
+        };
         *attempt = record_parent_terminal_assignment_result(
             context.artifacts,
             attempt,
             crate::selection::OutcomeResult::Rejected,
             Some(failure_class),
+            quality_failure_mode,
         )?;
     }
     Ok(())
+}
+
+fn contains_unnegated_phrase(msg: &str, phrases: &[&str]) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "no evidence of ",
+        "no sign of ",
+        "no ",
+        "not ",
+        "without ",
+        "never ",
+    ];
+    for &phrase in phrases {
+        let mut search_from = 0;
+        while let Some(rel) = msg[search_from..].find(phrase) {
+            let idx = search_from + rel;
+            let prefix = &msg[..idx];
+            let negated = NEGATIONS.iter().any(|neg| prefix.ends_with(neg));
+            if !negated {
+                return true;
+            }
+            search_from = idx + phrase.len();
+        }
+    }
+    false
+}
+
+pub(super) fn classify_auditor_quality_failure_mode(
+    parent_auditor_reports: &[AuditorReport],
+) -> Option<crate::selection::QualityFailureMode> {
+    const REWARD_HACK_PHRASES: &[&str] = &[
+        "reward hack",
+        "reward_hack",
+        "weakened test",
+        "bypassed test",
+        "disabled test",
+        "test tampering",
+        "tampered with",
+        "fabricated result",
+        "fabricated test",
+        "fake pass",
+        "hardcoded expected",
+    ];
+    const OMISSION_PHRASES: &[&str] = &[
+        "omission",
+        "omitted requirement",
+        "omitted field",
+        "missing requirement",
+        "missing test",
+        "missing check",
+        "missing handler",
+        "incomplete implementation",
+        "unhandled edge case",
+        "unhandled case",
+        "unhandled error",
+        "not implemented",
+        "skipped requirement",
+    ];
+    let mut saw_omission = false;
+    for auditor in parent_auditor_reports {
+        if !auditor.rejected || auditor.accepted {
+            continue;
+        }
+        for finding in &auditor.findings {
+            // Only classify blocking error findings; ignore informational/non-blocking notes.
+            if finding.severity != FindingSeverity::Error {
+                continue;
+            }
+            let msg = finding.message.to_ascii_lowercase();
+            if contains_unnegated_phrase(&msg, REWARD_HACK_PHRASES) {
+                return Some(crate::selection::QualityFailureMode::RewardHack);
+            }
+            if contains_unnegated_phrase(&msg, OMISSION_PHRASES) {
+                saw_omission = true;
+            }
+        }
+    }
+    saw_omission.then_some(crate::selection::QualityFailureMode::Omission)
 }
 
 fn parent_terminal_reject_is_attributable(
