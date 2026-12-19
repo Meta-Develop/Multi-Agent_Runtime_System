@@ -502,11 +502,11 @@ impl RuntimeCapabilities {
         ..Self::GROK
     };
 
-    /// Exact contained ACP leaf launches use parent identity/schema/usage evidence.
-    /// This grants no all-tool callback, headless usage parser or session reuse.
+    /// Exact contained ACP leaf launches use parent identity/schema evidence.
+    /// ACP retains cost ticks without native token counters, so usage reporting
+    /// stays `None` until verified token accounting exists.
     pub(crate) const GROK_ACP: Self = Self {
         side_effect_confinement: SideEffectConfinement::Verified,
-        usage_reporting: UsageReporting::PerTurn,
         session_resume: SessionResume::Unsupported,
         ..Self::GROK
     };
@@ -522,10 +522,12 @@ impl RuntimeCapabilities {
 
     /// Cursor capabilities after the pinned source bridge, parent ACK protocol,
     /// selected managed account, and native process confinement are all bound.
-    /// The generic Cursor adapter never receives this row.
+    /// The generic Cursor adapter never receives this row; managed launches
+    /// reject resume overrides.
     pub(crate) const CURSOR_MANAGED: Self = Self {
         side_effect_confinement: SideEffectConfinement::Verified,
         usage_reporting: UsageReporting::PerTurn,
+        session_resume: SessionResume::Unsupported,
         ..Self::CURSOR
     };
 
@@ -562,10 +564,12 @@ impl RuntimeCapabilities {
     };
 
     /// Managed Gemini CLI worker capabilities after selection evidence, private
-    /// Code Assist bridge telemetry, and outer confinement are bound.
+    /// Code Assist bridge telemetry, and outer confinement are bound. Managed
+    /// launches always start a fresh session.
     pub(crate) const GEMINI_MANAGED: Self = Self {
         side_effect_confinement: SideEffectConfinement::Verified,
         usage_reporting: UsageReporting::PerTurn,
+        session_resume: SessionResume::Unsupported,
         ..Self::GEMINI_CLI
     };
 
@@ -628,9 +632,11 @@ impl RuntimeCapabilities {
     };
 
     /// Per-launch managed Antigravity capabilities after the exact immutable
-    /// writable launch contract and outer confinement are proved.
+    /// writable launch contract and outer confinement are proved. The immutable
+    /// managed argument template does not permit session resume.
     pub(crate) const ANTIGRAVITY_MANAGED: Self = Self {
         side_effect_confinement: SideEffectConfinement::Verified,
+        session_resume: SessionResume::Unsupported,
         ..Self::ANTIGRAVITY
     };
 
@@ -1287,16 +1293,30 @@ mod tests {
                 "{} managed contract must never bypass primary-worktree callback gate",
                 row.adapter
             );
-            assert_ne!(
-                managed.usage_reporting,
-                UsageReporting::None,
-                "{} managed contract must declare verified usage reporting",
-                row.adapter
-            );
+            if row.adapter == AdapterId::Grok {
+                assert_eq!(
+                    managed.usage_reporting,
+                    UsageReporting::None,
+                    "Grok ACP must keep UsageReporting::None while ACP excludes token counters"
+                );
+            } else {
+                assert_ne!(
+                    managed.usage_reporting,
+                    UsageReporting::None,
+                    "{} managed contract must declare verified usage reporting",
+                    row.adapter
+                );
+            }
             if row.adapter != AdapterId::Codex {
                 assert!(
                     !row.admits_worktree_writable,
                     "{} static matrix row must remain fail-closed until per-launch proof",
+                    row.adapter
+                );
+                assert_eq!(
+                    managed.session_resume,
+                    SessionResume::Unsupported,
+                    "{} managed worktree contract must not claim session_resume",
                     row.adapter
                 );
             }
@@ -1311,7 +1331,11 @@ mod tests {
         );
         assert_eq!(
             RuntimeCapabilities::GROK_ACP.usage_reporting,
-            UsageReporting::PerTurn
+            UsageReporting::None
+        );
+        assert_eq!(
+            RuntimeCapabilities::GROK_HEADLESS.usage_reporting,
+            UsageReporting::None
         );
         assert_eq!(
             RuntimeCapabilities::CLAUDE_CODE_MANAGED.usage_reporting,
@@ -1329,5 +1353,14 @@ mod tests {
             RuntimeCapabilities::DEEPSEEK_WRITABLE_QUALIFICATION.usage_reporting,
             UsageReporting::Aggregate
         );
+        for static_caps in [
+            RuntimeCapabilities::CURSOR,
+            RuntimeCapabilities::GEMINI_CLI,
+            RuntimeCapabilities::ANTIGRAVITY,
+            RuntimeCapabilities::CLAUDE_CODE,
+            RuntimeCapabilities::GROK,
+        ] {
+            assert_eq!(static_caps.session_resume, SessionResume::Supported);
+        }
     }
 }

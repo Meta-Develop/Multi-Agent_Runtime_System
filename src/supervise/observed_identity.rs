@@ -770,5 +770,60 @@ mod tests {
             RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
         assert!(truncated.model.is_none());
         assert!(truncated.model_basis.is_none());
+
+        // Contradicted stream model must never attest observed model.
+        let contradicted_stream = format!(
+            "{}\n{}\n",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-2",
+                "init": {"model": "gemini-2.5-flash", "cwd": cwd_str}
+            }),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-2",
+                    "status": "SUCCESS",
+                    "response": "done",
+                    "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                }
+            })
+        );
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_for_test(contradicted_stream.as_bytes().to_vec()),
+        );
+        run.stdout.target_launch_attempted = true;
+        let contradicted =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert!(contradicted.model.is_none());
+        assert!(contradicted.model_basis.is_none());
+
+        // Stream naming a different workspace must never attest observed model.
+        let other_dir = tempfile::tempdir().expect("other tempdir");
+        let wrong_cwd_stream = format!(
+            "{}\n{}\n",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-3",
+                "init": {"model": "gemini-2.5-pro", "cwd": other_dir.path().to_string_lossy()}
+            }),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-3",
+                    "status": "SUCCESS",
+                    "response": "done",
+                    "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                }
+            })
+        );
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_for_test(wrong_cwd_stream.as_bytes().to_vec()),
+        );
+        run.stdout.target_launch_attempted = true;
+        let wrong_cwd =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert!(wrong_cwd.model.is_none());
+        assert!(wrong_cwd.model_basis.is_none());
     }
 }

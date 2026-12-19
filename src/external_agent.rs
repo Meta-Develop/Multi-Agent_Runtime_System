@@ -6447,7 +6447,12 @@ impl ExternalAgentRun {
             mode,
         )
         .ok()?;
-        if !parsed.completed || parsed.model_contradicted {
+        let canonical_spec_cwd = std::fs::canonicalize(&spec.cwd).ok()?;
+        let canonical_init_cwd = std::fs::canonicalize(&parsed.cwd).ok()?;
+        if !parsed.completed
+            || parsed.model_contradicted
+            || canonical_init_cwd != canonical_spec_cwd
+        {
             return None;
         }
         Some(parsed)
