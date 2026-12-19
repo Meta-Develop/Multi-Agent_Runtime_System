@@ -8989,6 +8989,10 @@ fn codex_app_server_argv(
         "image_generation",
         "multi_agent",
         "goals",
+        // Under rootless systemd `PrivateDevices=yes`, `/dev/ptmx` cannot allocate PTYs
+        // (`unifiedExecStartup` fails in 0ms with ENOENT/out-of-pty); disabling `unified_exec`
+        // keeps `PrivateDevices=yes` intact while using non-PTY pipe execution.
+        "unified_exec",
     ] {
         argv.push(OsString::from("--disable"));
         argv.push(OsString::from(feature));
