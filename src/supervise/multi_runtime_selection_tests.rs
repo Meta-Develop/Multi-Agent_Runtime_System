@@ -983,11 +983,14 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         .iter()
         .find(|eval| eval.candidate == candidate_a)
         .context("degraded candidate evaluation")?;
-    if let Some(score) = degraded_eval.score.as_ref() {
+    let degraded_posterior = degraded_eval
+        .score
+        .as_ref()
+        .map(|score| score.posterior_quality_basis_points);
+    if let Some(posterior) = degraded_posterior {
         assert!(
-            score.posterior_quality_basis_points < baseline_posterior,
-            "persisted failures must degrade posterior quality ({} >= {baseline_posterior})",
-            score.posterior_quality_basis_points
+            posterior < baseline_posterior,
+            "persisted failures must degrade posterior quality ({posterior} >= {baseline_posterior})"
         );
     } else {
         assert!(
@@ -1056,14 +1059,21 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
             .candidate,
         candidate_b
     );
+    let noisy_eval = noisy_decision
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate == candidate_a)
+        .context("noisy candidate evaluation")?;
     assert_eq!(
-        noisy_decision
-            .candidate_set
-            .iter()
-            .find(|eval| eval.candidate == candidate_a)
-            .and_then(|eval| eval.score.as_ref())
+        noisy_eval
+            .score
+            .as_ref()
             .map(|score| score.posterior_quality_basis_points),
-        Some(degraded_posterior)
+        degraded_posterior
+    );
+    assert_eq!(
+        noisy_eval.ineligibility_reasons,
+        degraded_eval.ineligibility_reasons
     );
     Ok(())
 }
