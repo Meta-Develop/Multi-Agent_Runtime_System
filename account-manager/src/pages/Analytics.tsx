@@ -2,7 +2,9 @@ import { useContext, useEffect, useState } from 'react'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import {
+  computeCostAndTokenSummary,
   computeDonutSegments,
+  computeModelSelectionShare,
   computeQuotaUtilizationSummary,
   computeRunAndReviewOutcomes,
   computeRuntimeSelectionShare,
@@ -30,6 +32,12 @@ const BAR_COLORS = [
   'bg-ink-muted',
   'bg-danger',
 ] as const
+
+function formatUsd(value: number): string {
+  if (value === 0) return '$0.00'
+  if (value < 0.01) return `$${value.toFixed(4)}`
+  return `$${value.toFixed(2)}`
+}
 
 type RunSource =
   | { kind: 'session-list'; routeLabel: string; hasMore: boolean }
@@ -134,6 +142,9 @@ export default function Analytics() {
 
   const runtimeShare = computeRuntimeSelectionShare(runs)
   const donutSegments = computeDonutSegments(runtimeShare.slices, 40)
+  const modelShare = computeModelSelectionShare(runs)
+  const modelDonutSegments = computeDonutSegments(modelShare.slices, 40)
+  const costSummary = computeCostAndTokenSummary(runs)
   const { runs: runOutcomes, reviews: reviewOutcomes } =
     computeRunAndReviewOutcomes(runs)
   const quotaSummary = computeQuotaUtilizationSummary(quota)
@@ -189,8 +200,7 @@ export default function Analytics() {
                 Runtime Selection Share
               </h2>
               <p className="mt-0.5 text-xs text-ink-muted">
-                Per-run concrete model slugs are not yet emitted on the session
-                wire; chart reflects observed runtimes only.
+                Observed execution runtimes across the sampled runs.
               </p>
             </div>
             {hasObservedRuns && (
@@ -362,6 +372,213 @@ export default function Analytics() {
                   </>
                 )}
               </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Model Selection Share & API-Equivalent Cost/Token Usage */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <section
+          aria-labelledby="analytics-model-heading"
+          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2
+                id="analytics-model-heading"
+                className="text-sm font-semibold text-ink"
+              >
+                Model Selection Share
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                Distinct (run, role, model) occurrences across finalized
+                process-observed roles; per-call frequencies are deduplicated by
+                role.
+              </p>
+            </div>
+            {hasObservedRuns && modelShare.observedRuns > 0 && (
+              <span className="rounded bg-surface px-2 py-0.5 text-xs font-medium text-ink-muted">
+                {modelShare.totalOccurrences} role-model{' '}
+                {modelShare.totalOccurrences === 1
+                  ? 'occurrence'
+                  : 'occurrences'}
+              </span>
+            )}
+          </div>
+
+          {runsLoading ? (
+            <p className="mt-6 text-sm text-ink-muted" role="status">
+              Loading model observations…
+            </p>
+          ) : !hasObservedRuns ? (
+            <p className="mt-6 text-sm text-ink-muted">
+              Model selection share is unavailable until a session route is
+              observed.
+            </p>
+          ) : modelShare.observedRuns === 0 ? (
+            <p className="mt-6 text-sm text-ink-muted">
+              Model selection telemetry is unavailable for the observed runs.
+            </p>
+          ) : (
+            <div className="mt-5 space-y-3">
+              <div className="flex flex-col items-center gap-6 sm:flex-row">
+                <svg
+                  role="img"
+                  aria-label="Model selection share donut chart"
+                  viewBox="0 0 100 100"
+                  className="h-36 w-36 shrink-0 -rotate-90"
+                >
+                  <circle
+                    cx="50"
+                    cy="50"
+                    r="40"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="14"
+                    className="text-surface"
+                  />
+                  {modelDonutSegments.map((seg, idx) => (
+                    <circle
+                      key={seg.id}
+                      cx="50"
+                      cy="50"
+                      r="40"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="14"
+                      strokeDasharray={seg.dashArray}
+                      strokeDashoffset={seg.dashOffset}
+                      className={DONUT_COLORS[idx % DONUT_COLORS.length]}
+                    />
+                  ))}
+                </svg>
+                <ul className="w-full space-y-2 text-sm">
+                  {modelShare.slices.map((slice, idx) => (
+                    <li
+                      key={slice.id}
+                      className="flex items-center justify-between gap-2"
+                    >
+                      <span className="flex items-center gap-2 font-mono text-xs text-ink">
+                        <span
+                          aria-hidden="true"
+                          className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${BAR_COLORS[idx % BAR_COLORS.length]}`}
+                        />
+                        {slice.label}
+                      </span>
+                      <span className="font-mono text-xs text-ink-muted">
+                        {slice.count} ({slice.percent}%)
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              {modelShare.unobservedRuns > 0 && (
+                <p className="text-xs text-ink-muted">
+                  {modelShare.unobservedRuns} of {modelShare.totalRuns} run(s)
+                  had no observed model telemetry; chart reflects observed
+                  finalized runs only.
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+
+        <section
+          aria-labelledby="analytics-cost-heading"
+          className="rounded-lg border border-border-subtle bg-surface-raised p-5"
+        >
+          <h2
+            id="analytics-cost-heading"
+            className="text-sm font-semibold text-ink"
+          >
+            API-Equivalent Cost &amp; Token Usage
+          </h2>
+          <p className="mt-0.5 text-xs text-ink-muted">
+            Run-level totals reflect reported finalized figures only; withheld
+            aggregate costs are never reconstructed from role rows.
+          </p>
+
+          {runsLoading ? (
+            <p className="mt-4 text-sm text-ink-muted" role="status">
+              Loading cost and token observations…
+            </p>
+          ) : !hasObservedRuns ? (
+            <p className="mt-4 text-sm text-ink-muted">
+              Cost and token usage are unavailable until a session route is
+              observed.
+            </p>
+          ) : costSummary.observedCostRuns === 0 &&
+            costSummary.observedTokenRuns === 0 &&
+            costSummary.roleBreakdown.length === 0 &&
+            costSummary.completeUsageRuns === 0 &&
+            costSummary.incompleteUsageRuns === 0 ? (
+            <p className="mt-4 text-sm text-ink-muted">
+              Cost and token telemetry are unavailable for the observed runs.
+            </p>
+          ) : (
+            <div className="mt-4 space-y-4">
+              <dl className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded border border-border-subtle bg-surface px-3 py-2">
+                  <dt className="text-ink-muted">Observed Cost (USD)</dt>
+                  <dd className="mt-0.5 font-mono text-base font-semibold text-ink">
+                    {costSummary.totalCostUsd !== null
+                      ? formatUsd(costSummary.totalCostUsd)
+                      : 'Unavailable'}
+                  </dd>
+                  <p className="mt-0.5 text-[11px] text-ink-muted">
+                    {costSummary.observedCostRuns} of {costSummary.totalRuns}{' '}
+                    run(s) observed
+                  </p>
+                </div>
+                <div className="rounded border border-border-subtle bg-surface px-3 py-2">
+                  <dt className="text-ink-muted">Observed Tokens</dt>
+                  <dd className="mt-0.5 font-mono text-base font-semibold text-ink">
+                    {costSummary.totalTokens !== null
+                      ? costSummary.totalTokens.toLocaleString('en-US')
+                      : 'Unavailable'}
+                  </dd>
+                  <p className="mt-0.5 text-[11px] text-ink-muted">
+                    {costSummary.observedTokenRuns} of {costSummary.totalRuns}{' '}
+                    run(s) observed
+                  </p>
+                </div>
+              </dl>
+
+              <p className="text-xs text-ink-muted">
+                Usage completeness: {costSummary.completeUsageRuns} complete,{' '}
+                {costSummary.incompleteUsageRuns} incomplete,{' '}
+                {costSummary.unknownCompletenessRuns} unknown.
+              </p>
+
+              {costSummary.roleBreakdown.length > 0 && (
+                <div className="border-t border-border-subtle pt-3">
+                  <p className="mb-2 text-xs font-medium text-ink">
+                    Process-Observed Role Breakdown
+                  </p>
+                  <ul className="space-y-2 text-xs">
+                    {costSummary.roleBreakdown.map((role) => (
+                      <li
+                        key={role.role}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded bg-surface px-2.5 py-1.5"
+                      >
+                        <span className="font-mono font-medium text-ink">
+                          {role.role}
+                        </span>
+                        <span className="font-mono text-ink-muted">
+                          {role.totalCostUsd !== null
+                            ? formatUsd(role.totalCostUsd)
+                            : 'cost n/a'}{' '}
+                          ·{' '}
+                          {role.totalTokens !== null
+                            ? `${role.totalTokens.toLocaleString('en-US')} tok`
+                            : 'tokens n/a'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </section>

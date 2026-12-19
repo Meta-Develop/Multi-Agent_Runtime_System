@@ -1,6 +1,80 @@
 //! Additive operator evidence v1 from producer e1110ca4. No raw native reports.
 use super::{actions::hash_id, run_id, token, SessionRun};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const TELEMETRY_ROLES: &[&str] = &[
+    "supervisor",
+    "child_orchestrator",
+    "worker",
+    "gate_classifier",
+    "auditor",
+    "researcher",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleTelemetry {
+    pub models: Vec<String>,
+    pub cost_usd: Option<f64>,
+    pub total_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarsTelemetry {
+    pub models: Vec<String>,
+    pub roles: BTreeMap<String, RoleTelemetry>,
+    pub total_cost_usd: Option<f64>,
+    pub total_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub usage_complete: Option<bool>,
+}
+
+fn valid_model_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+fn valid_nonneg_cost(cost: Option<f64>) -> bool {
+    cost.is_none_or(|c| c.is_finite() && c >= 0.0)
+}
+
+impl MarsTelemetry {
+    pub(super) fn valid(&self) -> bool {
+        if self.models.len() > 32
+            || !self.models.iter().all(|m| valid_model_slug(m))
+            || !valid_nonneg_cost(self.total_cost_usd)
+            || self.roles.len() > TELEMETRY_ROLES.len()
+        {
+            return false;
+        }
+        let mut union = BTreeSet::new();
+        for (role, entry) in &self.roles {
+            if !TELEMETRY_ROLES.contains(&role.as_str())
+                || entry.models.len() > 32
+                || !entry.models.iter().all(|m| valid_model_slug(m))
+                || !valid_nonneg_cost(entry.cost_usd)
+            {
+                return false;
+            }
+            for model in &entry.models {
+                union.insert(model.as_str());
+            }
+        }
+        if union.len() > 32 {
+            return false;
+        }
+        let top_models: Vec<&str> = self.models.iter().map(String::as_str).collect();
+        let expected_models: Vec<&str> = union.into_iter().collect();
+        top_models == expected_models
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -251,4 +325,11 @@ pub(super) fn valid_run(run: &SessionRun) -> bool {
         && (m.operator_evidence.is_none()
             || m.runtime.as_deref() != Some("fake")
             || m.source_report_success.is_none())
+        && m.telemetry.as_ref().is_none_or(|t| {
+            m.available
+                && matches!(m.lifecycle, Some(super::Lifecycle::Finalized))
+                && m.final_report_exists == Some(true)
+                && m.runtime.as_deref().is_some_and(|r| r != "fake")
+                && t.valid()
+        })
 }

@@ -11,8 +11,38 @@ export interface RuntimeShareSlice {
 export interface RuntimeSelectionSummary {
   totalRuns: number
   slices: RuntimeShareSlice[]
-  /** SessionRun.mars does not carry per-run model slugs on the current wire protocol. */
-  modelSelectionObservable: false
+}
+
+export interface ModelSelectionSummary {
+  totalRuns: number
+  observedRuns: number
+  unobservedRuns: number
+  /** Count of distinct (run, role, model) occurrences across process-observed roles. */
+  totalOccurrences: number
+  slices: RuntimeShareSlice[]
+}
+
+export interface RoleCostEntry {
+  role: string
+  observedCostRuns: number
+  totalCostUsd: number | null
+  observedTokenRuns: number
+  totalTokens: number | null
+  models: string[]
+}
+
+export interface CostAndTokenSummary {
+  totalRuns: number
+  observedCostRuns: number
+  unobservedCostRuns: number
+  observedTokenRuns: number
+  unobservedTokenRuns: number
+  completeUsageRuns: number
+  incompleteUsageRuns: number
+  unknownCompletenessRuns: number
+  totalCostUsd: number | null
+  totalTokens: number | null
+  roleBreakdown: RoleCostEntry[]
 }
 
 export interface RunOutcomeBreakdown {
@@ -91,7 +121,199 @@ export function computeRuntimeSelectionShare(
   return {
     totalRuns,
     slices,
-    modelSelectionObservable: false,
+  }
+}
+
+/**
+ * Aggregate concrete model participation across finalized runs with
+ * process-observed role telemetry. Each distinct `(run, role, model)` tuple
+ * is counted once because the producer deduplicates per-role models.
+ */
+export function computeModelSelectionShare(
+  runs: readonly SessionRun[],
+): ModelSelectionSummary {
+  const counts = new Map<string, number>()
+  let observedRuns = 0
+  let totalOccurrences = 0
+
+  for (const run of runs) {
+    const roles = run.mars?.telemetry?.roles
+    if (!roles) continue
+    let runObserved = false
+    for (const entry of Object.values(roles)) {
+      const uniqueModels = new Set(
+        entry.models.map((m) => m.trim()).filter((m) => m.length > 0),
+      )
+      for (const model of uniqueModels) {
+        counts.set(model, (counts.get(model) ?? 0) + 1)
+        totalOccurrences += 1
+        runObserved = true
+      }
+    }
+    if (runObserved) {
+      observedRuns += 1
+    }
+  }
+
+  const slices: RuntimeShareSlice[] = Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([id, count]) => ({
+      id,
+      label: id,
+      count,
+      percent:
+        totalOccurrences > 0
+          ? Math.round((count / totalOccurrences) * 1000) / 10
+          : 0,
+    }))
+
+  return {
+    totalRuns: runs.length,
+    observedRuns,
+    unobservedRuns: runs.length - observedRuns,
+    totalOccurrences,
+    slices,
+  }
+}
+
+/**
+ * Aggregate observed run-level API-equivalent cost, token usage, and
+ * completeness independently. Withheld run-level costs are never reconstructed
+ * from per-role costs, and unobserved totals stay `null` rather than `0`.
+ */
+export function computeCostAndTokenSummary(
+  runs: readonly SessionRun[],
+): CostAndTokenSummary {
+  let observedCostRuns = 0
+  let observedTokenRuns = 0
+  let completeUsageRuns = 0
+  let incompleteUsageRuns = 0
+  let unknownCompletenessRuns = 0
+  let costSum = 0
+  let tokenSum = 0
+
+  const roleMap = new Map<
+    string,
+    {
+      observedCostRuns: number
+      costSum: number
+      observedTokenRuns: number
+      tokenSum: number
+      models: Set<string>
+    }
+  >()
+
+  for (const run of runs) {
+    const tel = run.mars?.telemetry
+    if (!tel) {
+      unknownCompletenessRuns += 1
+      continue
+    }
+
+    if (
+      typeof tel.total_cost_usd === 'number' &&
+      Number.isFinite(tel.total_cost_usd) &&
+      tel.total_cost_usd >= 0
+    ) {
+      observedCostRuns += 1
+      costSum += tel.total_cost_usd
+    }
+
+    if (
+      typeof tel.total_tokens === 'number' &&
+      Number.isFinite(tel.total_tokens) &&
+      tel.total_tokens >= 0
+    ) {
+      observedTokenRuns += 1
+      tokenSum += tel.total_tokens
+    }
+
+    if (tel.usage_complete === true) {
+      completeUsageRuns += 1
+    } else if (tel.usage_complete === false) {
+      incompleteUsageRuns += 1
+    } else {
+      unknownCompletenessRuns += 1
+    }
+
+    for (const [role, entry] of Object.entries(tel.roles)) {
+      let agg = roleMap.get(role)
+      if (!agg) {
+        agg = {
+          observedCostRuns: 0,
+          costSum: 0,
+          observedTokenRuns: 0,
+          tokenSum: 0,
+          models: new Set<string>(),
+        }
+        roleMap.set(role, agg)
+      }
+      if (
+        typeof entry.cost_usd === 'number' &&
+        Number.isFinite(entry.cost_usd) &&
+        entry.cost_usd >= 0
+      ) {
+        agg.observedCostRuns += 1
+        agg.costSum += entry.cost_usd
+      }
+      if (
+        typeof entry.total_tokens === 'number' &&
+        Number.isFinite(entry.total_tokens) &&
+        entry.total_tokens >= 0
+      ) {
+        agg.observedTokenRuns += 1
+        agg.tokenSum += entry.total_tokens
+      }
+      for (const m of entry.models) {
+        if (m.trim()) agg.models.add(m.trim())
+      }
+    }
+  }
+
+  const roleBreakdown: RoleCostEntry[] = Array.from(roleMap.entries())
+    .map(([role, agg]) => ({
+      role,
+      observedCostRuns: agg.observedCostRuns,
+      totalCostUsd:
+        agg.observedCostRuns > 0 ? Math.round(agg.costSum * 1e6) / 1e6 : null,
+      observedTokenRuns: agg.observedTokenRuns,
+      totalTokens: agg.observedTokenRuns > 0 ? agg.tokenSum : null,
+      models: Array.from(agg.models).sort((a, b) => a.localeCompare(b)),
+    }))
+    .sort((a, b) => {
+      if (a.totalCostUsd !== null && b.totalCostUsd !== null) {
+        if (b.totalCostUsd !== a.totalCostUsd) {
+          return b.totalCostUsd - a.totalCostUsd
+        }
+      } else if (a.totalCostUsd !== null) {
+        return -1
+      } else if (b.totalCostUsd !== null) {
+        return 1
+      }
+      if (a.totalTokens !== null && b.totalTokens !== null) {
+        if (b.totalTokens !== a.totalTokens) {
+          return b.totalTokens - a.totalTokens
+        }
+      } else if (a.totalTokens !== null) {
+        return -1
+      } else if (b.totalTokens !== null) {
+        return 1
+      }
+      return a.role.localeCompare(b.role)
+    })
+
+  return {
+    totalRuns: runs.length,
+    observedCostRuns,
+    unobservedCostRuns: runs.length - observedCostRuns,
+    observedTokenRuns,
+    unobservedTokenRuns: runs.length - observedTokenRuns,
+    completeUsageRuns,
+    incompleteUsageRuns,
+    unknownCompletenessRuns,
+    totalCostUsd: observedCostRuns > 0 ? Math.round(costSum * 1e6) / 1e6 : null,
+    totalTokens: observedTokenRuns > 0 ? tokenSum : null,
+    roleBreakdown,
   }
 }
 
