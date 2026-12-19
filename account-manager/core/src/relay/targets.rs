@@ -173,9 +173,35 @@ pub fn resolve_routed_targets_from_authority(
         .collect();
     let mut resolved = ResolvedRoutedTargets::from_explicit_targets(env_targets);
 
-    let (Some(registry), Some(data_dir)) = (registry, data_dir) else {
+    let Some(registry) = registry else {
         return Ok(resolved);
     };
+    let authority_root = registry
+        .metadata_path()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: "account authority metadata path has no backing data directory".to_owned(),
+        })?;
+    if let Some(supplied_dir) = data_dir {
+        let same_root = match (
+            fs::canonicalize(authority_root),
+            fs::canonicalize(supplied_dir),
+        ) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => authority_root == supplied_dir,
+        };
+        if !same_root {
+            return Err(Error::ConfigRead {
+                provider: "relay".to_owned(),
+                reason:
+                    "relay credential directory does not match the configured account authority"
+                        .to_owned(),
+            });
+        }
+    }
+    let data_dir = authority_root;
 
     for rule in rules {
         if !covered.insert(rule.provider_id.clone()) {

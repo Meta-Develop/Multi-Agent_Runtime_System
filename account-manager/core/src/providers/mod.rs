@@ -623,27 +623,60 @@ pub fn delete_managed_account(
     account_id: &str,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<()> {
-    let account = registry.account(adapter.id(), account_id)?;
-    let plan = adapter
-        .managed_account_plan_for(account.auth_kind)
-        .ok_or(Error::NotImplemented("delete_managed_account"))?;
-    if account.material != plan.material || account.auth_kind != plan.auth_kind {
-        return Err(metadata_write_error(
-            adapter.id(),
-            "stored account metadata does not match the adapter lifecycle",
-        ));
-    }
-    adapter.validate_stored_account_delete(&account)?;
-    registry.begin_delete(adapter.id(), account_id)?;
-    if account.material == StoredAccountMaterial::CredentialStore {
+    let _ = delete_managed_account_impl(registry, adapter, account_id, || {
         let store = credential_store.ok_or_else(|| {
             Error::CredentialStoreUnavailable(
                 "deleting this account requires a credential store".to_string(),
             )
         })?;
-        store.delete(&SecretRef::for_account(adapter.id(), account_id))?;
-    }
-    registry.finish_delete(adapter.id(), account_id)
+        store.delete(&SecretRef::for_account(adapter.id(), account_id))
+    })?;
+    Ok(())
+}
+
+/// Run the provider-neutral delete transaction in one incarnation-fenced locked
+/// registry transaction while retaining vendor homes, loading a credential store
+/// lazily only when needed and returning the deleted account's `account_incarnation`.
+pub fn delete_managed_account_fenced(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    load_store: impl FnOnce() -> Result<Box<dyn CredentialStore>>,
+) -> Result<String> {
+    delete_managed_account_impl(registry, adapter, account_id, || {
+        let store = load_store()?;
+        store.delete(&SecretRef::for_account(adapter.id(), account_id))
+    })
+}
+
+fn delete_managed_account_impl(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    delete_secret: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    registry.delete_hybrid_under_lock(
+        adapter.id(),
+        account_id,
+        |account| {
+            let plan = adapter
+                .managed_account_plan_for(account.auth_kind)
+                .ok_or(Error::NotImplemented("delete_managed_account"))?;
+            if account.material != plan.material || account.auth_kind != plan.auth_kind {
+                return Err(metadata_write_error(
+                    adapter.id(),
+                    "stored account metadata does not match the adapter lifecycle",
+                ));
+            }
+            adapter.validate_stored_account_delete(account)
+        },
+        |account| {
+            if account.material == StoredAccountMaterial::CredentialStore {
+                delete_secret()?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn environment_name_is_safe(name: &str) -> bool {

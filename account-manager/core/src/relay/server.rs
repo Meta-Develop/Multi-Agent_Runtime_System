@@ -50,7 +50,8 @@ use crate::paths;
 use crate::providers;
 use crate::providers::codex_cli::CodexCliAdapter;
 use crate::quota_cache::{
-    global_observed_quota_cache, parse_rate_limit_headers, ObservedQuotaCache,
+    global_observed_quota_cache, parse_rate_limit_headers, parse_rate_limit_reset_deadline,
+    ObservedQuotaCache,
 };
 use crate::router::{
     reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
@@ -977,7 +978,16 @@ pub async fn start_routed_relay_with_authority(
 
     let env_targets = routed_targets_from_environment(&rules)?;
     let authority_arc = authority_registry.map(Arc::new);
-    let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    // Derive the credential root strictly from the supplied authority registry
+    // so a non-default authority can never lease one account while reading
+    // credential material from a different data directory.
+    let data_dir = authority_arc.as_ref().and_then(|registry| {
+        registry
+            .metadata_path()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+    });
     let rules_for_resolve = rules.clone();
     let authority_for_resolve = authority_arc.clone();
     let resolved = tokio::task::spawn_blocking(move || {
@@ -1917,12 +1927,18 @@ fn rate_limit_deadline(
         })
         .filter(|reset| *reset > observed_at)
         .max();
+    let reset_only_header = parse_rate_limit_reset_deadline(headers, observed_at);
 
-    [retry_after, prior_quota_reset, response_header_reset]
-        .into_iter()
-        .flatten()
-        .max()
-        .unwrap_or(observed_at + ROUTE_FALLBACK_THROTTLE)
+    [
+        retry_after,
+        prior_quota_reset,
+        response_header_reset,
+        reset_only_header,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(observed_at + ROUTE_FALLBACK_THROTTLE)
 }
 
 fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response<Body> {
@@ -2837,5 +2853,17 @@ mod tests {
         };
         let deadline = rate_limit_deadline(&headers, &observed_snapshots, &selection, observed_at);
         assert_eq!(deadline, observed_at + TimeDuration::seconds(300));
+
+        // Reset-only 429 (no limit/remaining and no Retry-After) must still honor the 5-minute reset.
+        let mut reset_only = HeaderMap::new();
+        reset_only.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("300s"),
+        );
+        let reset_only_deadline = rate_limit_deadline(&reset_only, &[], &selection, observed_at);
+        assert_eq!(
+            reset_only_deadline,
+            observed_at + TimeDuration::seconds(300)
+        );
     }
 }

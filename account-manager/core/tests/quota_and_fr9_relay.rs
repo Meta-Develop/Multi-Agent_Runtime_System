@@ -69,6 +69,20 @@ fn codex_quota_runner_parses_primary_secondary_and_plan_label() {
 
     let bad = br#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":140}}}}"#;
     assert!(parse_codex_rate_limits_lines("acct", bad, fixed_time()).is_err());
+
+    // When live `~/.codex/auth.json` matches a stored copy ("work"), ambient
+    // quota attribution matches that active stored account ID instead of the
+    // suppressed `codex-cli-on-disk` ID.
+    let auth_bytes = br#"{"tokens":{"access_token":"tok","account_id":"acct_123456"}}"#;
+    std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir live");
+    std::fs::write(home.path().join(".codex/auth.json"), auth_bytes).expect("write live");
+    let stored_dir = data.path().join("accounts/codex-cli/work");
+    std::fs::create_dir_all(&stored_dir).expect("mkdir stored");
+    std::fs::write(stored_dir.join("auth.json"), auth_bytes).expect("write stored");
+
+    let active_snapshots = adapter.quota().expect("active stored quota");
+    assert_eq!(active_snapshots.len(), 2);
+    assert_eq!(active_snapshots[0].account_id, "work");
 }
 
 #[test]
