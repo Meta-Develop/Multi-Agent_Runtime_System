@@ -704,12 +704,13 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
 fn codex_quota_handshake_awaits_initialize_sends_initialized_and_preserves_distinct_limit_ids() {
     use coding_agent_manager_lib::providers::codex_cli::run_codex_rate_limits_handshake;
 
+    // Official `codex app-server` wire protocol omits `"jsonrpc"` on responses.
     let server_replies = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-app-server\"}}\n",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{",
+        "{\"id\":1,\"result\":{\"userAgent\":\"codex-app-server\"}}\n",
+        "{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{",
         "\"limitId\":\"stale\",\"planType\":\"free\",\"primary\":{\"usedPercent\":99,\"windowDurationMins\":300}",
         "}}}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"rateLimitsByLimitId\":{",
+        "{\"id\":2,\"result\":{\"rateLimitsByLimitId\":{",
         "\"codex\":{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":82,\"windowDurationMins\":300}},",
         "\"codex_mini\":{\"limitId\":\"codex_mini\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":15,\"windowDurationMins\":300}}",
         "}}}\n"
@@ -744,12 +745,19 @@ fn codex_quota_handshake_awaits_initialize_sends_initialized_and_preserves_disti
     assert!(labels.contains(&"codex:5h"));
     assert!(labels.contains(&"codex_mini:5h"));
 
-    // Handshake must fail closed on missing result, premature EOF, and >512 KiB stream.
+    // Handshake must fail closed on wrong jsonrpc version, null/missing result,
+    // empty rateLimits bucket, premature EOF, and >512 KiB stream.
     let mut scratch = Vec::new();
-    let missing_result = b"{\"jsonrpc\":\"2.0\",\"id\":1}\n";
+    let bad_version = b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}\n";
+    assert!(run_codex_rate_limits_handshake(&mut scratch, &bad_version[..]).is_err());
+
+    let missing_result = b"{\"id\":1,\"result\":null}\n";
     assert!(run_codex_rate_limits_handshake(&mut scratch, &missing_result[..]).is_err());
 
-    let eof_after_init = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+    let empty_bucket = b"{\"id\":2,\"result\":{\"rateLimits\":{}}}\n";
+    assert!(parse_codex_rate_limits_lines("work", empty_bucket, fixed_time()).is_err());
+
+    let eof_after_init = b"{\"id\":1,\"result\":{}}\n";
     let eof_err = run_codex_rate_limits_handshake(&mut scratch, &eof_after_init[..])
         .expect_err("eof before id=2 must fail");
     assert_eq!(eof_err.kind(), std::io::ErrorKind::UnexpectedEof);

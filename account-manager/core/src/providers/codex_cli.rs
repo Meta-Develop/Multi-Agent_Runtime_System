@@ -1642,7 +1642,11 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(1) {
-            if value.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+            // The official `codex app-server` wire protocol omits the `"jsonrpc"`
+            // field; accept omitted or `"2.0"` and reject any other version.
+            if value
+                .get("jsonrpc")
+                .is_some_and(|version| version.as_str() != Some("2.0"))
                 || value.get("error").is_some()
                 || !value
                     .get("result")
@@ -1685,7 +1689,9 @@ pub fn run_codex_rate_limits_handshake<W: std::io::Write, R: std::io::Read>(
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(2) {
-            if value.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+            if value
+                .get("jsonrpc")
+                .is_some_and(|version| version.as_str() != Some("2.0"))
                 || value.get("error").is_some()
                 || !value
                     .get("result")
@@ -1906,6 +1912,10 @@ pub fn parse_codex_rate_limits_response(
                 source: QuotaSource::Api,
             });
         }
+    }
+
+    if snapshots.is_empty() {
+        return Err("codex rate-limit payload contained no rate-limit windows".to_string());
     }
 
     Ok((snapshots, plan_label))

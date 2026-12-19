@@ -21,6 +21,13 @@ use super::use_lease::{
 
 static STORED_ACCOUNTS_IN_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
+/// Atomically captured live `(account_id, account_incarnation)` pairs paired
+/// with an optional shared [`SelectedUseLease`] on the selected account.
+pub struct QuotaObservationSnapshot {
+    pub live_incarnations: Vec<(String, String)>,
+    pub selected: Option<(StoredAccountMetadata, SelectedUseLease)>,
+}
+
 pub struct StoredAccountRegistry {
     path: PathBuf,
 }
@@ -101,6 +108,137 @@ impl StoredAccountRegistry {
         operation: impl FnOnce(&[StoredAccountMetadata]) -> Result<T>,
     ) -> Result<T> {
         self.with_locked(|document| operation(&document.accounts))
+    }
+
+    /// Atomically validate and enroll an already-complete legacy disk slot under
+    /// the registry write lock so concurrent deletion cannot race between disk
+    /// validation and persisting metadata.
+    pub fn enroll_complete_under_lock(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        auth_kind: AuthKind,
+        material: StoredAccountMaterial,
+        validate_for_label: impl FnOnce(&[StoredAccountMetadata]) -> Result<Option<String>>,
+    ) -> Result<bool> {
+        validate_metadata_fields(provider_id, account_id, account_id)?;
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        if document
+            .accounts
+            .iter()
+            .any(|account| account.provider_id == provider_id && account.id == account_id)
+        {
+            return Ok(false);
+        }
+        let Some(label) = validate_for_label(&document.accounts)? else {
+            return Ok(false);
+        };
+        validate_metadata_fields(provider_id, account_id, &label)?;
+        document.accounts.push(StoredAccountMetadata {
+            id: account_id.to_string(),
+            provider_id: provider_id.to_string(),
+            label,
+            auth_kind,
+            state: StoredAccountState::Complete,
+            material,
+            is_selected: false,
+            account_incarnation: new_account_incarnation(),
+        });
+        self.write_document(&document)?;
+        Ok(true)
+    }
+
+    /// Execute a single-owner, incarnation-fenced deletion for hybrid disk+registry
+    /// adapters while holding the registry lock across `Deleting` durability,
+    /// material removal, and final metadata removal so concurrent deletions or
+    /// recreations can never remove a replacement account's home.
+    pub fn delete_hybrid_under_lock(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        validate_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+        remove_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+    ) -> Result<()> {
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        let index = document
+            .accounts
+            .iter()
+            .position(|account| account.provider_id == provider_id && account.id == account_id)
+            .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
+        let target = document.accounts[index].clone();
+        validate_material(&target)?;
+        refuse_account_authority_mutations(&self.path, &target)?;
+
+        let was_selected = document.accounts[index].is_selected;
+        document.accounts[index].state = StoredAccountState::Deleting;
+        document.accounts[index].is_selected = false;
+        if was_selected {
+            bump_selection_revision(&mut document, provider_id)?;
+        }
+        // Persist Deleting + unselected before touching backing material so crash
+        // recovery cleans up cleanly if material removal is interrupted.
+        self.write_document(&document)?;
+
+        remove_material(&target)?;
+
+        document.accounts.retain(|account| {
+            !(account.provider_id == provider_id
+                && account.id == account_id
+                && account.account_incarnation == target.account_incarnation)
+        });
+        self.write_document(&document)
+    }
+
+    /// Atomically snapshot live `Complete` `(account_id, incarnation)` pairs and
+    /// acquire a shared [`SelectedUseLease`] for the selected account (if any) in
+    /// one locked registry read so quota collection cannot mix predecessor
+    /// observations with a concurrently replaced account.
+    pub fn acquire_quota_observation_snapshot(
+        &self,
+        provider_id: &str,
+    ) -> Result<QuotaObservationSnapshot> {
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let document = self.read_document_under_lock()?;
+        let live_incarnations: Vec<(String, String)> = document
+            .accounts
+            .iter()
+            .filter(|account| {
+                account.provider_id == provider_id && account.state == StoredAccountState::Complete
+            })
+            .map(|account| (account.id.clone(), account.account_incarnation.clone()))
+            .collect();
+        let selected = match selected_binding_from_document(&document, provider_id) {
+            Some(binding) => {
+                let account = document
+                    .accounts
+                    .iter()
+                    .find(|account| {
+                        account.provider_id == provider_id
+                            && account.id == binding.account_id
+                            && account.state == StoredAccountState::Complete
+                            && account.account_incarnation == binding.account_incarnation
+                    })
+                    .cloned();
+                match account {
+                    Some(account) => {
+                        let lease =
+                            SelectedUseLease::acquire_while_registry_held(&self.path, &binding)?;
+                        Some((account, lease))
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        Ok(QuotaObservationSnapshot {
+            live_incarnations,
+            selected,
+        })
     }
 
     pub fn begin_add(

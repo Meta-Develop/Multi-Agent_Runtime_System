@@ -380,48 +380,44 @@ fn activate_account_with_authority(
 }
 
 /// Explicitly enroll a pre-existing complete disk-only OAuth slot (for hybrid
-/// adapters such as Claude Code) into `StoredAccountRegistry` when the user
-/// selects it for launch, keeping `list_accounts()` strictly read-only.
+/// adapters such as Claude Code) into `StoredAccountRegistry` atomically under
+/// the registry write lock so concurrent deletion cannot race disk validation.
 fn enroll_legacy_oauth_slot_if_absent(
     registry: &crate::account_authority::StoredAccountRegistry,
     adapter: &dyn ProviderAdapter,
     account_id: &str,
 ) -> Result<()> {
-    match registry.account(adapter.id(), account_id) {
-        Ok(_) => return Ok(()),
-        Err(Error::UnknownAccount(_)) => {}
-        Err(error) => return Err(error),
-    }
-    let registered = registry.load()?;
-    ensure_no_registered_path_alias(registry, &registered, adapter.id(), account_id)?;
-    let Some(legacy) = adapter.list_accounts()?.into_iter().find(|account| {
-        account.id == account_id
-            && account.is_stored
-            && !account.is_incomplete
-            && account.auth_kind == AuthKind::OAuth
-    }) else {
-        return Ok(());
-    };
-    let candidate = crate::model::StoredAccountMetadata {
-        id: account_id.to_owned(),
-        provider_id: adapter.id().to_owned(),
-        label: legacy.label.clone(),
-        auth_kind: AuthKind::OAuth,
-        state: crate::model::StoredAccountState::Complete,
-        material: crate::model::StoredAccountMaterial::VendorHome,
-        is_selected: false,
-        account_incarnation: "legacy-probe".to_owned(),
-    };
-    // Validate the slot's on-disk credential pair and safe path before persisting metadata.
-    let _ = adapter.launch_spec(&candidate)?;
-    registry.begin_add(
+    let _ = registry.enroll_complete_under_lock(
         adapter.id(),
         account_id,
-        &legacy.label,
         AuthKind::OAuth,
         crate::model::StoredAccountMaterial::VendorHome,
+        |registered| {
+            ensure_no_registered_path_alias(registry, registered, adapter.id(), account_id)?;
+            let Some(legacy) = adapter.list_accounts()?.into_iter().find(|account| {
+                account.id == account_id
+                    && account.is_stored
+                    && !account.is_incomplete
+                    && account.auth_kind == AuthKind::OAuth
+            }) else {
+                return Ok(None);
+            };
+            let candidate = crate::model::StoredAccountMetadata {
+                id: account_id.to_owned(),
+                provider_id: adapter.id().to_owned(),
+                label: legacy.label.clone(),
+                auth_kind: AuthKind::OAuth,
+                state: crate::model::StoredAccountState::Complete,
+                material: crate::model::StoredAccountMaterial::VendorHome,
+                is_selected: false,
+                account_incarnation: "legacy-probe".to_owned(),
+            };
+            // Validate the slot's on-disk credential pair and safe path while holding the registry lock.
+            let _ = adapter.launch_spec(&candidate)?;
+            Ok(Some(legacy.label))
+        },
     )?;
-    registry.complete_add(adapter.id(), account_id)
+    Ok(())
 }
 
 /// Refuse legacy fallback when `account_id` aliases a registered account under
@@ -526,15 +522,19 @@ fn delete_account_with_authority(
     }
     // Hybrid adapters (Codex / Claude) list managed directories on disk while
     // participating in `StoredAccountRegistry` selection and `SelectedUseLease`
-    // protection. Fence deletion through `begin_delete` before touching disk so
-    // an active relay or launch lease blocks removal cleanly, then remove the
-    // backing material and finish the registry transaction.
-    match registry.account(provider_id, account_id) {
-        Ok(account) => {
+    // protection. Execute registered deletion in one incarnation-fenced locked
+    // transaction so concurrent deletions or recreations cannot race disk
+    // removal; fall back to locked legacy deletion only when unregistered.
+    match registry.delete_hybrid_under_lock(
+        provider_id,
+        account_id,
+        |account| {
             if account.material == crate::model::StoredAccountMaterial::VendorHome {
-                adapter.validate_stored_account_delete(&account)?;
+                adapter.validate_stored_account_delete(account)?;
             }
-            registry.begin_delete(provider_id, account_id)?;
+            Ok(())
+        },
+        |account| {
             if account.material == crate::model::StoredAccountMaterial::CredentialStore {
                 let store = storage::default_store()?;
                 store.delete(&crate::storage::SecretRef::for_account(
@@ -547,7 +547,10 @@ fn delete_account_with_authority(
                     Err(error) => return Err(error),
                 }
             }
-            registry.finish_delete(provider_id, account_id)?;
+            Ok(())
+        },
+    ) {
+        Ok(()) => {
             quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
             Ok(())
         }
@@ -648,30 +651,18 @@ fn quota_listing_for(
     registry: &crate::account_authority::StoredAccountRegistry,
 ) -> ProviderQuotaList {
     let cache = quota_cache::global_observed_quota_cache();
-    let registered = match registry.load() {
-        Ok(accounts) => accounts,
+    let snapshot = match registry.acquire_quota_observation_snapshot(adapter.id()) {
+        Ok(snapshot) => snapshot,
         Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
     };
-    let live_incarnations: Vec<(String, String)> = registered
-        .into_iter()
-        .filter(|account| {
-            account.provider_id == adapter.id()
-                && account.state == crate::model::StoredAccountState::Complete
-        })
-        .map(|account| (account.id, account.account_incarnation))
-        .collect();
-    let observed = cache.snapshots_for_provider_incarnations(adapter.id(), &live_incarnations);
-    let selected = match registry.selected(adapter.id()) {
-        Ok(selected) => selected,
-        Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
-    };
-    let selected_incarnation = selected
-        .as_ref()
-        .map(|account| account.account_incarnation.as_str());
+    let selected = snapshot.selected.as_ref().map(|(account, _lease)| account);
+    let selected_incarnation = selected.map(|account| account.account_incarnation.as_str());
+    let observed =
+        cache.snapshots_for_provider_incarnations(adapter.id(), &snapshot.live_incarnations);
 
     let (primary_snapshots, plan_label) = if adapter.id() == "codex-cli" {
         let codex = CodexCliAdapter::default();
-        let combined = match selected.as_ref() {
+        let combined = match selected {
             Some(account) => codex.quota_and_plan_for_account(account),
             None => codex.quota_and_plan(),
         };
@@ -679,7 +670,7 @@ fn quota_listing_for(
             Ok((snapshots, plan)) => (Ok(snapshots), Ok(plan)),
             Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
         }
-    } else if let Some(account) = selected.as_ref() {
+    } else if let Some(account) = selected {
         (
             adapter.quota_for_account(account),
             adapter.plan_label_for_account(account),
@@ -694,6 +685,7 @@ fn quota_listing_for(
         }
         quota_cache::merge_quota_snapshots(primary, observed)
     });
+    drop(snapshot);
     quota_listing_from_results(adapter.id(), merged, plan_label)
 }
 
