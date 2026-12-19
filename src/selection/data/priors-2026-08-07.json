@@ -178,12 +178,12 @@
       "strong_gate_fallback_efforts": ["medium", "high", "xhigh"],
       "strength_rank": 140,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":9300,"sample_size":10,"execution_cost_microunits":32000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":60000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":9300,"sample_size":10,"execution_cost_microunits":42000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":65000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
         {"task_class":"localized_code_change","effort":"high","quality_basis_points":9800,"sample_size":10,"execution_cost_microunits":95000,"review_cost_microunits":12000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
         {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9900,"sample_size":10,"execution_cost_microunits":135000,"review_cost_microunits":10000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000},
-        {"task_class":"review_gate","effort":"low","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":35000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"medium","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":65000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"low","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":45000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"medium","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":68000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
         {"task_class":"review_gate","effort":"high","quality_basis_points":9800,"sample_size":1,"execution_cost_microunits":105000,"review_cost_microunits":12000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
         {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9900,"sample_size":1,"execution_cost_microunits":145000,"review_cost_microunits":10000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000}
       ],
@@ -307,10 +307,10 @@
       "strong_gate_fallback_efforts": ["xhigh"],
       "strength_rank": 35,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":56000,"review_cost_microunits":25000,"rework_cost_microunits":12000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":135000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":88000,"review_cost_microunits":22000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":140000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000}
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":34000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":65000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":38000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":68000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -334,10 +334,10 @@
       "strong_gate_fallback_efforts": ["xhigh"],
       "strength_rank": 50,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":80000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":130000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":90000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":132000,"review_cost_microunits":20000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9400,"sample_size":1,"execution_cost_microunits":48000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9650,"sample_size":1,"execution_cost_microunits":82000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9400,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9650,"sample_size":1,"execution_cost_microunits":85000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -361,10 +361,10 @@
       "strong_gate_fallback_efforts": ["xhigh"],
       "strength_rank": 60,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":135000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9500,"sample_size":1,"execution_cost_microunits":175000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":135000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9500,"sample_size":1,"execution_cost_microunits":175000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000}
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9750,"sample_size":1,"execution_cost_microunits":95000,"review_cost_microunits":15000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
+        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9880,"sample_size":1,"execution_cost_microunits":140000,"review_cost_microunits":12000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9750,"sample_size":1,"execution_cost_microunits":98000,"review_cost_microunits":15000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9880,"sample_size":1,"execution_cost_microunits":142000,"review_cost_microunits":12000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -388,10 +388,10 @@
       "strong_gate_fallback_efforts": ["xhigh"],
       "strength_rank": 45,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":85000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":105000,"review_cost_microunits":18000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":85000,"review_cost_microunits":20000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":135000,"review_cost_microunits":20000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9450,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9700,"sample_size":1,"execution_cost_microunits":88000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9450,"sample_size":1,"execution_cost_microunits":56000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9700,"sample_size":1,"execution_cost_microunits":92000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -401,25 +401,50 @@
       "model": "gemini-4-carbon-medium",
       "observed_on": "2026-12-18",
       "source_id": "dated-pricing-proxy-antigravity-gemini-4-carbon-medium-prior-2026-12-18",
-      "prior_scope": "provisional operator class-fit prior for Antigravity managed-worktree bounded Worker and read-only Researcher work",
+      "prior_scope": "provisional operator class-fit prior for Antigravity mid-tier cost-performance work across bounded Worker, Researcher, and review roles",
       "limitations": [
         "provisional operator proxy values scaled to MARS bounded-leaf microunit baseline (sample_size=1), not measured local accepted-task evidence",
         "CLI availability does not establish model quality or cost",
-        "outcome ledger remains authoritative for local cost and acceptance",
-        "bounded terminal Worker and read-only Researcher only; no delegating, review, audit, gate, conflict_resolution, or publication authority"
+        "outcome ledger remains authoritative for local cost and acceptance"
       ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [],
       "long_context_eligible": true,
       "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
-      "strong_gate_fallback_efforts": [],
+      "strong_gate_fallback_efforts": ["high"],
       "strength_rank": 35,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":8600,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":25000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":62000,"review_cost_microunits":22000,"rework_cost_microunits":9000,"rereview_cost_microunits":4000},
-        {"task_class":"review_gate","effort":"medium","quality_basis_points":8600,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":25000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":62000,"review_cost_microunits":22000,"rework_cost_microunits":9000,"rereview_cost_microunits":4000}
+        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":26000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":36000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"medium","quality_basis_points":8900,"sample_size":1,"execution_cost_microunits":28000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9150,"sample_size":1,"execution_cost_microunits":38000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
+      "runtime": "deepseek",
+      "model": "deepseek-v4-1-flash-1017",
+      "observed_on": "2026-12-19",
+      "source_id": "dated-pricing-proxy-deepseek-v4-1-flash-1017-prior-2026-12-19",
+      "prior_scope": "ultra-low-cost API-anchored provisional prior for DeepSeek V4.1 Flash across bounded terminal Worker, Researcher, and review roles",
+      "limitations": [
+        "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
+      "strong_gate_fallback_efforts": ["high"],
+      "strength_rank": 32,
+      "class_fit": [
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8900,"sample_size":1,"execution_cost_microunits":10000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":16000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"low","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":12000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9050,"sample_size":1,"execution_cost_microunits":18000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -429,21 +454,22 @@
       "model": "deepseek-chat",
       "observed_on": "2026-12-19",
       "source_id": "dated-pricing-proxy-deepseek-chat-prior-2026-12-19",
-      "prior_scope": "low-cost API-anchored provisional prior for DeepSeek bounded terminal Worker and Researcher tasks",
+      "prior_scope": "low-cost API-anchored provisional prior for DeepSeek bounded terminal Worker, Researcher, and review tasks",
       "limitations": [
         "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
         "outcome ledger remains authoritative for local cost and acceptance"
       ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [],
       "long_context_eligible": true,
       "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
-      "strong_gate_fallback_efforts": [],
+      "strong_gate_fallback_efforts": ["high"],
       "strength_rank": 30,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8400,"sample_size":1,"execution_cost_microunits":12000,"review_cost_microunits":22000,"rework_cost_microunits":12000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8700,"sample_size":1,"execution_cost_microunits":18000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":4000}
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":14000,"review_cost_microunits":15000,"rework_cost_microunits":8000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":20000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":8950,"sample_size":1,"execution_cost_microunits":22000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -466,9 +492,9 @@
       "strong_gate_fallback_efforts": ["high"],
       "strength_rank": 55,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8900,"sample_size":1,"execution_cost_microunits":26000,"review_cost_microunits":18000,"rework_cost_microunits":8000,"rereview_cost_microunits":4000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":42000,"review_cost_microunits":16000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":45000,"review_cost_microunits":16000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
+        {"task_class":"localized_code_change","effort":"low","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":24000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
+        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":38000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
+        {"task_class":"review_gate","effort":"high","quality_basis_points":9250,"sample_size":1,"execution_cost_microunits":40000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
