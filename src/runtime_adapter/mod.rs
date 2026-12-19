@@ -920,6 +920,7 @@ impl RuntimeAdapterConfig {
     }
 
     /// Backwards-compatible alias for read-only descriptor validation.
+    #[allow(dead_code)]
     pub(crate) fn validate_immutable_antigravity_descriptor(&self) -> Result<()> {
         self.validate_immutable_antigravity_read_only_descriptor()
     }
@@ -1297,10 +1298,9 @@ impl RuntimeAdapterConfig {
             .argument_template
             .iter()
             .any(|token| token == "{vibe_output_dir}")
+            && self.vibe_launch_contract(context).is_err()
         {
-            if self.vibe_launch_contract(context).is_err() {
-                self.vibe_read_only_launch_contract(context)?;
-            }
+            self.vibe_read_only_launch_contract(context)?;
         }
         let values = BTreeMap::from([
             ("prompt", context.prompt.display().to_string()),

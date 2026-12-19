@@ -45,7 +45,7 @@ const BRIDGED_SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Bridged subcommands that may run without a host Git repository.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(target_os = "macos")]
 const REPO_OPTIONAL_SUBCOMMANDS: &[&str] = &["doctor", "agents", "refresh-codex-models", "consult"];
 
 /// Global flags that consume a separate following value token before the subcommand.

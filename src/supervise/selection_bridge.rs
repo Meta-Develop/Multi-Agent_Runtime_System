@@ -6200,12 +6200,12 @@ pub(super) mod tests {
             let (_temporary, repo) = super::super::super::tests::injected_repository();
             let _binding = bind_program(&repo, true)?;
             let _prior = bind_prior(&repo)?;
+            // Roles whose task class has no matching class_fit in bind_prior still reject without fallback.
             for role in [
                 AgentRole::Researcher,
                 AgentRole::Auditor,
                 AgentRole::GateClassifier,
                 AgentRole::Supervisor,
-                AgentRole::ChildOrchestrator,
             ] {
                 let refused = resolve(&mut plan_for(role)?, &[], false)?;
                 assert!(refused.selection_preflight_failure.is_some(), "{role:?}");
@@ -6225,6 +6225,36 @@ pub(super) mod tests {
                     selection::DebugOverrideDisposition::Rejected
                 );
             }
+            // ChildOrchestrator shares AUTOMATIC_SELECTION_TASK_CLASS and is admitted when prior-backed.
+            let admitted = resolve(&mut plan_for(AgentRole::ChildOrchestrator)?, &[], false)?;
+            assert!(
+                admitted.selection_preflight_failure.is_none(),
+                "{:?}",
+                admitted.selection_preflight_failure
+            );
+            let child_decision = &admitted
+                .decisions
+                .iter()
+                .find(|event| event.role == AgentRole::ChildOrchestrator)
+                .context("ChildOrchestrator decision")?
+                .provenance;
+            assert_eq!(
+                child_decision
+                    .choice
+                    .as_ref()
+                    .context("ChildOrchestrator choice")?
+                    .candidate
+                    .runtime,
+                "vibe"
+            );
+            assert_eq!(
+                child_decision
+                    .debug_override
+                    .as_ref()
+                    .context("ChildOrchestrator override receipt")?
+                    .disposition,
+                selection::DebugOverrideDisposition::Applied
+            );
             Ok(())
         }
 
