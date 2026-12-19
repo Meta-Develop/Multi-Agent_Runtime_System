@@ -114,22 +114,32 @@ impl RuntimeIdentityObservation {
                 }
             }
             SupervisorRuntime::Cursor => {
-                if run
-                    .cursor_managed_parent_evidence
-                    .as_ref()
-                    .is_some_and(|evidence| {
-                        evidence.peer_verified
-                            && evidence.admitted_attempts > 0
-                            && evidence.admitted_attempts == evidence.completed_attempts
-                            && evidence.client_selected_model == command.model
-                            && evidence.client_selected_effort == command.reasoning_effort
-                    })
-                {
-                    identity.model_basis = command.model.as_ref().map(|_| IdentityBasis::Requested);
-                    identity.effort_basis = command
-                        .reasoning_effort
+                if let Some(evidence) =
+                    run.cursor_managed_parent_evidence
                         .as_ref()
-                        .map(|_| IdentityBasis::Requested);
+                        .filter(|evidence| {
+                            evidence.peer_verified
+                                && evidence.admitted_attempts > 0
+                                && evidence.admitted_attempts == evidence.completed_attempts
+                                && evidence.client_selected_model == command.model
+                                && evidence.client_selected_effort == command.reasoning_effort
+                        })
+                {
+                    identity.model.clone_from(&evidence.actual_provider_model);
+                    identity.effort.clone_from(&evidence.actual_effort);
+                    identity.model_basis = if identity.model.is_some() {
+                        Some(IdentityBasis::ProviderReported)
+                    } else {
+                        command.model.as_ref().map(|_| IdentityBasis::Requested)
+                    };
+                    identity.effort_basis = if identity.effort.is_some() {
+                        Some(IdentityBasis::ProviderReported)
+                    } else {
+                        command
+                            .reasoning_effort
+                            .as_ref()
+                            .map(|_| IdentityBasis::Requested)
+                    };
                 }
             }
             SupervisorRuntime::Vibe => {
@@ -147,7 +157,13 @@ impl RuntimeIdentityObservation {
                         .map(|_| IdentityBasis::Requested);
                 }
             }
-            SupervisorRuntime::Antigravity | SupervisorRuntime::Fake => {}
+            SupervisorRuntime::Antigravity => {
+                if let Some(served_model) = run.antigravity_served_model(command) {
+                    identity.model = Some(served_model);
+                    identity.model_basis = Some(IdentityBasis::ProviderReported);
+                }
+            }
+            SupervisorRuntime::Fake => {}
         }
         if identity.model.is_some() {
             identity.model_basis = Some(IdentityBasis::ProviderReported);
@@ -657,5 +673,102 @@ mod tests {
                 .model
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cursor_preserves_provider_reported_model_and_effort_when_peer_verified() {
+        let command = command();
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.cursor_managed_parent_evidence =
+            Some(crate::runtime_adapter::CursorManagedParentEvidence {
+                peer_verified: true,
+                admitted_attempts: 1,
+                completed_attempts: 1,
+                client_selected_model: command.model.clone(),
+                client_selected_effort: command.reasoning_effort.clone(),
+                actual_provider_model: Some("composer-2.5-served".into()),
+                actual_effort: Some("high".into()),
+                ..Default::default()
+            });
+        let identity =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Cursor);
+        assert_eq!(identity.model.as_deref(), Some("composer-2.5-served"));
+        assert_eq!(identity.effort.as_deref(), Some("high"));
+        assert_eq!(identity.model_basis, Some(IdentityBasis::ProviderReported));
+        assert_eq!(identity.effort_basis, Some(IdentityBasis::ProviderReported));
+
+        run.cursor_managed_parent_evidence
+            .as_mut()
+            .unwrap()
+            .peer_verified = false;
+        let unverified =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Cursor);
+        assert!(unverified.model.is_none());
+        assert!(unverified.model_basis.is_none());
+    }
+
+    #[test]
+    fn antigravity_captures_verified_stream_model_and_refuses_truncated_or_contradicted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut command = ExternalAgentCommand::codex(
+            "agy",
+            temp.path(),
+            "prompt",
+            "log",
+            "report",
+            Duration::from_secs(1),
+        )
+        .with_runtime_adapter(
+            SupervisorRuntime::Antigravity,
+            crate::runtime_adapter::RuntimeAdapterConfig::defaults(SupervisorRuntime::Antigravity)
+                .with_antigravity_writable_template(),
+        )
+        .with_model_selection(Some("gemini-2.5-pro".into()), None);
+        command.invocation = ExternalAgentInvocation::Antigravity;
+
+        let cwd_str = temp.path().to_string_lossy();
+        let stream = format!(
+            "{}\n{}\n",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-1",
+                "init": {"model": "gemini-2.5-pro", "cwd": cwd_str}
+            }),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-1",
+                    "status": "SUCCESS",
+                    "response": "done",
+                    "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                }
+            })
+        );
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.publishable = true;
+        run.exit_code = Some(0);
+        run.timed_out = false;
+        run.error = None;
+        run.program_trust = ExternalProgramTrust::ExplicitCustom;
+        run.codex_permissions = None;
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_for_test(stream.as_bytes().to_vec()),
+        );
+        run.stdout.target_launch_attempted = true;
+
+        let identity =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert_eq!(identity.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(identity.model_basis, Some(IdentityBasis::ProviderReported));
+
+        // Truncated capture must never attest observed model.
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_with_truncation_for_test(stream.as_bytes().to_vec(), true),
+        );
+        run.stdout.target_launch_attempted = true;
+        let truncated =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert!(truncated.model.is_none());
+        assert!(truncated.model_basis.is_none());
     }
 }
