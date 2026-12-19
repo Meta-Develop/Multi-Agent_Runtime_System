@@ -3124,7 +3124,44 @@ fn run_supervise_command(
                     guard
                 })
             } else if additional_runtime_bins.is_empty() && args.only_runtime.is_none() {
-                None
+                #[cfg(target_os = "linux")]
+                {
+                    if options.runtime != supervise::SupervisorRuntime::Fake
+                        && supplied_runtime_bin.is_none()
+                    {
+                        let discovered = discover_installed_secondary_runtimes(
+                            &options.repo,
+                            options.run_id.as_str(),
+                            options.runtime,
+                        );
+                        if !discovered.is_empty() {
+                            if let Some(primary) = resolve_primary_runtime_executable(
+                                &options.repo,
+                                options.runtime,
+                                None,
+                                &options.codex_bin,
+                            ) {
+                                Some(supervise::bind_explicit_runtime_executables(
+                                    &options.repo,
+                                    &options.run_id,
+                                    options.runtime,
+                                    &primary,
+                                    &discovered,
+                                )?)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None
+                }
             } else {
                 let primary = supplied_runtime_bin
                     .as_deref()
@@ -4066,6 +4103,256 @@ impl AskConsultArgs {
             Ok(None)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn canonical_executable(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    (canonical.is_absolute() && is_executable_file(&canonical)).then_some(canonical)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
+    if program.is_absolute() {
+        return canonical_executable(program);
+    }
+    // Reject relative multi-component paths (e.g. `./agy`); only bare binary names
+    // are searched across absolute PATH entries and `$HOME/.local/bin`.
+    if program.components().count() != 1 {
+        return None;
+    }
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = PathBuf::from(home).join(".local/bin");
+        if !search_dirs.iter().any(|dir| dir == &local_bin) {
+            search_dirs.push(local_bin);
+        }
+    }
+    for dir in search_dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if let Some(canonical) = canonical_executable(&candidate) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_valid_deepseek_api_key(raw: &std::ffi::OsStr) -> bool {
+    let Some(value) = raw.to_str() else {
+        return false;
+    };
+    (16..=65_536).contains(&value.len()) && !value.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
+}
+
+#[cfg(target_os = "linux")]
+fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
+    match crate::account_authority::cam_socket_for_run_selection(run_id, provider_id) {
+        Ok(Some(socket)) => {
+            return crate::account_authority::selected_binding_via_authority_socket(
+                &socket,
+                provider_id,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        }
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let Some(data_dir) =
+        coding_agent_manager_lib::paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
+    else {
+        return false;
+    };
+    coding_agent_manager_lib::account_authority::StoredAccountRegistry::new(
+        coding_agent_manager_lib::paths::stored_accounts_path(&data_dir),
+    )
+    .selected_binding(provider_id)
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntime) -> bool {
+    use supervise::SupervisorRuntime;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match runtime {
+        SupervisorRuntime::Antigravity => home
+            .as_ref()
+            .is_some_and(|home| home.join(".gemini/oauth_creds.json").is_file()),
+        SupervisorRuntime::Vibe => crate::external_agent::vibe::has_usable_credential(),
+        SupervisorRuntime::ClaudeCode => has_selected_cam_account(run_id, "claude-code"),
+        SupervisorRuntime::DeepSeek => {
+            std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|v| is_valid_deepseek_api_key(&v))
+        }
+        SupervisorRuntime::Codex => {
+            has_selected_cam_account(run_id, "codex-cli")
+                || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
+                || home
+                    .as_ref()
+                    .is_some_and(|home| home.join(".codex/auth.json").is_file())
+        }
+        SupervisorRuntime::Grok => has_selected_cam_account(run_id, "grok-cli"),
+        SupervisorRuntime::Cursor => has_selected_cam_account(run_id, "cursor"),
+        SupervisorRuntime::GeminiCli => has_selected_cam_account(run_id, "gemini-cli"),
+        SupervisorRuntime::Fake => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_primary_runtime_executable(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+    supplied_runtime_bin: Option<&Path>,
+    default_codex_bin: &Path,
+) -> Option<PathBuf> {
+    use supervise::SupervisorRuntime;
+    if let Some(supplied) = supplied_runtime_bin {
+        return match runtime {
+            SupervisorRuntime::DeepSeek => {
+                crate::runtime_adapter::deepseek::resolve_configured_executable(Some(
+                    supplied.as_os_str(),
+                ))
+                .ok()
+                .and_then(|path| canonical_executable(&path))
+            }
+            SupervisorRuntime::Grok => {
+                crate::runtime_adapter::grok::resolve_configured_grok_executable(Some(
+                    supplied.as_os_str(),
+                ))
+                .ok()
+                .and_then(|path| canonical_executable(&path))
+            }
+            SupervisorRuntime::ClaudeCode => {
+                crate::runtime_adapter::claude::resolve_configured_claude_executable(Some(
+                    supplied.as_os_str(),
+                ))
+                .ok()
+                .and_then(|path| canonical_executable(&path))
+            }
+            SupervisorRuntime::Codex => {
+                crate::external_agent::qualify_runtime_executable_for_selection(
+                    SupervisorRuntime::Codex,
+                    supplied,
+                    repo,
+                )
+                .ok()
+            }
+            _ => resolve_executable_in_standard_paths(supplied),
+        };
+    }
+    match runtime {
+        SupervisorRuntime::Codex => {
+            crate::external_agent::qualify_runtime_executable_for_selection(
+                SupervisorRuntime::Codex,
+                default_codex_bin,
+                repo,
+            )
+            .ok()
+        }
+        _ => resolve_secondary_runtime_executable(repo, runtime),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_secondary_runtime_executable(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+) -> Option<PathBuf> {
+    use supervise::SupervisorRuntime;
+    match runtime {
+        SupervisorRuntime::DeepSeek => {
+            crate::runtime_adapter::deepseek::resolve_configured_executable(
+                std::env::var_os("MARS_DSH_BIN").as_deref(),
+            )
+            .ok()
+            .and_then(|path| canonical_executable(&path))
+        }
+        SupervisorRuntime::Grok => {
+            crate::runtime_adapter::grok::resolve_configured_grok_executable(
+                std::env::var_os("MARS_GROK_BIN").as_deref(),
+            )
+            .ok()
+            .and_then(|path| canonical_executable(&path))
+        }
+        SupervisorRuntime::ClaudeCode => {
+            crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                std::env::var_os("MARS_CLAUDE_BIN").as_deref(),
+            )
+            .ok()
+            .and_then(|path| canonical_executable(&path))
+            .filter(|path| {
+                crate::external_agent::validate_external_program_identity(path, false).is_ok()
+            })
+        }
+        SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Cursor
+        | SupervisorRuntime::GeminiCli => {
+            let configured =
+                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)
+                    .ok()
+                    .and_then(|cfg| cfg.binary)
+                    .filter(|path| !path.as_os_str().is_empty());
+            match configured {
+                Some(explicit) => resolve_executable_in_standard_paths(&explicit),
+                None => resolve_executable_in_standard_paths(Path::new(runtime.default_binary())),
+            }
+        }
+        SupervisorRuntime::Codex => {
+            crate::external_agent::qualify_runtime_executable_for_selection(
+                SupervisorRuntime::Codex,
+                Path::new(runtime.default_binary()),
+                repo,
+            )
+            .ok()
+        }
+        SupervisorRuntime::Fake => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_installed_secondary_runtimes(
+    repo: &Path,
+    run_id: &str,
+    primary_runtime: supervise::SupervisorRuntime,
+) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    use supervise::SupervisorRuntime;
+    const CANDIDATES: &[SupervisorRuntime] = &[
+        SupervisorRuntime::Antigravity,
+        SupervisorRuntime::Vibe,
+        SupervisorRuntime::ClaudeCode,
+        SupervisorRuntime::DeepSeek,
+        SupervisorRuntime::Codex,
+        SupervisorRuntime::Grok,
+        SupervisorRuntime::Cursor,
+        SupervisorRuntime::GeminiCli,
+    ];
+    let mut discovered = Vec::new();
+    for &runtime in CANDIDATES {
+        if runtime == primary_runtime || !has_local_auth_for_runtime(run_id, runtime) {
+            continue;
+        }
+        if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
+            discovered.push((runtime, resolved));
+        }
+    }
+    discovered
 }
 
 #[cfg(test)]

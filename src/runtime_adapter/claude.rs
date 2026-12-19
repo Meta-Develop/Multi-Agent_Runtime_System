@@ -109,7 +109,34 @@ fn resolve_configured_claude_executable_with_path(
 ) -> anyhow::Result<std::path::PathBuf> {
     if let Some(override_path) = program_override.filter(|value| !value.is_empty()) {
         let path = std::path::PathBuf::from(override_path);
-        return Ok(std::fs::canonicalize(&path).unwrap_or(path));
+        if path.is_absolute() {
+            return Ok(std::fs::canonicalize(&path).unwrap_or(path));
+        }
+        if path.components().count() != 1 {
+            anyhow::bail!(
+                "MARS_CLAUDE_BIN must be an absolute path or bare binary name; relative path '{}' is refused",
+                path.display()
+            );
+        }
+        if let Some(path_var) = path_var {
+            for dir in std::env::split_paths(path_var) {
+                if !dir.is_absolute() {
+                    continue;
+                }
+                let candidate = dir.join(&path);
+                if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+                    if crate::external_agent::validate_external_program_identity(&canonical, false)
+                        .is_ok()
+                    {
+                        return Ok(canonical);
+                    }
+                }
+            }
+        }
+        anyhow::bail!(
+            "MARS_CLAUDE_BIN '{}' was not found on any absolute PATH entry",
+            path.display()
+        );
     }
     #[cfg(windows)]
     const CLAUDE_PATH_CANDIDATES: &[&str] = &["claude.exe", "claude.cmd", "claude.bat", "claude"];
@@ -119,6 +146,9 @@ fn resolve_configured_claude_executable_with_path(
     let mut first_rejected = None;
     if let Some(path_var) = path_var {
         for dir in std::env::split_paths(path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             for binary_name in CLAUDE_PATH_CANDIDATES {
                 let candidate = dir.join(binary_name);
                 if let Ok(canonical) = std::fs::canonicalize(&candidate) {
@@ -4567,5 +4597,78 @@ mod tests {
             .contains(&ClaudeCoverageFailure::EffectiveToolsConflict));
         let ro_binding = broker_binding().with_read_only_tools();
         assert_eq!(ro_binding.allowed_tools(), &CLAUDE_READ_ONLY_TOOLS);
+    }
+
+    #[test]
+    fn configured_claude_executable_rejects_relative_paths_and_requires_absolute_path_entries() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        let bin_name = "claude.exe";
+        #[cfg(not(windows))]
+        let bin_name = "claude";
+        let fixture = temp.path().join(bin_name);
+        std::fs::write(&fixture, "#!/bin/sh\nexit 0\n").expect("write fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fixture");
+        }
+        let abs_dir = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let canonical_fixture = std::fs::canonicalize(&fixture).expect("canonical fixture");
+
+        // Build a relative path from CWD to `abs_dir` without mutating CWD or writing to the repo.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut rel_dir = std::path::PathBuf::new();
+        for _ in cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            rel_dir.push("..");
+        }
+        for comp in abs_dir
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            rel_dir.push(comp.as_os_str());
+        }
+        assert!(
+            !rel_dir.is_absolute() && rel_dir.join(bin_name).is_file(),
+            "relative fixture path must point to the real executable"
+        );
+
+        let rel = resolve_configured_claude_executable_with_path(
+            Some(std::ffi::OsStr::new("./claude")),
+            Some(abs_dir.as_os_str()),
+        );
+        assert!(rel.is_err(), "relative multi-component override must fail");
+
+        let bare_relative_path = resolve_configured_claude_executable_with_path(
+            Some(std::ffi::OsStr::new(bin_name)),
+            Some(rel_dir.as_os_str()),
+        );
+        assert!(
+            bare_relative_path.is_err(),
+            "bare override must ignore relative PATH entries even when executable exists there"
+        );
+
+        let default_relative_path =
+            resolve_configured_claude_executable_with_path(None, Some(rel_dir.as_os_str()));
+        assert!(
+            default_relative_path.is_err(),
+            "default search must ignore relative PATH entries even when executable exists there"
+        );
+
+        let bare_absolute_path = resolve_configured_claude_executable_with_path(
+            Some(std::ffi::OsStr::new(bin_name)),
+            Some(abs_dir.as_os_str()),
+        )
+        .expect("bare override succeeds on absolute PATH");
+        assert_eq!(bare_absolute_path, canonical_fixture);
+
+        let default_absolute_path =
+            resolve_configured_claude_executable_with_path(None, Some(abs_dir.as_os_str()))
+                .expect("default search succeeds on absolute PATH");
+        assert_eq!(default_absolute_path, canonical_fixture);
     }
 }

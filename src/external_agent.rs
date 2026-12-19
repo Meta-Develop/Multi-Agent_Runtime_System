@@ -99,7 +99,7 @@ mod codex_parent_evidence;
 mod deepseek_boundary_tests;
 mod deepseek_capture;
 mod deepseek_writable;
-mod vibe;
+pub(crate) mod vibe;
 
 pub use vibe::{ProviderCapacityFailure, VibeUsageCapture};
 #[allow(dead_code, unused_imports)]
