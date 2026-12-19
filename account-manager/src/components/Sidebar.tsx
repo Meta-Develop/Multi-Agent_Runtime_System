@@ -4,6 +4,7 @@ const NAV = [
   { to: '/', label: 'Overview', end: true, glyph: 'dashboard' },
   { to: '/workbench', label: 'Workbench', end: false, glyph: 'workbench' },
   { to: '/sessions', label: 'Sessions', end: false, glyph: 'sessions' },
+  { to: '/analytics', label: 'Analytics', end: false, glyph: 'analytics' },
   { to: '/accounts', label: 'Accounts', end: false, glyph: 'accounts' },
   { to: '/providers', label: 'Providers', end: false, glyph: 'providers' },
   { to: '/relay', label: 'Relay', end: false, glyph: 'relay' },
@@ -125,6 +126,12 @@ function NavGlyph({ name }: { name: (typeof NAV)[number]['glyph'] }) {
         <>
           <rect x="2" y="3" width="12" height="10" rx="1.5" />
           <path d="m5 6 2 2-2 2M9 10h2" />
+        </>
+      )}
+      {name === 'analytics' && (
+        <>
+          <path d="M3 13V8.5M8 13V4M13 13V6.5" />
+          <path d="M1.8 13h12.4" />
         </>
       )}
       {name === 'accounts' && (

@@ -85,10 +85,10 @@ fn validate_task_shape_ceiling(ceiling: &TaskShapeCeiling) -> Result<(), Selecti
 /// Validate an operator-provided prior snapshot before it can enter a run.
 /// The selector validates the same fields again on each normalized decision.
 pub fn validate_prior_dataset(priors: &PriorDataset) -> Result<(), SelectionError> {
-    priors.validate_public_benchmarks()?;
     validate_identifier("priors.dataset_id", &priors.dataset_id)?;
     validate_identifier("priors.revision", &priors.revision)?;
     validate_calendar_date("priors.published_on", &priors.published_on)?;
+    priors.validate_public_benchmarks()?;
     if priors.schema_version != PRIOR_DATASET_SCHEMA_VERSION {
         return invalid("operator prior dataset has an unsupported schema version");
     }
@@ -126,6 +126,9 @@ pub fn validate_prior_dataset(priors: &PriorDataset) -> Result<(), SelectionErro
         validate_identifier("prior.prior_scope", &prior.prior_scope)?;
         if let Some(reason) = &prior.prohibition_reason {
             validate_identifier("prior.prohibition_reason", reason)?;
+        }
+        if prior.omission_risk_bp > 10_000 || prior.reward_hack_risk_bp > 10_000 {
+            return invalid("operator prior behavioral risk basis points exceed 10000");
         }
         if duplicate_semantic_key(&prior.class_fit, |fit| (fit.task_class.clone(), fit.effort))
             || duplicate_semantic_key(&prior.authority_evidence, |evidence| {
@@ -548,7 +551,6 @@ fn normalize_input(input: &mut SelectionInput) {
 }
 
 fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
-    input.priors.validate_public_benchmarks()?;
     validate_identifier("task.task_class", &input.task.task_class)?;
     if input.task.risk == RiskLevel::Unknown {
         return invalid("task.risk must be known before candidate evaluation");
@@ -573,6 +575,7 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         ));
     }
     validate_calendar_date("priors.published_on", &input.priors.published_on)?;
+    input.priors.validate_public_benchmarks()?;
     validate_identifier("objective_profile.name", &input.objective_profile.name)?;
     if let Some(expected_digest) = &input.objective_profile.expected_digest {
         validate_sha256_digest("objective_profile.expected_digest", expected_digest)?;
@@ -648,6 +651,15 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         if pool.pool_pressure_basis_points > 10_000 {
             return invalid(format!(
                 "pool '{}' pressure exceeds 10000 basis points",
+                pool.runtime
+            ));
+        }
+        if pool
+            .reset_remaining_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return invalid(format!(
+                "pool '{}' reset_remaining_basis_points exceeds 10000 basis points",
                 pool.runtime
             ));
         }
@@ -833,6 +845,9 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         if let Some(reason) = &prior.prohibition_reason {
             validate_identifier("prior.prohibition_reason", reason)?;
         }
+        if prior.omission_risk_bp > 10_000 || prior.reward_hack_risk_bp > 10_000 {
+            return invalid("operator prior behavioral risk basis points exceed 10000");
+        }
         if duplicate_semantic_key(&prior.class_fit, |class_fit| {
             (class_fit.task_class.clone(), class_fit.effort)
         }) {
@@ -894,6 +909,14 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
         validate_identifier("outcome.attempt_id", &outcome.attempt_id)?;
         validate_task_profile("outcome.task", &outcome.task)?;
         validate_candidate_key("outcome.candidate", &outcome.candidate)?;
+        if outcome.quality_failure_mode.is_some()
+            && (outcome.result != OutcomeResult::Rejected
+                || outcome.failure_class != Some(FailureClass::ModelQuality))
+        {
+            return invalid(
+                "outcome.quality_failure_mode requires result=rejected and failure_class=model_quality",
+            );
+        }
         for failure in &outcome.environment_failures {
             validate_identifier("outcome.environment_failure.code", &failure.code)?;
             validate_identifier(
@@ -918,6 +941,9 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
     }
     if duplicate_by(&input.outcomes, |outcome| outcome.attempt_id.as_str()) {
         return invalid("outcome ledger contains a duplicate attempt_id");
+    }
+    if let Some(author) = &input.signals.review_author_runtime {
+        validate_identifier("signals.review_author_runtime", author)?;
     }
     if duplicate_semantic_key(&input.signals.environment_rejections, |rejection| {
         (
@@ -1231,6 +1257,9 @@ fn evaluate_candidate(
                     "no exact task-class and effort prior exists",
                 ),
                 Some(class_fit) => {
+                    let calibrated_fit =
+                        effective_class_fit(class_fit, &input.priors, &candidate, &input.task);
+                    let class_fit = &calibrated_fit;
                     if class_fit.sample_size < profile.minimum_class_fit_samples {
                         reject(
                             &mut reasons,
@@ -1335,9 +1364,13 @@ fn evaluate_candidate(
                 profile,
                 routing_weights: &input.resolved_objective_profile.profile.tradeoffs,
                 switch,
+                task: &input.task,
+                priors: &input.priors,
+                prior,
                 pool,
                 candidate: &candidate,
                 signals: &input.signals,
+                outcomes: &input.outcomes,
                 posterior_quality_basis_points: posterior_quality,
                 authority_quality_basis_points: authority_quality,
                 expected_total_cost_per_accepted_task_microunits: expected_cost,
@@ -1434,7 +1467,9 @@ fn evaluate_loaded_policy_candidate(
             .class_fit
             .iter()
             .find(|fit| fit.task_class == input.task.task_class && fit.effort == candidate.effort)
+            .map(|fit| effective_class_fit(fit, &input.priors, &candidate, &input.task))
     });
+    let fit = fit.as_ref();
     let public_applies = fit.is_none()
         && input
             .priors
@@ -1663,7 +1698,18 @@ fn evaluate_loaded_policy_candidate(
             ],
             "loaded-policy total cost-proxy adjustment",
         )?;
-        let legacy_baseline_score_microunits = checked_sum_costs(
+        let trait_risk_cost_microunits = behavioral_trait_risk_cost_microunits(
+            profile,
+            &input.task,
+            &input.priors,
+            prior,
+            &candidate,
+            &input.outcomes,
+            quality.unwrap_or(10_000),
+        )?;
+        let cross_family_audit_discount_microunits =
+            cross_family_audit_discount(profile, &input.task, &candidate, &input.signals);
+        let raw_baseline_score_microunits = checked_sum_costs(
             [
                 cycle_cost,
                 rejection_penalty,
@@ -1672,9 +1718,12 @@ fn evaluate_loaded_policy_candidate(
                 pool.marginal_cost_microunits,
                 applied_switch_cost,
                 retry_cost_microunits,
+                trait_risk_cost_microunits,
             ],
             "loaded routing objective",
         )?;
+        let legacy_baseline_score_microunits =
+            raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
         let total = checked_sum_costs(
             [
                 legacy_baseline_score_microunits,
@@ -1694,6 +1743,8 @@ fn evaluate_loaded_policy_candidate(
             marginal_cost_microunits: pool.marginal_cost_microunits,
             retry_cost_microunits,
             degrade_cost_microunits: effort_penalty,
+            trait_risk_cost_microunits,
+            cross_family_audit_discount_microunits,
             switch_transition: switch.estimate.class,
             switch_cost_origin: switch.origin,
             switch_cost_estimate: switch.estimate,
@@ -1956,9 +2007,13 @@ struct CandidateScoringInput<'a> {
     profile: &'a SelectorCalibration,
     routing_weights: &'a crate::objective_profile::TradeoffWeights,
     switch: ResolvedSwitchCost,
+    task: &'a TaskProfile,
+    priors: &'a PriorDataset,
+    prior: Option<&'a ModelPrior>,
     pool: &'a RuntimePoolState,
     candidate: &'a CandidateKey,
     signals: &'a DynamicSignals,
+    outcomes: &'a [OutcomeRecord],
     posterior_quality_basis_points: u16,
     authority_quality_basis_points: Option<u16>,
     expected_total_cost_per_accepted_task_microunits: u64,
@@ -2038,9 +2093,13 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         profile,
         routing_weights,
         switch,
+        task,
+        priors,
+        prior,
         pool,
         candidate,
         signals,
+        outcomes,
         posterior_quality_basis_points,
         authority_quality_basis_points,
         expected_total_cost_per_accepted_task_microunits,
@@ -2050,28 +2109,13 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
     let pool_pressure_cost_microunits = normalize_cost_per_accepted(
         scale_basis_points(
             profile.pool_pressure_full_cost_microunits,
-            pool.pool_pressure_basis_points,
+            effective_pool_pressure_bp(pool),
             "pool-pressure score",
         )?,
         posterior_quality_basis_points,
         "pool-pressure cost per accepted task",
     )?;
-    let entitlement_scarcity_bp = if !pool.entitlement_bounded {
-        0
-    } else if pool.entitlement_capacity_units == 0 {
-        10_000
-    } else {
-        let used = pool
-            .entitlement_capacity_units
-            .checked_sub(pool.entitlement_remaining_units)
-            .ok_or_else(|| {
-                SelectionError::InvalidInput(
-                    "remaining entitlement exceeds capacity while scoring".to_string(),
-                )
-            })?;
-        ((u128::from(used) * 10_000) / u128::from(pool.entitlement_capacity_units)).min(10_000)
-            as u16
-    };
+    let entitlement_scarcity_bp = effective_entitlement_scarcity_bp(pool)?;
     let entitlement_scarcity_cost_microunits = normalize_cost_per_accepted(
         scale_basis_points(
             profile.entitlement_scarcity_full_cost_microunits,
@@ -2137,7 +2181,18 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         posterior_quality_basis_points,
         "context-switch cost per accepted task",
     )?;
-    let legacy_baseline_score_microunits = checked_sum_costs(
+    let trait_risk_cost_microunits = behavioral_trait_risk_cost_microunits(
+        profile,
+        task,
+        priors,
+        prior,
+        candidate,
+        outcomes,
+        posterior_quality_basis_points,
+    )?;
+    let cross_family_audit_discount_microunits =
+        cross_family_audit_discount(profile, task, candidate, signals);
+    let raw_baseline_score_microunits = checked_sum_costs(
         [
             expected_total_cost_per_accepted_task_microunits,
             pool_pressure_cost_microunits,
@@ -2146,10 +2201,13 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
             marginal_cost_microunits,
             retry_cost_microunits,
             degrade_cost_microunits,
+            trait_risk_cost_microunits,
             switch_cost_microunits,
         ],
         "total candidate score",
     )?;
+    let legacy_baseline_score_microunits =
+        raw_baseline_score_microunits.saturating_sub(cross_family_audit_discount_microunits);
     let retry_rework_cost_proxy_microunits = checked_sum_costs(
         [
             expected_retry_rework_cost_per_accepted_task_microunits,
@@ -2195,6 +2253,8 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         marginal_cost_microunits,
         retry_cost_microunits,
         degrade_cost_microunits,
+        trait_risk_cost_microunits,
+        cross_family_audit_discount_microunits,
         switch_transition,
         switch_cost_origin: switch.origin,
         switch_cost_estimate: switch.estimate,
@@ -2492,6 +2552,24 @@ fn ledger_summary(
     })
 }
 
+/// Calibrate provisional (`sample_size == 1`) class-fit priors with weighted multi-benchmark
+/// relative quality when fresh `TaskQuality` public benchmarks match the lane and task class.
+/// Measured operator priors (`sample_size > 1`) are preserved verbatim.
+fn effective_class_fit(
+    class_fit: &ClassFitPrior,
+    priors: &PriorDataset,
+    candidate: &CandidateKey,
+    task: &TaskProfile,
+) -> ClassFitPrior {
+    let mut calibrated = class_fit.clone();
+    if calibrated.sample_size == 1 {
+        if let Some(bench_quality_bp) = priors.benchmark_calibrated_quality_bp(candidate, task) {
+            calibrated.quality_basis_points = bench_quality_bp;
+        }
+    }
+    calibrated
+}
+
 fn posterior_quality_basis_points(
     class_fit: &ClassFitPrior,
     ledger: &LedgerSummary,
@@ -2516,6 +2594,214 @@ fn posterior_quality_basis_points(
         })
         .ok_or_else(|| SelectionError::InvalidInput("quality numerator overflowed".to_string()))?;
     Ok((numerator / denominator).min(10_000) as u16)
+}
+
+fn task_risk_trait_multiplier_bp(risk: RiskLevel) -> u16 {
+    match risk {
+        RiskLevel::Low => 2_500,
+        RiskLevel::Medium => 6_000,
+        RiskLevel::High => 10_000,
+        RiskLevel::Critical | RiskLevel::Unknown => 15_000,
+    }
+}
+
+const DEFAULT_TRAIT_PRIOR_SAMPLES: u128 = 2;
+
+struct BehavioralTraitLedger {
+    quality_attempts: u32,
+    omission_rejections: u32,
+    reward_hack_rejections: u32,
+}
+
+fn model_behavioral_trait_ledger(
+    outcomes: &[OutcomeRecord],
+    candidate: &CandidateKey,
+) -> Result<BehavioralTraitLedger, SelectionError> {
+    let mut classified_attempts = 0usize;
+    let mut omission_rejections = 0usize;
+    let mut reward_hack_rejections = 0usize;
+    for record in outcomes {
+        if record.candidate.runtime != candidate.runtime
+            || record.candidate.model != candidate.model
+        {
+            continue;
+        }
+        if record.result == OutcomeResult::Accepted {
+            classified_attempts += 1;
+            continue;
+        }
+        if record.result == OutcomeResult::Rejected
+            && record.failure_class == Some(FailureClass::ModelQuality)
+        {
+            // Only count rejections with a classified quality_failure_mode so unclassified
+            // legacy rejections never dilute the posterior denominator.
+            match record.quality_failure_mode {
+                Some(QualityFailureMode::Omission) => {
+                    classified_attempts += 1;
+                    omission_rejections += 1;
+                }
+                Some(QualityFailureMode::RewardHack) => {
+                    classified_attempts += 1;
+                    reward_hack_rejections += 1;
+                }
+                Some(QualityFailureMode::Other) => {
+                    classified_attempts += 1;
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(BehavioralTraitLedger {
+        quality_attempts: usize_to_u32(classified_attempts, "model quality attempt count")?,
+        omission_rejections: usize_to_u32(omission_rejections, "model omission rejection count")?,
+        reward_hack_rejections: usize_to_u32(
+            reward_hack_rejections,
+            "model reward-hack rejection count",
+        )?,
+    })
+}
+
+fn posterior_trait_rate_bp(prior_bp: u16, observed_events: u32, observed_attempts: u32) -> u16 {
+    if prior_bp == 0 && observed_events == 0 {
+        return 0;
+    }
+    let denominator = DEFAULT_TRAIT_PRIOR_SAMPLES + u128::from(observed_attempts);
+    let numerator =
+        u128::from(prior_bp) * DEFAULT_TRAIT_PRIOR_SAMPLES + u128::from(observed_events) * 10_000;
+    (numerator / denominator).min(10_000) as u16
+}
+
+fn behavioral_trait_risk_cost_microunits(
+    profile: &SelectorCalibration,
+    task: &TaskProfile,
+    priors: &PriorDataset,
+    prior: Option<&ModelPrior>,
+    candidate: &CandidateKey,
+    outcomes: &[OutcomeRecord],
+    posterior_quality_basis_points: u16,
+) -> Result<u64, SelectionError> {
+    let trait_ledger = model_behavioral_trait_ledger(outcomes, candidate)?;
+    let benchmark_risks = priors.public_benchmark_behavioral_risks(candidate, task);
+    let prior_omission_bp = benchmark_risks
+        .omission_risk_bp
+        .unwrap_or_else(|| prior.map(|p| p.omission_risk_bp).unwrap_or(0));
+    let prior_reward_hack_bp = benchmark_risks
+        .reward_hack_risk_bp
+        .unwrap_or_else(|| prior.map(|p| p.reward_hack_risk_bp).unwrap_or(0));
+    let posterior_omission_bp = posterior_trait_rate_bp(
+        prior_omission_bp,
+        trait_ledger.omission_rejections,
+        trait_ledger.quality_attempts,
+    );
+    let posterior_reward_hack_bp = posterior_trait_rate_bp(
+        prior_reward_hack_bp,
+        trait_ledger.reward_hack_rejections,
+        trait_ledger.quality_attempts,
+    );
+    if (posterior_omission_bp == 0 || profile.omission_risk_full_cost_microunits == 0)
+        && (posterior_reward_hack_bp == 0 || profile.reward_hack_risk_full_cost_microunits == 0)
+    {
+        return Ok(0);
+    }
+    let risk_mult_bp = task_risk_trait_multiplier_bp(task.risk);
+    let audit_hack_mult_bp = if matches!(
+        task.authority_role,
+        AuthorityRole::AcceptanceGate | AuthorityRole::ReviewAuditor | AuthorityRole::Audit
+    ) {
+        // Reward hacking on an audit/gate role is amplified 1.5x.
+        ((u32::from(risk_mult_bp) * 15_000) / 10_000).min(22_500) as u16
+    } else {
+        risk_mult_bp
+    };
+    let omission_base = scale_basis_points(
+        profile.omission_risk_full_cost_microunits,
+        posterior_omission_bp,
+        "omission risk score",
+    )?;
+    let omission_scaled = scale_basis_points(omission_base, risk_mult_bp, "omission risk scaling")?;
+    let hack_base = scale_basis_points(
+        profile.reward_hack_risk_full_cost_microunits,
+        posterior_reward_hack_bp,
+        "reward-hack risk score",
+    )?;
+    let hack_scaled =
+        scale_basis_points(hack_base, audit_hack_mult_bp, "reward-hack risk scaling")?;
+    let raw_trait_cost =
+        checked_sum_costs([omission_scaled, hack_scaled], "behavioral trait risk")?;
+    if raw_trait_cost == 0 {
+        return Ok(0);
+    }
+    normalize_cost_per_accepted(
+        raw_trait_cost,
+        posterior_quality_basis_points,
+        "behavioral trait risk cost per accepted task",
+    )
+}
+
+fn cross_family_audit_discount(
+    profile: &SelectorCalibration,
+    task: &TaskProfile,
+    candidate: &CandidateKey,
+    signals: &DynamicSignals,
+) -> u64 {
+    if profile.cross_family_audit_discount_microunits == 0 {
+        return 0;
+    }
+    let is_audit_or_review = matches!(
+        task.authority_role,
+        AuthorityRole::AcceptanceGate | AuthorityRole::ReviewAuditor | AuthorityRole::Audit
+    );
+    if !is_audit_or_review {
+        return 0;
+    }
+    let Some(author_runtime) = signals.review_author_runtime.as_deref() else {
+        return 0;
+    };
+    if author_runtime != candidate.runtime {
+        profile.cross_family_audit_discount_microunits
+    } else {
+        0
+    }
+}
+
+pub(super) fn effective_pool_pressure_bp(pool: &RuntimePoolState) -> u16 {
+    let raw_pressure_bp = pool.pool_pressure_basis_points.min(10_000);
+    match pool.reset_remaining_basis_points {
+        Some(reset_remaining_bp) if !pool.exhausted => {
+            ((u128::from(raw_pressure_bp) * u128::from(reset_remaining_bp)) / 10_000).min(10_000)
+                as u16
+        }
+        _ => raw_pressure_bp,
+    }
+}
+
+pub(super) fn effective_entitlement_scarcity_bp(
+    pool: &RuntimePoolState,
+) -> Result<u16, SelectionError> {
+    if !pool.entitlement_bounded {
+        return Ok(0);
+    }
+    if pool.entitlement_capacity_units == 0 {
+        return Ok(10_000);
+    }
+    let used = pool
+        .entitlement_capacity_units
+        .checked_sub(pool.entitlement_remaining_units)
+        .ok_or_else(|| {
+            SelectionError::InvalidInput(
+                "remaining entitlement exceeds capacity while scoring".to_string(),
+            )
+        })?;
+    let raw_scarcity_bp = ((u128::from(used) * 10_000)
+        / u128::from(pool.entitlement_capacity_units))
+    .min(10_000) as u16;
+    Ok(match pool.reset_remaining_basis_points {
+        Some(reset_remaining_bp) if !pool.exhausted && pool.entitlement_remaining_units > 0 => {
+            ((u128::from(raw_scarcity_bp) * u128::from(reset_remaining_bp)) / 10_000).min(10_000)
+                as u16
+        }
+        _ => raw_scarcity_bp,
+    })
 }
 
 fn expected_cost_per_accepted(

@@ -1,8 +1,9 @@
 {
-  "effective_date": "2026-11-18",
-  "source": "standing owner decision: Codex roles differ only by reasoning effort; owner request 2026-11-18: use gpt-6.2-sol when the observed catalog offers it, else gpt-6.1-sol",
+  "effective_date": "2026-12-19",
+  "source": "CLI minimum-version compatibility constraints only; no single-model preference lock — all compatible eligible models compete in the objective function (cost, quality, quota/usage pressure, reset timing, and local outcomes)",
   "required_models": {
     "codex": [
+      {"model": "gpt-6.3-astra", "minimum_cli_version": "0.177.0"},
       {"model": "gpt-6.2-sol", "minimum_cli_version": "0.169.1"},
       {"model": "gpt-6.1-sol", "minimum_cli_version": "0.162.0"}
     ]

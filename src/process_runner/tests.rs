@@ -2842,6 +2842,23 @@ fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritab
                 .is_err(),
             "the journal carrier parent must remain nonwritable"
         );
+        assert!(
+            fs::read_link("/proc/self/exe").is_ok()
+                && fs::read_dir("/proc/self/fd").is_ok()
+                && fs::read_dir("/proc/self/fdinfo").is_ok(),
+            "nested Codex profile must keep /proc/self/{{exe,fd,fdinfo}} readable"
+        );
+        assert!(
+            OpenOptions::new()
+                .write(true)
+                .open("/proc/sys/kernel/hostname")
+                .is_err(),
+            "outer ProtectKernelTunables must keep /proc/sys nonwritable"
+        );
+        assert!(
+            File::open("/proc/kmsg").is_err(),
+            "outer ProtectKernelLogs must keep /proc/kmsg unreadable"
+        );
         return;
     }
 
@@ -2891,7 +2908,7 @@ fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritab
     .expect("trusted Codex executable");
     let test_binary = env::current_exe().expect("current test executable");
     let filesystem_permissions = format!(
-        "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"write\"}},{}=\"write\",{}=\"read\"}}",
+        "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"write\"}},\"/proc\"=\"read\",{}=\"write\",{}=\"read\"}}",
         toml_test_string(&journal_parent),
         toml_test_string(&test_binary)
     );
@@ -5777,6 +5794,54 @@ fn system_call_filter_rejects_each_incomplete_group_and_allow_list() {
         "read write exit exit_group",
     )
     .is_err());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn aarch64_raw_io_expansion_requires_all_five_representatives() {
+    // Independent hardcoded @raw-io representative set (not derived from production helpers).
+    let expected_raw_io = [
+        "ioperm",
+        "iopl",
+        "pciconfig_iobase",
+        "pciconfig_read",
+        "pciconfig_write",
+    ];
+    let mut base_tokens: Vec<String> = vec!["~expanded-deny-list".to_string()];
+    for (group, representatives) in required_denied_group_representatives() {
+        if group == "@raw-io" {
+            base_tokens.extend(expected_raw_io.iter().map(|s| (*s).to_string()));
+        } else {
+            base_tokens.extend(representatives.iter().map(|s| (*s).to_string()));
+        }
+    }
+    base_tokens.extend(REQUIRED_DENIED_SYSCALLS.iter().map(|s| (*s).to_string()));
+    base_tokens.extend(["socket", "socketpair", "socketcall"].map(str::to_string));
+
+    let full = base_tokens.join(" ");
+    verify_effective_system_call_filter(
+        SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+        &full,
+    )
+    .expect("complete aarch64 @raw-io expansion must pass");
+
+    for missing in expected_raw_io {
+        let incomplete = base_tokens
+            .iter()
+            .filter(|token| token.as_str() != missing)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let error = verify_effective_system_call_filter(
+            SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+            &incomplete,
+        )
+        .expect_err("omitting any aarch64 @raw-io representative must fail closed");
+        assert!(
+            error.to_string().contains("@raw-io"),
+            "missing {missing} error should mention @raw-io: {error}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

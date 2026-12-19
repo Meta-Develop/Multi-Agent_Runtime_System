@@ -20,8 +20,8 @@ use crate::supervise_budget::BudgetReservationId;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-const ATTEMPT_EVIDENCE_VERSION: u32 = 1;
-const ATTEMPT_EVIDENCE_DIR: &str = "selection-attempts";
+pub(super) const ATTEMPT_EVIDENCE_VERSION: u32 = 1;
+pub(super) const ATTEMPT_EVIDENCE_DIR: &str = "selection-attempts";
 const PARENT_AUTHORIZED_RETRY_CAUSE: &str = "parent_authorized_retry";
 const PARENT_CAPACITY_RETRY_CAUSE: &str = "transient_provider_capacity:bounded_delay_then_reselect";
 const PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE: &str = "parent_auditor_authorized_retry";
@@ -93,6 +93,8 @@ pub(super) struct AttemptOutcomeEvidence {
     pub parent_result: Option<OutcomeResult>,
     pub parent_cause: Option<String>,
     pub failure_class: Option<FailureClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_failure_mode: Option<crate::selection::QualityFailureMode>,
     pub costs: AttemptAttributableCosts,
     /// Parent-owned continuation proof for review-cycle attribution across gate
     /// retries. Absent on legacy rows and when the parent cannot reconstruct
@@ -262,8 +264,15 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     let frozen_catalogs =
         selection_event_for_attempt(role, assignment_id, attempt, events, initial_events)
             .map(|event| event.provenance.normalized_input.catalogs.as_slice());
-    let (observed_candidate, mut worker_observed_microunits) =
-        parent_attempt_observation(external_run, frozen_catalogs, dated_plan_pricing);
+    let (observed_candidate, mut worker_observed_microunits) = parent_attempt_observation(
+        external_run,
+        role,
+        requested_runtime,
+        requested_model,
+        requested_effort,
+        frozen_catalogs,
+        dated_plan_pricing,
+    );
     let (model_basis, effort_basis) = parent_attempt_identity_basis(
         external_run,
         requested_model,
@@ -274,8 +283,9 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     if let Some((ledger, reservation_id)) = settlement {
         let charge = settled_outcome_charge(ledger, reservation_id)?;
         let native_cost = external_run.and_then(native_outcome_cost_microunits);
-        worker_observed_microunits =
-            native_cost.or_else(|| charge.as_ref().and_then(settled_charge_microunits));
+        worker_observed_microunits = native_cost
+            .or_else(|| charge.as_ref().and_then(settled_charge_microunits))
+            .or(worker_observed_microunits);
         if let Some(charge) = outcome_charge_pricing(
             ledger,
             reservation_id,
@@ -320,6 +330,7 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
         failure_class: external_run
             .filter(|run| run.provider_capacity_failure().is_some())
             .map(|_| FailureClass::Environment),
+        quality_failure_mode: None,
         costs: AttemptAttributableCosts {
             execution_cost_microunits,
             rework_cost_microunits,
@@ -475,8 +486,12 @@ fn parent_attempt_identity_basis(
     (None, None)
 }
 
-fn parent_attempt_observation(
+pub(super) fn parent_attempt_observation(
     external_run: Option<&ExternalAgentRun>,
+    role: AgentRole,
+    requested_runtime: &str,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
     frozen_catalogs: Option<&[RuntimeCatalog]>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> (Option<CandidateKey>, Option<u64>) {
@@ -514,8 +529,89 @@ fn parent_attempt_observation(
                 attributable_codex_execution_cost_microunits(external_run, dated_plan_pricing);
             (observed_candidate, execution_cost_microunits)
         }
+        (None, None) if requested_runtime == "antigravity" => observe_antigravity_parent_attempt(
+            external_run,
+            role,
+            requested_model,
+            requested_effort,
+            frozen_catalogs,
+            dated_plan_pricing,
+        ),
         (None, None) => (None, None),
     }
+}
+
+fn observe_antigravity_parent_attempt(
+    external_run: &ExternalAgentRun,
+    role: AgentRole,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    frozen_catalogs: Option<&[RuntimeCatalog]>,
+    dated_plan_pricing: &BTreeMap<String, ModelPricing>,
+) -> (Option<CandidateKey>, Option<u64>) {
+    if external_run.exit_code != Some(0)
+        || external_run.timed_out
+        || external_run.error.is_some()
+        || !external_run.publishable
+        || !external_run.stdout.target_launch_attempted
+        || external_run.stdout.raw_capture_truncated()
+    {
+        return (None, None);
+    }
+    let mode = if role == AgentRole::Worker {
+        crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+    } else {
+        crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+    };
+    let Ok(parsed) = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+        external_run.stdout_bytes(),
+        requested_model,
+        mode,
+    ) else {
+        return (None, None);
+    };
+    if !parsed.completed || parsed.model_contradicted {
+        return (None, None);
+    }
+    let Ok(canonical_run_cwd) = std::fs::canonicalize(&external_run.cwd) else {
+        return (None, None);
+    };
+    let Ok(canonical_init_cwd) = std::fs::canonicalize(&parsed.cwd) else {
+        return (None, None);
+    };
+    if canonical_init_cwd != canonical_run_cwd {
+        return (None, None);
+    }
+    let effort = requested_effort.and_then(reasoning_effort_from_observed_label);
+    let observed_candidate = effort.and_then(|effort| {
+        frozen_catalogs.and_then(|catalogs| {
+            catalogs
+                .iter()
+                .filter(|catalog| catalog.runtime == "antigravity")
+                .find_map(|catalog| {
+                    catalog
+                        .models
+                        .iter()
+                        .find(|listed| {
+                            listed.model == parsed.model
+                                && listed.supported_efforts.contains(&effort)
+                        })
+                        .map(|_| CandidateKey {
+                            runtime: "antigravity".to_string(),
+                            model: parsed.model.clone(),
+                            effort,
+                        })
+                })
+        })
+    });
+    let execution_cost_microunits = parsed.usage.and_then(|usage| {
+        let pricing = dated_plan_pricing.get(&parsed.model).copied()?;
+        if !pricing.is_valid() {
+            return None;
+        }
+        dated_plan_token_cost_microunits(pricing, usage.input_tokens, usage.output_tokens)
+    });
+    (observed_candidate, execution_cost_microunits)
 }
 
 fn complete_codex_session(evidence: &CodexParentEvidence) -> Option<(&str, ReasoningEffort)> {
@@ -1140,10 +1236,20 @@ pub(super) fn record_parent_auditor_retry(
     write_attempt_evidence(artifacts, &rejected)
 }
 
-fn apply_parent_terminal_assignment_result(
+#[cfg(test)]
+pub(super) fn apply_parent_terminal_assignment_result(
     original: &AttemptOutcomeEvidence,
     result: OutcomeResult,
     failure_class: Option<FailureClass>,
+) -> Result<AttemptOutcomeEvidence> {
+    apply_parent_terminal_assignment_result_with_mode(original, result, failure_class, None)
+}
+
+pub(super) fn apply_parent_terminal_assignment_result_with_mode(
+    original: &AttemptOutcomeEvidence,
+    result: OutcomeResult,
+    failure_class: Option<FailureClass>,
+    quality_failure_mode: Option<crate::selection::QualityFailureMode>,
 ) -> Result<AttemptOutcomeEvidence> {
     if original.parent_result.is_some() {
         bail!("terminal assignment stamp refuses to overwrite an existing parent_result");
@@ -1158,6 +1264,12 @@ fn apply_parent_terminal_assignment_result(
     stamped.parent_result = Some(result);
     stamped.parent_cause = Some(FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string());
     stamped.failure_class = failure_class;
+    stamped.quality_failure_mode =
+        if result == OutcomeResult::Rejected && failure_class == Some(FailureClass::ModelQuality) {
+            quality_failure_mode
+        } else {
+            None
+        };
     Ok(stamped)
 }
 
@@ -1168,8 +1280,14 @@ pub(super) fn record_parent_terminal_assignment_result(
     original: &AttemptOutcomeEvidence,
     result: OutcomeResult,
     failure_class: Option<FailureClass>,
+    quality_failure_mode: Option<crate::selection::QualityFailureMode>,
 ) -> Result<AttemptOutcomeEvidence> {
-    let stamped = apply_parent_terminal_assignment_result(original, result, failure_class)?;
+    let stamped = apply_parent_terminal_assignment_result_with_mode(
+        original,
+        result,
+        failure_class,
+        quality_failure_mode,
+    )?;
     write_attempt_evidence(artifacts, &stamped)?;
     Ok(stamped)
 }
@@ -1486,6 +1604,13 @@ fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
         candidate: observed.clone(),
         result,
         failure_class: row.failure_class,
+        quality_failure_mode: if result == OutcomeResult::Rejected
+            && row.failure_class == Some(FailureClass::ModelQuality)
+        {
+            row.quality_failure_mode
+        } else {
+            None
+        },
         execution_cost_microunits: execution,
         review_cost_microunits: review,
         rework_cost_microunits: rework,
@@ -1690,6 +1815,7 @@ mod tests {
             parent_result: Some(OutcomeResult::Accepted),
             parent_cause: Some(FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE.to_string()),
             failure_class: None,
+            quality_failure_mode: None,
             costs: AttemptAttributableCosts {
                 execution_cost_microunits: Some(5),
                 review_cost_microunits: Some(2),
@@ -1840,6 +1966,165 @@ mod tests {
                     "unknown cost cannot become numeric zero"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_production_recorder_with_unpriced_settlement_preserves_dated_plan_cost(
+    ) -> Result<()> {
+        for with_dated_pricing in [true, false] {
+            let (_temp, repo) = super::super::tests::injected_repository();
+            let run_id = RunId::new(if with_dated_pricing {
+                "agy-priced-settlement"
+            } else {
+                "agy-unpriced-settlement"
+            })?;
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                run_id.clone(),
+                "mars-supervise",
+            )?;
+            let mut journal = None;
+            let mut kpis = AutonomyKpiCollector::default();
+            let artifacts = Mutex::new(SharedSupervisorArtifacts {
+                writer: &mut writer,
+                journal: &mut journal,
+                autonomy_kpis: &mut kpis,
+                checkpoint: None,
+            });
+            let mut plan: SupervisorPlan = serde_json::from_value(json!({}))?;
+            plan.model_pricing.insert(
+                "unrelated-model".to_string(),
+                ModelPricing {
+                    input_usd_per_million_tokens: 1.0,
+                    output_usd_per_million_tokens: 1.0,
+                },
+            );
+            if with_dated_pricing {
+                plan.model_pricing.insert(
+                    "gemini-4-carbon-medium".to_string(),
+                    ModelPricing {
+                        input_usd_per_million_tokens: 0.75,
+                        output_usd_per_million_tokens: 3.0,
+                    },
+                );
+            }
+            let mut ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+            operator_pricing::synthetic_ledger(&plan, &mut ledger);
+            let provenance = ledger.report()?.pricing_contract;
+            let BudgetAdmission::Admitted { reservation, .. } =
+                ledger.reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens: 60_000,
+                    cost_usd: None,
+                })?
+            else {
+                panic!("reservation")
+            };
+            // Production settlement leaves Antigravity cost_usd=None (unpriced stream).
+            ledger.reconcile_priced_dispatch(
+                reservation.id,
+                UsageMeasurement::Reliable {
+                    tokens: 60_000,
+                    cost_usd: None,
+                },
+                Some("antigravity"),
+                Some(ChargePricing {
+                    basis: ChargePricingBasis::Unpriced,
+                    contract: provenance,
+                    runtime: Some("antigravity".to_string()),
+                    model: Some("gemini-4-carbon-medium".to_string()),
+                }),
+            )?;
+
+            let stream_bytes = [
+                json!({
+                    "event": "init",
+                    "conversation_id": "conv-prod-1",
+                    "init": {
+                        "model": "gemini-4-carbon-medium",
+                        "cwd": repo.display().to_string(),
+                        "tools": ["replace_file_content"]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-prod-1",
+                        "status": "SUCCESS",
+                        "response": "{\"status\":\"succeeded\"}",
+                        "usage": {
+                            "input_tokens": 50_000,
+                            "output_tokens": 10_000,
+                            "total_tokens": 60_000
+                        }
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n")
+            .into_bytes();
+            let mut stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+                &crate::process_runner::CapturedBytes::from_bytes_for_test(stream_bytes),
+            );
+            stdout.target_launch_attempted = true;
+            let run = ExternalAgentRun {
+                command: vec!["/usr/local/bin/agy".to_string()],
+                cwd: repo.clone(),
+                timeout_seconds: 30,
+                exit_code: Some(0),
+                duration_ms: 100,
+                timed_out: false,
+                process_tree: Some(crate::process_runner::ProcessTreeEvidence::VerifiedEmpty(
+                    crate::process_runner::ContainmentBackend::SystemdUserService,
+                )),
+                side_effects: Some(
+                    crate::process_runner::SideEffectConfinementEvidence::Verified(
+                        crate::process_runner::SideEffectConfinementProfileKind::ExternalCodex,
+                    ),
+                ),
+                publishable: true,
+                program_trust: crate::external_agent::ExternalProgramTrust::ExplicitCustom,
+                codex_permissions: None,
+                stdout,
+                stderr: crate::external_agent::CapturedOutput::default(),
+                error: None,
+                output_last_message: Some(b"{\"status\":\"succeeded\"}".to_vec()),
+                grok_stream_usage_evidence: None,
+                grok_acp_parent_evidence: None,
+                cursor_managed_parent_evidence: None,
+                codex_parent_evidence: None,
+            };
+
+            let row = record_child_attempt_outcome_with_account_observe(
+                &artifacts,
+                &run_id,
+                "agy-worker-1",
+                1,
+                AgentRole::Worker,
+                &[],
+                &[],
+                "antigravity",
+                Some("gemini-4-carbon-medium"),
+                Some("medium"),
+                true,
+                false,
+                SupervisorExecutionRuntime::Verified,
+                Some(&run),
+                &plan.model_pricing,
+                None,
+                None,
+                Some((&ledger, reservation.id)),
+            )?;
+            // 50k * 0.75/1M + 10k * 3.0/1M = $0.0675 * 100,000 = 6,750 microunits.
+            assert_eq!(
+                row.costs.execution_cost_microunits,
+                with_dated_pricing.then_some(6_750)
+            );
         }
         Ok(())
     }
@@ -2820,6 +3105,131 @@ mod tests {
         );
         assert_eq!(stamped.failure_class, Some(FailureClass::ModelQuality));
         assert_eq!(stamped.costs, original.costs);
+        Ok(())
+    }
+
+    #[test]
+    fn auditor_finding_classification_persists_projects_and_feeds_selector_trait_risk() -> Result<()>
+    {
+        use crate::supervise::{
+            assignment_execution::classify_auditor_quality_failure_mode, AgentRole, AuditorReport,
+            Finding, FindingSeverity, ReviewStatus,
+        };
+
+        let make_report = |rejected: bool, findings: Vec<Finding>| AuditorReport {
+            id: "aud-1".to_string(),
+            role: AgentRole::Auditor,
+            reviewed_worker_ids: Vec::new(),
+            reviewed_paths: Vec::new(),
+            commands_run: Vec::new(),
+            environment_failures: Vec::new(),
+            validation_results: Vec::new(),
+            findings,
+            rejection_kind: None,
+            no_further_delegation: None,
+            read_only: true,
+            accepted: !rejected,
+            rejected,
+            status: if rejected {
+                ReviewStatus::Rejected
+            } else {
+                ReviewStatus::Succeeded
+            },
+            remaining_risk: String::new(),
+            next_safe_action: String::new(),
+        };
+
+        // Accepting auditors, non-blocking Info, or negated phrases must NOT misclassify.
+        let accepting_auditor = make_report(
+            false,
+            vec![Finding {
+                severity: FindingSeverity::Error,
+                message: "tampered test mentioned in an accepting report".to_string(),
+                paths: Vec::new(),
+            }],
+        );
+        let benign = make_report(
+            true,
+            vec![
+                Finding {
+                    severity: FindingSeverity::Info,
+                    message: "possible tampered test? no, just info".to_string(),
+                    paths: Vec::new(),
+                },
+                Finding {
+                    severity: FindingSeverity::Error,
+                    message: "Build failed; no evidence of fabricated results and all edge cases handled."
+                        .to_string(),
+                    paths: Vec::new(),
+                },
+            ],
+        );
+        assert_eq!(
+            classify_auditor_quality_failure_mode(&[accepting_auditor, benign]),
+            None
+        );
+
+        // Blocking error on a rejecting auditor indicating reward-hacking classifies as RewardHack,
+        // persists through AttemptOutcomeEvidence JSON round-trip, projects into OutcomeRecord,
+        // and increases selector trait_risk_cost_microunits.
+        let reward_hack_report = make_report(
+            true,
+            vec![Finding {
+                severity: FindingSeverity::Error,
+                message: "Worker weakened test assertions to force a fake pass.".to_string(),
+                paths: Vec::new(),
+            }],
+        );
+        let mode = classify_auditor_quality_failure_mode(&[reward_hack_report]);
+        assert_eq!(mode, Some(crate::selection::QualityFailureMode::RewardHack));
+
+        let mut original = unset_terminal_parent_result(fixture());
+        original.requested_model = Some("gpt-5.6-sol".to_string());
+        if let Some(sel) = original.selection.as_mut() {
+            sel.requested_candidate.model = "gpt-5.6-sol".to_string();
+        }
+        if let Some(obs) = original.observed_candidate.as_mut() {
+            obs.model = "gpt-5.6-sol".to_string();
+        }
+        let stamped = apply_parent_terminal_assignment_result_with_mode(
+            &original,
+            OutcomeResult::Rejected,
+            Some(FailureClass::ModelQuality),
+            mode,
+        )?;
+        let round_tripped: AttemptOutcomeEvidence =
+            serde_json::from_slice(&serde_json::to_vec(&stamped)?)?;
+        let projected =
+            outcome_record_from_this_run_attempt(&round_tripped).context("projected outcome")?;
+        assert_eq!(
+            projected.quality_failure_mode,
+            Some(crate::selection::QualityFailureMode::RewardHack)
+        );
+
+        let mut input = crate::selection::selection_test_base_input();
+        input.task = projected.task.clone();
+        let baseline = crate::selection::select(&input)?;
+        let baseline_trait = baseline
+            .candidate_set
+            .iter()
+            .find(|c| c.candidate == projected.candidate)
+            .and_then(|c| c.score.as_ref())
+            .expect("baseline candidate score")
+            .trait_risk_cost_microunits;
+
+        input.outcomes.push(projected.clone());
+        let after = crate::selection::select(&input)?;
+        let after_trait = after
+            .candidate_set
+            .iter()
+            .find(|c| c.candidate == projected.candidate)
+            .and_then(|c| c.score.as_ref())
+            .expect("after-outcome candidate score")
+            .trait_risk_cost_microunits;
+        assert!(
+            after_trait > baseline_trait,
+            "classified RewardHack outcome must raise selector trait risk ({after_trait} <= {baseline_trait})"
+        );
         Ok(())
     }
 

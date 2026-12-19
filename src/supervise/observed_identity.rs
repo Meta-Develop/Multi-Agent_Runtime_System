@@ -147,7 +147,7 @@ impl RuntimeIdentityObservation {
                         .map(|_| IdentityBasis::Requested);
                 }
             }
-            SupervisorRuntime::Fake => {}
+            SupervisorRuntime::Antigravity | SupervisorRuntime::Fake => {}
         }
         if identity.model.is_some() {
             identity.model_basis = Some(IdentityBasis::ProviderReported);
