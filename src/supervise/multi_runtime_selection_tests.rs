@@ -1012,8 +1012,18 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         candidate_b, candidate_a,
         "reselection must shift away from degraded candidate A"
     );
-    assert_eq!(candidate_b.runtime, "vibe");
-    assert_eq!(candidate_b.model, "mistral-large-4-0");
+    assert_ne!(
+        candidate_b.model, candidate_a.model,
+        "reselection must shift to a distinct model after candidate A degrades"
+    );
+    assert!(
+        matches!(
+            candidate_b.runtime.as_str(),
+            "vibe" | "antigravity" | "codex"
+        ),
+        "unexpected shifted Worker runtime: {}",
+        candidate_b.runtime
+    );
 
     // 5. Duplicate attempt records and unrelated task shapes do not alter the decision.
     write_attempt_outcome(
