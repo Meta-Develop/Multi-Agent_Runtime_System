@@ -211,11 +211,75 @@ describe('analytics pure helpers', () => {
       },
     ]
 
-    const summary = computeQuotaUtilizationSummary(quota)
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-18T00:05:00Z'),
+    )
     expect(summary.entries.map((entry) => entry.model)).toEqual([
       'jst-sooner',
       'utc-later',
     ])
+    // Distinct accounts with identical windows must produce unique keys and
+    // must not share an unowned provider-wide plan label.
+    expect(new Set(summary.entries.map((entry) => entry.key)).size).toBe(2)
+    expect(summary.entries.every((entry) => entry.planLabel === null)).toBe(
+      true,
+    )
+  })
+
+  it('attributes planLabel only to its explicit owner and drops expired snapshots', () => {
+    const quota: ProviderQuotaList[] = [
+      {
+        providerId: 'codex-cli',
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-work-2',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-2',
+            model: 'gpt-5',
+            utilization: 0.4,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'personal',
+            accountIncarnation: 'inc-personal-1',
+            model: 'gpt-5',
+            utilization: 0.2,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'expired',
+            accountIncarnation: 'inc-expired-1',
+            model: 'gpt-5',
+            utilization: 0.9,
+            windowLabel: '5h',
+            resetsAt: '2026-12-19T23:59:00Z',
+            capturedAt: '2026-12-19T19:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+    ]
+
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-20T00:05:00Z'),
+    )
+    expect(summary.entries).toHaveLength(2)
+    expect(summary.entries[0]?.accountId).toBe('work')
+    expect(summary.entries[0]?.planLabel).toBe('Pro')
+    expect(summary.entries[1]?.accountId).toBe('personal')
+    expect(summary.entries[1]?.planLabel).toBeNull()
+    expect(summary.entries[0]?.key).not.toBe(summary.entries[1]?.key)
   })
 
   it('sorts quota utilization and preserves honest no-signal and failed outcomes', () => {
@@ -266,7 +330,10 @@ describe('analytics pure helpers', () => {
       },
     ]
 
-    const summary = computeQuotaUtilizationSummary(quota)
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-18T14:00:00Z'),
+    )
     expect(summary.entries).toHaveLength(2)
     expect(summary.entries[0]?.usedPercent).toBe(82)
     expect(summary.entries[0]?.remainingPercent).toBe(18)

@@ -74,6 +74,7 @@ fn snapshot(
         resets_at: resets_at.map(str::to_owned),
         captured_at: "2029-12-31T23:59:00Z".to_owned(),
         source: QuotaSource::Header,
+        account_incarnation: None,
     }
 }
 
@@ -81,6 +82,8 @@ fn available(provider: &str, snapshots: Vec<QuotaSnapshot>) -> ProviderQuotaList
     ProviderQuotaList {
         provider_id: provider.to_owned(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots,
         outcome: QuotaListOutcome::Available,
     }
@@ -90,6 +93,8 @@ fn no_signal(provider: &str) -> ProviderQuotaList {
     ProviderQuotaList {
         provider_id: provider.to_owned(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots: Vec::new(),
         outcome: QuotaListOutcome::NoSignal,
     }
@@ -99,6 +104,8 @@ fn failed(provider: &str) -> ProviderQuotaList {
     ProviderQuotaList {
         provider_id: provider.to_owned(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots: Vec::new(),
         outcome: QuotaListOutcome::Failed {
             error: QuotaListError {

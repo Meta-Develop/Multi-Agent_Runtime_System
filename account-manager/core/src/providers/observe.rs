@@ -259,6 +259,7 @@ mod tests {
                 resets_at: Some("not-rfc3339".to_string()),
                 captured_at: "2030-01-01T00:00:00Z".to_string(),
                 source: QuotaSource::LocalFile,
+                account_incarnation: None,
             }])
         }
     }
@@ -429,6 +430,17 @@ mod tests {
             models: Some(CategoryObservation::observed(cache_models())),
         };
         assert_eq!(observe_fixture(&adapter).unwrap().models, adapter.models);
+        // Deadline-bearing socket dispatch must preserve binding-aware adapter overrides.
+        let with_deadline = observe_bound_account(
+            &adapter,
+            &fixture_account(),
+            &fixture_binding(),
+            &BTreeSet::from([ObserveCategory::Models]),
+            None,
+            Some(Instant::now() + std::time::Duration::from_secs(5)),
+        )
+        .expect("deadline-bearing bound dispatch");
+        assert_eq!(with_deadline.models, adapter.models);
     }
 
     #[test]

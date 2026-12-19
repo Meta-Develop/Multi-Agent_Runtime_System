@@ -111,21 +111,7 @@ fn collect_account_listings(provider_id: Option<&str>) -> Vec<ProviderAccountLis
     adapters
         .iter()
         .map(|adapter| match &authority {
-            Ok(AccountAuthority::InProcess(registry)) => {
-                let mut listed = listing_for(adapter.as_ref());
-                if let Ok(registered) = registry.provider_accounts_snapshot(adapter.id()) {
-                    for account in &mut listed.accounts {
-                        if account.account_incarnation.is_none() {
-                            if let Some(stored) = registered.iter().find(|row| row.id == account.id)
-                            {
-                                account.account_incarnation =
-                                    Some(stored.account_incarnation.clone());
-                            }
-                        }
-                    }
-                }
-                listed
-            }
+            Ok(AccountAuthority::InProcess(_)) => listing_for(adapter.as_ref()),
             Ok(AccountAuthority::Remote(client)) => listing_from_result(
                 adapter.id(),
                 (|| {
@@ -597,61 +583,88 @@ fn delete_account_with_authority(
     }
     // Hybrid adapters (Codex / Claude) list managed directories on disk while
     // participating in `StoredAccountRegistry` selection and `SelectedUseLease`
-    // protection. When an expected incarnation is supplied, require an exact
-    // registered incarnation match inside the locked transaction and never fall
-    // back to legacy disk deletion. When absent (unregistered legacy disk slot),
-    // verify under the registry lock that the account was not concurrently
-    // enrolled before deleting the disk directory.
-    if let Some(expected) = expected_incarnation {
-        let deleted_incarnation = registry.delete_hybrid_under_lock(
-            provider_id,
-            account_id,
-            Some(expected),
-            |account| {
-                if account.material == crate::model::StoredAccountMaterial::VendorHome {
-                    adapter.validate_stored_account_delete(account)?;
-                }
-                Ok(())
-            },
-            |account| {
-                if account.material == crate::model::StoredAccountMaterial::CredentialStore {
-                    let store = storage::default_store()?;
-                    store.delete(&crate::storage::SecretRef::for_account(
-                        provider_id,
-                        account_id,
-                    ))?;
-                } else {
-                    match adapter.delete_account(account_id) {
-                        Ok(()) | Err(Error::UnknownAccount(_)) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                Ok(())
-            },
-        )?;
+    // protection. Every confirmation must carry the exact identity token from the
+    // listing: either a registered incarnation or a `legacy:<sha256>` filesystem
+    // identity token for unregistered legacy slots. Missing or mismatched tokens
+    // always fail closed with `Error::StaleAccount`.
+    let Some(expected) = expected_incarnation
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(Error::StaleAccount {
+            account_id: account_id.to_owned(),
+        });
+    };
+    if expected.starts_with("legacy:") {
+        let data_dir = registry
+            .metadata_path()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| Error::ConfigWrite {
+                provider: provider_id.to_owned(),
+                reason: "account authority directory is unavailable".to_owned(),
+            })?;
+        let credential_files: &[&str] = match provider_id {
+            "codex-cli" => &["auth.json"],
+            "claude-code" => &[".credentials.json", ".claude.json"],
+            _ => &[],
+        };
+        registry.with_registry_lock(|registered| {
+            if registered
+                .iter()
+                .any(|account| account.provider_id == provider_id && account.id == account_id)
+            {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
+            let slot_dir = providers::managed_account_dir(data_dir, provider_id, account_id);
+            let current_token = providers::legacy_slot_identity_token(&slot_dir, credential_files);
+            if current_token.as_deref() != Some(expected) {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            adapter.delete_account(account_id)
+        })?;
         quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
             provider_id,
             account_id,
-            Some(&deleted_incarnation),
+            None,
         );
         return Ok(());
     }
-    registry.with_registry_lock(|registered| {
-        if registered
-            .iter()
-            .any(|account| account.provider_id == provider_id && account.id == account_id)
-        {
-            return Err(Error::StaleAccount {
-                account_id: account_id.to_owned(),
-            });
-        }
-        ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
-        adapter.delete_account(account_id)
-    })?;
+    let deleted_incarnation = registry.delete_hybrid_under_lock(
+        provider_id,
+        account_id,
+        Some(expected),
+        |account| {
+            if account.material == crate::model::StoredAccountMaterial::VendorHome {
+                adapter.validate_stored_account_delete(account)?;
+            }
+            Ok(())
+        },
+        |account| {
+            if account.material == crate::model::StoredAccountMaterial::CredentialStore {
+                let store = storage::default_store()?;
+                store.delete(&crate::storage::SecretRef::for_account(
+                    provider_id,
+                    account_id,
+                ))?;
+            } else {
+                match adapter.delete_account(account_id) {
+                    Ok(()) | Err(Error::UnknownAccount(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        },
+    )?;
     quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
         provider_id,
         account_id,
-        None,
+        Some(&deleted_incarnation),
     );
     Ok(())
 }
@@ -766,26 +779,71 @@ fn quota_listing_for(
         (adapter.quota(), adapter.plan_label())
     };
 
-    let merged = primary_snapshots.map(|primary| {
-        // Only persist observations into the reusable cross-request cache when
-        // bound to a verified leased incarnation. Unbound ambient observations
-        // are displayed directly for this refresh without poisoning future
-        // ambient identities.
-        if !primary.is_empty() {
-            if let Some(incarnation) = selected_incarnation {
+    let (plan_owner_id, plan_owner_incarnation) = if let Some(account) = selected {
+        (
+            Some(account.id.clone()),
+            Some(account.account_incarnation.clone()),
+        )
+    } else {
+        let ambient_owner = primary_snapshots
+            .as_ref()
+            .ok()
+            .and_then(|rows| rows.first().map(|snap| snap.account_id.clone()))
+            .or_else(|| {
+                adapter.list_accounts().ok().and_then(|accounts| {
+                    accounts
+                        .into_iter()
+                        .find(|account| account.is_active)
+                        .map(|account| account.id)
+                })
+            });
+        (ambient_owner, None)
+    };
+
+    let merged = primary_snapshots.map(|mut primary| {
+        if let Some(incarnation) = selected_incarnation {
+            for snap in &mut primary {
+                snap.account_incarnation = Some(incarnation.to_owned());
+            }
+            // Only persist observations into the reusable cross-request cache when
+            // bound to a verified leased incarnation. Unbound ambient observations
+            // are displayed directly for this refresh without poisoning future
+            // ambient identities.
+            if !primary.is_empty() {
                 cache.record_all_for_incarnation(adapter.id(), Some(incarnation), primary.clone());
             }
         }
         quota_cache::merge_quota_snapshots(primary, observed)
     });
     drop(snapshot);
-    quota_listing_from_results(adapter.id(), merged, plan_label)
+    let plan_label = match plan_label {
+        Ok(Some(label)) if plan_owner_id.is_some() => Ok(Some(label)),
+        Ok(_) => Ok(None),
+        Err(error) => Err(error),
+    };
+    quota_listing_from_results_with_owner(
+        adapter.id(),
+        merged,
+        plan_label,
+        plan_owner_id,
+        plan_owner_incarnation,
+    )
 }
 
 fn quota_listing_from_results(
     provider_id: &str,
     snapshots: Result<Vec<QuotaSnapshot>>,
     plan_label: Result<Option<String>>,
+) -> ProviderQuotaList {
+    quota_listing_from_results_with_owner(provider_id, snapshots, plan_label, None, None)
+}
+
+fn quota_listing_from_results_with_owner(
+    provider_id: &str,
+    snapshots: Result<Vec<QuotaSnapshot>>,
+    plan_label: Result<Option<String>>,
+    plan_account_id: Option<String>,
+    plan_account_incarnation: Option<String>,
 ) -> ProviderQuotaList {
     let snapshots = match snapshots {
         Ok(snapshots) => snapshots,
@@ -803,9 +861,16 @@ fn quota_listing_from_results(
     } else {
         QuotaListOutcome::Available
     };
+    let has_plan = plan_label.is_some();
     ProviderQuotaList {
         provider_id: provider_id.to_string(),
         plan_label,
+        plan_account_id: if has_plan { plan_account_id } else { None },
+        plan_account_incarnation: if has_plan {
+            plan_account_incarnation
+        } else {
+            None
+        },
         snapshots,
         outcome,
     }
@@ -850,6 +915,8 @@ fn failed_quota_listing(provider_id: &str, error: QuotaListError) -> ProviderQuo
     ProviderQuotaList {
         provider_id: provider_id.to_string(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots: Vec::new(),
         outcome: QuotaListOutcome::Failed { error },
     }
@@ -1312,6 +1379,7 @@ mod tests {
             resets_at: None,
             captured_at: "2030-01-01T00:00:00Z".to_string(),
             source: QuotaSource::LocalFile,
+            account_incarnation: None,
         }
     }
 
@@ -1879,9 +1947,14 @@ mod tests {
             "expected AccountAuthorityBusy, got {busy:?}"
         );
         // Case-insensitive alias must never bypass the lease check on macOS/Windows FS.
-        let alias_err =
-            delete_account_with_authority("codex-cli", "WORK", None, &adapter, &authority)
-                .expect_err("case alias must be refused while registered");
+        let alias_err = delete_account_with_authority(
+            "codex-cli",
+            "WORK",
+            Some("legacy:deadbeef"),
+            &adapter,
+            &authority,
+        )
+        .expect_err("case alias must be refused while registered");
         assert!(
             matches!(alias_err, Error::ConfigWrite { .. }),
             "expected ConfigWrite for case alias, got {alias_err:?}"
@@ -1960,6 +2033,55 @@ mod tests {
             managed_dir.is_dir(),
             "legacy replacement dir must remain intact"
         );
+
+        // Legacy-to-legacy replacement fencing: a confirmation token captured from
+        // the first unregistered legacy slot must NOT delete a recreated replacement.
+        let listed_v1 = adapter.list_accounts().expect("list legacy v1");
+        let legacy_v1_token = listed_v1
+            .iter()
+            .find(|acct| acct.id == "work")
+            .and_then(|acct| acct.account_incarnation.clone())
+            .expect("legacy slot must emit legacy identity token");
+        assert!(legacy_v1_token.starts_with("legacy:"));
+
+        fs::remove_dir_all(&managed_dir).expect("remove legacy v1");
+        fs::create_dir_all(&managed_dir).expect("recreate legacy v2");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-replacement-v2"}}"#,
+        )
+        .expect("write legacy v2 auth");
+
+        let stale_legacy = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&legacy_v1_token),
+            &adapter,
+            &authority,
+        )
+        .expect_err("stale legacy token must reject replacement legacy slot");
+        assert!(matches!(stale_legacy, Error::StaleAccount { .. }));
+        assert!(
+            managed_dir.is_dir(),
+            "replacement legacy directory must remain intact"
+        );
+
+        let listed_v2 = adapter.list_accounts().expect("list legacy v2");
+        let legacy_v2_token = listed_v2
+            .iter()
+            .find(|acct| acct.id == "work")
+            .and_then(|acct| acct.account_incarnation.clone())
+            .expect("legacy v2 token");
+        assert_ne!(legacy_v1_token, legacy_v2_token);
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&legacy_v2_token),
+            &adapter,
+            &authority,
+        )
+        .expect("fresh legacy token deletes legacy v2 cleanly");
+        assert!(!managed_dir.exists());
     }
 
     #[cfg(unix)]

@@ -337,6 +337,8 @@ impl RelayQuotaSource for AdapterQuotaSource {
                 ProviderQuotaList {
                     provider_id: provider_id.to_owned(),
                     plan_label: None,
+                    plan_account_id: None,
+                    plan_account_incarnation: None,
                     outcome: if snapshots.is_empty() {
                         QuotaListOutcome::NoSignal
                     } else {
@@ -374,6 +376,8 @@ impl RelayQuotaSource for AdapterQuotaSource {
                 ProviderQuotaList {
                     provider_id: provider_id.to_owned(),
                     plan_label: None,
+                    plan_account_id: None,
+                    plan_account_incarnation: None,
                     outcome: if snapshots.is_empty() {
                         QuotaListOutcome::NoSignal
                     } else {
@@ -2916,6 +2920,16 @@ mod tests {
         let home_b = root_b.path().join("accounts/codex-cli/shared");
         std::fs::create_dir_all(&home_a).expect("mkdir a");
         std::fs::create_dir_all(&home_b).expect("mkdir b");
+        std::fs::write(
+            home_a.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-a","account_id":"acct-a"}}"#,
+        )
+        .expect("auth a");
+        std::fs::write(
+            home_b.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-b","account_id":"acct-b"}}"#,
+        )
+        .expect("auth b");
         std::fs::write(home_a.join("marker.txt"), b"20").expect("marker a");
         std::fs::write(home_b.join("marker.txt"), b"85").expect("marker b");
 
@@ -2977,11 +2991,29 @@ mod tests {
         // Missing authority root must skip warming instead of falling back to default app dirs.
         let skipped_cache = ObservedQuotaCache::new();
         warm_account_scoped_quotas_for_root(
-            &[account_a],
+            std::slice::from_ref(&account_a),
             None,
             &skipped_cache,
             Some(marker_runner),
         );
         assert!(skipped_cache.snapshots_for_provider("codex-cli").is_empty());
+
+        // A CredentialStore Codex API-key account must NEVER probe an unrelated vendor home.
+        let cred_store_account = StoredAccountMetadata {
+            auth_kind: AuthKind::ApiKey,
+            material: StoredAccountMaterial::CredentialStore,
+            account_incarnation: "inc-cred-store".to_owned(),
+            ..account_a
+        };
+        warm_account_scoped_quotas_for_root(
+            std::slice::from_ref(&cred_store_account),
+            Some(root_a.path()),
+            &skipped_cache,
+            Some(marker_runner),
+        );
+        assert!(
+            skipped_cache.snapshots_for_provider("codex-cli").is_empty(),
+            "CredentialStore Codex account must not attribute VendorHome quota"
+        );
     }
 }

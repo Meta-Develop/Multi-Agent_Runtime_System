@@ -69,10 +69,11 @@ impl ObservedQuotaCache {
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
-        for snapshot in snapshots {
+        for mut snapshot in snapshots {
             if !snapshot_is_valid(&snapshot) {
                 continue;
             }
+            snapshot.account_incarnation = incarnation.clone();
             let key = CacheKey {
                 provider_id: provider_id.to_owned(),
                 account_id: snapshot.account_id.clone(),
@@ -393,20 +394,22 @@ pub fn merge_quota_snapshots(
     merge_quota_snapshots_at(primary, observed, OffsetDateTime::now_utc())
 }
 
+type MergeKey = (String, Option<String>, Option<String>, Option<String>);
+
 /// Merge primary and observed snapshots evaluated against an explicit clock `now`.
 pub fn merge_quota_snapshots_at(
     primary: Vec<QuotaSnapshot>,
     observed: Vec<QuotaSnapshot>,
     now: OffsetDateTime,
 ) -> Vec<QuotaSnapshot> {
-    let mut merged: BTreeMap<(String, Option<String>, Option<String>), QuotaSnapshot> =
-        BTreeMap::new();
+    let mut merged: BTreeMap<MergeKey, QuotaSnapshot> = BTreeMap::new();
     for snapshot in primary.into_iter().chain(observed) {
         if !snapshot_is_valid(&snapshot) || snapshot_is_expired_at(&snapshot, now) {
             continue;
         }
         let key = (
             snapshot.account_id.clone(),
+            snapshot.account_incarnation.clone(),
             snapshot.model.clone(),
             snapshot.window_label.clone(),
         );
@@ -471,6 +474,7 @@ pub fn parse_rate_limit_headers(
                 resets_at,
                 captured_at: captured_at.clone(),
                 source: QuotaSource::Header,
+                account_incarnation: None,
             });
         }
     }
@@ -594,6 +598,7 @@ fn push_ratio_snapshot(
         resets_at,
         captured_at: captured_at.to_owned(),
         source: QuotaSource::Header,
+        account_incarnation: None,
     });
 }
 
@@ -880,6 +885,7 @@ mod tests {
             resets_at: Some("2026-12-20T00:05:00Z".to_owned()),
             captured_at: "2026-12-20T00:00:00Z".to_owned(),
             source: QuotaSource::Header,
+            account_incarnation: None,
         };
         let newer = QuotaSnapshot {
             utilization: 0.75,

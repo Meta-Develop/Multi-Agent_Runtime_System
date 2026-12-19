@@ -147,6 +147,8 @@ export interface QuotaSnapshot {
   resetsAt: string | null
   capturedAt: string
   source: 'local-file' | 'api' | 'header'
+  /** Authority incarnation of the account that produced this snapshot, when known. */
+  accountIncarnation?: string | null
 }
 
 export type QuotaListOutcome =
@@ -168,6 +170,10 @@ export interface QuotaListError {
 export interface ProviderQuotaList {
   providerId: ProviderId
   planLabel: string | null
+  /** Explicit owner account ID of `planLabel`, when established. */
+  planAccountId?: string | null
+  /** Authority incarnation of `planAccountId`, when `planLabel` belongs to a registered account. */
+  planAccountIncarnation?: string | null
   snapshots: QuotaSnapshot[]
   outcome: QuotaListOutcome
 }

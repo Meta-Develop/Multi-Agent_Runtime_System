@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { OverviewContext } from '@/App'
+import { planLabelForAccount, snapshotMatchesAccount } from '@/lib/quotaExpiry'
 import { rememberedRun, runOutcome } from '@/lib/sessions'
 import { accountDisplayName } from '@/components/AccountActions'
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
@@ -347,9 +348,6 @@ export default function Dashboard() {
               const providerHasSelected = providerRows.some(
                 (candidate) => candidate.isSelectedForLaunch,
               )
-              const showPlanLabel = providerHasSelected
-                ? row.isSelectedForLaunch
-                : row.isActive
               return (
                 <li key={row.key}>
                   <AccountQuotaCard
@@ -358,10 +356,16 @@ export default function Dashboard() {
                     displayName={row.displayName}
                     isSelectedForLaunch={row.isSelectedForLaunch}
                     isActive={row.isActive}
-                    planLabel={
-                      showPlanLabel ? (result?.planLabel ?? null) : null
-                    }
-                    snapshots={snapshotsFor(result, row.accountId)}
+                    planLabel={planLabelForAccount(
+                      result,
+                      row,
+                      providerHasSelected,
+                    )}
+                    snapshots={snapshotsFor(
+                      result,
+                      row.accountId,
+                      row.accountIncarnation,
+                    )}
                     result={result}
                     requestError={
                       quotaError === null
@@ -604,6 +608,7 @@ type AccountQuotaRow = {
   key: string
   provider: ProviderDescriptor
   accountId: string
+  accountIncarnation?: string | null | undefined
   displayName: string
   isSelectedForLaunch: boolean
   isActive: boolean
@@ -622,6 +627,7 @@ function accountQuotaRows(
         key: `${provider.id}:${account.id}`,
         provider,
         accountId: account.id,
+        accountIncarnation: account.accountIncarnation,
         displayName: accountDisplayName(account),
         isSelectedForLaunch: account.isSelectedForLaunch,
         isActive: account.isActive,
@@ -634,9 +640,12 @@ function accountQuotaRows(
 function snapshotsFor(
   result: ProviderQuotaList | undefined,
   accountId: string,
+  accountIncarnation?: string | null,
 ): ProviderQuotaList['snapshots'] {
   if (result === undefined) return []
-  return result.snapshots.filter((snapshot) => snapshot.accountId === accountId)
+  return result.snapshots.filter((snapshot) =>
+    snapshotMatchesAccount(snapshot, accountId, accountIncarnation),
+  )
 }
 
 function adapterStatusNotes(
