@@ -29,7 +29,6 @@ use crate::storage::{CredentialStore, Secret, SecretRef};
 
 const MAX_CREDENTIAL_FILE_BYTES: u64 = 256 * 1024;
 const CODEX_DIALECT_ENV: &str = "CODING_AGENT_MANAGER_RELAY_CODEX_DIALECT";
-const GROK_RESERVED_API_KEY: &str = "xai::api_key";
 
 /// Live selected-account binding + cross-process shared use lease held by a
 /// running routed relay for the lifetime of its upstream targets.
@@ -262,7 +261,7 @@ fn target_for_selected_account(
             )
         }
         "grok-cli" => {
-            let Some(secret) = load_grok_secret(account, data_dir, credential_store)? else {
+            let Some(secret) = load_grok_secret(account, credential_store)? else {
                 return Ok(None);
             };
             (
@@ -423,138 +422,17 @@ fn load_gemini_secret(
 
 fn load_grok_secret(
     account: &StoredAccountMetadata,
-    data_dir: &Path,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<Option<Secret>> {
     match (account.auth_kind, account.material) {
         (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
             load_credential_store_secret(account, credential_store)
         }
-        (AuthKind::ApiKey, StoredAccountMaterial::VendorHome) => {
-            let Some(doc) = read_verified_managed_json(
-                data_dir,
-                &account.provider_id,
-                &account.id,
-                &[],
-                "auth.json",
-            )?
-            else {
-                return Ok(None);
-            };
-            let has_oauth = has_grok_oauth_material(&doc);
-            if has_oauth {
-                return Err(unsupported_auth_material(account));
-            }
-            let api_key = grok_api_key_from_doc(&doc)?;
-            Ok(api_key.map(|value| Secret::new(value.into_bytes())))
-        }
-        (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
-            let Some(doc) = read_verified_managed_json(
-                data_dir,
-                &account.provider_id,
-                &account.id,
-                &[],
-                "auth.json",
-            )?
-            else {
-                return Ok(None);
-            };
-            if grok_api_key_from_doc(&doc)?.is_some() {
-                return Err(unsupported_auth_material(account));
-            }
-            let token = grok_oauth_token_from_doc(&doc, account)?;
-            Ok(token.map(|value| Secret::new(value.into_bytes())))
-        }
-        _ => Err(unsupported_auth_material(account)),
-    }
-}
-
-fn grok_api_key_from_doc(doc: &Map<String, Value>) -> Result<Option<String>> {
-    let mut keys = Vec::new();
-    if let Some(entry) = doc.get(GROK_RESERVED_API_KEY) {
-        if let Some(value) = non_empty_str(Some(entry)) {
-            keys.push(value.to_owned());
-        } else if let Some(obj) = entry.as_object() {
-            if let Some(value) =
-                non_empty_str(obj.get("key")).or_else(|| non_empty_str(obj.get("api_key")))
-            {
-                keys.push(value.to_owned());
-            }
-        }
-    }
-    if let Some(value) = non_empty_str(doc.get("api_key")) {
-        keys.push(value.to_owned());
-    }
-    keys.sort();
-    keys.dedup();
-    match keys.len() {
-        0 => Ok(None),
-        1 => Ok(keys.into_iter().next()),
-        _ => Err(Error::ConfigRead {
-            provider: "grok-cli".to_owned(),
-            reason: "managed Grok auth.json contains multiple conflicting API keys".to_owned(),
-        }),
-    }
-}
-
-fn has_grok_oauth_material(doc: &Map<String, Value>) -> bool {
-    if non_empty_str(doc.get("access_token")).is_some()
-        || non_empty_str(
-            doc.get("tokens")
-                .and_then(Value::as_object)
-                .and_then(|tokens| tokens.get("access_token")),
-        )
-        .is_some()
-    {
-        return true;
-    }
-    doc.iter().any(|(scope_key, value)| {
-        scope_key != GROK_RESERVED_API_KEY
-            && scope_key.contains("::")
-            && value.as_object().is_some_and(|obj| {
-                non_empty_str(obj.get("key")).is_some()
-                    || non_empty_str(obj.get("access_token")).is_some()
-            })
-    })
-}
-
-fn grok_oauth_token_from_doc(
-    doc: &Map<String, Value>,
-    account: &StoredAccountMetadata,
-) -> Result<Option<String>> {
-    let mut tokens = Vec::new();
-    for (scope_key, value) in doc {
-        if scope_key == GROK_RESERVED_API_KEY || !scope_key.contains("::") {
-            continue;
-        }
-        if let Some(obj) = value.as_object() {
-            let entry_key = non_empty_str(obj.get("key"));
-            let entry_access = non_empty_str(obj.get("access_token"));
-            match (entry_key, entry_access) {
-                (Some(k), Some(a)) if k != a => return Err(unsupported_auth_material(account)),
-                (Some(k), _) => tokens.push(k.to_owned()),
-                (None, Some(a)) => tokens.push(a.to_owned()),
-                (None, None) => {}
-            }
-        }
-    }
-    if tokens.is_empty() {
-        if let Some(top) = non_empty_str(doc.get("access_token")) {
-            tokens.push(top.to_owned());
-        }
-        if let Some(nested) = non_empty_str(
-            doc.get("tokens")
-                .and_then(Value::as_object)
-                .and_then(|tokens| tokens.get("access_token")),
-        ) {
-            tokens.push(nested.to_owned());
-        }
-    }
-    tokens.sort();
-    tokens.dedup();
-    match tokens.len() {
-        0 => Ok(None),
-        1 => Ok(tokens.into_iter().next()),
+        // SECURITY_MODEL.md §§4 & 7 forbid interpreting or extracting credential
+        // values from stored Grok vendor homes. Fail closed by omitting a
+        // managed relay upstream unless a CredentialStore API key or explicit
+        // environment relay target is configured.
+        (AuthKind::OAuth | AuthKind::ApiKey, StoredAccountMaterial::VendorHome) => Ok(None),
         _ => Err(unsupported_auth_material(account)),
     }
 }
@@ -838,17 +716,18 @@ mod tests {
             .select_complete("cursor", "cursor-work")
             .expect("select cursor");
 
-        // Provider-scoped Grok OAuth layout (`{issuer}::{client_id}`).
+        // Stored Grok vendor homes must never be read or extracted (SECURITY_MODEL.md §§4 & 7);
+        // only CredentialStore Grok API keys resolve into managed relay targets.
         registry
             .begin_add(
                 "grok-cli",
-                "grok-work",
-                "Grok Work",
+                "grok-vendor",
+                "Grok Vendor Home",
                 AuthKind::OAuth,
                 StoredAccountMaterial::VendorHome,
             )
-            .expect("begin grok");
-        let grok_dir = dir.path().join("accounts/grok-cli/grok-work");
+            .expect("begin grok vendor");
+        let grok_dir = dir.path().join("accounts/grok-cli/grok-vendor");
         fs::create_dir_all(&grok_dir).expect("mkdir grok");
         fs::write(
             grok_dir.join("auth.json"),
@@ -856,11 +735,44 @@ mod tests {
         )
         .expect("write grok auth");
         registry
-            .complete_add("grok-cli", "grok-work")
-            .expect("complete grok");
+            .complete_add("grok-cli", "grok-vendor")
+            .expect("complete grok vendor");
         registry
-            .select_complete("grok-cli", "grok-work")
-            .expect("select grok");
+            .select_complete("grok-cli", "grok-vendor")
+            .expect("select grok vendor");
+
+        let vendor_grok_only = resolve_routed_targets_from_authority(
+            &[rule("grok-cli")],
+            Vec::new(),
+            Some(&registry),
+            Some(dir.path()),
+            Some(&store),
+        )
+        .expect("vendor grok omits cleanly without extracting");
+        assert!(vendor_grok_only.is_empty());
+        assert_eq!(vendor_grok_only.leased_binding_count(), 0);
+
+        registry
+            .begin_add(
+                "grok-cli",
+                "grok-key",
+                "Grok Key",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
+            .expect("begin grok key");
+        store
+            .put(
+                &SecretRef::for_account("grok-cli", "grok-key"),
+                &Secret::new(b"grok-api-key".to_vec()),
+            )
+            .expect("put grok key");
+        registry
+            .complete_add("grok-cli", "grok-key")
+            .expect("complete grok key");
+        registry
+            .select_complete("grok-cli", "grok-key")
+            .expect("select grok key");
 
         let rules = vec![
             rule("gemini-cli"),
@@ -885,7 +797,7 @@ mod tests {
                 ("gemini-cli", "gem-work"),
                 ("codex-cli", "codex-work"),
                 ("cursor", "cursor-work"),
-                ("grok-cli", "grok-work"),
+                ("grok-cli", "grok-key"),
             ]
         );
     }

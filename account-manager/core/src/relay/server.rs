@@ -50,8 +50,7 @@ use crate::paths;
 use crate::providers;
 use crate::providers::codex_cli::CodexCliAdapter;
 use crate::quota_cache::{
-    global_observed_quota_cache, parse_rate_limit_headers, parse_retry_after_deadline,
-    ObservedQuotaCache,
+    global_observed_quota_cache, parse_rate_limit_headers, ObservedQuotaCache,
 };
 use crate::router::{
     reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
@@ -1327,24 +1326,19 @@ async fn handle_routed_request(
             );
         }
 
-        if let Some(retry_after_deadline) =
-            parse_retry_after_deadline(upstream.headers(), upstream.status(), observed_at)
-        {
-            routed
-                .observed_quotas
-                .record_throttle_until_for_incarnation(
-                    &selection.provider_id,
-                    &selection.account_id,
-                    incarnation,
-                    retry_after_deadline,
-                );
-        }
-
         if upstream.status() != StatusCode::TOO_MANY_REQUESTS {
             return upstream_response(state, inbound.dialect, target.dialect, upstream).await;
         }
 
         let deadline = rate_limit_deadline(upstream.headers(), &selection, observed_at);
+        routed
+            .observed_quotas
+            .record_throttle_until_for_incarnation(
+                &selection.provider_id,
+                &selection.account_id,
+                incarnation,
+                deadline,
+            );
         let response = upstream_error(upstream.status(), upstream.headers());
         {
             let mut router = routed.router.lock().await;
