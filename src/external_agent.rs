@@ -6475,6 +6475,40 @@ impl ExternalAgentRun {
         self.verified_antigravity_stream(spec).is_some()
     }
 
+    /// True when the non-truncated Antigravity stream parsed cleanly, completed
+    /// successfully, and its `init.cwd` canonicalizes to `self.cwd`.
+    pub(crate) fn antigravity_completed_for_cwd(&self) -> bool {
+        if self.stdout.raw_capture_truncated() {
+            return false;
+        }
+        let mode = if self
+            .command
+            .windows(2)
+            .any(|pair| pair[0] == "--mode" && pair[1] == "plan")
+        {
+            crate::runtime_adapter::antigravity::AntigravityStreamMode::ReadOnly
+        } else {
+            crate::runtime_adapter::antigravity::AntigravityStreamMode::WritableWorktree
+        };
+        let Ok(parsed) = crate::runtime_adapter::antigravity::parse_event_stream_with_mode(
+            self.stdout_bytes(),
+            None,
+            mode,
+        ) else {
+            return false;
+        };
+        if !parsed.completed {
+            return false;
+        }
+        let (Ok(canonical_run_cwd), Ok(canonical_init_cwd)) = (
+            std::fs::canonicalize(&self.cwd),
+            std::fs::canonicalize(&parsed.cwd),
+        ) else {
+            return false;
+        };
+        canonical_init_cwd == canonical_run_cwd
+    }
+
     pub(crate) fn verify_claude_read_only_evidence(
         &self,
         spec: &ExternalAgentCommand,
