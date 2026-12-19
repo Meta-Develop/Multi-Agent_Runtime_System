@@ -12445,7 +12445,16 @@ fn audited_codex_app_server_argv(
     version: EnvironmentVersion,
 ) -> Result<Vec<OsString>> {
     validate_duplex_app_server_version(version)?;
-    Ok(codex_app_server_argv(spec, controls))
+    let mut argv = codex_app_server_argv(spec, controls);
+    // Codex 0.177+ splits PTY allocation into `unified_exec_tty`; under rootless
+    // systemd `PrivateDevices=yes`, `openat("/dev/ptmx")` returns ENOENT, so
+    // disabling `unified_exec_tty` keeps `PrivateDevices=yes` intact while using
+    // non-PTY pipe execution.
+    if version >= EnvironmentVersion::new(0, 177, 0) {
+        argv.push(OsString::from("--disable"));
+        argv.push(OsString::from("unified_exec_tty"));
+    }
+    Ok(argv)
 }
 
 struct DuplexApprovalReviewer<'a> {
