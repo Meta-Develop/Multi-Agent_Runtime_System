@@ -56,7 +56,7 @@ export default function AccountWindow({
       setClockMs(Date.now())
     }, delay)
     return () => window.clearTimeout(timer)
-  }, [nextExpiryMs])
+  }, [nextExpiryMs, clockMs])
 
   if (state === 'loading') return <>Loading…</>
   if (state === 'failed' || result?.outcome.kind === 'failed')

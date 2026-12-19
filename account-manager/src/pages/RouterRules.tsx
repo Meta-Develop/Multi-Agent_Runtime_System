@@ -536,7 +536,8 @@ function validatedRules(
     if (draft.reasoningMode === 'effort') {
       reasoningBudget = { kind: 'effort', effort: draft.reasoningEffort }
     } else if (draft.reasoningMode === 'budget-tokens') {
-      const tokens = Number(draft.reasoningBudgetTokens.trim())
+      const trimmed = draft.reasoningBudgetTokens.trim()
+      const tokens = trimmed === '' ? Number.NaN : Number(trimmed)
       if (
         !Number.isInteger(tokens) ||
         tokens < 0 ||
