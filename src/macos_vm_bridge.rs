@@ -494,6 +494,10 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     let host_repo = resolve_verified_host_git_repo(normalized_args, repo_optional)?;
 
+    // Install SIGINT/SIGTERM trap BEFORE acquiring VM lease or staging files so
+    // interruption at any point during setup, execution, or cleanup allows
+    // StageGuard and VmLeaseGuard::drop to run cleanly before signal handlers restore.
+    let _sig_guard = BridgeSignalGuard::install()?;
     let lease = VmLeaseGuard::acquire(&limactl, &vm_name)?;
 
     if vm_info.guest_home.is_none() {
@@ -563,10 +567,104 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
         .arg(format!("--working-directory={workdir}"))
         .arg(&guest_mars_bin)
         .args(&rewritten);
-    let status = cmd.status()?;
-    let code = status.code().unwrap_or(1);
+    let code = run_child_preserving_drop(cmd)?;
     drop(stage_guard);
     Ok(Some(code))
+}
+
+#[cfg(target_os = "macos")]
+static RECEIVED_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "macos")]
+extern "C" fn bridge_signal_handler(sig: libc::c_int) {
+    RECEIVED_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+struct BridgeSignalGuard {
+    prev_int: libc::sigaction,
+    prev_term: libc::sigaction,
+}
+
+#[cfg(target_os = "macos")]
+impl BridgeSignalGuard {
+    fn install() -> anyhow::Result<Self> {
+        RECEIVED_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = bridge_signal_handler as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut prev_int: libc::sigaction = std::mem::zeroed();
+            let mut prev_term: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGINT, &action, &mut prev_int) != 0 {
+                anyhow::bail!(
+                    "failed to install SIGINT handler for VM lease cleanup: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            if libc::sigaction(libc::SIGTERM, &action, &mut prev_term) != 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
+                anyhow::bail!("failed to install SIGTERM handler for VM lease cleanup: {err}");
+            }
+            Ok(Self {
+                prev_int,
+                prev_term,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for BridgeSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Spawn the bridged `limactl shell` child while `BridgeSignalGuard` is active,
+/// forwarding `SIGINT`/`SIGTERM` to the child and returning cleanly so outer
+/// `StageGuard` and `VmLeaseGuard::drop` run and release the VM when idle.
+#[cfg(target_os = "macos")]
+fn run_child_preserving_drop(mut cmd: std::process::Command) -> anyhow::Result<i32> {
+    let pre_sig = RECEIVED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+    if pre_sig != 0 {
+        return Ok(128 + pre_sig);
+    }
+    let mut child = cmd.spawn()?;
+    let mut forwarded = false;
+    let mut forwarded_at: Option<std::time::Instant> = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let sig = RECEIVED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+            if sig != 0 {
+                return Ok(128 + sig);
+            }
+            return Ok(status.code().unwrap_or(1));
+        }
+        let sig = RECEIVED_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+        if sig != 0 && !forwarded {
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(pid, sig);
+                }
+            }
+            forwarded = true;
+            forwarded_at = Some(std::time::Instant::now());
+        } else if forwarded
+            && forwarded_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(128 + sig);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1538,5 +1636,84 @@ mod tests {
                 "mars-runtime",
             ])
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lease_counting_prunes_unlocked_files_and_counts_active_flocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale = dir.path().join("99999-1.lease");
+        std::fs::write(&stale, "").expect("write stale lease");
+        assert_eq!(count_live_leases_and_prune(dir.path()).unwrap(), 0);
+        assert!(!stale.exists(), "stale unlocked lease must be pruned");
+
+        let active_path = dir.path().join("12345-2.lease");
+        let active_handle = lock_file_nonblocking(&active_path)
+            .unwrap()
+            .expect("acquire exclusive flock");
+        assert_eq!(count_live_leases_and_prune(dir.path()).unwrap(), 1);
+        assert!(active_path.exists());
+
+        drop(active_handle);
+        assert_eq!(count_live_leases_and_prune(dir.path()).unwrap(), 0);
+        assert!(!active_path.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn run_child_preserving_drop_returns_child_exit_code_and_forwards_signals() {
+        let _guard = BridgeSignalGuard::install().expect("install signal guard");
+        let mut cmd = std::process::Command::new("/usr/bin/true");
+        assert_eq!(run_child_preserving_drop(cmd).unwrap(), 0);
+        cmd = std::process::Command::new("/usr/bin/false");
+        assert_eq!(run_child_preserving_drop(cmd).unwrap(), 1);
+
+        // Verify SIGTERM delivery forwards SIGTERM to a long-running child (recorded by the
+        // child's trap), returns 128 + SIGTERM (143), and allows outer Drop guards to execute.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("child-ready.marker");
+        let marker = dir.path().join("child-sigterm.marker");
+        let mut dropped = false;
+        {
+            struct DropFlag<'a>(&'a mut bool);
+            impl Drop for DropFlag<'_> {
+                fn drop(&mut self) {
+                    *self.0 = true;
+                }
+            }
+            let _flag = DropFlag(&mut dropped);
+            let ready_for_thread = ready.clone();
+            let sleeper = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !ready_for_thread.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                unsafe {
+                    libc::raise(libc::SIGTERM);
+                }
+            });
+            let mut long_cmd = std::process::Command::new("/bin/sh");
+            long_cmd
+                .arg("-c")
+                .arg("p=; trap 'test -n \"$p\" && kill $p 2>/dev/null; printf SIGTERM > \"$1\"; exit 0' TERM; sleep 30 & p=$!; printf READY > \"$2\"; wait $p")
+                .arg("_")
+                .arg(&marker)
+                .arg(&ready);
+            let started = std::time::Instant::now();
+            let code = run_child_preserving_drop(long_cmd).unwrap();
+            sleeper.join().unwrap();
+            assert_eq!(code, 128 + libc::SIGTERM);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "child must terminate promptly on forwarded SIGTERM"
+            );
+        }
+        assert!(dropped, "outer drop guard must execute after signal return");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap_or_default(),
+            "SIGTERM",
+            "child must prove it actually received forwarded SIGTERM rather than SIGKILL"
+        );
+        RECEIVED_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
