@@ -491,7 +491,7 @@ pub(super) fn parent_attempt_observation(
     role: AgentRole,
     requested_runtime: &str,
     requested_model: Option<&str>,
-    requested_effort: Option<&str>,
+    _requested_effort: Option<&str>,
     frozen_catalogs: Option<&[RuntimeCatalog]>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> (Option<CandidateKey>, Option<u64>) {
@@ -533,8 +533,6 @@ pub(super) fn parent_attempt_observation(
             external_run,
             role,
             requested_model,
-            requested_effort,
-            frozen_catalogs,
             dated_plan_pricing,
         ),
         (None, None) => (None, None),
@@ -545,8 +543,6 @@ fn observe_antigravity_parent_attempt(
     external_run: &ExternalAgentRun,
     role: AgentRole,
     requested_model: Option<&str>,
-    requested_effort: Option<&str>,
-    frozen_catalogs: Option<&[RuntimeCatalog]>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> (Option<CandidateKey>, Option<u64>) {
     if external_run.exit_code != Some(0)
@@ -582,28 +578,9 @@ fn observe_antigravity_parent_attempt(
     if canonical_init_cwd != canonical_run_cwd {
         return (None, None);
     }
-    let effort = requested_effort.and_then(reasoning_effort_from_observed_label);
-    let observed_candidate = effort.and_then(|effort| {
-        frozen_catalogs.and_then(|catalogs| {
-            catalogs
-                .iter()
-                .filter(|catalog| catalog.runtime == "antigravity")
-                .find_map(|catalog| {
-                    catalog
-                        .models
-                        .iter()
-                        .find(|listed| {
-                            listed.model == parsed.model
-                                && listed.supported_efforts.contains(&effort)
-                        })
-                        .map(|_| CandidateKey {
-                            runtime: "antigravity".to_string(),
-                            model: parsed.model.clone(),
-                            effort,
-                        })
-                })
-        })
-    });
+    // Neither immutable Antigravity template renders reasoning effort, and
+    // `init.model` does not attest backend served-model provenance, so do not
+    // synthesize an observed calibration candidate from requested inputs.
     let execution_cost_microunits = parsed.usage.and_then(|usage| {
         let pricing = dated_plan_pricing.get(&parsed.model).copied()?;
         if !pricing.is_valid() {
@@ -611,7 +588,7 @@ fn observe_antigravity_parent_attempt(
         }
         dated_plan_token_cost_microunits(pricing, usage.input_tokens, usage.output_tokens)
     });
-    (observed_candidate, execution_cost_microunits)
+    (None, execution_cost_microunits)
 }
 
 fn complete_codex_session(evidence: &CodexParentEvidence) -> Option<(&str, ReasoningEffort)> {
@@ -2126,6 +2103,82 @@ mod tests {
                 with_dated_pricing.then_some(6_750)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_parent_attempt_omits_observed_candidate_without_rendered_effort_or_served_model(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let stream_bytes = [
+            json!({
+                "event": "init",
+                "conversation_id": "conv-obs-1",
+                "init": {
+                    "model": "gemini-4-carbon-medium",
+                    "cwd": temp.path().display().to_string(),
+                    "tools": ["replace_file_content"]
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-obs-1",
+                    "status": "SUCCESS",
+                    "response": "{\"status\":\"succeeded\"}",
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "output_tokens": 10_000,
+                        "total_tokens": 60_000
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+        .into_bytes();
+        let mut stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &crate::process_runner::CapturedBytes::from_bytes_for_test(stream_bytes),
+        );
+        stdout.target_launch_attempted = true;
+        let run = ExternalAgentRun {
+            command: vec!["/usr/local/bin/agy".to_string()],
+            cwd: temp.path().to_path_buf(),
+            timeout_seconds: 30,
+            exit_code: Some(0),
+            duration_ms: 100,
+            timed_out: false,
+            process_tree: None,
+            side_effects: None,
+            publishable: true,
+            program_trust: crate::external_agent::ExternalProgramTrust::ExplicitCustom,
+            codex_permissions: None,
+            stdout,
+            stderr: crate::external_agent::CapturedOutput::default(),
+            error: None,
+            output_last_message: Some(b"{\"status\":\"succeeded\"}".to_vec()),
+            grok_stream_usage_evidence: None,
+            grok_acp_parent_evidence: None,
+            cursor_managed_parent_evidence: None,
+            codex_parent_evidence: None,
+        };
+        let mut pricing = BTreeMap::new();
+        pricing.insert(
+            "gemini-4-carbon-medium".to_string(),
+            ModelPricing {
+                input_usd_per_million_tokens: 0.75,
+                output_usd_per_million_tokens: 3.0,
+            },
+        );
+        let (observed_candidate, cost) = observe_antigravity_parent_attempt(
+            &run,
+            AgentRole::Worker,
+            Some("gemini-4-carbon-medium"),
+            &pricing,
+        );
+        assert!(observed_candidate.is_none());
+        assert_eq!(cost, Some(6_750));
         Ok(())
     }
 

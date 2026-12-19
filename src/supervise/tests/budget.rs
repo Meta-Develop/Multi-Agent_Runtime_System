@@ -5285,8 +5285,8 @@ fn cursor_settlement_uses_verified_actual_model_and_downgrades_incomplete_usage(
 }
 
 #[test]
-fn antigravity_settlement_attributes_verified_stream_model_and_refuses_truncated_or_missing(
-) -> Result<()> {
+fn antigravity_settlement_keeps_served_model_unknown_and_refuses_truncated_or_missing() -> Result<()>
+{
     let temp = tempfile::tempdir()?;
     let mut command = ExternalAgentCommand::codex(
         "agy",
@@ -5379,7 +5379,8 @@ fn antigravity_settlement_attributes_verified_stream_model_and_refuses_truncated
     assert!(ok_completed);
     assert_eq!(ok.reliability, DispatchUsageReliability::Reliable);
     assert_eq!(ok.observed_usage.map(|u| u.total_tokens), Some(25));
-    assert_eq!(ok.model.as_deref(), Some("gemini-2.5-pro"));
+    // `init.model` lacks backend served-model provenance; served model stays unknown.
+    assert_eq!(ok.model, None);
 
     let (missing, missing_completed) = settle(&missing_usage_stream, false)?;
     assert!(missing_completed);

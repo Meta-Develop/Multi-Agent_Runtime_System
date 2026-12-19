@@ -6465,21 +6465,14 @@ impl ExternalAgentRun {
         self.verified_antigravity_stream(spec)?.usage
     }
 
-    pub(crate) fn antigravity_usage_and_model(
+    /// True when the non-truncated Antigravity stream verified the canonical
+    /// workspace and completed without contradicting the requested model.
+    /// Does not attest backend served-model provenance.
+    pub(crate) fn antigravity_verified_stream_matches_request(
         &self,
         spec: &ExternalAgentCommand,
-    ) -> Option<(
-        crate::runtime_adapter::antigravity::AntigravityStreamUsage,
-        String,
-    )> {
-        let parsed = self.verified_antigravity_stream(spec)?;
-        let usage = parsed.usage?;
-        Some((usage, parsed.model))
-    }
-
-    pub(crate) fn antigravity_served_model(&self, spec: &ExternalAgentCommand) -> Option<String> {
-        let parsed = self.verified_antigravity_stream(spec)?;
-        Some(parsed.model)
+    ) -> bool {
+        self.verified_antigravity_stream(spec).is_some()
     }
 
     pub(crate) fn verify_claude_read_only_evidence(

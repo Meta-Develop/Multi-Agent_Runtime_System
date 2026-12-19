@@ -158,9 +158,15 @@ impl RuntimeIdentityObservation {
                 }
             }
             SupervisorRuntime::Antigravity => {
-                if let Some(served_model) = run.antigravity_served_model(command) {
-                    identity.model = Some(served_model);
-                    identity.model_basis = Some(IdentityBasis::ProviderReported);
+                // Antigravity's stream-json `init.model` echoes initialization
+                // state rather than per-response backend served-model provenance,
+                // and immutable templates never render effort. Keep served model
+                // and effort unknown; record requested-model basis only on a
+                // verified, non-truncated stream matching the launch request.
+                if command.model.is_some()
+                    && run.antigravity_verified_stream_matches_request(command)
+                {
+                    identity.model_basis = Some(IdentityBasis::Requested);
                 }
             }
             SupervisorRuntime::Fake => {}
@@ -710,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_captures_verified_stream_model_and_refuses_truncated_or_contradicted() {
+    fn antigravity_keeps_served_identity_unknown_and_records_requested_only_on_verified_stream() {
         let temp = tempfile::tempdir().expect("tempdir");
         let mut command = ExternalAgentCommand::codex(
             "agy",
@@ -760,8 +766,10 @@ mod tests {
 
         let identity =
             RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
-        assert_eq!(identity.model.as_deref(), Some("gemini-2.5-pro"));
-        assert_eq!(identity.model_basis, Some(IdentityBasis::ProviderReported));
+        // `init.model` lacks backend served-model provenance: served model stays unknown,
+        // and only a verified matching stream records requested-model basis.
+        assert!(identity.model.is_none());
+        assert_eq!(identity.model_basis, Some(IdentityBasis::Requested));
         // Immutable Antigravity templates never render effort, so effort must stay unattested.
         assert!(identity.effort.is_none());
         assert!(identity.effort_basis.is_none());
