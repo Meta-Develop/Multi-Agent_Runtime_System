@@ -2059,7 +2059,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
     let pool_pressure_cost_microunits = normalize_cost_per_accepted(
         scale_basis_points(
             profile.pool_pressure_full_cost_microunits,
-            pool.pool_pressure_basis_points,
+            effective_pool_pressure_bp(pool),
             "pool-pressure score",
         )?,
         posterior_quality_basis_points,
@@ -2510,6 +2510,17 @@ fn posterior_quality_basis_points(
         })
         .ok_or_else(|| SelectionError::InvalidInput("quality numerator overflowed".to_string()))?;
     Ok((numerator / denominator).min(10_000) as u16)
+}
+
+pub(super) fn effective_pool_pressure_bp(pool: &RuntimePoolState) -> u16 {
+    let raw_pressure_bp = pool.pool_pressure_basis_points.min(10_000);
+    match pool.reset_remaining_basis_points {
+        Some(reset_remaining_bp) if !pool.exhausted => {
+            ((u128::from(raw_pressure_bp) * u128::from(reset_remaining_bp)) / 10_000).min(10_000)
+                as u16
+        }
+        _ => raw_pressure_bp,
+    }
 }
 
 pub(super) fn effective_entitlement_scarcity_bp(

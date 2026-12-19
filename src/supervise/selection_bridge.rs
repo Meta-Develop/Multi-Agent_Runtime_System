@@ -2456,7 +2456,9 @@ pub(super) fn select_authored_review_lens(
             .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
             .and_then(|category| category.content.as_ref())
         {
-            pool.pool_pressure_basis_points = observed_quota_pressure_basis_points(content);
+            let (pressure_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(content);
+            pool.pool_pressure_basis_points = pressure_bp;
+            pool.reset_remaining_basis_points = reset_bp;
         }
         pool.observation_revision = format!(
             "account-observe-sha256:{}",
@@ -4270,20 +4272,22 @@ fn account_observation_primary_pool(
 ) -> Result<RuntimePoolState> {
     let observation_bytes = serde_json::to_vec(observation)
         .context("failed to normalize account observation for selection")?;
-    let (pressure, provenance) = match observation.quota.as_ref() {
+    let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            let pressure = category
+            let (pressure, reset_remaining) = category
                 .content
                 .as_ref()
-                .map(observed_quota_pressure_basis_points)
-                .unwrap_or(0);
+                .map(observed_quota_pressure_and_reset_basis_points)
+                .unwrap_or((0, None));
             (
                 pressure,
+                reset_remaining,
                 "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
             )
         }
         _ => (
             0,
+            None,
             "supervisor admission supplies a bounded active-runtime inflight pool; account observation did not supply Observed quota utilization, remaining, consumption, or marginal price",
         ),
     };
@@ -4296,7 +4300,7 @@ fn account_observation_primary_pool(
         entitlement_capacity_units: 0,
         entitlement_remaining_units: 0,
         pool_pressure_basis_points: pressure,
-        reset_remaining_basis_points: None,
+        reset_remaining_basis_points: reset_remaining,
         observed_consumption_units: 0,
         marginal_cost_microunits: 0,
         exhausted: false,
@@ -4313,20 +4317,193 @@ fn account_observation_primary_pool(
 }
 
 #[cfg(target_os = "linux")]
-fn observed_quota_pressure_basis_points(quota: &QuotaObservation) -> u16 {
+fn observed_quota_pressure_and_reset_basis_points(quota: &QuotaObservation) -> (u16, Option<u16>) {
     quota
         .snapshots
         .iter()
         .map(|snapshot| {
             let scaled = (f64::from(snapshot.utilization) * 10_000.0).round();
-            if scaled.is_finite() {
+            let raw_bp = if scaled.is_finite() {
                 scaled.clamp(0.0, 10_000.0) as u16
             } else {
                 0
-            }
+            };
+            let reset_bp = snapshot_reset_remaining_basis_points(
+                snapshot.resets_at.as_deref(),
+                &snapshot.captured_at,
+                snapshot.window_label.as_deref(),
+            );
+            (raw_bp, reset_bp)
         })
-        .max()
-        .unwrap_or(0)
+        .max_by_key(|&(raw_bp, reset_bp)| effective_window_pressure_bp(raw_bp, reset_bp))
+        .unwrap_or((0, None))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn effective_window_pressure_bp(raw_bp: u16, reset_bp: Option<u16>) -> u16 {
+    match reset_bp {
+        Some(reset) => ((u32::from(raw_bp) * u32::from(reset)) / 10_000).min(10_000) as u16,
+        None => raw_bp.min(10_000),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_reset_remaining_basis_points(
+    resets_at: Option<&str>,
+    captured_at: &str,
+    window_label: Option<&str>,
+) -> Option<u16> {
+    let resets_at = parse_quota_rfc3339_seconds(resets_at?)?;
+    let captured_at = parse_quota_rfc3339_seconds(captured_at)?;
+    let window_seconds = parse_quota_window_seconds(window_label?)?;
+    if window_seconds <= 0 {
+        return None;
+    }
+    let remaining = resets_at.saturating_sub(captured_at).max(0);
+    let ratio = (remaining as f64 / window_seconds as f64) * 10_000.0;
+    ratio
+        .is_finite()
+        .then_some(ratio.round().clamp(0.0, 10_000.0) as u16)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_quota_window_seconds(label: &str) -> Option<i64> {
+    let trimmed = label.trim().to_ascii_lowercase();
+    let (digits, multiplier) = if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60_i64)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3_600_i64)
+    } else if let Some(v) = trimmed.strip_suffix('d') {
+        (v, 86_400_i64)
+    } else if let Some(v) = trimmed.strip_suffix('w') {
+        (v, 7 * 86_400_i64)
+    } else {
+        return None;
+    };
+    let count = digits.parse::<i64>().ok()?;
+    (count > 0).then(|| count.checked_mul(multiplier)).flatten()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_quota_rfc3339_seconds(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    let (date_part, rest) = trimmed.split_once('T')?;
+    let mut date_iter = date_part.split('-');
+    let year_str = date_iter.next()?;
+    let month_str = date_iter.next()?;
+    let day_str = date_iter.next()?;
+    if date_iter.next().is_some()
+        || year_str.len() != 4
+        || month_str.len() != 2
+        || day_str.len() != 2
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let (time_core, tz_offset_seconds) = if let Some(core) = rest.strip_suffix('Z') {
+        (core, 0_i64)
+    } else if let Some((core, tz)) = rest.rsplit_once('+') {
+        let (h_str, m_str) = tz.split_once(':')?;
+        if h_str.len() != 2
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let h: i64 = h_str.parse().ok()?;
+        let m: i64 = m_str.parse().ok()?;
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+            return None;
+        }
+        (core, h.checked_mul(3_600)?.checked_add(m.checked_mul(60)?)?)
+    } else if let Some((core, tz)) = rest.rsplit_once('-') {
+        let (h_str, m_str) = tz.split_once(':')?;
+        if h_str.len() != 2
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let h: i64 = h_str.parse().ok()?;
+        let m: i64 = m_str.parse().ok()?;
+        if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+            return None;
+        }
+        let mag = h.checked_mul(3_600)?.checked_add(m.checked_mul(60)?)?;
+        (core, mag.checked_neg()?)
+    } else {
+        return None;
+    };
+    let time_no_frac = if let Some((base, frac)) = time_core.split_once('.') {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        base
+    } else {
+        time_core
+    };
+    let mut time_iter = time_no_frac.split(':');
+    let hour_str = time_iter.next()?;
+    let minute_str = time_iter.next()?;
+    let second_str = time_iter.next()?;
+    if time_iter.next().is_some()
+        || hour_str.len() != 2
+        || minute_str.len() != 2
+        || second_str.len() != 2
+        || !hour_str.bytes().all(|b| b.is_ascii_digit())
+        || !minute_str.bytes().all(|b| b.is_ascii_digit())
+        || !second_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: i64 = hour_str.parse().ok()?;
+    let minute: i64 = minute_str.parse().ok()?;
+    let second: i64 = second_str.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let adj_year = year - i64::from(month <= 2);
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year.rem_euclid(400);
+    let m_adj = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_sub(tz_offset_seconds)
 }
 
 fn runtime_catalog_from_unavailable_priors(
@@ -13973,5 +14150,52 @@ pub(super) mod tests {
         }
         assert_eq!(current_routing_policy(), Some(frozen));
         Ok(())
+    }
+
+    #[test]
+    fn quota_window_and_rfc3339_parsers_project_reset_remaining_ratio() {
+        assert_eq!(parse_quota_window_seconds("5h"), Some(18_000));
+        assert_eq!(parse_quota_window_seconds("7d"), Some(604_800));
+        assert_eq!(parse_quota_window_seconds("30m"), Some(1_800));
+        assert_eq!(parse_quota_window_seconds("invalid"), None);
+        let captured = parse_quota_rfc3339_seconds("2026-12-19T00:00:00Z").expect("captured");
+        let resets = parse_quota_rfc3339_seconds("2026-12-19T02:30:00Z").expect("resets");
+        assert_eq!(resets - captured, 9_000);
+        let ratio = ((resets - captured) as f64 / 18_000.0 * 10_000.0).round() as u16;
+        assert_eq!(ratio, 5_000);
+        // Reject malformed dates, non-numeric fractional seconds, huge years, and invalid offsets.
+        for bad in [
+            "2026-02-31T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-12-19T00:00:00.abcZ",
+            "2026-12-19T00:00:00.Z",
+            "2026-12-19T00:00:00+25:00",
+            "2026-12-19T00:00:00-00:99",
+            "2026-12-19T12:34:60Z",
+            "9999999999999-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_quota_rfc3339_seconds(bad), None, "must reject {bad}");
+        }
+        assert!(parse_quota_rfc3339_seconds("2024-02-29T12:34:56.789+09:00").is_some());
+
+        // Multi-window effective pressure: a 90%-used window with 5% left (4.5% effective)
+        // must not mask an 85%-used window with 95% left (80.75% effective).
+        let short_reset = snapshot_reset_remaining_basis_points(
+            Some("2026-12-19T00:15:00Z"),
+            "2026-12-19T00:00:00Z",
+            Some("5h"),
+        );
+        let long_reset = snapshot_reset_remaining_basis_points(
+            Some("2026-12-25T15:36:00Z"),
+            "2026-12-19T00:00:00Z",
+            Some("7d"),
+        );
+        assert_eq!(short_reset, Some(500));
+        assert_eq!(long_reset, Some(9_500));
+        let winner = [(9_000_u16, short_reset), (8_500_u16, long_reset)]
+            .into_iter()
+            .max_by_key(|&(raw, reset)| effective_window_pressure_bp(raw, reset))
+            .unwrap();
+        assert_eq!(winner, (8_500, Some(9_500)));
     }
 }

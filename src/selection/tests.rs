@@ -1452,7 +1452,7 @@ fn built_in_data_is_dated_and_keeps_policy_in_data() {
     assert_eq!(priors.revision, "2026-12-19.1");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 20);
+    assert_eq!(priors.models.len(), 21);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
@@ -4345,4 +4345,172 @@ fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_bo
         "antigravity/gemini-4-neon-high must not hardcode prohibited authority roles: {:?}",
         agy.prohibited_authority_roles
     );
+    let agy_carbon = find_prior("antigravity", "gemini-4-carbon-medium");
+    assert!(!agy_carbon.prohibited);
+    assert!(agy_carbon.prohibited_authority_roles.is_empty());
+    let ds_flash = find_prior("deepseek", "deepseek-v4-1-flash-1017");
+    assert!(!ds_flash.prohibited);
+    assert!(ds_flash.prohibited_authority_roles.is_empty());
+}
+
+#[test]
+fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    let make_catalog = |runtime: &str, authority: AuthorityRole| {
+        let models = priors
+            .models
+            .iter()
+            .filter(|prior| prior.runtime == runtime && !prior.prohibited)
+            .map(|prior| {
+                let mut efforts: Vec<ReasoningEffort> =
+                    prior.class_fit.iter().map(|fit| fit.effort).collect();
+                efforts.sort();
+                efforts.dedup();
+                let ceiling = prior
+                    .task_shape_ceiling
+                    .as_ref()
+                    .expect("built-in prior ceiling");
+                CatalogModel {
+                    model: prior.model.clone(),
+                    available: true,
+                    access: None,
+                    supported_efforts: efforts,
+                    capabilities: CandidateCapabilities {
+                        task_classes: prior
+                            .class_fit
+                            .iter()
+                            .map(|fit| fit.task_class.clone())
+                            .collect(),
+                        authority_roles: [authority].into_iter().collect(),
+                        boundedness: ceiling.boundedness.clone(),
+                        maximum_risk: ceiling.maximum_risk,
+                        maximum_context: ceiling.maximum_context,
+                        maximum_horizon: ceiling.maximum_horizon,
+                        long_context: prior.long_context_eligible,
+                    },
+                }
+            })
+            .collect();
+        RuntimeCatalog {
+            runtime: runtime.to_string(),
+            revision: format!("test-catalog-{runtime}"),
+            advertised_at: "2026-12-19T00:00:00Z".to_string(),
+            models,
+        }
+    };
+    let make_pool = |runtime: &str, pressure_bp: u16, reset_bp: Option<u16>| RuntimePoolState {
+        runtime: runtime.to_string(),
+        admission_open: true,
+        pool_reference: None,
+        pool_kind: None,
+        entitlement_bounded: false,
+        entitlement_capacity_units: 0,
+        entitlement_remaining_units: 0,
+        pool_pressure_basis_points: pressure_bp,
+        reset_remaining_basis_points: reset_bp,
+        observed_consumption_units: 0,
+        marginal_cost_microunits: 0,
+        exhausted: false,
+        exhaustion_behavior: None,
+        authorized_alternatives: Vec::new(),
+        observation_revision: format!("test-pool-{runtime}"),
+        observation_source: None,
+        admission_provenance: "test pool".to_string(),
+        failover_provenance: None,
+    };
+
+    // 1. Bounded simple Worker task with all 5 runtimes -> DeepSeek V4.1 Flash wins on cost-performance.
+    let mut input_5rt = base_input();
+    input_5rt.priors = priors.clone();
+    input_5rt.catalogs = vec![
+        make_catalog("deepseek", AuthorityRole::TerminalLeaf),
+        make_catalog("antigravity", AuthorityRole::TerminalLeaf),
+        make_catalog("vibe", AuthorityRole::TerminalLeaf),
+        make_catalog("claude-code", AuthorityRole::TerminalLeaf),
+        make_catalog("codex", AuthorityRole::TerminalLeaf),
+    ];
+    input_5rt.pools = vec![
+        make_pool("deepseek", 0, None),
+        make_pool("antigravity", 0, None),
+        make_pool("vibe", 0, None),
+        make_pool("claude-code", 0, None),
+        make_pool("codex", 0, None),
+    ];
+    input_5rt.constraints.allowed_runtimes =
+        ["deepseek", "antigravity", "vibe", "claude-code", "codex"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    let d_5rt = select(&input_5rt).expect("5-runtime simple worker selection");
+    let c_5rt = d_5rt.choice.expect("5-runtime choice");
+    assert_eq!(c_5rt.candidate.runtime, "deepseek");
+    assert_eq!(c_5rt.candidate.model, "deepseek-v4-1-flash-1017");
+    assert_eq!(c_5rt.candidate.effort, ReasoningEffort::Low);
+
+    // 2. Bounded simple Worker task without DeepSeek (4 runtimes) -> Antigravity Gemini 4 Carbon wins.
+    let mut input_4rt = input_5rt.clone();
+    input_4rt.catalogs.retain(|c| c.runtime != "deepseek");
+    input_4rt.pools.retain(|p| p.runtime != "deepseek");
+    input_4rt.constraints.allowed_runtimes.remove("deepseek");
+    let d_4rt = select(&input_4rt).expect("4-runtime simple worker selection");
+    let c_4rt = d_4rt.choice.expect("4-runtime choice");
+    assert_eq!(c_4rt.candidate.runtime, "antigravity");
+    assert_eq!(c_4rt.candidate.model, "gemini-4-carbon-medium");
+    assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Medium);
+
+    // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier.
+    let mut input_hard = input_5rt.clone();
+    input_hard.task.boundedness = Boundedness::CrossCutting;
+    input_hard.task.risk = RiskLevel::Critical;
+    input_hard.task.context = ContextSize::Long;
+    input_hard.task.horizon = TaskHorizon::Long;
+    let d_hard = select(&input_hard).expect("critical task selection");
+    let c_hard = d_hard.choice.expect("critical choice");
+    assert_eq!(c_hard.candidate.runtime, "vibe");
+    assert_eq!(c_hard.candidate.model, "mistral-large-4-0");
+
+    // 4. Critical task when Vibe + Codex are under heavy Usage pressure (85% used, 90% window remaining)
+    //    and Claude/Antigravity are abundant -> shifts automatically to Claude Code (Sonnet 4.6)!
+    let mut input_pressure = input_hard.clone();
+    for pool in &mut input_pressure.pools {
+        if matches!(pool.runtime.as_str(), "vibe" | "codex") {
+            pool.pool_pressure_basis_points = 8_500;
+            pool.reset_remaining_basis_points = Some(9_000);
+        }
+    }
+    let d_pressure = select(&input_pressure).expect("pressured critical selection");
+    let c_pressure = d_pressure.choice.expect("pressured choice");
+    assert_eq!(c_pressure.candidate.runtime, "claude-code");
+    assert_eq!(c_pressure.candidate.model, "claude-sonnet-4-6");
+
+    // 5. Varying ONLY reset_remaining_basis_points on unbounded pools at identical pressure (85%):
+    //    when Vibe's window resets very soon (5% remaining) while Codex/Claude/Antigravity are far from reset (95% remaining),
+    //    the discounted pool pressure makes Vibe win again!
+    let mut input_reset = input_hard.clone();
+    for pool in &mut input_reset.pools {
+        pool.entitlement_bounded = false;
+        pool.pool_pressure_basis_points = 8_500;
+        pool.reset_remaining_basis_points = if pool.runtime == "vibe" {
+            Some(500)
+        } else {
+            Some(9_500)
+        };
+    }
+    let d_reset = select(&input_reset).expect("reset-timing selection");
+    let c_reset = d_reset.choice.expect("reset-timing choice");
+    assert_eq!(c_reset.candidate.runtime, "vibe");
+    assert_eq!(c_reset.candidate.model, "mistral-large-4-0");
+    // Flipping reset timing so Claude resets soon (5%) while Vibe is far from reset (95%) switches winner to Claude!
+    let mut input_reset_flipped = input_reset.clone();
+    for pool in &mut input_reset_flipped.pools {
+        pool.reset_remaining_basis_points = if pool.runtime == "claude-code" {
+            Some(500)
+        } else {
+            Some(9_500)
+        };
+    }
+    let d_reset_flipped = select(&input_reset_flipped).expect("flipped reset-timing selection");
+    let c_reset_flipped = d_reset_flipped.choice.expect("flipped reset-timing choice");
+    assert_eq!(c_reset_flipped.candidate.runtime, "claude-code");
+    assert_eq!(c_reset_flipped.candidate.model, "claude-sonnet-4-6");
 }
