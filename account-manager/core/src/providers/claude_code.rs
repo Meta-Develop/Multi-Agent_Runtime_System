@@ -57,6 +57,7 @@ use super::{
     ActivationMechanism, LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan,
     PreparedPendingOAuthHome, ProviderAdapter,
 };
+use crate::account_authority::StoredAccountRegistry;
 use crate::backup::BackupStore;
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -550,51 +551,80 @@ impl ClaudeCodeAdapter {
         let Some(data_dir) = self.resolved_data_dir() else {
             return Ok(Vec::new());
         };
+        let registry_path = paths::stored_accounts_path(&data_dir);
+        let (selected_id, registered_api_keys): (Option<String>, Vec<StoredAccountMetadata>) =
+            if fs::symlink_metadata(&registry_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+            {
+                let registry = StoredAccountRegistry::new(registry_path);
+                let selected_id = registry
+                    .selected_binding(self.id())
+                    .ok()
+                    .flatten()
+                    .map(|binding| binding.account_id);
+                let api_keys = registry
+                    .load()
+                    .ok()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|account| {
+                        account.provider_id == self.id()
+                            && account.auth_kind == AuthKind::ApiKey
+                            && account.material == StoredAccountMaterial::CredentialStore
+                    })
+                    .collect();
+                (selected_id, api_keys)
+            } else {
+                (None, Vec::new())
+            };
+
         let root = data_dir.join("accounts").join(self.id());
-        let entries = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        let mut slots = Vec::new();
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| {
+                        self.config_read(format!("{} ({})", root.display(), error.kind()))
+                    })?;
+                    let name = entry.file_name();
+                    let Some(account_id) = name.to_str() else {
+                        continue;
+                    };
+                    if !account_id_is_safe(account_id) {
+                        continue;
+                    }
+                    let file_type = entry.file_type().map_err(|error| {
+                        self.config_read(format!("{} ({})", root.display(), error.kind()))
+                    })?;
+                    if !file_type.is_dir() {
+                        continue;
+                    }
+                    let dir = managed_account_dir(&data_dir, self.id(), account_id);
+                    match claude_switch::load_stored_pair(&dir, self.id()) {
+                        Ok(Some(pair)) => slots.push(ManagedSlot::Complete {
+                            account_id: account_id.to_string(),
+                            pair,
+                        }),
+                        Ok(None) | Err(_) => slots.push(ManagedSlot::Incomplete {
+                            account_id: account_id.to_string(),
+                        }),
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(self.config_read(format!("{} ({})", root.display(), error.kind())));
-            }
-        };
-
-        let mut slots = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                self.config_read(format!("{} ({})", root.display(), error.kind()))
-            })?;
-            let name = entry.file_name();
-            let Some(account_id) = name.to_str() else {
-                continue;
-            };
-            if !account_id_is_safe(account_id) {
-                continue;
-            }
-            let file_type = entry.file_type().map_err(|error| {
-                self.config_read(format!("{} ({})", root.display(), error.kind()))
-            })?;
-            if !file_type.is_dir() {
-                continue;
-            }
-            let dir = managed_account_dir(&data_dir, self.id(), account_id);
-            match claude_switch::load_stored_pair(&dir, self.id()) {
-                Ok(Some(pair)) => slots.push(ManagedSlot::Complete {
-                    account_id: account_id.to_string(),
-                    pair,
-                }),
-                Ok(None) | Err(_) => slots.push(ManagedSlot::Incomplete {
-                    account_id: account_id.to_string(),
-                }),
             }
         }
         slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
 
         let mut claimed_active = false;
-        let mut accounts = Vec::with_capacity(slots.len());
+        let mut accounts = Vec::with_capacity(slots.len() + registered_api_keys.len());
+        let mut seen_ids = std::collections::HashSet::new();
         for slot in slots {
             match slot {
                 ManagedSlot::Incomplete { account_id } => {
+                    seen_ids.insert(account_id.clone());
                     accounts.push(incomplete_account(self.id(), &account_id));
                 }
                 ManagedSlot::Complete { account_id, pair } => {
@@ -604,17 +634,41 @@ impl ClaudeCodeAdapter {
                     if is_active {
                         claimed_active = true;
                     }
-                    accounts.push(account_from_credentials(
+                    seen_ids.insert(account_id.clone());
+                    let mut account = account_from_credentials(
                         self.id(),
                         &account_id,
                         &account_id,
                         &pair.credentials,
                         is_active,
                         true,
-                    ));
+                    );
+                    account.is_selected_for_launch =
+                        selected_id.as_deref() == Some(account_id.as_str());
+                    accounts.push(account);
                 }
             }
         }
+        for stored in registered_api_keys {
+            if !seen_ids.insert(stored.id.clone()) {
+                continue;
+            }
+            let complete = stored.state == StoredAccountState::Complete;
+            accounts.push(Account {
+                id: stored.id.clone(),
+                provider_id: self.id().to_string(),
+                label: stored.label,
+                masked_identity: None,
+                auth_kind: AuthKind::ApiKey,
+                is_active: false,
+                is_selected_for_launch: complete
+                    && selected_id.as_deref() == Some(stored.id.as_str()),
+                is_stored: true,
+                is_incomplete: !complete,
+                expires_at: None,
+            });
+        }
+        accounts.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(accounts)
     }
 
@@ -818,16 +872,28 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 }
                 Ok(LaunchSpec::new("claude")
                     .current_dir(cwd)
-                    .credential_environment_inputs(["ANTHROPIC_API_KEY"])
+                    .credential_environment_inputs([
+                        "ANTHROPIC_API_KEY",
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                    ])
                     .set_plain_env("CLAUDE_CONFIG_DIR", dir.as_os_str())
                     .set_plain_env("CLAUDE_SECURESTORAGE_CONFIG_DIR", dir.as_os_str())
-                    .remove_env("ANTHROPIC_API_KEY"))
+                    .remove_env("ANTHROPIC_API_KEY")
+                    .remove_env("ANTHROPIC_AUTH_TOKEN")
+                    .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
             }
             (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
                 Ok(LaunchSpec::new("claude")
                     .current_dir(cwd)
-                    .credential_environment_inputs(["ANTHROPIC_API_KEY"])
-                    .set_secret_env("ANTHROPIC_API_KEY"))
+                    .credential_environment_inputs([
+                        "ANTHROPIC_API_KEY",
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                    ])
+                    .set_secret_env("ANTHROPIC_API_KEY")
+                    .remove_env("ANTHROPIC_AUTH_TOKEN")
+                    .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
             }
             _ => Err(self.config_read(
                 "selected Claude Code account has an unsupported auth/material combination",
@@ -1071,7 +1137,11 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 auth_kind: AuthKind::OAuth,
                 material: StoredAccountMaterial::VendorHome,
             }),
-            AuthKind::ApiKey | AuthKind::Unknown => None,
+            AuthKind::ApiKey => Some(ManagedAccountPlan {
+                auth_kind: AuthKind::ApiKey,
+                material: StoredAccountMaterial::CredentialStore,
+            }),
+            AuthKind::Unknown => None,
         }
     }
 

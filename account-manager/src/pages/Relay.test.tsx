@@ -68,4 +68,20 @@ describe('Relay page FR-9 default reasoning budget', () => {
       })
     })
   })
+
+  it('surfaces settings load failures and blocks overwriting corrupt defaults', async () => {
+    mockGetRelaySettings.mockRejectedValueOnce(new Error('corrupt JSON'))
+
+    render(<Relay />)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain(
+      'Could not load relay reasoning defaults',
+    )
+    expect(alert.textContent).toContain('corrupt JSON')
+    const saveButton = screen.getByRole('button', {
+      name: 'Save default reasoning',
+    }) as HTMLButtonElement
+    expect(saveButton.disabled).toBe(true)
+  })
 })

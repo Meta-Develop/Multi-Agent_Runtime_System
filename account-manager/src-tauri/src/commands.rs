@@ -465,7 +465,9 @@ fn collect_quota_listings() -> Vec<ProviderQuotaList> {
     providers::registry()
         .iter()
         .map(|adapter| match &authority {
-            Ok(AccountAuthority::InProcess(_)) => quota_listing_for(adapter.as_ref()),
+            Ok(AccountAuthority::InProcess(registry)) => {
+                quota_listing_for(adapter.as_ref(), registry)
+            }
             // There is no unbound remote quota operation. Do not substitute the
             // Windows user's ambient provider account for the Linux selection.
             Ok(AccountAuthority::Remote(_)) => {
@@ -476,12 +478,40 @@ fn collect_quota_listings() -> Vec<ProviderQuotaList> {
         .collect()
 }
 
-fn quota_listing_for(adapter: &dyn ProviderAdapter) -> ProviderQuotaList {
-    let observed = quota_cache::global_observed_quota_cache().snapshots_for_provider(adapter.id());
-    let merged = adapter
-        .quota()
-        .map(|primary| quota_cache::merge_quota_snapshots(primary, observed));
-    quota_listing_from_results(adapter.id(), merged, adapter.plan_label())
+fn quota_listing_for(
+    adapter: &dyn ProviderAdapter,
+    registry: &crate::account_authority::StoredAccountRegistry,
+) -> ProviderQuotaList {
+    let cache = quota_cache::global_observed_quota_cache();
+    let observed = cache.snapshots_for_provider(adapter.id());
+    let selected = registry.selected(adapter.id()).ok().flatten();
+
+    let (primary_snapshots, plan_label) = if adapter.id() == "codex-cli" {
+        let codex = CodexCliAdapter::default();
+        let combined = match selected.as_ref() {
+            Some(account) => codex.quota_and_plan_for_account(account),
+            None => codex.quota_and_plan(),
+        };
+        match combined {
+            Ok((snapshots, plan)) => (Ok(snapshots), Ok(plan)),
+            Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+        }
+    } else if let Some(account) = selected.as_ref() {
+        (
+            adapter.quota_for_account(account),
+            adapter.plan_label_for_account(account),
+        )
+    } else {
+        (adapter.quota(), adapter.plan_label())
+    };
+
+    let merged = primary_snapshots.map(|primary| {
+        if !primary.is_empty() {
+            cache.record_all(adapter.id(), primary.clone());
+        }
+        quota_cache::merge_quota_snapshots(primary, observed)
+    });
+    quota_listing_from_results(adapter.id(), merged, plan_label)
 }
 
 fn quota_listing_from_results(
@@ -782,9 +812,20 @@ fn save_relay_settings_at(path: &Path, settings: RelaySettings) -> Result<()> {
 /// IPC, and the legacy singleton target can never become an implicit fallback.
 #[tauri::command]
 pub async fn start_relay() -> Result<RelayStatus> {
-    let rules = load_route_rules(&route_rules_path()?)?;
-    let settings = load_relay_settings(&relay_settings_path()?)?;
-    relay::start_routed_relay_with_settings(rules, settings).await
+    let (rules, settings, local_registry) = tauri::async_runtime::spawn_blocking(|| {
+        let rules = load_route_rules(&route_rules_path()?)?;
+        let settings = load_relay_settings(&relay_settings_path()?)?;
+        let local_registry = match account_authority()? {
+            AccountAuthority::InProcess(registry) => Some(registry),
+            // Under remote authority, never read local account files or keychain.
+            // Only explicit environment targets are permitted; missing targets fail closed.
+            AccountAuthority::Remote(_) => None,
+        };
+        Ok::<_, Error>((rules, settings, local_registry))
+    })
+    .await
+    .expect("start_relay setup worker")?;
+    relay::start_routed_relay_with_authority(rules, settings, local_registry).await
 }
 
 /// Stop the relay listener and return its resulting state.

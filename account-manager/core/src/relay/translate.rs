@@ -67,13 +67,32 @@ fn same_dialect_has_reasoning(format: WireFormat, root: &Map<String, Value>) -> 
         WireFormat::OpenAiChatCompletions => root
             .get("reasoning_effort")
             .is_some_and(|value| !value.is_null()),
-        WireFormat::OpenAiResponses => root.get("reasoning").is_some_and(|value| !value.is_null()),
-        WireFormat::AnthropicMessages => root.get("thinking").is_some_and(|value| !value.is_null()),
+        WireFormat::OpenAiResponses => root
+            .get("reasoning")
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("effort"))
+            .is_some_and(|value| !value.is_null()),
+        WireFormat::AnthropicMessages => root
+            .get("thinking")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                obj.get("type").is_some_and(|value| !value.is_null())
+                    || obj
+                        .get("budget_tokens")
+                        .is_some_and(|value| !value.is_null())
+            }),
         WireFormat::GeminiGenerateContent => root
             .get("generationConfig")
             .and_then(Value::as_object)
             .and_then(|cfg| cfg.get("thinkingConfig"))
-            .is_some_and(|value| !value.is_null()),
+            .and_then(Value::as_object)
+            .is_some_and(|cfg| {
+                cfg.get("thinkingBudget")
+                    .is_some_and(|value| !value.is_null())
+                    || cfg
+                        .get("thinkingLevel")
+                        .is_some_and(|value| !value.is_null())
+            }),
         WireFormat::OpenAiImagesGenerations => false,
     }
 }
@@ -382,7 +401,14 @@ fn insert_reasoning(
             root.insert("reasoning_effort".into(), Value::String(effort));
         }
         (WireFormat::OpenAiResponses, Reasoning::Effort(effort)) => {
-            root.insert("reasoning".into(), json!({ "effort": effort }));
+            let entry = root.entry("reasoning").or_insert_with(|| json!({}));
+            if entry.is_null() {
+                *entry = json!({});
+            }
+            let reasoning_obj = entry
+                .as_object_mut()
+                .ok_or_else(|| reject("reasoning", "must be a JSON object"))?;
+            reasoning_obj.insert("effort".into(), Value::String(effort));
         }
         (WireFormat::AnthropicMessages, Reasoning::Budget(budget)) => {
             let budget_tokens = budget
@@ -453,10 +479,22 @@ fn insert_reasoning(
 
 fn insert_gemini_thinking(root: &mut Map<String, Value>, field: &str, value: Value) -> Result<()> {
     let generation = root.entry("generationConfig").or_insert_with(|| json!({}));
+    if generation.is_null() {
+        *generation = json!({});
+    }
     let generation = generation
         .as_object_mut()
         .ok_or_else(|| reject("generationConfig", "must be a JSON object"))?;
-    generation.insert("thinkingConfig".into(), json!({ field: value }));
+    let thinking = generation
+        .entry("thinkingConfig")
+        .or_insert_with(|| json!({}));
+    if thinking.is_null() {
+        *thinking = json!({});
+    }
+    let thinking = thinking
+        .as_object_mut()
+        .ok_or_else(|| reject("generationConfig.thinkingConfig", "must be a JSON object"))?;
+    thinking.insert(field.into(), value);
     Ok(())
 }
 

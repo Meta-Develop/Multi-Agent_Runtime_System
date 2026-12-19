@@ -143,7 +143,45 @@ fn claude_code_launch_spec_validates_isolated_oauth_and_api_key_accounts() {
         is_selected: true,
         account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
     };
-    assert!(launch_spec_for(&adapter, &oauth_account).is_ok());
+    let oauth_spec = launch_spec_for(&adapter, &oauth_account).expect("oauth launch spec");
+    assert!(!oauth_spec.requires_credential());
+    let oauth_removals = oauth_spec.environment_removals();
+    assert!(oauth_removals.contains(&"ANTHROPIC_API_KEY".to_owned()));
+    assert!(oauth_removals.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
+    assert!(oauth_removals.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_owned()));
+    let oauth_plain: Vec<String> = oauth_spec
+        .plain_environment()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(oauth_plain.contains(&"CLAUDE_CONFIG_DIR".to_owned()));
+    assert!(oauth_plain.contains(&"CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned()));
+
+    // Registry selection must surface `is_selected_for_launch` on local Claude listings.
+    let registry = coding_agent_manager_lib::account_authority::StoredAccountRegistry::new(
+        data.path().join("stored-accounts.json"),
+    );
+    registry
+        .begin_add(
+            "claude-code",
+            "work",
+            "Work",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .expect("begin work");
+    registry
+        .complete_add("claude-code", "work")
+        .expect("complete work");
+    registry
+        .select_complete("claude-code", "work")
+        .expect("select work");
+    let listed = adapter.list_accounts().expect("list claude");
+    let work_row = listed
+        .iter()
+        .find(|row| row.id == "work")
+        .expect("work row");
+    assert!(work_row.is_selected_for_launch);
 
     let api_key_account = StoredAccountMetadata {
         id: "api-work".to_owned(),
@@ -155,7 +193,12 @@ fn claude_code_launch_spec_validates_isolated_oauth_and_api_key_accounts() {
         is_selected: false,
         account_incarnation: "fedcba9876543210fedcba9876543210".to_owned(),
     };
-    assert!(launch_spec_for(&adapter, &api_key_account).is_ok());
+    let api_spec = launch_spec_for(&adapter, &api_key_account).expect("api launch spec");
+    assert!(api_spec.requires_credential());
+    let api_removals = api_spec.environment_removals();
+    assert!(api_removals.contains(&"ANTHROPIC_AUTH_TOKEN".to_owned()));
+    assert!(api_removals.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_owned()));
+    assert!(adapter.managed_account_plan_for(AuthKind::ApiKey).is_some());
 
     let incomplete = StoredAccountMetadata {
         state: StoredAccountState::Pending,
@@ -269,6 +312,57 @@ fn fr9_reasoning_precedence_applies_on_same_and_cross_dialect_requests() {
         &chat_with_max,
     );
     assert!(invalid_cross.is_err());
+
+    // 6. Same-dialect OpenAI Responses with non-effort `reasoning` preserves sibling keys and injects effort.
+    let responses_with_summary = serde_json::to_vec(&json!({
+        "model": "gpt-5",
+        "input": "hello",
+        "reasoning": {"summary": "auto"}
+    }))
+    .expect("json");
+    let responses_merged = translate_request(
+        WireFormat::OpenAiResponses,
+        WireFormat::OpenAiResponses,
+        TranslationContext {
+            target_model: Some("gpt-5"),
+            default_reasoning: Some(&default_low),
+            route_reasoning: Some(&route_high),
+            ..TranslationContext::default()
+        },
+        &responses_with_summary,
+    )
+    .expect("responses merge");
+    let parsed: Value = serde_json::from_slice(&responses_merged.body).expect("parse responses");
+    assert_eq!(parsed["reasoning"]["summary"], "auto");
+    assert_eq!(parsed["reasoning"]["effort"], "high");
+
+    // 7. Same-dialect Gemini with non-budget `thinkingConfig` preserves sibling keys and injects budget.
+    let gemini_with_thoughts = serde_json::to_vec(&json!({
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        "generationConfig": {"thinkingConfig": {"includeThoughts": true}}
+    }))
+    .expect("json");
+    let gemini_merged = translate_request(
+        WireFormat::GeminiGenerateContent,
+        WireFormat::GeminiGenerateContent,
+        TranslationContext {
+            source_model: Some("gemini-2.5-pro"),
+            target_model: Some("gemini-2.5-pro"),
+            route_reasoning: Some(&anthropic_budget),
+            ..TranslationContext::default()
+        },
+        &gemini_with_thoughts,
+    )
+    .expect("gemini merge");
+    let parsed: Value = serde_json::from_slice(&gemini_merged.body).expect("parse gemini");
+    assert_eq!(
+        parsed["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+    assert_eq!(
+        parsed["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        2048
+    );
 }
 
 struct CacheBackedQuotaSource {
@@ -494,4 +588,141 @@ async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_o
     let _ = server.stop().await;
     primary_task.abort();
     secondary_task.abort();
+}
+
+#[tokio::test]
+async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selection_change() {
+    use coding_agent_manager_lib::account_authority::StoredAccountRegistry;
+    use coding_agent_manager_lib::relay::targets::resolve_routed_targets_from_authority;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = Arc::new(StoredAccountRegistry::new(
+        dir.path().join("stored-accounts.json"),
+    ));
+    for id in ["acct-a", "acct-b"] {
+        registry
+            .begin_add(
+                "codex-cli",
+                id,
+                id,
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        let home = dir.path().join("accounts/codex-cli").join(id);
+        std::fs::create_dir_all(&home).expect("mkdir");
+        std::fs::write(
+            home.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok"}}"#,
+        )
+        .expect("auth");
+        registry.complete_add("codex-cli", id).expect("complete");
+    }
+    registry
+        .select_complete("codex-cli", "acct-a")
+        .expect("select a");
+
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                serde_json::to_vec(&json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "gpt-5",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                }))
+                .expect("json"),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+
+    let rules = vec![RouteRule {
+        match_model: "work-*".to_owned(),
+        provider_id: "codex-cli".to_owned(),
+        target_model: "gpt-5".to_owned(),
+        max_utilization: None,
+        reasoning_budget: None,
+    }];
+    let resolved = resolve_routed_targets_from_authority(
+        &rules,
+        Vec::new(),
+        Some(registry.as_ref()),
+        Some(dir.path()),
+        None,
+    )
+    .expect("resolve");
+    assert_eq!(resolved.leased_bindings.len(), 1);
+
+    // Point the resolved target at our local loopback stub while retaining the real authority lease.
+    let target = RoutedRelayTarget::new(
+        "codex-cli",
+        "acct-a",
+        RelayTarget::new(
+            &format!("http://{addr}/"),
+            WireFormat::OpenAiChatCompletions,
+        )
+        .expect("target"),
+    )
+    .expect("routed");
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let server = RelayServer::start_routed_with_authority(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        rules,
+        RelaySettings::default(),
+        vec![target],
+        Some(Arc::clone(&registry)),
+        resolved.leased_bindings,
+        Arc::new(CacheBackedQuotaSource {
+            cache: Arc::clone(&cache),
+        }),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start relay");
+
+    let client = reqwest::Client::new();
+    let url = format!(
+        "http://127.0.0.1:{}/v1/chat/completions",
+        server.status().port
+    );
+    let payload = json!({
+        "model": "work-1",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    let ok_resp = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .expect("ok req");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // Switching selection in the authority must immediately invalidate the running relay's binding.
+    registry
+        .select_complete("codex-cli", "acct-b")
+        .expect("select b");
+    let refused = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .expect("refused req");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let _ = server.stop().await;
+    upstream_task.abort();
 }

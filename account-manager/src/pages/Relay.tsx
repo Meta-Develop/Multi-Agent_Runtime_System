@@ -39,24 +39,31 @@ export default function Relay() {
     useState<ReasoningEffort>('medium')
   const [reasoningTokens, setReasoningTokens] = useState('2048')
   const [savingSettings, setSavingSettings] = useState(false)
+  const [settingsLoadFailed, setSettingsLoadFailed] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
-    Promise.all([
-      relayStatus(),
-      getRelaySettings().catch(() => ({}) as RelaySettings),
-    ])
-      .then(([nextStatus, nextSettings]) => {
+    Promise.allSettled([relayStatus(), getRelaySettings()])
+      .then(([statusResult, settingsResult]) => {
         if (cancelled) return
-        setStatus(nextStatus)
-        applySettingsToForm(nextSettings)
-        setError(null)
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return
-        setError(String(cause))
+        if (statusResult.status === 'fulfilled') {
+          setStatus(statusResult.value)
+          setError(null)
+        } else {
+          setError(String(statusResult.reason))
+        }
+        if (settingsResult.status === 'fulfilled') {
+          applySettingsToForm(settingsResult.value)
+          setSettingsLoadFailed(false)
+          setSettingsError(null)
+        } else {
+          setSettingsLoadFailed(true)
+          setSettingsError(
+            `Could not load relay reasoning defaults: ${String(settingsResult.reason)}`,
+          )
+        }
       })
       .finally(() => {
         if (cancelled) return
@@ -358,7 +365,7 @@ export default function Relay() {
 
               <button
                 type="submit"
-                disabled={savingSettings}
+                disabled={savingSettings || settingsLoadFailed}
                 className={primaryButton}
               >
                 {savingSettings ? 'Saving…' : 'Save default reasoning'}
