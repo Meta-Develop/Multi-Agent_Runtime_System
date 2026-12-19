@@ -195,15 +195,30 @@ impl ObservedQuotaCache {
             .is_some()
     }
 
-    /// Evict cached observations and cooldowns for `(provider_id, account_id)`.
-    pub fn invalidate_account(&self, provider_id: &str, account_id: &str) {
+    /// Evict cached observations and cooldowns for one exact
+    /// `(provider_id, account_id, account_incarnation)` so deleting an account
+    /// never clears observations recorded for a concurrently recreated incarnation.
+    pub fn invalidate_account_incarnation(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+    ) {
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         if let Ok(mut entries) = self.entries.lock() {
-            entries
-                .retain(|key, _| !(key.provider_id == provider_id && key.account_id == account_id));
+            entries.retain(|key, _| {
+                !(key.provider_id == provider_id
+                    && key.account_id == account_id
+                    && key.account_incarnation.as_deref() == incarnation)
+            });
         }
         if let Ok(mut throttles) = self.throttles.lock() {
-            throttles.retain(|(provider, account, _), _| {
-                !(provider == provider_id && account == account_id)
+            throttles.retain(|(provider, account, stored_inc), _| {
+                !(provider == provider_id
+                    && account == account_id
+                    && stored_inc.as_deref() == incarnation)
             });
         }
     }

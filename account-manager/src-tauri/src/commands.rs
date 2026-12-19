@@ -513,11 +513,16 @@ fn delete_account_with_authority(
     let registry = authority.in_process_registry()?;
     if adapter.managed_account_plan().is_some() {
         let account = registry.account(provider_id, account_id)?;
+        let deleted_incarnation = account.account_incarnation.clone();
         let store = (account.material == crate::model::StoredAccountMaterial::CredentialStore)
             .then(storage::default_store)
             .transpose()?;
         providers::delete_managed_account(registry, adapter, account_id, store.as_deref())?;
-        quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
+        quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
+            provider_id,
+            account_id,
+            Some(&deleted_incarnation),
+        );
         return Ok(());
     }
     // Hybrid adapters (Codex / Claude) list managed directories on disk while
@@ -550,8 +555,12 @@ fn delete_account_with_authority(
             Ok(())
         },
     ) {
-        Ok(()) => {
-            quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
+        Ok(deleted_incarnation) => {
+            quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
+                provider_id,
+                account_id,
+                Some(&deleted_incarnation),
+            );
             Ok(())
         }
         Err(Error::UnknownAccount(_)) => {
@@ -569,7 +578,11 @@ fn delete_account_with_authority(
                 ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
                 adapter.delete_account(account_id)
             })?;
-            quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
+            quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
+                provider_id,
+                account_id,
+                None,
+            );
             Ok(())
         }
         Err(error) => Err(error),

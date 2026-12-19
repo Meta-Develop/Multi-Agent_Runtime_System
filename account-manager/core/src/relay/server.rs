@@ -526,9 +526,11 @@ enum BoundRelayTarget {
 }
 
 impl BoundRelayTarget {
-    fn target(&self) -> Arc<RelayTarget> {
+    /// Borrow the underlying target strictly for the lifetime of this bound
+    /// entry so a managed credential cannot be cloned or detached from its lease.
+    fn target(&self) -> &RelayTarget {
         match self {
-            Self::Explicit(target) | Self::Managed { target, .. } => Arc::clone(target),
+            Self::Explicit(target) | Self::Managed { target, .. } => target.as_ref(),
         }
     }
 
@@ -1282,14 +1284,14 @@ async fn handle_routed_request(
             Err(error) => return translation_error(error),
         };
         let endpoint = match upstream_endpoint(
-            &target,
+            target,
             translated.target_model.as_deref(),
             translated.stream,
         ) {
             Ok(endpoint) => endpoint,
             Err(error) => return translation_error(error),
         };
-        let headers = match routed_outbound_headers(&parts.headers, target.as_ref()) {
+        let headers = match routed_outbound_headers(&parts.headers, target) {
             Ok(headers) => headers,
             Err(_) => {
                 return json_error(
@@ -1322,7 +1324,7 @@ async fn handle_routed_request(
             routed.observed_quotas.record_all_for_incarnation(
                 &selection.provider_id,
                 incarnation,
-                header_snapshots,
+                header_snapshots.clone(),
             );
         }
 
@@ -1330,7 +1332,12 @@ async fn handle_routed_request(
             return upstream_response(state, inbound.dialect, target.dialect, upstream).await;
         }
 
-        let deadline = rate_limit_deadline(upstream.headers(), &selection, observed_at);
+        let deadline = rate_limit_deadline(
+            upstream.headers(),
+            &header_snapshots,
+            &selection,
+            observed_at,
+        );
         routed
             .observed_quotas
             .record_throttle_until_for_incarnation(
@@ -1889,6 +1896,7 @@ fn upstream_error(status: StatusCode, upstream_headers: &HeaderMap) -> Response<
 
 fn rate_limit_deadline(
     headers: &HeaderMap,
+    observed_snapshots: &[crate::model::QuotaSnapshot],
     selection: &RouteSelection,
     observed_at: OffsetDateTime,
 ) -> OffsetDateTime {
@@ -1898,16 +1906,23 @@ fn rate_limit_deadline(
         .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<i64>().ok())
         .and_then(|seconds| observed_at.checked_add(TimeDuration::seconds(seconds)));
-    let quota_reset = selection
+    let prior_quota_reset = selection
         .quota_resets_at
         .filter(|reset| *reset > observed_at);
+    let response_header_reset = observed_snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.resets_at.as_deref())
+        .filter_map(|raw| {
+            OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .filter(|reset| *reset > observed_at)
+        .max();
 
-    match (retry_after, quota_reset) {
-        (Some(retry_after), Some(quota_reset)) => retry_after.max(quota_reset),
-        (Some(retry_after), None) => retry_after,
-        (None, Some(quota_reset)) => quota_reset,
-        (None, None) => observed_at + ROUTE_FALLBACK_THROTTLE,
-    }
+    [retry_after, prior_quota_reset, response_header_reset]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(observed_at + ROUTE_FALLBACK_THROTTLE)
 }
 
 fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response<Body> {
@@ -2120,14 +2135,14 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
         assert_eq!(
-            rate_limit_deadline(&headers, &selection, observed_at),
+            rate_limit_deadline(&headers, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(90),
             "later M4 reset must win"
         );
 
         headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
         assert_eq!(
-            rate_limit_deadline(&headers, &selection, observed_at),
+            rate_limit_deadline(&headers, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(120),
             "later Retry-After must win"
         );
@@ -2135,7 +2150,7 @@ mod tests {
         selection.quota_resets_at = None;
         headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
         assert_eq!(
-            rate_limit_deadline(&headers, &selection, observed_at),
+            rate_limit_deadline(&headers, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(60),
             "unknown reset must use the documented conservative fallback"
         );
@@ -2783,5 +2798,44 @@ mod tests {
 
         let _ = server_b.stop().await;
         upstream_task.abort();
+    }
+
+    #[test]
+    fn rate_limit_deadline_uses_observed_response_header_reset_when_retry_after_absent() {
+        let observed_at = OffsetDateTime::parse(
+            "2026-12-20T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("ts");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("100"),
+        );
+        headers.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("300s"),
+        );
+        let observed_snapshots = parse_rate_limit_headers(
+            &headers,
+            "acct-a",
+            Some("gpt-5"),
+            StatusCode::TOO_MANY_REQUESTS,
+            observed_at,
+        );
+        let selection = RouteSelection {
+            rule_index: 0,
+            provider_id: "codex-cli".to_owned(),
+            account_id: "acct-a".to_owned(),
+            target_model: "gpt-5".to_owned(),
+            quota_resets_at: None,
+            reasoning_budget: None,
+        };
+        let deadline = rate_limit_deadline(&headers, &observed_snapshots, &selection, observed_at);
+        assert_eq!(deadline, observed_at + TimeDuration::seconds(300));
     }
 }

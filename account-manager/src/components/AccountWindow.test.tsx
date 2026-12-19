@@ -69,4 +69,42 @@ describe('AccountWindow', () => {
     })
     expect(screen.getByText('Unknown')).toBeVisible()
   })
+
+  it('re-arms bounded timers for resets longer than 24.85 days and expires cleanly', () => {
+    vi.useFakeTimers()
+    const base = new Date('2026-12-20T00:00:00Z')
+    vi.setSystemTime(base)
+
+    const result: ProviderQuotaList = {
+      providerId: 'codex-cli',
+      planLabel: null,
+      outcome: { kind: 'available' },
+      snapshots: [
+        {
+          accountId: 'work',
+          model: null,
+          utilization: 0.25,
+          windowLabel: '30d',
+          resetsAt: '2027-01-19T00:00:00Z',
+          capturedAt: '2026-12-20T00:00:00Z',
+          source: 'api',
+        },
+      ],
+    }
+
+    render(<AccountWindow accountId="work" result={result} state="ready" />)
+    expect(screen.getByText('75%')).toBeVisible()
+
+    // First chunk past the 24.85-day 32-bit timer ceiling: still valid at day 25.
+    act(() => {
+      vi.advanceTimersByTime(25 * 24 * 60 * 60 * 1000)
+    })
+    expect(screen.getByText('75%')).toBeVisible()
+
+    // Remaining chunk past day 30: re-armed timer expires the mounted gauge.
+    act(() => {
+      vi.advanceTimersByTime(6 * 24 * 60 * 60 * 1000)
+    })
+    expect(screen.getByText('Unknown')).toBeVisible()
+  })
 })

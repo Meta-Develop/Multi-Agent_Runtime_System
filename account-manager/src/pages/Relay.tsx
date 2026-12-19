@@ -114,7 +114,8 @@ export default function Relay() {
     if (reasoningMode === 'effort') {
       defaultReasoningBudget = { kind: 'effort', effort: reasoningEffort }
     } else if (reasoningMode === 'budget-tokens') {
-      const parsed = Number(reasoningTokens.trim())
+      const trimmed = reasoningTokens.trim()
+      const parsed = trimmed === '' ? Number.NaN : Number(trimmed)
       if (
         !Number.isInteger(parsed) ||
         parsed < 0 ||

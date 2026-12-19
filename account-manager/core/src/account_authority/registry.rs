@@ -125,11 +125,9 @@ impl StoredAccountRegistry {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let mut document = self.read_document_under_lock()?;
-        if document
-            .accounts
-            .iter()
-            .any(|account| account.provider_id == provider_id && account.id == account_id)
-        {
+        if document.accounts.iter().any(|account| {
+            account.provider_id == provider_id && account.id.eq_ignore_ascii_case(account_id)
+        }) {
             return Ok(false);
         }
         let Some(label) = validate_for_label(&document.accounts)? else {
@@ -154,13 +152,16 @@ impl StoredAccountRegistry {
     /// adapters while holding the registry lock across `Deleting` durability,
     /// material removal, and final metadata removal so concurrent deletions or
     /// recreations can never remove a replacement account's home.
+    ///
+    /// Returns the deleted account's `account_incarnation` for precise cache
+    /// invalidation.
     pub fn delete_hybrid_under_lock(
         &self,
         provider_id: &str,
         account_id: &str,
         validate_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
         remove_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let mut document = self.read_document_under_lock()?;
@@ -170,6 +171,28 @@ impl StoredAccountRegistry {
             .position(|account| account.provider_id == provider_id && account.id == account_id)
             .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
         let target = document.accounts[index].clone();
+        // Refuse registered deletion if any sibling account for the same provider
+        // aliases the same backing home (case-insensitive or same directory inode).
+        for (sibling_idx, sibling) in document.accounts.iter().enumerate() {
+            if sibling_idx == index || sibling.provider_id != provider_id {
+                continue;
+            }
+            let same_dir = self.path.parent().is_some_and(|data_dir| {
+                let target_dir = data_dir.join("accounts").join(provider_id).join(&target.id);
+                let sibling_dir = data_dir
+                    .join("accounts")
+                    .join(provider_id)
+                    .join(&sibling.id);
+                directories_share_identity(&target_dir, &sibling_dir)
+            });
+            if sibling.id.eq_ignore_ascii_case(&target.id) || same_dir {
+                refuse_account_authority_mutations(&self.path, sibling)?;
+                return Err(metadata_write_error(
+                    provider_id,
+                    "registered account shares a backing directory with another registered account",
+                ));
+            }
+        }
         validate_material(&target)?;
         refuse_account_authority_mutations(&self.path, &target)?;
 
@@ -190,7 +213,8 @@ impl StoredAccountRegistry {
                 && account.id == account_id
                 && account.account_incarnation == target.account_incarnation)
         });
-        self.write_document(&document)
+        self.write_document(&document)?;
+        Ok(target.account_incarnation)
     }
 
     /// Atomically snapshot live `Complete` `(account_id, incarnation)` pairs and
@@ -251,11 +275,19 @@ impl StoredAccountRegistry {
     ) -> Result<StoredAccountMetadata> {
         validate_metadata_fields(provider_id, account_id, label)?;
         self.with_locked_mut(|document| {
-            if document
-                .accounts
-                .iter()
-                .any(|account| account.provider_id == provider_id && account.id == account_id)
-            {
+            if document.accounts.iter().any(|account| {
+                account.provider_id == provider_id
+                    && (account.id.eq_ignore_ascii_case(account_id)
+                        || self.path.parent().is_some_and(|data_dir| {
+                            let existing_dir = data_dir
+                                .join("accounts")
+                                .join(provider_id)
+                                .join(&account.id);
+                            let candidate_dir =
+                                data_dir.join("accounts").join(provider_id).join(account_id);
+                            directories_share_identity(&existing_dir, &candidate_dir)
+                        }))
+            }) {
                 return Err(metadata_write_error(
                     provider_id,
                     format!("account `{account_id}` already exists"),
@@ -291,11 +323,19 @@ impl StoredAccountRegistry {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let mut document = self.read_document_under_lock()?;
-        if document
-            .accounts
-            .iter()
-            .any(|account| account.provider_id == provider_id && account.id == account_id)
-        {
+        if document.accounts.iter().any(|account| {
+            account.provider_id == provider_id
+                && (account.id.eq_ignore_ascii_case(account_id)
+                    || self.path.parent().is_some_and(|data_dir| {
+                        let existing_dir = data_dir
+                            .join("accounts")
+                            .join(provider_id)
+                            .join(&account.id);
+                        let candidate_dir =
+                            data_dir.join("accounts").join(provider_id).join(account_id);
+                        directories_share_identity(&existing_dir, &candidate_dir)
+                    }))
+        }) {
             return Err(metadata_write_error(provider_id, "account already exists"));
         }
         let account = StoredAccountMetadata {
@@ -965,6 +1005,31 @@ fn verify_pending_login_target(
         ));
     }
     Ok(())
+}
+
+fn directories_share_identity(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(left_meta), Ok(right_meta)) =
+            (fs::symlink_metadata(left), fs::symlink_metadata(right))
+        else {
+            return false;
+        };
+        left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
+    }
+    #[cfg(windows)]
+    {
+        same_file::is_same_file(left, right).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let (Ok(left_canon), Ok(right_canon)) = (fs::canonicalize(left), fs::canonicalize(right))
+        else {
+            return false;
+        };
+        left_canon == right_canon
+    }
 }
 
 #[cfg(test)]
