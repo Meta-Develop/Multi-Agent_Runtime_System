@@ -2555,7 +2555,7 @@ pub(super) fn external_process_completed(
                 && !run.stdout.raw_capture_truncated()))
         && (runtime != SupervisorRuntime::Cursor
             || cursor_managed_usage(run).is_some_and(|(_, complete)| complete))
-        && (runtime != SupervisorRuntime::Antigravity || !run.stdout.raw_capture_truncated())
+        && (runtime != SupervisorRuntime::Antigravity || run.antigravity_completed_for_cwd())
         && run
             .authenticated_app_server_evidence()
             .is_none_or(|evidence| {

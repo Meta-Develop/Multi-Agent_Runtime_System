@@ -5413,7 +5413,8 @@ fn antigravity_settlement_keeps_served_model_unknown_and_refuses_truncated_or_mi
             }
         })
     );
-    let (wrong_cwd, _) = settle(&wrong_cwd_stream, false)?;
+    let (wrong_cwd, wrong_cwd_completed) = settle(&wrong_cwd_stream, false)?;
+    assert!(!wrong_cwd_completed);
     assert_eq!(wrong_cwd.reliability, DispatchUsageReliability::Missing);
     assert_eq!(wrong_cwd.observed_usage, None);
     assert_eq!(wrong_cwd.model, None);
