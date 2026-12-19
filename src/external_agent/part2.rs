@@ -8427,6 +8427,28 @@ impl CredentialRedactor {
         Ok(Self { patterns })
     }
 
+    pub(super) fn with_vibe_oidc_tokens(mut self, tokens: &[String]) -> Result<Self> {
+        for value in tokens {
+            add_credential_pattern(&mut self.patterns, value.as_bytes())?;
+            if let Ok(quoted) = serde_json::to_string(value) {
+                if let Some(escaped) = quoted
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                {
+                    add_credential_pattern(&mut self.patterns, escaped.as_bytes())?;
+                    let nested = serde_json::to_string(escaped)?;
+                    add_credential_pattern(
+                        &mut self.patterns,
+                        &nested.as_bytes()[1..nested.len() - 1],
+                    )?;
+                }
+            }
+        }
+        self.patterns
+            .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        Ok(self)
+    }
+
     fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         self.patterns
             .iter()

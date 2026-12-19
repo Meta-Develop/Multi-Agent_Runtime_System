@@ -10248,7 +10248,14 @@ fn run_external_agent_runtime_inner(
         &external_environment,
         codex_auth.as_ref(),
         claude_oauth_redaction,
-    ) {
+    )
+    .and_then(|redactor| {
+        if let Some(staged_vibe) = output_staging.vibe.as_ref() {
+            redactor.with_vibe_oidc_tokens(staged_vibe.oidc_redaction_tokens())
+        } else {
+            Ok(redactor)
+        }
+    }) {
         Ok(redactor) => redactor,
         Err(error) => {
             report.duration_ms = duration_millis(started.elapsed());
