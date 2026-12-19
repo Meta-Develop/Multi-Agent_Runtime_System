@@ -15,7 +15,10 @@
       "observed_consumption_unit_cost_microunits": 50,
       "entitlement_scarcity_full_cost_microunits": 50000,
       "retry_penalty_microunits": 100000,
-      "degrade_effort_rank_penalty_microunits": 30000
+      "degrade_effort_rank_penalty_microunits": 30000,
+      "omission_risk_full_cost_microunits": 60000,
+      "reward_hack_risk_full_cost_microunits": 90000,
+      "cross_family_audit_discount_microunits": 25000
     }
   ],
   "models": [
@@ -25,18 +28,59 @@
       "observed_on": "2026-08-07",
       "source_id": "owner-policy-sol-baseline-2026-08-07",
       "prior_scope": "dated capability and benchmark prior plus strongest approved no-evidence gate fallback",
-      "limitations": ["not comparable local accepted-task gate evidence", "outcome ledger remains authoritative for local cost and acceptance"],
+      "limitations": [
+        "not comparable local accepted-task gate evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 100,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":10,"execution_cost_microunits":90000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":110000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":120000,"review_cost_microunits":20000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 10,
+          "execution_cost_microunits": 90000,
+          "review_cost_microunits": 20000,
+          "rework_cost_microunits": 10000,
+          "rereview_cost_microunits": 5000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9600,
+          "sample_size": 10,
+          "execution_cost_microunits": 110000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9600,
+          "sample_size": 1,
+          "execution_cost_microunits": 120000,
+          "review_cost_microunits": 20000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -47,20 +91,55 @@
       "observed_on": "2026-08-07",
       "source_id": "dated-luna-bounded-leaf-prior-2026-08-07",
       "prior_scope": "ten-task bounded-leaf pilot used only as a static prior",
-      "limitations": ["single task shape", "single run", "no delegating, review, audit, gate, long-context, or publication authority"],
+      "limitations": [
+        "single task shape",
+        "single run",
+        "no delegating, review, audit, gate, long-context, or publication authority"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 20,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":10,"execution_cost_microunits":50000,"review_cost_microunits":30000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 10,
+          "execution_cost_microunits": 50000,
+          "review_cost_microunits": 30000,
+          "rework_cost_microunits": 10000,
+          "rereview_cost_microunits": 5000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": [
-        {"rejection_code":"native_multiagent_v2_model_rejected","target_runtime":"codex","target_model":"gpt-5.6-sol","target_effort":"high"}
+        {
+          "rejection_code": "native_multiagent_v2_model_rejected",
+          "target_runtime": "codex",
+          "target_model": "gpt-5.6-sol",
+          "target_effort": "high"
+        }
       ]
     },
     {
@@ -69,16 +148,45 @@
       "observed_on": "2026-08-07",
       "source_id": "owner-terra-accepted-task-evidence-2026-08-07",
       "prior_scope": "dated repository-task comparison retained solely as prohibition evidence",
-      "limitations": ["not an eligibility path"],
+      "limitations": [
+        "not an eligibility path"
+      ],
       "prohibited": true,
       "prohibition_reason": "project policy prohibits this model for every role",
-      "prohibited_authority_roles": ["terminal_leaf","delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "terminal_leaf",
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":4070,"sample_size":10,"execution_cost_microunits":40000,"review_cost_microunits":40000,"rework_cost_microunits":40000,"rereview_cost_microunits":20000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 4070,
+          "sample_size": 10,
+          "execution_cost_microunits": 40000,
+          "review_cost_microunits": 40000,
+          "rework_cost_microunits": 40000,
+          "rereview_cost_microunits": 20000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -89,16 +197,45 @@
       "observed_on": "2026-08-07",
       "source_id": "dated-provisional-grok-benchmark-prior-2026-08-07",
       "prior_scope": "provisional benchmark class-fit prior",
-      "limitations": ["not local accepted-task outcome evidence", "bounded leaf class only"],
+      "limitations": [
+        "not local accepted-task outcome evidence",
+        "bounded leaf class only"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 30,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8800,"sample_size":3,"execution_cost_microunits":100000,"review_cost_microunits":30000,"rework_cost_microunits":15000,"rereview_cost_microunits":5000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 8800,
+          "sample_size": 3,
+          "execution_cost_microunits": 100000,
+          "review_cost_microunits": 30000,
+          "rework_cost_microunits": 15000,
+          "rereview_cost_microunits": 5000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -109,16 +246,45 @@
       "observed_on": "2026-08-07",
       "source_id": "dated-provisional-cursor-benchmark-prior-2026-08-07",
       "prior_scope": "provisional benchmark class-fit prior",
-      "limitations": ["not local accepted-task outcome evidence", "bounded leaf class only"],
+      "limitations": [
+        "not local accepted-task outcome evidence",
+        "bounded leaf class only"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 25,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8600,"sample_size":3,"execution_cost_microunits":105000,"review_cost_microunits":30000,"rework_cost_microunits":15000,"rereview_cost_microunits":5000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 8600,
+          "sample_size": 3,
+          "execution_cost_microunits": 105000,
+          "review_cost_microunits": 30000,
+          "rework_cost_microunits": 15000,
+          "rereview_cost_microunits": 5000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -129,16 +295,45 @@
       "observed_on": "2026-08-07",
       "source_id": "dated-provisional-cursor-composer-2-5-prior-2026-08-21",
       "prior_scope": "provisional benchmark class-fit prior",
-      "limitations": ["not local accepted-task outcome evidence", "bounded leaf class only"],
+      "limitations": [
+        "not local accepted-task outcome evidence",
+        "bounded leaf class only"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 25,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8600,"sample_size":3,"execution_cost_microunits":105000,"review_cost_microunits":30000,"rework_cost_microunits":15000,"rereview_cost_microunits":5000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 8600,
+          "sample_size": 3,
+          "execution_cost_microunits": 105000,
+          "review_cost_microunits": 30000,
+          "rework_cost_microunits": 15000,
+          "rereview_cost_microunits": 5000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -149,16 +344,45 @@
       "observed_on": "2026-08-07",
       "source_id": "dated-provisional-cursor-composer-2-5-fast-prior-2026-08-21",
       "prior_scope": "provisional benchmark class-fit prior",
-      "limitations": ["not local accepted-task outcome evidence", "bounded leaf class only"],
+      "limitations": [
+        "not local accepted-task outcome evidence",
+        "bounded leaf class only"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
-      "prohibited_authority_roles": ["delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 25,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":8600,"sample_size":3,"execution_cost_microunits":105000,"review_cost_microunits":30000,"rework_cost_microunits":15000,"rereview_cost_microunits":5000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 8600,
+          "sample_size": 3,
+          "execution_cost_microunits": 105000,
+          "review_cost_microunits": 30000,
+          "rework_cost_microunits": 15000,
+          "rereview_cost_microunits": 5000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -169,26 +393,216 @@
       "observed_on": "2026-12-19",
       "source_id": "owner-policy-gpt-6-3-astra-preferred-codex-roles-2026-12-19",
       "prior_scope": "standing owner-policy baseline for every Codex role when the observed catalog offers gpt-6.3-astra (codex-cli >= 0.177.0); low effort provides strong cost-performance on tightly bounded tasks, scaling up through medium/high/xhigh for complex work",
-      "limitations": ["provisional operator priors anchored to public benchmark and API cost ratios (sample_size=10 for localized code, 1 for review gate), not measured local accepted-task evidence", "outcome ledger remains authoritative for local cost and acceptance"],
+      "limitations": [
+        "provisional operator priors anchored to public benchmark and API cost ratios (sample_size=10 for localized code, 1 for review gate), not measured local accepted-task evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["medium", "high", "xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "medium",
+        "high",
+        "xhigh"
+      ],
       "strength_rank": 140,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":9300,"sample_size":10,"execution_cost_microunits":42000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":65000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9800,"sample_size":10,"execution_cost_microunits":95000,"review_cost_microunits":12000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9900,"sample_size":10,"execution_cost_microunits":135000,"review_cost_microunits":10000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000},
-        {"task_class":"review_gate","effort":"low","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":45000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"medium","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":68000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9800,"sample_size":1,"execution_cost_microunits":105000,"review_cost_microunits":12000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9900,"sample_size":1,"execution_cost_microunits":145000,"review_cost_microunits":10000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 9300,
+          "sample_size": 10,
+          "execution_cost_microunits": 42000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9600,
+          "sample_size": 10,
+          "execution_cost_microunits": 65000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9800,
+          "sample_size": 10,
+          "execution_cost_microunits": 95000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9900,
+          "sample_size": 10,
+          "execution_cost_microunits": 135000,
+          "review_cost_microunits": 10000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 45000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 9600,
+          "sample_size": 1,
+          "execution_cost_microunits": 68000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9800,
+          "sample_size": 1,
+          "execution_cost_microunits": 105000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9900,
+          "sample_size": 1,
+          "execution_cost_microunits": 145000,
+          "review_cost_microunits": 10000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 65000,
+          "review_cost_microunits": 18000,
+          "rework_cost_microunits": 14000,
+          "rereview_cost_microunits": 6000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 95000,
+          "review_cost_microunits": 16000,
+          "rework_cost_microunits": 10000,
+          "rereview_cost_microunits": 4000
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "low",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 40000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "medium",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 62000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 1500
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 92000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 9350,
+          "sample_size": 1,
+          "execution_cost_microunits": 42000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 44000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "low",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 42000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "medium",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 64000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 1500
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9900,
+          "sample_size": 1,
+          "execution_cost_microunits": 115000,
+          "review_cost_microunits": 10000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 400,
+      "reward_hack_risk_bp": 300
     },
     {
       "runtime": "codex",
@@ -196,18 +610,61 @@
       "observed_on": "2026-11-18",
       "source_id": "owner-policy-gpt-6-2-sol-preferred-codex-roles-2026-11-18",
       "prior_scope": "standing owner-policy baseline for every Codex role when the observed catalog offers it; assignments differ only by effort; strongest approved no-evidence gate fallback",
-      "limitations": ["quality, sample-size weights, and costs are owner-policy baseline values inherited from gpt-6.1-sol, not measured local evidence for gpt-6.2-sol", "strength rank expresses owner-policy default preference, not a measured capability comparison", "not comparable local accepted-task gate evidence", "outcome ledger remains authoritative for local cost and acceptance"],
+      "limitations": [
+        "quality, sample-size weights, and costs are owner-policy baseline values inherited from gpt-6.1-sol, not measured local evidence for gpt-6.2-sol",
+        "strength rank expresses owner-policy default preference, not a measured capability comparison",
+        "not comparable local accepted-task gate evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 120,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":10,"execution_cost_microunits":90000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":110000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":120000,"review_cost_microunits":20000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 10,
+          "execution_cost_microunits": 90000,
+          "review_cost_microunits": 20000,
+          "rework_cost_microunits": 10000,
+          "rereview_cost_microunits": 5000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9600,
+          "sample_size": 10,
+          "execution_cost_microunits": 110000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9600,
+          "sample_size": 1,
+          "execution_cost_microunits": 120000,
+          "review_cost_microunits": 20000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -218,18 +675,61 @@
       "observed_on": "2026-10-22",
       "source_id": "owner-policy-gpt-6-1-sol-all-codex-roles-2026-10-22",
       "prior_scope": "standing owner-policy baseline for every Codex role; assignments differ only by effort; strongest approved no-evidence gate fallback",
-      "limitations": ["quality, sample-size weights, and costs are owner-policy baseline values inherited from gpt-5.6-sol, not measured local evidence for gpt-6.1-sol", "strength rank expresses owner-policy default preference, not a measured capability comparison", "not comparable local accepted-task gate evidence", "outcome ledger remains authoritative for local cost and acceptance"],
+      "limitations": [
+        "quality, sample-size weights, and costs are owner-policy baseline values inherited from gpt-5.6-sol, not measured local evidence for gpt-6.1-sol",
+        "strength rank expresses owner-policy default preference, not a measured capability comparison",
+        "not comparable local accepted-task gate evidence",
+        "outcome ledger remains authoritative for local cost and acceptance"
+      ],
       "prohibited": false,
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 110,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":10,"execution_cost_microunits":90000,"review_cost_microunits":20000,"rework_cost_microunits":10000,"rereview_cost_microunits":5000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9600,"sample_size":10,"execution_cost_microunits":110000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9600,"sample_size":1,"execution_cost_microunits":120000,"review_cost_microunits":20000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 10,
+          "execution_cost_microunits": 90000,
+          "review_cost_microunits": 20000,
+          "rework_cost_microunits": 10000,
+          "rereview_cost_microunits": 5000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9600,
+          "sample_size": 10,
+          "execution_cost_microunits": 110000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9600,
+          "sample_size": 1,
+          "execution_cost_microunits": 120000,
+          "review_cost_microunits": 20000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -240,12 +740,33 @@
       "observed_on": "2026-10-15",
       "source_id": "owner-policy-gpt-6-astra-prohibition-2026-10-15",
       "prior_scope": "standing owner-policy prohibition for every role, retained solely as prohibition evidence",
-      "limitations": ["not an eligibility path", "no automatic expiry; only explicit owner instruction can lift the prohibition"],
+      "limitations": [
+        "not an eligibility path",
+        "no automatic expiry; only explicit owner instruction can lift the prohibition"
+      ],
       "prohibited": true,
       "prohibition_reason": "standing owner policy prohibits GPT-6 Astra (gpt-6-astra and equivalent aliases) for every role, including delegation, review, acceptance, escalation, fallback, and terminal work; no automatic expiry",
-      "prohibited_authority_roles": ["terminal_leaf","delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "terminal_leaf",
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
       "class_fit": [],
@@ -258,12 +779,33 @@
       "observed_on": "2026-11-18",
       "source_id": "owner-policy-gpt-6-2-astra-prohibition-2026-11-18",
       "prior_scope": "standing owner-policy prohibition for every role, retained solely as prohibition evidence",
-      "limitations": ["not an eligibility path", "no automatic expiry; only explicit owner instruction can lift the prohibition"],
+      "limitations": [
+        "not an eligibility path",
+        "no automatic expiry; only explicit owner instruction can lift the prohibition"
+      ],
       "prohibited": true,
       "prohibition_reason": "standing owner policy prohibits GPT-6 Astra (gpt-6-astra and equivalent aliases) for every role, including delegation, review, acceptance, escalation, fallback, and terminal work; no automatic expiry",
-      "prohibited_authority_roles": ["terminal_leaf","delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "terminal_leaf",
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
       "class_fit": [],
@@ -276,12 +818,33 @@
       "observed_on": "2026-11-18",
       "source_id": "owner-policy-gpt-6-1-terra-prohibition-2026-11-18",
       "prior_scope": "standing owner-policy prohibition of the Terra family for every role, retained solely as prohibition evidence",
-      "limitations": ["not an eligibility path", "no automatic expiry; only explicit owner instruction can lift the prohibition"],
+      "limitations": [
+        "not an eligibility path",
+        "no automatic expiry; only explicit owner instruction can lift the prohibition"
+      ],
       "prohibited": true,
       "prohibition_reason": "standing owner policy prohibits the Terra family (gpt-5.6-terra, gpt-6.1-terra) for every role; no automatic expiry",
-      "prohibited_authority_roles": ["terminal_leaf","delegating","acceptance_gate","review_auditor","audit","conflict_resolution","failure_classification","git_publication","unknown_judgment"],
+      "prohibited_authority_roles": [
+        "terminal_leaf",
+        "delegating",
+        "acceptance_gate",
+        "review_auditor",
+        "audit",
+        "conflict_resolution",
+        "failure_classification",
+        "git_publication",
+        "unknown_judgment"
+      ],
       "long_context_eligible": false,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "medium", "maximum_horizon": "medium"},
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "medium",
+        "maximum_horizon": "medium"
+      },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
       "class_fit": [],
@@ -303,17 +866,126 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 35,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":34000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":65000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":38000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":68000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 34000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 65000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 68000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 36000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 16000,
+          "rework_cost_microunits": 9000,
+          "rereview_cost_microunits": 4000
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 32000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 34000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6500,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 92000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 1100,
+      "reward_hack_risk_bp": 900
     },
     {
       "runtime": "claude-code",
@@ -330,17 +1002,136 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 50,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9400,"sample_size":1,"execution_cost_microunits":48000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9650,"sample_size":1,"execution_cost_microunits":82000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9400,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9650,"sample_size":1,"execution_cost_microunits":85000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9400,
+          "sample_size": 1,
+          "execution_cost_microunits": 48000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 82000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9400,
+          "sample_size": 1,
+          "execution_cost_microunits": 52000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 85000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 42000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "xhigh",
+          "quality_basis_points": 9800,
+          "sample_size": 1,
+          "execution_cost_microunits": 72000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 1500
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 52000,
+          "review_cost_microunits": 16000,
+          "rework_cost_microunits": 9000,
+          "rereview_cost_microunits": 4000
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 46000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 44000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9500,
+          "sample_size": 1,
+          "execution_cost_microunits": 46000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9700,
+          "sample_size": 1,
+          "execution_cost_microunits": 95000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 1500
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 1200,
+      "reward_hack_risk_bp": 700
     },
     {
       "runtime": "claude-code",
@@ -357,17 +1148,116 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 60,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9750,"sample_size":1,"execution_cost_microunits":95000,"review_cost_microunits":15000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9880,"sample_size":1,"execution_cost_microunits":140000,"review_cost_microunits":12000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9750,"sample_size":1,"execution_cost_microunits":98000,"review_cost_microunits":15000,"rework_cost_microunits":3000,"rereview_cost_microunits":2000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9880,"sample_size":1,"execution_cost_microunits":142000,"review_cost_microunits":12000,"rework_cost_microunits":2000,"rereview_cost_microunits":1000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 95000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9880,
+          "sample_size": 1,
+          "execution_cost_microunits": 140000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 98000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9880,
+          "sample_size": 1,
+          "execution_cost_microunits": 142000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9850,
+          "sample_size": 1,
+          "execution_cost_microunits": 78000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 2500,
+          "rereview_cost_microunits": 1500
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9550,
+          "sample_size": 1,
+          "execution_cost_microunits": 92000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 2500
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 82000,
+          "review_cost_microunits": 13000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 1500
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9750,
+          "sample_size": 1,
+          "execution_cost_microunits": 88000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 1500
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9880,
+          "sample_size": 1,
+          "execution_cost_microunits": 135000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 900,
+      "reward_hack_risk_bp": 600
     },
     {
       "runtime": "antigravity",
@@ -384,17 +1274,116 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "critical", "maximum_context": "long", "maximum_horizon": "long"},
-      "strong_gate_fallback_efforts": ["xhigh"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "critical",
+        "maximum_context": "long",
+        "maximum_horizon": "long"
+      },
+      "strong_gate_fallback_efforts": [
+        "xhigh"
+      ],
       "strength_rank": 45,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9450,"sample_size":1,"execution_cost_microunits":52000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"xhigh","quality_basis_points":9700,"sample_size":1,"execution_cost_microunits":88000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9450,"sample_size":1,"execution_cost_microunits":56000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"xhigh","quality_basis_points":9700,"sample_size":1,"execution_cost_microunits":92000,"review_cost_microunits":15000,"rework_cost_microunits":4000,"rereview_cost_microunits":2000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 52000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "xhigh",
+          "quality_basis_points": 9700,
+          "sample_size": 1,
+          "execution_cost_microunits": 88000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9450,
+          "sample_size": 1,
+          "execution_cost_microunits": 56000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9700,
+          "sample_size": 1,
+          "execution_cost_microunits": 92000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9600,
+          "sample_size": 1,
+          "execution_cost_microunits": 46000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4500,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 56000,
+          "review_cost_microunits": 16000,
+          "rework_cost_microunits": 10000,
+          "rereview_cost_microunits": 4500
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9650,
+          "sample_size": 1,
+          "execution_cost_microunits": 46000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 54000,
+          "review_cost_microunits": 16000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3500
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9500,
+          "sample_size": 1,
+          "execution_cost_microunits": 102000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 2500
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 1400,
+      "reward_hack_risk_bp": 1800
     },
     {
       "runtime": "antigravity",
@@ -411,17 +1400,95 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
-      "strong_gate_fallback_efforts": ["high"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
       "strength_rank": 35,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"medium","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":26000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9200,"sample_size":1,"execution_cost_microunits":36000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"medium","quality_basis_points":8900,"sample_size":1,"execution_cost_microunits":28000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9150,"sample_size":1,"execution_cost_microunits":38000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "medium",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 26000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 36000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "medium",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 28000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9150,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "medium",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 24000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "medium",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 22000,
+          "review_cost_microunits": 14000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 2500
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 1300,
+      "reward_hack_risk_bp": 1400
     },
     {
       "runtime": "deepseek",
@@ -437,17 +1504,95 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
-      "strong_gate_fallback_efforts": ["high"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
       "strength_rank": 32,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8900,"sample_size":1,"execution_cost_microunits":10000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":16000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"low","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":12000,"review_cost_microunits":15000,"rework_cost_microunits":7000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9050,"sample_size":1,"execution_cost_microunits":18000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 10000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 16000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 12000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 18000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 9000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 10000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 18000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 1200,
+      "reward_hack_risk_bp": 1000
     },
     {
       "runtime": "deepseek",
@@ -463,16 +1608,75 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded"], "maximum_risk": "medium", "maximum_context": "large", "maximum_horizon": "medium"},
-      "strong_gate_fallback_efforts": ["high"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
       "strength_rank": 30,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":8800,"sample_size":1,"execution_cost_microunits":14000,"review_cost_microunits":15000,"rework_cost_microunits":8000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9000,"sample_size":1,"execution_cost_microunits":20000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":8950,"sample_size":1,"execution_cost_microunits":22000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 14000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 8000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9000,
+          "sample_size": 1,
+          "execution_cost_microunits": 20000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 8950,
+          "sample_size": 1,
+          "execution_cost_microunits": 22000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 8850,
+          "sample_size": 1,
+          "execution_cost_microunits": 13000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 14000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 7000,
+          "rereview_cost_microunits": 3000
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 1100,
+      "reward_hack_risk_bp": 900
     },
     {
       "runtime": "deepseek",
@@ -488,16 +1692,96 @@
       "prohibition_reason": null,
       "prohibited_authority_roles": [],
       "long_context_eligible": true,
-      "task_shape_ceiling": {"boundedness": ["tightly_bounded", "bounded", "cross_cutting"], "maximum_risk": "high", "maximum_context": "large", "maximum_horizon": "medium"},
-      "strong_gate_fallback_efforts": ["high"],
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded",
+          "cross_cutting"
+        ],
+        "maximum_risk": "high",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
       "strength_rank": 55,
       "class_fit": [
-        {"task_class":"localized_code_change","effort":"low","quality_basis_points":9100,"sample_size":1,"execution_cost_microunits":24000,"review_cost_microunits":15000,"rework_cost_microunits":6000,"rereview_cost_microunits":3000},
-        {"task_class":"localized_code_change","effort":"high","quality_basis_points":9300,"sample_size":1,"execution_cost_microunits":38000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000},
-        {"task_class":"review_gate","effort":"high","quality_basis_points":9250,"sample_size":1,"execution_cost_microunits":40000,"review_cost_microunits":15000,"rework_cost_microunits":5000,"rereview_cost_microunits":3000}
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 24000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 40000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 38000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6500,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 40000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 6500,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9200,
+          "sample_size": 1,
+          "execution_cost_microunits": 36000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5500,
+          "rereview_cost_microunits": 2500
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9250,
+          "sample_size": 1,
+          "execution_cost_microunits": 40000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5500,
+          "rereview_cost_microunits": 2500
+        }
       ],
       "authority_evidence": [],
-      "one_shot_environment_fallbacks": []
+      "one_shot_environment_fallbacks": [],
+      "omission_risk_bp": 700,
+      "reward_hack_risk_bp": 500
     }
   ]
 }

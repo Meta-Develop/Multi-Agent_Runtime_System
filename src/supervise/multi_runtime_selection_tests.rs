@@ -405,6 +405,7 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
                     previous_choice: None,
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
+                    review_author_runtime: None,
                     accepted_task_cost_context: None,
                     accepted_task_cost_observations: Vec::new(),
                 },

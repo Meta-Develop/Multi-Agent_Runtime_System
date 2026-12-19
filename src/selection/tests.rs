@@ -193,6 +193,7 @@ pub(crate) fn base_input() -> SelectionInput {
             previous_choice: None,
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
+            review_author_runtime: None,
             accepted_task_cost_context: None,
             accepted_task_cost_observations: Vec::new(),
         },
@@ -4458,7 +4459,8 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     assert_eq!(c_4rt.candidate.model, "gemini-4-carbon-medium");
     assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Medium);
 
-    // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier.
+    // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier
+    //    where Codex Astra wins on low omission/reward-hack risk.
     let mut input_hard = input_5rt.clone();
     input_hard.task.boundedness = Boundedness::CrossCutting;
     input_hard.task.risk = RiskLevel::Critical;
@@ -4466,8 +4468,8 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     input_hard.task.horizon = TaskHorizon::Long;
     let d_hard = select(&input_hard).expect("critical task selection");
     let c_hard = d_hard.choice.expect("critical choice");
-    assert_eq!(c_hard.candidate.runtime, "vibe");
-    assert_eq!(c_hard.candidate.model, "mistral-large-4-0");
+    assert_eq!(c_hard.candidate.runtime, "codex");
+    assert_eq!(c_hard.candidate.model, "gpt-6.3-astra");
 
     // 4. Critical task when Vibe + Codex are under heavy Usage pressure (85% used, 90% window remaining)
     //    and Claude/Antigravity are abundant -> shifts automatically to Claude Code (Sonnet 4.6)!
@@ -4513,4 +4515,282 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     let c_reset_flipped = d_reset_flipped.choice.expect("flipped reset-timing choice");
     assert_eq!(c_reset_flipped.candidate.runtime, "claude-code");
     assert_eq!(c_reset_flipped.candidate.model, "claude-sonnet-4-6");
+}
+
+#[test]
+fn behavioral_traits_and_five_task_classes_route_by_model_strengths_and_cross_family_audit() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    validate_prior_dataset(&priors).expect("valid built-in priors with traits");
+
+    // Out-of-range behavioral risk basis points must fail closed.
+    let mut bad_priors = priors.clone();
+    bad_priors.models[0].omission_risk_bp = 10_001;
+    assert!(validate_prior_dataset(&bad_priors).is_err());
+    let mut bad_priors2 = priors.clone();
+    bad_priors2.models[0].reward_hack_risk_bp = 10_001;
+    assert!(validate_prior_dataset(&bad_priors2).is_err());
+
+    let build_input = |task_class: &str,
+                       risk: RiskLevel,
+                       boundedness: Boundedness,
+                       context: ContextSize,
+                       horizon: TaskHorizon,
+                       authority: AuthorityRole,
+                       runtimes: &[&str],
+                       author_runtime: Option<&str>| {
+        let mut input = base_input();
+        input.priors = priors.clone();
+        input.task = TaskProfile {
+            task_class: task_class.to_string(),
+            risk,
+            boundedness,
+            context,
+            horizon,
+            authority_role: authority,
+        };
+        input.signals.review_author_runtime = author_runtime.map(str::to_string);
+        input.catalogs = runtimes
+            .iter()
+            .map(|&rt| {
+                let models = priors
+                    .models
+                    .iter()
+                    .filter(|prior| prior.runtime == rt && !prior.prohibited)
+                    .map(|prior| {
+                        let mut efforts: Vec<ReasoningEffort> =
+                            prior.class_fit.iter().map(|fit| fit.effort).collect();
+                        efforts.sort();
+                        efforts.dedup();
+                        let ceiling = prior
+                            .task_shape_ceiling
+                            .as_ref()
+                            .expect("built-in prior ceiling");
+                        CatalogModel {
+                            model: prior.model.clone(),
+                            available: true,
+                            access: None,
+                            supported_efforts: efforts,
+                            capabilities: CandidateCapabilities {
+                                task_classes: prior
+                                    .class_fit
+                                    .iter()
+                                    .map(|fit| fit.task_class.clone())
+                                    .collect(),
+                                authority_roles: [authority].into_iter().collect(),
+                                boundedness: ceiling.boundedness.clone(),
+                                maximum_risk: ceiling.maximum_risk,
+                                maximum_context: ceiling.maximum_context,
+                                maximum_horizon: ceiling.maximum_horizon,
+                                long_context: prior.long_context_eligible,
+                            },
+                        }
+                    })
+                    .collect();
+                RuntimeCatalog {
+                    runtime: rt.to_string(),
+                    revision: format!("trait-catalog-{rt}"),
+                    advertised_at: "2026-12-19T00:00:00Z".to_string(),
+                    models,
+                }
+            })
+            .collect();
+        input.pools = runtimes
+            .iter()
+            .map(|&rt| RuntimePoolState {
+                runtime: rt.to_string(),
+                admission_open: true,
+                pool_reference: None,
+                pool_kind: None,
+                entitlement_bounded: false,
+                entitlement_capacity_units: 0,
+                entitlement_remaining_units: 0,
+                pool_pressure_basis_points: 0,
+                reset_remaining_basis_points: None,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: false,
+                exhaustion_behavior: None,
+                authorized_alternatives: Vec::new(),
+                observation_revision: format!("trait-pool-{rt}"),
+                observation_source: None,
+                admission_provenance: "trait test pool".to_string(),
+                failover_provenance: None,
+            })
+            .collect();
+        input.constraints.allowed_runtimes = runtimes.iter().map(|&s| s.to_string()).collect();
+        input
+    };
+
+    let frontier = &["codex", "claude-code", "antigravity"];
+    let all_five = &["deepseek", "antigravity", "vibe", "claude-code", "codex"];
+
+    // 1. architecture_planning (big-picture design) -> Claude Sonnet 4.6 beats Codex & Neon.
+    let arch = select(&build_input(
+        "architecture_planning",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    ))
+    .expect("architecture_planning selection");
+    let arch_choice = arch.choice.expect("architecture choice");
+    assert_eq!(arch_choice.candidate.runtime, "claude-code");
+    assert_eq!(arch_choice.candidate.model, "claude-sonnet-4-6");
+
+    // 2. precision_implementation (strict low-omission, low-reward-hack coding) -> Codex Astra wins.
+    let impl_dec = select(&build_input(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    ))
+    .expect("precision_implementation selection");
+    let impl_choice = impl_dec.choice.expect("implementation choice");
+    assert_eq!(impl_choice.candidate.runtime, "codex");
+    assert_eq!(impl_choice.candidate.model, "gpt-6.3-astra");
+    // Verify Neon received a strictly higher trait_risk_cost_microunits than Codex.
+    let codex_trait_cost = impl_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate == impl_choice.candidate)
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    let neon_trait_cost = impl_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "antigravity" && c.candidate.model == "gemini-4-neon-high")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    assert!(
+        neon_trait_cost > codex_trait_cost * 3,
+        "higher omission/reward-hack prior on Neon ({neon_trait_cost}) must strongly exceed Codex ({codex_trait_cost})"
+    );
+
+    // 3. bounded_mechanical_edit (low-risk simple edit) -> DeepSeek V4.1 Flash wins.
+    let mech = select(&build_input(
+        "bounded_mechanical_edit",
+        RiskLevel::Low,
+        Boundedness::Bounded,
+        ContextSize::Medium,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    ))
+    .expect("bounded_mechanical_edit selection");
+    let mech_choice = mech.choice.expect("mechanical choice");
+    assert_eq!(mech_choice.candidate.runtime, "deepseek");
+    assert_eq!(mech_choice.candidate.model, "deepseek-v4-1-flash-1017");
+
+    // 4. research_synthesis (broad investigation without DeepSeek) -> Gemini Carbon wins on cost-performance.
+    let research = select(&build_input(
+        "research_synthesis",
+        RiskLevel::Medium,
+        Boundedness::Bounded,
+        ContextSize::Large,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        &["antigravity", "vibe", "claude-code", "codex"],
+        None,
+    ))
+    .expect("research_synthesis selection");
+    let research_choice = research.choice.expect("research choice");
+    assert_eq!(research_choice.candidate.runtime, "antigravity");
+    assert_eq!(research_choice.candidate.model, "gemini-4-carbon-medium");
+
+    // 5. strict_audit_gate cross-family mutual review under actual ReviewAuditor authority:
+    //    (a) Strong-gate fallback (no authority_evidence) succeeds cleanly on ReviewAuditor and records
+    //        the 25,000 microunit cross-family discount on cross-family candidates' ScoreBreakdown.
+    let audit_fallback = select(&build_input(
+        "strict_audit_gate",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::ReviewAuditor,
+        frontier,
+        Some("codex"),
+    ))
+    .expect("strong-gate fallback audit of codex");
+    assert!(audit_fallback.choice.is_some());
+    let fallback_claude_discount = audit_fallback
+        .candidate_set
+        .iter()
+        .find(|c| {
+            c.candidate.runtime == "claude-code"
+                && c.candidate.model == "claude-sonnet-4-6"
+                && c.candidate.effort == ReasoningEffort::Xhigh
+        })
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.cross_family_audit_discount_microunits)
+        .unwrap();
+    assert_eq!(fallback_claude_discount, 25_000);
+
+    //    (b) With authority evidence present, objective score ranks all eligible auditors:
+    //        When Codex authored the code -> Claude audits it (cross-family discount).
+    //        When Claude authored the code -> Codex audits it (strictest + cross-family discount).
+    let with_audit_evidence = |author: &str| {
+        let mut input = build_input(
+            "strict_audit_gate",
+            RiskLevel::High,
+            Boundedness::CrossCutting,
+            ContextSize::Long,
+            TaskHorizon::Long,
+            AuthorityRole::ReviewAuditor,
+            frontier,
+            Some(author),
+        );
+        for model in &mut input.priors.models {
+            if matches!(
+                model.model.as_str(),
+                "gpt-6.3-astra" | "claude-sonnet-4-6" | "gemini-4-neon-high"
+            ) {
+                model.authority_evidence.push(AuthorityEvidencePrior {
+                    task_class: "strict_audit_gate".to_string(),
+                    role: AuthorityRole::ReviewAuditor,
+                    effort: ReasoningEffort::Xhigh,
+                    quality_basis_points: 9_600,
+                    sample_size: 5,
+                });
+            }
+        }
+        input
+    };
+    let audit_codex = select(&with_audit_evidence("codex")).expect("audit of codex");
+    let audit_codex_choice = audit_codex.choice.expect("audit codex choice");
+    assert_eq!(audit_codex_choice.candidate.runtime, "claude-code");
+    assert_eq!(audit_codex_choice.candidate.model, "claude-sonnet-4-6");
+
+    let audit_claude = select(&with_audit_evidence("claude-code")).expect("audit of claude");
+    let audit_claude_choice = audit_claude.choice.expect("audit claude choice");
+    assert_eq!(audit_claude_choice.candidate.runtime, "codex");
+    assert_eq!(audit_claude_choice.candidate.model, "gpt-6.3-astra");
+
+    // Non-audit authority (TerminalLeaf) must NOT receive the cross-family audit discount
+    // even when task_class is strict_audit_gate and review_author_runtime is set.
+    let non_audit = select(&build_input(
+        "strict_audit_gate",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        Some("codex"),
+    ))
+    .expect("non-audit role check");
+    for eval in &non_audit.candidate_set {
+        if let Some(score) = &eval.score {
+            assert_eq!(score.cross_family_audit_discount_microunits, 0);
+        }
+    }
 }

@@ -278,7 +278,7 @@ fn resolved_routing_objective_profile() -> Value {
 }
 
 fn selector_calibration() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "name" => nonempty_string(),
         "version" => positive_integer(),
         "effective_date" => date(),
@@ -290,7 +290,11 @@ fn selector_calibration() -> Value {
         "entitlement_scarcity_full_cost_microunits" => nonnegative_integer(),
         "retry_penalty_microunits" => nonnegative_integer(),
         "degrade_effort_rank_penalty_microunits" => nonnegative_integer(),
-    )
+    );
+    schema["properties"]["omission_risk_full_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["reward_hack_risk_full_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
+    schema
 }
 
 fn class_fit_prior() -> Value {
@@ -326,7 +330,7 @@ fn one_shot_environment_fallback() -> Value {
 }
 
 fn model_prior() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "runtime" => nonempty_string(),
         "model" => nonempty_string(),
         "observed_on" => date(),
@@ -348,7 +352,10 @@ fn model_prior() -> Value {
         "class_fit" => array(class_fit_prior()),
         "authority_evidence" => array(authority_evidence_prior()),
         "one_shot_environment_fallbacks" => array(one_shot_environment_fallback()),
-    )
+    );
+    schema["properties"]["omission_risk_bp"] = basis_points();
+    schema["properties"]["reward_hack_risk_bp"] = basis_points();
+    schema
 }
 
 fn public_benchmark_row() -> Value {
@@ -449,13 +456,19 @@ fn environment_rejection_state() -> Value {
 }
 
 fn dynamic_signals() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "retry_count" => nonnegative_integer(),
         "budget_signal" => enum_schema(&["continue", "degrade", "owner_escalation"]),
         "previous_choice" => nullable(candidate_key()),
         "previous_catalog_digest" => nullable(json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})),
         "environment_rejections" => array(environment_rejection_state()),
-    )
+    );
+    schema["properties"]["review_author_runtime"] = nullable(json!({
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^\\S(.*\\S)?$"
+    }));
+    schema
 }
 
 fn selection_input() -> Value {
@@ -626,7 +639,7 @@ fn candidate_switch_cost_evidence() -> Value {
 }
 
 fn score_breakdown() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "posterior_quality_basis_points" => basis_points(),
         "authority_quality_basis_points" => nullable(basis_points()),
         "expected_total_cost_per_accepted_task_microunits" => nonnegative_integer(),
@@ -656,7 +669,10 @@ fn score_breakdown() -> Value {
         "human_review_adjustment_microunits" => nonnegative_integer(),
         "total_adjustment_microunits" => nonnegative_integer(),
         "total_score_microunits" => nonnegative_integer(),
-    )
+    );
+    schema["properties"]["trait_risk_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
+    schema
 }
 
 fn candidate_evaluation() -> Value {
@@ -1019,8 +1035,20 @@ mod tests {
                         &["access"][..]
                     } else if path == "$/properties/provenance/properties/candidate_set/items" {
                         &["loaded_policy_evidence"][..]
+                    } else if path == "$/properties/provenance/properties/candidate_set/items/properties/score/oneOf/0" {
+                        &["trait_risk_cost_microunits", "cross_family_audit_discount_microunits"][..]
+                    } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
+                        &["review_author_runtime"][..]
                     } else if path == priors_path {
                         &["public_benchmarks", "public_benchmarks_evaluated_on"][..]
+                    } else if path == format!("{priors_path}/properties/objective_profiles/items") {
+                        &[
+                            "omission_risk_full_cost_microunits",
+                            "reward_hack_risk_full_cost_microunits",
+                            "cross_family_audit_discount_microunits",
+                        ][..]
+                    } else if path == format!("{priors_path}/properties/models/items") {
+                        &["omission_risk_bp", "reward_hack_risk_bp"][..]
                     } else if path == benchmark_path {
                         &["reference_lane", "max_age_days"][..]
                     } else if path == benchmark_row_path {
