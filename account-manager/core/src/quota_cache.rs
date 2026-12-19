@@ -531,6 +531,32 @@ pub fn parse_rate_limit_headers(
     snapshots
 }
 
+/// Extract the latest future rate-limit reset timestamp from vendor reset
+/// headers even when utilization or limit/remaining headers are absent
+/// (for example reset-only HTTP 429 responses).
+pub fn parse_rate_limit_reset_deadline(
+    headers: &HeaderMap,
+    observed_at: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    const RESET_HEADERS: [&str; 8] = [
+        "anthropic-ratelimit-unified-5h-reset",
+        "anthropic-ratelimit-unified-7d-reset",
+        "anthropic-ratelimit-unified-spend-limit-reset",
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset",
+    ];
+    RESET_HEADERS
+        .into_iter()
+        .filter_map(|name| header_str(headers, name))
+        .filter_map(|raw| parse_reset_timestamp(raw, observed_at))
+        .filter_map(|rfc3339| OffsetDateTime::parse(&rfc3339, &Rfc3339).ok())
+        .filter(|reset| *reset > observed_at)
+        .max()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_ratio_snapshot(
     snapshots: &mut Vec<QuotaSnapshot>,

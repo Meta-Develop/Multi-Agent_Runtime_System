@@ -448,7 +448,15 @@ fn ensure_no_registered_path_alias(
                 .join("accounts")
                 .join(provider_id)
                 .join(&existing.id);
-            if directories_refer_to_same_inode(&candidate_dir, &existing_dir) {
+            if directories_refer_to_same_inode(&candidate_dir, &existing_dir).map_err(|error| {
+                Error::ConfigWrite {
+                    provider: provider_id.to_owned(),
+                    reason: format!(
+                        "could not verify backing directory uniqueness ({})",
+                        error.kind()
+                    ),
+                }
+            })? {
                 return Err(Error::ConfigWrite {
                     provider: provider_id.to_owned(),
                     reason: "account path aliases a registered account directory; use the exact registered id".to_owned(),
@@ -459,24 +467,37 @@ fn ensure_no_registered_path_alias(
     Ok(())
 }
 
-fn directories_refer_to_same_inode(left: &Path, right: &Path) -> bool {
+fn directories_refer_to_same_inode(left: &Path, right: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let (Ok(left_meta), Ok(right_meta)) =
-            (fs::symlink_metadata(left), fs::symlink_metadata(right))
-        else {
-            return false;
+        // Follow symlinks (`fs::metadata`) so a symlinked sibling pointing at a
+        // target directory resolves to the same `(dev, ino)` and fails closed.
+        let left_meta = match fs::metadata(left) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         };
-        left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
+        let right_meta = match fs::metadata(right) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino())
     }
     #[cfg(not(unix))]
     {
-        let (Ok(left_canon), Ok(right_canon)) = (fs::canonicalize(left), fs::canonicalize(right))
-        else {
-            return false;
+        let left_canon = match fs::canonicalize(left) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         };
-        left_canon == right_canon
+        let right_canon = match fs::canonicalize(right) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(left_canon == right_canon)
     }
 }
 
@@ -512,12 +533,12 @@ fn delete_account_with_authority(
     }
     let registry = authority.in_process_registry()?;
     if adapter.managed_account_plan().is_some() {
-        let account = registry.account(provider_id, account_id)?;
-        let deleted_incarnation = account.account_incarnation.clone();
-        let store = (account.material == crate::model::StoredAccountMaterial::CredentialStore)
-            .then(storage::default_store)
-            .transpose()?;
-        providers::delete_managed_account(registry, adapter, account_id, store.as_deref())?;
+        let deleted_incarnation = providers::delete_managed_account_fenced(
+            registry,
+            adapter,
+            account_id,
+            storage::default_store,
+        )?;
         quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
             provider_id,
             account_id,

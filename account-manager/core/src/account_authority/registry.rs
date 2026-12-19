@@ -125,10 +125,13 @@ impl StoredAccountRegistry {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let mut document = self.read_document_under_lock()?;
-        if document.accounts.iter().any(|account| {
-            account.provider_id == provider_id && account.id.eq_ignore_ascii_case(account_id)
-        }) {
-            return Ok(false);
+        for account in &document.accounts {
+            if account.provider_id == provider_id
+                && (account.id.eq_ignore_ascii_case(account_id)
+                    || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+            {
+                return Ok(false);
+            }
         }
         let Some(label) = validate_for_label(&document.accounts)? else {
             return Ok(false);
@@ -172,19 +175,12 @@ impl StoredAccountRegistry {
             .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
         let target = document.accounts[index].clone();
         // Refuse registered deletion if any sibling account for the same provider
-        // aliases the same backing home (case-insensitive or same directory inode).
+        // aliases the same backing home (case-insensitive or same resolved directory).
         for (sibling_idx, sibling) in document.accounts.iter().enumerate() {
             if sibling_idx == index || sibling.provider_id != provider_id {
                 continue;
             }
-            let same_dir = self.path.parent().is_some_and(|data_dir| {
-                let target_dir = data_dir.join("accounts").join(provider_id).join(&target.id);
-                let sibling_dir = data_dir
-                    .join("accounts")
-                    .join(provider_id)
-                    .join(&sibling.id);
-                directories_share_identity(&target_dir, &sibling_dir)
-            });
+            let same_dir = self.accounts_share_directory(provider_id, &target.id, &sibling.id)?;
             if sibling.id.eq_ignore_ascii_case(&target.id) || same_dir {
                 refuse_account_authority_mutations(&self.path, sibling)?;
                 return Err(metadata_write_error(
@@ -275,23 +271,16 @@ impl StoredAccountRegistry {
     ) -> Result<StoredAccountMetadata> {
         validate_metadata_fields(provider_id, account_id, label)?;
         self.with_locked_mut(|document| {
-            if document.accounts.iter().any(|account| {
-                account.provider_id == provider_id
+            for account in &document.accounts {
+                if account.provider_id == provider_id
                     && (account.id.eq_ignore_ascii_case(account_id)
-                        || self.path.parent().is_some_and(|data_dir| {
-                            let existing_dir = data_dir
-                                .join("accounts")
-                                .join(provider_id)
-                                .join(&account.id);
-                            let candidate_dir =
-                                data_dir.join("accounts").join(provider_id).join(account_id);
-                            directories_share_identity(&existing_dir, &candidate_dir)
-                        }))
-            }) {
-                return Err(metadata_write_error(
-                    provider_id,
-                    format!("account `{account_id}` already exists"),
-                ));
+                        || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+                {
+                    return Err(metadata_write_error(
+                        provider_id,
+                        format!("account `{account_id}` already exists"),
+                    ));
+                }
             }
             let account = StoredAccountMetadata {
                 id: account_id.to_string(),
@@ -323,20 +312,13 @@ impl StoredAccountRegistry {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let mut document = self.read_document_under_lock()?;
-        if document.accounts.iter().any(|account| {
-            account.provider_id == provider_id
+        for account in &document.accounts {
+            if account.provider_id == provider_id
                 && (account.id.eq_ignore_ascii_case(account_id)
-                    || self.path.parent().is_some_and(|data_dir| {
-                        let existing_dir = data_dir
-                            .join("accounts")
-                            .join(provider_id)
-                            .join(&account.id);
-                        let candidate_dir =
-                            data_dir.join("accounts").join(provider_id).join(account_id);
-                        directories_share_identity(&existing_dir, &candidate_dir)
-                    }))
-        }) {
-            return Err(metadata_write_error(provider_id, "account already exists"));
+                    || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+            {
+                return Err(metadata_write_error(provider_id, "account already exists"));
+            }
         }
         let account = StoredAccountMetadata {
             id: account_id.to_string(),
@@ -896,6 +878,28 @@ impl StoredAccountRegistry {
         bytes.push(b'\n');
         crate::fsx::write_atomic(&self.path, &bytes)
     }
+
+    fn accounts_share_directory(
+        &self,
+        provider_id: &str,
+        left_id: &str,
+        right_id: &str,
+    ) -> Result<bool> {
+        let Some(data_dir) = self.path.parent() else {
+            return Ok(false);
+        };
+        let left = data_dir.join("accounts").join(provider_id).join(left_id);
+        let right = data_dir.join("accounts").join(provider_id).join(right_id);
+        directories_share_identity_checked(&left, &right).map_err(|error| {
+            metadata_write_error(
+                provider_id,
+                format!(
+                    "could not verify backing directory uniqueness ({})",
+                    error.kind()
+                ),
+            )
+        })
+    }
 }
 
 fn snapshot_error(reason: &str) -> Error {
@@ -1007,28 +1011,45 @@ fn verify_pending_login_target(
     Ok(())
 }
 
-fn directories_share_identity(left: &Path, right: &Path) -> bool {
+fn directories_share_identity_checked(left: &Path, right: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let (Ok(left_meta), Ok(right_meta)) =
-            (fs::symlink_metadata(left), fs::symlink_metadata(right))
-        else {
-            return false;
+        // Follow symlinks (`fs::metadata`) so a symlinked sibling pointing at a
+        // target directory resolves to the same `(dev, ino)` and fails closed.
+        let left_meta = match fs::metadata(left) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         };
-        left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
+        let right_meta = match fs::metadata(right) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino())
     }
     #[cfg(windows)]
     {
-        same_file::is_same_file(left, right).unwrap_or(false)
+        match same_file::is_same_file(left, right) {
+            Ok(same) => Ok(same),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let (Ok(left_canon), Ok(right_canon)) = (fs::canonicalize(left), fs::canonicalize(right))
-        else {
-            return false;
+        let left_canon = match fs::canonicalize(left) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
         };
-        left_canon == right_canon
+        let right_canon = match fs::canonicalize(right) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(left_canon == right_canon)
     }
 }
 

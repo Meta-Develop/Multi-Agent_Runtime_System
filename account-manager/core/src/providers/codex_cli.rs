@@ -146,13 +146,27 @@ impl CodexCliAdapter {
         self
     }
 
+    /// Resolve the account ID currently represented by the live `~/.codex` home:
+    /// when an identical stored copy exists, `list_accounts()` marks that stored
+    /// copy active and suppresses `codex-cli-on-disk`, so attribute ambient quota
+    /// to that same active account ID.
+    fn active_ambient_account_id(&self) -> String {
+        if let Ok((accounts, _)) = self.list_accounts_detailed() {
+            if let Some(active) = accounts.into_iter().find(|account| account.is_active) {
+                return active.id;
+            }
+        }
+        ON_DISK_ACCOUNT_ID.to_string()
+    }
+
     /// Collect rate-limit snapshots and plan label in one bounded probe for the
     /// live/on-disk Codex home, avoiding duplicate subprocess spawns.
     pub fn quota_and_plan(&self) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
         let Some(codex_home) = self.codex_home() else {
             return Ok((Vec::new(), None));
         };
-        self.probe_rate_limits_at(ON_DISK_ACCOUNT_ID, &codex_home)
+        let account_id = self.active_ambient_account_id();
+        self.probe_rate_limits_at(&account_id, &codex_home)
     }
 
     /// Collect rate-limit snapshots and plan label in one bounded probe for a
@@ -1412,7 +1426,8 @@ impl ProviderAdapter for CodexCliAdapter {
         let Some(codex_home) = self.codex_home() else {
             return Ok(Vec::new());
         };
-        let (snapshots, _) = self.probe_rate_limits_at(ON_DISK_ACCOUNT_ID, &codex_home)?;
+        let account_id = self.active_ambient_account_id();
+        let (snapshots, _) = self.probe_rate_limits_at(&account_id, &codex_home)?;
         Ok(snapshots)
     }
 
