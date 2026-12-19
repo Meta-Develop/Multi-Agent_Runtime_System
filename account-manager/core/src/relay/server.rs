@@ -31,7 +31,9 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use super::targets::{resolve_routed_targets_from_authority, LeasedRelayBinding};
+use super::targets::{
+    resolve_routed_targets_from_authority, LeasedRelayBinding, ResolvedRoutedTargets,
+};
 use super::{
     translate_request, translate_response, RelayConfig, SourceEvent,
     StreamTranslator as CoreStreamTranslator, TranslatedEvent, TranslatedRequest,
@@ -472,6 +474,7 @@ struct RoutedServerState {
     targets: HashMap<(String, String), Arc<RelayTarget>>,
     authority_registry: Option<Arc<StoredAccountRegistry>>,
     leased_bindings: HashMap<String, LeasedRelayBinding>,
+    env_target_providers: HashSet<String>,
     quota_source: Arc<dyn RelayQuotaSource>,
     observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
@@ -482,9 +485,8 @@ impl RoutedServerState {
     fn new(
         rules: Vec<RouteRule>,
         settings: RelaySettings,
-        targets: Vec<RoutedRelayTarget>,
+        resolved: ResolvedRoutedTargets,
         authority_registry: Option<Arc<StoredAccountRegistry>>,
-        leased_bindings: Vec<LeasedRelayBinding>,
         quota_source: Arc<dyn RelayQuotaSource>,
         observed_quotas: Arc<ObservedQuotaCache>,
     ) -> Result<Self> {
@@ -497,6 +499,7 @@ impl RoutedServerState {
             return Err(relay_error("relay default reasoning budget is invalid"));
         }
 
+        let (targets, leased_bindings, env_target_providers) = resolved.into_parts();
         let mut providers = HashSet::new();
         let mut accounts = Vec::with_capacity(targets.len());
         let mut target_map = HashMap::with_capacity(targets.len());
@@ -526,10 +529,33 @@ impl RoutedServerState {
             ));
         }
 
-        let leased_map = leased_bindings
+        let leased_map: HashMap<String, LeasedRelayBinding> = leased_bindings
             .into_iter()
             .map(|leased| (leased.binding.provider_id.clone(), leased))
             .collect();
+
+        // Fail closed at startup: every managed (non-env) target must hold a
+        // matching live lease bound to an active authority registry.
+        for account in &accounts {
+            if env_target_providers.contains(&account.provider_id) {
+                continue;
+            }
+            if authority_registry.is_none() {
+                return Err(relay_error(
+                    "managed routed relay targets require an active account authority",
+                ));
+            }
+            let Some(leased) = leased_map.get(&account.provider_id) else {
+                return Err(relay_error(
+                    "managed routed relay target is missing its authority lease",
+                ));
+            };
+            if leased.binding.account_id != account.account_id {
+                return Err(relay_error(
+                    "managed routed relay target does not match its leased account binding",
+                ));
+            }
+        }
 
         Ok(Self {
             rules,
@@ -538,6 +564,7 @@ impl RoutedServerState {
             targets: target_map,
             authority_registry,
             leased_bindings: leased_map,
+            env_target_providers,
             quota_source,
             observed_quotas,
             router: Mutex::new(RouterState::default()),
@@ -553,9 +580,15 @@ impl RoutedServerState {
     /// Revalidate that a leased managed account binding still matches the live
     /// configured authority (`account_id`, `account_incarnation`, and
     /// `selection_revision`) before issuing an upstream request.
+    ///
+    /// Explicit environment targets bypass registry revalidation; any non-env
+    /// target fails closed when its lease or authority is absent.
     async fn verify_active_binding(&self, provider_id: &str) -> bool {
-        let Some(leased) = self.leased_bindings.get(provider_id) else {
+        if self.env_target_providers.contains(provider_id) {
             return true;
+        }
+        let Some(leased) = self.leased_bindings.get(provider_id) else {
+            return false;
         };
         let Some(registry) = self.authority_registry.as_ref() else {
             return false;
@@ -569,6 +602,12 @@ impl RoutedServerState {
         })
         .await
         .unwrap_or(false)
+    }
+
+    fn incarnation_for_provider(&self, provider_id: &str) -> Option<&str> {
+        self.leased_bindings
+            .get(provider_id)
+            .map(|leased| leased.binding.account_incarnation.as_str())
     }
 }
 
@@ -634,7 +673,7 @@ impl RelayServer {
     }
 
     /// Start a rule-driven listener with explicit FR-9 relay defaults and a
-    /// shared observed-quota cache for capturing upstream rate-limit headers.
+    /// shared observed-quota cache for explicit (non-authority) targets.
     pub async fn start_routed_with_settings(
         config: RelayConfig,
         rules: Vec<RouteRule>,
@@ -647,9 +686,8 @@ impl RelayServer {
         let routed = RoutedServerState::new(
             rules,
             settings,
-            targets,
+            ResolvedRoutedTargets::from_explicit_targets(targets),
             None,
-            Vec::new(),
             quota_source,
             observed_quotas,
         )?;
@@ -662,14 +700,16 @@ impl RelayServer {
         .await
     }
 
+    /// Start a rule-driven listener backed by an opaque [`ResolvedRoutedTargets`]
+    /// bundle so managed targets and their [`SelectedUseLease`]s cannot be
+    /// separated.
     #[allow(clippy::too_many_arguments)]
     pub async fn start_routed_with_authority(
         config: RelayConfig,
         rules: Vec<RouteRule>,
         settings: RelaySettings,
-        targets: Vec<RoutedRelayTarget>,
+        resolved: ResolvedRoutedTargets,
         authority_registry: Option<Arc<StoredAccountRegistry>>,
-        leased_bindings: Vec<LeasedRelayBinding>,
         quota_source: Arc<dyn RelayQuotaSource>,
         observed_quotas: Arc<ObservedQuotaCache>,
         translator: Arc<dyn RelayTranslator>,
@@ -677,9 +717,8 @@ impl RelayServer {
         let routed = RoutedServerState::new(
             rules,
             settings,
-            targets,
+            resolved,
             authority_registry,
-            leased_bindings,
             quota_source,
             observed_quotas,
         )?;
@@ -869,11 +908,7 @@ pub async fn start_routed_relay_with_authority(
     .map_err(|_| relay_error("relay target resolution worker failed"))??;
 
     // Warm account-scoped quota observations once outside the HTTP request path.
-    let accounts_to_warm: Vec<StoredAccountMetadata> = resolved
-        .leased_bindings
-        .iter()
-        .map(|leased| leased.account.clone())
-        .collect();
+    let accounts_to_warm = resolved.leased_accounts();
     if !accounts_to_warm.is_empty() {
         let cache = global_observed_quota_cache();
         let _ = tokio::task::spawn_blocking(move || {
@@ -886,9 +921,8 @@ pub async fn start_routed_relay_with_authority(
         RelayConfig::default(),
         rules,
         settings,
-        resolved.targets,
+        resolved,
         authority_arc,
-        resolved.leased_bindings,
         Arc::new(AdapterQuotaSource),
         global_observed_quota_cache(),
         Arc::new(CoreTranslator),
@@ -912,7 +946,11 @@ fn warm_account_scoped_quotas(accounts: &[StoredAccountMetadata], cache: &Observ
         };
         if let Ok(snapshots) = snapshots {
             if !snapshots.is_empty() {
-                cache.record_all(&account.provider_id, snapshots);
+                cache.record_all_for_incarnation(
+                    &account.provider_id,
+                    Some(&account.account_incarnation),
+                    snapshots,
+                );
             }
         }
     }
@@ -1046,12 +1084,20 @@ async fn handle_fixed_request(
         .client
         .request(parts.method, endpoint)
         .body(translated.body);
-    let headers = outbound_headers(
+    let headers = match outbound_headers(
         &parts.headers,
         state.relay_auth_token.is_some(),
         inbound.dialect,
         target,
-    );
+    ) {
+        Ok(headers) => headers,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "relay upstream credential header is invalid",
+            );
+        }
+    };
     outbound = outbound.headers(headers);
     let upstream = match outbound.send().await {
         Ok(response) => response,
@@ -1151,7 +1197,15 @@ async fn handle_routed_request(
             Ok(endpoint) => endpoint,
             Err(error) => return translation_error(error),
         };
-        let headers = routed_outbound_headers(&parts.headers, target.as_ref());
+        let headers = match routed_outbound_headers(&parts.headers, target.as_ref()) {
+            Ok(headers) => headers,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "relay upstream credential header is invalid",
+                );
+            }
+        };
         let upstream = match state
             .client
             .request(parts.method.clone(), endpoint)
@@ -1165,6 +1219,7 @@ async fn handle_routed_request(
         };
 
         let observed_at = OffsetDateTime::now_utc();
+        let incarnation = routed.incarnation_for_provider(&selection.provider_id);
         let header_snapshots = parse_rate_limit_headers(
             upstream.headers(),
             &selection.account_id,
@@ -1173,19 +1228,24 @@ async fn handle_routed_request(
             observed_at,
         );
         if !header_snapshots.is_empty() {
-            routed
-                .observed_quotas
-                .record_all(&selection.provider_id, header_snapshots);
+            routed.observed_quotas.record_all_for_incarnation(
+                &selection.provider_id,
+                incarnation,
+                header_snapshots,
+            );
         }
 
         if let Some(retry_after_deadline) =
             parse_retry_after_deadline(upstream.headers(), upstream.status(), observed_at)
         {
-            routed.observed_quotas.record_throttle_until(
-                &selection.provider_id,
-                &selection.account_id,
-                retry_after_deadline,
-            );
+            routed
+                .observed_quotas
+                .record_throttle_until_for_incarnation(
+                    &selection.provider_id,
+                    &selection.account_id,
+                    incarnation,
+                    retry_after_deadline,
+                );
         }
 
         if upstream.status() != StatusCode::TOO_MANY_REQUESTS {
@@ -1340,7 +1400,7 @@ fn outbound_headers(
     relay_auth_used: bool,
     inbound_dialect: WireFormat,
     target: &RelayTarget,
-) -> HeaderMap {
+) -> Result<HeaderMap> {
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
         if is_hop_by_hop(name)
@@ -1355,7 +1415,7 @@ fn outbound_headers(
         outbound.append(name.clone(), value.clone());
     }
     if let Some(auth) = &target.auth {
-        apply_upstream_auth(&mut outbound, auth);
+        apply_upstream_auth(&mut outbound, auth)?;
     }
     outbound
         .entry(CONTENT_TYPE)
@@ -1365,10 +1425,10 @@ fn outbound_headers(
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
-    outbound
+    Ok(outbound)
 }
 
-fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> HeaderMap {
+fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<HeaderMap> {
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
         if is_hop_by_hop(name)
@@ -1381,7 +1441,7 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> HeaderM
         outbound.append(name.clone(), value.clone());
     }
     if let Some(auth) = &target.auth {
-        apply_upstream_auth(&mut outbound, auth);
+        apply_upstream_auth(&mut outbound, auth)?;
     }
     outbound
         .entry(CONTENT_TYPE)
@@ -1391,7 +1451,7 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> HeaderM
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
-    outbound
+    Ok(outbound)
 }
 
 fn is_routed_account_selector(name: &HeaderName) -> bool {
@@ -1439,22 +1499,23 @@ fn validate_upstream_auth(auth: &RelayUpstreamAuth) -> Result<()> {
     Ok(())
 }
 
-fn apply_upstream_auth(headers: &mut HeaderMap, auth: &RelayUpstreamAuth) {
+fn apply_upstream_auth(headers: &mut HeaderMap, auth: &RelayUpstreamAuth) -> Result<()> {
     match auth {
         RelayUpstreamAuth::Bearer(secret) => {
             let mut value = Zeroizing::new(Vec::with_capacity(7 + secret.expose().len()));
             value.extend_from_slice(b"Bearer ");
             value.extend_from_slice(secret.expose());
             let value = HeaderValue::from_bytes(&value)
-                .expect("RelayTarget validates upstream credential header values");
+                .map_err(|_| relay_error("upstream credential contains invalid header bytes"))?;
             headers.insert(AUTHORIZATION, value);
         }
         RelayUpstreamAuth::Header { name, value } => {
             let value = HeaderValue::from_bytes(value.expose())
-                .expect("RelayTarget validates upstream credential header values");
+                .map_err(|_| relay_error("upstream credential contains invalid header bytes"))?;
             headers.insert(name.clone(), value);
         }
     }
+    Ok(())
 }
 
 async fn upstream_response(
@@ -1784,7 +1845,7 @@ fn translation_error(error: Error) -> Response<Body> {
 
 fn json_error(status: StatusCode, message: &str) -> Response<Body> {
     let body = serde_json::to_vec(&json!({ "error": { "message": message } }))
-        .expect("static relay error envelope serializes");
+        .unwrap_or_else(|_| br#"{"error":{"message":"internal relay error"}}"#.to_vec());
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     response
@@ -2406,5 +2467,151 @@ mod tests {
             port: 0,
             auth_token: None,
         }
+    }
+
+    #[tokio::test]
+    async fn routed_relay_with_authority_revalidates_binding_and_records_incarnation_scoped_headers(
+    ) {
+        use crate::model::{AuthKind, StoredAccountMaterial};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = Arc::new(StoredAccountRegistry::new(
+            dir.path().join("stored-accounts.json"),
+        ));
+        for account_id in ["acct-a", "acct-b"] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    account_id,
+                    account_id,
+                    AuthKind::ApiKey,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            let account_dir = dir.path().join("accounts/codex-cli").join(account_id);
+            std::fs::create_dir_all(&account_dir).expect("mkdir");
+            std::fs::write(
+                account_dir.join("auth.json"),
+                format!(r#"{{"OPENAI_API_KEY":"sk-{account_id}"}}"#),
+            )
+            .expect("write auth");
+            registry
+                .complete_add("codex-cli", account_id)
+                .expect("complete");
+        }
+        registry
+            .select_complete("codex-cli", "acct-a")
+            .expect("select a");
+        let acct_a = registry.account("codex-cli", "acct-a").expect("acct a");
+
+        let upstream_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("x-ratelimit-limit-requests", "100")
+                    .header("x-ratelimit-remaining-requests", "40")
+                    .header("x-ratelimit-reset-requests", "120s")
+                    .body(Body::from(
+                        r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                    ))
+                    .unwrap()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream_app).await;
+        });
+
+        let rules = vec![RouteRule {
+            match_model: "work-*".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            target_model: "gpt-5".to_owned(),
+            max_utilization: None,
+            reasoning_budget: None,
+        }];
+        let mut resolved = resolve_routed_targets_from_authority(
+            &rules,
+            Vec::new(),
+            Some(registry.as_ref()),
+            Some(dir.path()),
+            None,
+        )
+        .expect("resolve");
+        assert_eq!(resolved.leased_binding_count(), 1);
+        resolved.rebind_provider_target_for_test(
+            "codex-cli",
+            RoutedRelayTarget::new(
+                "codex-cli",
+                "acct-a",
+                RelayTarget::new(
+                    &format!("http://{addr}/"),
+                    WireFormat::OpenAiChatCompletions,
+                )
+                .expect("target"),
+            )
+            .expect("routed"),
+        );
+
+        let cache = Arc::new(ObservedQuotaCache::new());
+        let server = RelayServer::start_routed_with_authority(
+            ephemeral_loopback(),
+            rules,
+            RelaySettings::default(),
+            resolved,
+            Some(Arc::clone(&registry)),
+            Arc::new(AdapterQuotaSource),
+            Arc::clone(&cache),
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start relay");
+
+        let client = reqwest::Client::new();
+        let url = format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            server.status().port
+        );
+        let payload = json!({
+            "model": "work-1",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+
+        let ok_resp = client.post(&url).json(&payload).send().await.expect("ok");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Observed header is bound strictly to `acct-a`'s exact incarnation.
+        assert_eq!(
+            cache
+                .snapshots_for_provider_incarnations(
+                    "codex-cli",
+                    &[("acct-a".to_owned(), acct_a.account_incarnation.clone())],
+                )
+                .len(),
+            1
+        );
+        assert!(cache
+            .snapshots_for_provider_incarnations(
+                "codex-cli",
+                &[("acct-a".to_owned(), "replacement-incarnation".to_owned())],
+            )
+            .is_empty());
+
+        // Switching selection immediately invalidates the running relay's binding.
+        registry
+            .select_complete("codex-cli", "acct-b")
+            .expect("select b");
+        let refused = client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .expect("refused");
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let _ = server.stop().await;
+        upstream_task.abort();
     }
 }

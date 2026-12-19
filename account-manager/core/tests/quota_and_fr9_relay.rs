@@ -618,28 +618,6 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
         .select_complete("codex-cli", "acct-a")
         .expect("select a");
 
-    let upstream_app = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            (
-                StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                serde_json::to_vec(&json!({
-                    "id": "chatcmpl-1",
-                    "object": "chat.completion",
-                    "model": "gpt-5",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
-                }))
-                .expect("json"),
-            )
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let upstream_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, upstream_app).await;
-    });
-
     let rules = vec![RouteRule {
         match_model: "work-*".to_owned(),
         provider_id: "codex-cli".to_owned(),
@@ -655,19 +633,21 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
         None,
     )
     .expect("resolve");
-    assert_eq!(resolved.leased_bindings.len(), 1);
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved.leased_binding_count(), 1);
+    assert_eq!(resolved.target_identities(), vec![("codex-cli", "acct-a")]);
 
-    // Point the resolved target at our local loopback stub while retaining the real authority lease.
-    let target = RoutedRelayTarget::new(
-        "codex-cli",
-        "acct-a",
-        RelayTarget::new(
-            &format!("http://{addr}/"),
-            WireFormat::OpenAiChatCompletions,
-        )
-        .expect("target"),
-    )
-    .expect("routed");
+    // While the opaque resolved bundle is held, the authority lease blocks deletion.
+    let busy = registry
+        .begin_delete("codex-cli", "acct-a")
+        .expect_err("active lease in ResolvedRoutedTargets must block deletion");
+    assert!(matches!(
+        busy,
+        coding_agent_manager_lib::error::Error::AccountAuthorityBusy { .. }
+    ));
+
+    // Handing the opaque bundle directly to start_routed_with_authority retains
+    // the lease for the server's lifetime and rejects requests after selection change.
     let cache = Arc::new(ObservedQuotaCache::new());
     let server = RelayServer::start_routed_with_authority(
         RelayConfig {
@@ -677,9 +657,8 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
         },
         rules,
         RelaySettings::default(),
-        vec![target],
+        resolved,
         Some(Arc::clone(&registry)),
-        resolved.leased_bindings,
         Arc::new(CacheBackedQuotaSource {
             cache: Arc::clone(&cache),
         }),
@@ -688,6 +667,12 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
     )
     .await
     .expect("start relay");
+
+    // Lease stays held inside the running relay server.
+    assert!(matches!(
+        registry.begin_delete("codex-cli", "acct-a"),
+        Err(coding_agent_manager_lib::error::Error::AccountAuthorityBusy { .. })
+    ));
 
     let client = reqwest::Client::new();
     let url = format!(
@@ -699,15 +684,8 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
         "messages": [{"role": "user", "content": "hi"}]
     });
 
-    let ok_resp = client
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .expect("ok req");
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-
-    // Switching selection in the authority must immediately invalidate the running relay's binding.
+    // Switching selection in the authority immediately invalidates the running relay's binding
+    // before any upstream network attempt is issued.
     registry
         .select_complete("codex-cli", "acct-b")
         .expect("select b");
@@ -720,7 +698,6 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let _ = server.stop().await;
-    upstream_task.abort();
 }
 
 #[test]
@@ -729,6 +706,9 @@ fn codex_quota_handshake_awaits_initialize_sends_initialized_and_preserves_disti
 
     let server_replies = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-app-server\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{",
+        "\"limitId\":\"stale\",\"planType\":\"free\",\"primary\":{\"usedPercent\":99,\"windowDurationMins\":300}",
+        "}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"rateLimitsByLimitId\":{",
         "\"codex\":{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":82,\"windowDurationMins\":300}},",
         "\"codex_mini\":{\"limitId\":\"codex_mini\",\"planType\":\"pro\",\"primary\":{\"usedPercent\":15,\"windowDurationMins\":300}}",
@@ -747,6 +727,7 @@ fn codex_quota_handshake_awaits_initialize_sends_initialized_and_preserves_disti
     assert_eq!(sent_lines[1]["method"], "initialized");
     assert_eq!(sent_lines[2]["method"], "account/rateLimits/read");
 
+    // Correlated id=2 response must override the earlier account/rateLimits/updated notification.
     let (snapshots, plan) =
         parse_codex_rate_limits_lines("work", &received, fixed_time()).expect("parse");
     assert_eq!(plan.as_deref(), Some("pro"));
@@ -762,4 +743,68 @@ fn codex_quota_handshake_awaits_initialize_sends_initialized_and_preserves_disti
         .collect();
     assert!(labels.contains(&"codex:5h"));
     assert!(labels.contains(&"codex_mini:5h"));
+
+    // Handshake must fail closed on missing result, premature EOF, and >512 KiB stream.
+    let mut scratch = Vec::new();
+    let missing_result = b"{\"jsonrpc\":\"2.0\",\"id\":1}\n";
+    assert!(run_codex_rate_limits_handshake(&mut scratch, &missing_result[..]).is_err());
+
+    let eof_after_init = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+    let eof_err = run_codex_rate_limits_handshake(&mut scratch, &eof_after_init[..])
+        .expect_err("eof before id=2 must fail");
+    assert_eq!(eof_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    let oversized = vec![b'x'; 600 * 1024];
+    let size_err = run_codex_rate_limits_handshake(&mut scratch, &oversized[..])
+        .expect_err("oversized stream must fail before allocating");
+    assert_eq!(size_err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn claude_plan_label_for_account_reads_managed_home_not_ambient_home() {
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    std::fs::write(
+        home.path().join(".claude.json"),
+        br#"{"oauthAccount":{"billingType":"ambient-tier"}}"#,
+    )
+    .expect("ambient");
+    let managed_dir = data.path().join("accounts/claude-code/work");
+    std::fs::create_dir_all(&managed_dir).expect("mkdir");
+    std::fs::write(
+        managed_dir.join(".claude.json"),
+        br#"{"oauthAccount":{"billingType":"managed-pro"}}"#,
+    )
+    .expect("managed");
+
+    let adapter = ClaudeCodeAdapter::with_home(home.path()).with_data_dir(data.path());
+    assert_eq!(
+        adapter.plan_label().expect("ambient").as_deref(),
+        Some("ambient-tier")
+    );
+    let account = StoredAccountMetadata {
+        id: "work".to_owned(),
+        provider_id: "claude-code".to_owned(),
+        label: "Work".to_owned(),
+        auth_kind: AuthKind::OAuth,
+        state: StoredAccountState::Complete,
+        material: StoredAccountMaterial::VendorHome,
+        is_selected: true,
+        account_incarnation: "inc-claude-1".to_owned(),
+    };
+    assert_eq!(
+        adapter
+            .plan_label_for_account(&account)
+            .expect("managed")
+            .as_deref(),
+        Some("managed-pro")
+    );
+    let absent = StoredAccountMetadata {
+        id: "other".to_owned(),
+        ..account
+    };
+    assert_eq!(
+        adapter.plan_label_for_account(&absent).expect("absent"),
+        None
+    );
 }

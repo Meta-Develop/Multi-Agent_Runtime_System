@@ -48,11 +48,91 @@ impl std::fmt::Debug for LeasedRelayBinding {
     }
 }
 
-/// Output of resolving routed relay targets against an account authority.
+/// Opaque bundle of resolved routed relay targets and their inseparable
+/// [`SelectedUseLease`] bindings.
+///
+/// Fields are deliberately private so external callers cannot extract
+/// credential-bearing managed targets while discarding their authority leases.
 #[derive(Default)]
 pub struct ResolvedRoutedTargets {
-    pub targets: Vec<RoutedRelayTarget>,
-    pub leased_bindings: Vec<LeasedRelayBinding>,
+    targets: Vec<RoutedRelayTarget>,
+    leased_bindings: Vec<LeasedRelayBinding>,
+    env_target_providers: HashSet<String>,
+}
+
+impl ResolvedRoutedTargets {
+    /// Wrap explicit non-authority targets (for example environment overrides or
+    /// caller-supplied test targets).
+    pub fn from_explicit_targets(targets: Vec<RoutedRelayTarget>) -> Self {
+        let env_target_providers = targets
+            .iter()
+            .map(|target| target.provider_id().to_owned())
+            .collect();
+        Self {
+            targets,
+            leased_bindings: Vec::new(),
+            env_target_providers,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    pub fn leased_binding_count(&self) -> usize {
+        self.leased_bindings.len()
+    }
+
+    /// Non-secret `(provider_id, account_id)` identities of resolved targets.
+    pub fn target_identities(&self) -> Vec<(&str, &str)> {
+        self.targets
+            .iter()
+            .map(|target| (target.provider_id(), target.account_id()))
+            .collect()
+    }
+
+    /// Non-secret metadata for leased managed accounts (used for quota warming).
+    pub(crate) fn leased_accounts(&self) -> Vec<StoredAccountMetadata> {
+        self.leased_bindings
+            .iter()
+            .map(|leased| leased.account.clone())
+            .collect()
+    }
+
+    /// Crate-internal consumption by [`super::RelayServer::start_routed_with_authority`],
+    /// keeping managed targets and their leases together.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<RoutedRelayTarget>,
+        Vec<LeasedRelayBinding>,
+        HashSet<String>,
+    ) {
+        (
+            self.targets,
+            self.leased_bindings,
+            self.env_target_providers,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebind_provider_target_for_test(
+        &mut self,
+        provider_id: &str,
+        replacement: RoutedRelayTarget,
+    ) {
+        for target in &mut self.targets {
+            if target.provider_id() == provider_id {
+                *target = replacement;
+                return;
+            }
+        }
+        self.targets.push(replacement);
+    }
 }
 
 /// Resolve targets strictly through the configured account authority.
@@ -72,10 +152,7 @@ pub fn resolve_routed_targets_from_authority(
         .iter()
         .map(|target| target.provider_id().to_owned())
         .collect();
-    let mut resolved = ResolvedRoutedTargets {
-        targets: env_targets,
-        leased_bindings: Vec::new(),
-    };
+    let mut resolved = ResolvedRoutedTargets::from_explicit_targets(env_targets);
 
     let (Some(registry), Some(data_dir)) = (registry, data_dir) else {
         return Ok(resolved);
@@ -778,16 +855,17 @@ mod tests {
             Some(&store),
         )
         .expect("resolve");
-        assert_eq!(resolved.targets.len(), 4);
-        assert_eq!(resolved.leased_bindings.len(), 4);
-        assert_eq!(resolved.targets[0].provider_id(), "gemini-cli");
-        assert_eq!(resolved.targets[0].account_id(), "gem-work");
-        assert_eq!(resolved.targets[1].provider_id(), "codex-cli");
-        assert_eq!(resolved.targets[1].account_id(), "codex-work");
-        assert_eq!(resolved.targets[2].provider_id(), "cursor");
-        assert_eq!(resolved.targets[2].account_id(), "cursor-work");
-        assert_eq!(resolved.targets[3].provider_id(), "grok-cli");
-        assert_eq!(resolved.targets[3].account_id(), "grok-work");
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(resolved.leased_binding_count(), 4);
+        assert_eq!(
+            resolved.target_identities(),
+            vec![
+                ("gemini-cli", "gem-work"),
+                ("codex-cli", "codex-work"),
+                ("cursor", "cursor-work"),
+                ("grok-cli", "grok-work"),
+            ]
+        );
     }
 
     #[test]
@@ -826,8 +904,8 @@ mod tests {
             None,
         )
         .expect("codex oauth omits upstream cleanly");
-        assert!(oauth_resolved.targets.is_empty());
-        assert!(oauth_resolved.leased_bindings.is_empty());
+        assert!(oauth_resolved.is_empty());
+        assert_eq!(oauth_resolved.leased_binding_count(), 0);
 
         registry
             .begin_add(
@@ -865,8 +943,8 @@ mod tests {
         let remote =
             resolve_routed_targets_from_authority(&rules, Vec::new(), None, Some(dir.path()), None)
                 .expect("remote none");
-        assert!(remote.targets.is_empty());
-        assert!(remote.leased_bindings.is_empty());
+        assert!(remote.is_empty());
+        assert_eq!(remote.leased_binding_count(), 0);
     }
 
     #[test]
@@ -907,8 +985,11 @@ mod tests {
             None,
         )
         .expect("resolve");
-        assert_eq!(resolved.targets.len(), 1);
-        assert_eq!(resolved.targets[0].account_id(), "env-account");
-        assert!(resolved.leased_bindings.is_empty());
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved.leased_binding_count(), 0);
+        assert_eq!(
+            resolved.target_identities(),
+            vec![("codex-cli", "env-account")]
+        );
     }
 }

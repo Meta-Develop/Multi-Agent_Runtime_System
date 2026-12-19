@@ -792,6 +792,42 @@ impl ClaudeCodeAdapter {
             )),
         }
     }
+    fn plan_label_from_identity_file(&self, identity_path: &Path) -> Result<Option<String>> {
+        let Some(identity) = self.read_optional_object(identity_path)? else {
+            return Ok(None);
+        };
+        let Some(oauth_account) = identity.get("oauthAccount") else {
+            return Ok(None);
+        };
+        if oauth_account.is_null() {
+            return Ok(None);
+        }
+        let Some(oauth_account) = oauth_account.as_object() else {
+            return Err(self.config_read(format!(
+                "{} oauthAccount is not an object",
+                identity_path.display()
+            )));
+        };
+        let plan_label = match oauth_account.get("billingType") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(label)) if !label.trim().is_empty() => {
+                Some(label.trim().to_string())
+            }
+            Some(Value::String(_)) => {
+                return Err(self.config_read(format!(
+                    "{} oauthAccount.billingType is empty",
+                    identity_path.display()
+                )));
+            }
+            Some(_) => {
+                return Err(self.config_read(format!(
+                    "{} oauthAccount.billingType is not a string",
+                    identity_path.display()
+                )));
+            }
+        };
+        Ok(plan_label)
+    }
 }
 
 impl ProviderAdapter for ClaudeCodeAdapter {
@@ -918,41 +954,35 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         let Some(home) = self.resolved_home() else {
             return Ok(None);
         };
-        let identity_path = home.join(".claude.json");
-        let Some(identity) = self.read_optional_object(&identity_path)? else {
-            return Ok(None);
-        };
-        let Some(oauth_account) = identity.get("oauthAccount") else {
-            return Ok(None);
-        };
-        if oauth_account.is_null() {
+        self.plan_label_from_identity_file(&home.join(".claude.json"))
+    }
+
+    fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.material != StoredAccountMaterial::VendorHome
+        {
             return Ok(None);
         }
-        let Some(oauth_account) = oauth_account.as_object() else {
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(None);
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!("{} ({})", dir.display(), error.kind())));
+            }
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err(self.config_read(format!(
-                "{} oauthAccount is not an object",
-                identity_path.display()
+                "{} is not a managed account directory",
+                dir.display()
             )));
-        };
-        let plan_label = match oauth_account.get("billingType") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(label)) if !label.trim().is_empty() => {
-                Some(label.trim().to_string())
-            }
-            Some(Value::String(_)) => {
-                return Err(self.config_read(format!(
-                    "{} oauthAccount.billingType is empty",
-                    identity_path.display()
-                )));
-            }
-            Some(_) => {
-                return Err(self.config_read(format!(
-                    "{} oauthAccount.billingType is not a string",
-                    identity_path.display()
-                )));
-            }
-        };
-        Ok(plan_label)
+        }
+        self.plan_label_from_identity_file(&dir.join(".claude.json"))
     }
 
     fn activate_account(&self, account_id: &str) -> Result<()> {

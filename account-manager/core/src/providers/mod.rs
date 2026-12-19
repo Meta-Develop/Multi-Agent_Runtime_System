@@ -315,10 +315,12 @@ pub trait ProviderAdapter: Send + Sync {
         self.quota()
     }
 
-    /// Account-scoped plan label. Defaults to the legacy provider-wide hook.
+    /// Account-scoped plan label. Fail closed (`Ok(None)`) unless the adapter
+    /// explicitly reads the selected managed account's own metadata rather than
+    /// falling back to the user's ambient home.
     fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
         let _ = account;
-        self.plan_label()
+        Ok(None)
     }
 
     /// Observe the exact selected binding, preserving legacy adapter overrides.

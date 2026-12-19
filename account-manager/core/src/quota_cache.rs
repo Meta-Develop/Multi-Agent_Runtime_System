@@ -13,21 +13,27 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use crate::model::{QuotaSnapshot, QuotaSource};
 
 const MAX_CACHED_ENTRIES: usize = 512;
+/// Snapshots without an explicit `resets_at` timestamp stay eligible for at most
+/// 15 minutes from `captured_at` so stale observations never linger indefinitely.
+const MAX_SNAPSHOT_AGE_WITHOUT_RESET: TimeDuration = TimeDuration::minutes(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CacheKey {
     provider_id: String,
     account_id: String,
+    account_incarnation: Option<String>,
     model: Option<String>,
     window_label: Option<String>,
 }
+
+type ThrottleKey = (String, String, Option<String>);
 
 /// Process-local, secret-free, disposable cache of observed quota snapshots
 /// and explicit upstream HTTP 429 `Retry-After` cooldown deadlines.
 #[derive(Debug, Default)]
 pub struct ObservedQuotaCache {
     entries: Mutex<BTreeMap<CacheKey, QuotaSnapshot>>,
-    throttles: Mutex<BTreeMap<(String, String), OffsetDateTime>>,
+    throttles: Mutex<BTreeMap<ThrottleKey, OffsetDateTime>>,
 }
 
 impl ObservedQuotaCache {
@@ -35,15 +41,31 @@ impl ObservedQuotaCache {
         Self::default()
     }
 
-    /// Record validated snapshots for `provider_id`. Invalid snapshots are ignored.
+    /// Record validated snapshots for `provider_id` without an authority
+    /// incarnation (for example ambient or explicit env-target observations).
     pub fn record_all(
         &self,
         provider_id: &str,
         snapshots: impl IntoIterator<Item = QuotaSnapshot>,
     ) {
+        self.record_all_for_incarnation(provider_id, None, snapshots);
+    }
+
+    /// Record validated snapshots bound to an optional account incarnation so a
+    /// deleted-and-recreated account with the same ID never inherits stale data.
+    pub fn record_all_for_incarnation(
+        &self,
+        provider_id: &str,
+        account_incarnation: Option<&str>,
+        snapshots: impl IntoIterator<Item = QuotaSnapshot>,
+    ) {
         if provider_id.trim().is_empty() {
             return;
         }
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
@@ -54,6 +76,7 @@ impl ObservedQuotaCache {
             let key = CacheKey {
                 provider_id: provider_id.to_owned(),
                 account_id: snapshot.account_id.clone(),
+                account_incarnation: incarnation.clone(),
                 model: snapshot.model.clone(),
                 window_label: snapshot.window_label.clone(),
             };
@@ -78,13 +101,29 @@ impl ObservedQuotaCache {
         account_id: &str,
         resets_at: OffsetDateTime,
     ) {
+        self.record_throttle_until_for_incarnation(provider_id, account_id, None, resets_at);
+    }
+
+    /// Record an explicit upstream HTTP 429 `Retry-After` cooldown bound to an
+    /// optional account incarnation.
+    pub fn record_throttle_until_for_incarnation(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        resets_at: OffsetDateTime,
+    ) {
         if provider_id.trim().is_empty() || account_id.trim().is_empty() {
             return;
         }
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let Ok(mut throttles) = self.throttles.lock() else {
             return;
         };
-        let key = (provider_id.to_owned(), account_id.to_owned());
+        let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
         if let Some(existing) = throttles.get(&key) {
             if *existing >= resets_at {
                 return;
@@ -101,10 +140,26 @@ impl ObservedQuotaCache {
         account_id: &str,
         now: OffsetDateTime,
     ) -> Option<OffsetDateTime> {
+        self.throttle_until_for_incarnation_at(provider_id, account_id, None, now)
+    }
+
+    /// Return the active cooldown deadline for `(provider_id, account_id, incarnation)`
+    /// at `now`, pruning expired deadlines automatically.
+    pub fn throttle_until_for_incarnation_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Option<OffsetDateTime> {
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let Ok(mut throttles) = self.throttles.lock() else {
             return None;
         };
-        let key = (provider_id.to_owned(), account_id.to_owned());
+        let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
         match throttles.get(&key).copied() {
             Some(deadline) if deadline > now => Some(deadline),
             Some(_) => {
@@ -127,6 +182,32 @@ impl ObservedQuotaCache {
             .is_some()
     }
 
+    /// Return whether `(provider_id, account_id, incarnation)` is currently
+    /// within an active upstream HTTP 429 `Retry-After` cooldown window.
+    pub fn is_throttled_for_incarnation_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        now: OffsetDateTime,
+    ) -> bool {
+        self.throttle_until_for_incarnation_at(provider_id, account_id, account_incarnation, now)
+            .is_some()
+    }
+
+    /// Evict cached observations and cooldowns for `(provider_id, account_id)`.
+    pub fn invalidate_account(&self, provider_id: &str, account_id: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries
+                .retain(|key, _| !(key.provider_id == provider_id && key.account_id == account_id));
+        }
+        if let Ok(mut throttles) = self.throttles.lock() {
+            throttles.retain(|(provider, account, _), _| {
+                !(provider == provider_id && account == account_id)
+            });
+        }
+    }
+
     /// Return non-expired observed snapshots currently held for `provider_id` at `now`.
     pub fn snapshots_for_provider_at(
         &self,
@@ -145,9 +226,57 @@ impl ObservedQuotaCache {
             .collect()
     }
 
+    /// Return non-expired observed snapshots for `provider_id` filtered against
+    /// the current live registry `(account_id, account_incarnation)` pairs.
+    ///
+    /// Entries with an incarnation are returned only when that exact
+    /// `(account_id, incarnation)` is live; unbound entries (`None`) are
+    /// returned only when no live registered account owns `account_id`.
+    pub fn snapshots_for_provider_incarnations_at(
+        &self,
+        provider_id: &str,
+        live_incarnations: &[(String, String)],
+        now: OffsetDateTime,
+    ) -> Vec<QuotaSnapshot> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter(|(key, snapshot)| {
+                if key.provider_id != provider_id || snapshot_is_expired_at(snapshot, now) {
+                    return false;
+                }
+                match key.account_incarnation.as_deref() {
+                    Some(incarnation) => live_incarnations
+                        .iter()
+                        .any(|(id, live_inc)| id == &key.account_id && live_inc == incarnation),
+                    None => !live_incarnations
+                        .iter()
+                        .any(|(id, _)| id == &key.account_id),
+                }
+            })
+            .map(|(_, snapshot)| snapshot.clone())
+            .collect()
+    }
+
     /// Return all non-expired observed snapshots currently held for `provider_id`.
     pub fn snapshots_for_provider(&self, provider_id: &str) -> Vec<QuotaSnapshot> {
         self.snapshots_for_provider_at(provider_id, OffsetDateTime::now_utc())
+    }
+
+    /// Return non-expired observed snapshots for `provider_id` matching the live
+    /// registry `(account_id, account_incarnation)` pairs.
+    pub fn snapshots_for_provider_incarnations(
+        &self,
+        provider_id: &str,
+        live_incarnations: &[(String, String)],
+    ) -> Vec<QuotaSnapshot> {
+        self.snapshots_for_provider_incarnations_at(
+            provider_id,
+            live_incarnations,
+            OffsetDateTime::now_utc(),
+        )
     }
 
     /// Return all provider IDs currently present in the cache.
@@ -172,13 +301,18 @@ impl ObservedQuotaCache {
     }
 }
 
-/// Returns `true` when `snapshot` carries an RFC 3339 `resets_at` that is at or
-/// before `now`. Snapshots without `resets_at` do not expire by reset clock.
+/// Returns `true` when `snapshot` is expired at `now`:
+/// - When `resets_at` is present, expired if unparseable or `resets_at <= now`.
+/// - When `resets_at` is absent, expired if `captured_at` is unparseable or
+///   older than [`MAX_SNAPSHOT_AGE_WITHOUT_RESET`].
 pub fn snapshot_is_expired_at(snapshot: &QuotaSnapshot, now: OffsetDateTime) -> bool {
-    snapshot
-        .resets_at
-        .as_deref()
-        .is_some_and(|raw| OffsetDateTime::parse(raw, &Rfc3339).map_or(true, |reset| reset <= now))
+    if let Some(raw) = snapshot.resets_at.as_deref() {
+        return OffsetDateTime::parse(raw, &Rfc3339).map_or(true, |reset| reset <= now);
+    }
+    let Ok(captured) = OffsetDateTime::parse(&snapshot.captured_at, &Rfc3339) else {
+        return true;
+    };
+    now - captured > MAX_SNAPSHOT_AGE_WITHOUT_RESET
 }
 
 /// Extract an explicit upstream HTTP 429 `Retry-After` cooldown deadline.
@@ -209,15 +343,24 @@ pub fn global_observed_quota_cache() -> Arc<ObservedQuotaCache> {
 }
 
 /// Merge primary adapter snapshots with observed header snapshots, keeping the
-/// newest valid snapshot per `(account_id, model, window_label)`.
+/// newest valid, non-expired snapshot per `(account_id, model, window_label)`.
 pub fn merge_quota_snapshots(
     primary: Vec<QuotaSnapshot>,
     observed: Vec<QuotaSnapshot>,
 ) -> Vec<QuotaSnapshot> {
+    merge_quota_snapshots_at(primary, observed, OffsetDateTime::now_utc())
+}
+
+/// Merge primary and observed snapshots evaluated against an explicit clock `now`.
+pub fn merge_quota_snapshots_at(
+    primary: Vec<QuotaSnapshot>,
+    observed: Vec<QuotaSnapshot>,
+    now: OffsetDateTime,
+) -> Vec<QuotaSnapshot> {
     let mut merged: BTreeMap<(String, Option<String>, Option<String>), QuotaSnapshot> =
         BTreeMap::new();
     for snapshot in primary.into_iter().chain(observed) {
-        if !snapshot_is_valid(&snapshot) {
+        if !snapshot_is_valid(&snapshot) || snapshot_is_expired_at(&snapshot, now) {
             continue;
         }
         let key = (
@@ -686,8 +829,70 @@ mod tests {
             cache.snapshots_for_provider_at("codex-cli", fixed_time() + TimeDuration::minutes(6));
         assert!(after_reset.is_empty());
 
-        let merged = merge_quota_snapshots(vec![older], active);
+        let merged = merge_quota_snapshots_at(vec![older.clone()], active, fixed_time());
         assert_eq!(merged.len(), 1);
         assert!((merged[0].utilization - 0.75).abs() < 1e-6);
+
+        // Expired primary snapshots are filtered out during merge too.
+        let expired_primary = merge_quota_snapshots_at(
+            vec![older],
+            Vec::new(),
+            fixed_time() + TimeDuration::minutes(6),
+        );
+        assert!(expired_primary.is_empty());
+
+        // Snapshots without resets_at expire after MAX_SNAPSHOT_AGE_WITHOUT_RESET.
+        let no_reset = QuotaSnapshot {
+            resets_at: None,
+            ..newer
+        };
+        assert!(!snapshot_is_expired_at(
+            &no_reset,
+            fixed_time() + TimeDuration::minutes(10)
+        ));
+        assert!(snapshot_is_expired_at(
+            &no_reset,
+            fixed_time() + TimeDuration::minutes(20)
+        ));
+
+        // Incarnation isolation prevents a recreated account with the same ID
+        // from inheriting predecessor observations or 429 cooldowns.
+        let inc_cache = ObservedQuotaCache::new();
+        inc_cache.record_all_for_incarnation("codex-cli", Some("inc-1"), [no_reset.clone()]);
+        inc_cache.record_throttle_until_for_incarnation(
+            "codex-cli",
+            "acct-1",
+            Some("inc-1"),
+            fixed_time() + TimeDuration::minutes(5),
+        );
+        assert_eq!(
+            inc_cache
+                .snapshots_for_provider_incarnations_at(
+                    "codex-cli",
+                    &[("acct-1".to_owned(), "inc-1".to_owned())],
+                    fixed_time() + TimeDuration::minutes(1),
+                )
+                .len(),
+            1
+        );
+        assert!(inc_cache
+            .snapshots_for_provider_incarnations_at(
+                "codex-cli",
+                &[("acct-1".to_owned(), "inc-2".to_owned())],
+                fixed_time() + TimeDuration::minutes(1),
+            )
+            .is_empty());
+        assert!(inc_cache.is_throttled_for_incarnation_at(
+            "codex-cli",
+            "acct-1",
+            Some("inc-1"),
+            fixed_time() + TimeDuration::minutes(1),
+        ));
+        assert!(!inc_cache.is_throttled_for_incarnation_at(
+            "codex-cli",
+            "acct-1",
+            Some("inc-2"),
+            fixed_time() + TimeDuration::minutes(1),
+        ));
     }
 }
