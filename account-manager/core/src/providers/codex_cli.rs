@@ -43,6 +43,8 @@ use crate::paths;
 /// orphan local state. The same fixture therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "codex-cli-on-disk";
 
+type CodexQuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
+
 #[derive(Debug, Default)]
 pub struct CodexCliAdapter {
     /// Injected home directory. `None` means the real user home, which is
@@ -66,6 +68,9 @@ pub struct CodexCliAdapter {
     /// browser against a real account (`docs/TESTING.md` §4). Tests pass a
     /// stub so a real login never runs.
     login_runner: Option<fn(&Path) -> std::io::Result<i32>>,
+    /// Override for non-interactive `codex app-server` rate-limit observation.
+    /// `None` with an injected `home` stays strictly offline and returns no signal.
+    quota_runner: Option<CodexQuotaRunner>,
     /// Hermetic login-service tests: honour cancel via async watch only.
     #[doc(hidden)]
     test_oauth_watch_cancel_driver: bool,
@@ -135,6 +140,41 @@ impl CodexCliAdapter {
         self
     }
 
+    /// Inject a hermetic rate-limit probe for offline tests.
+    pub fn with_quota_runner(mut self, runner: CodexQuotaRunner) -> Self {
+        self.quota_runner = Some(runner);
+        self
+    }
+
+    fn probe_rate_limits_at(
+        &self,
+        account_id: &str,
+        codex_home: &Path,
+    ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        let output = if let Some(runner) = self.quota_runner {
+            runner(codex_home).map_err(|error| {
+                self.config_read(format!("codex rate-limit probe failed ({})", error.kind()))
+            })?
+        } else if self.home.is_some() {
+            // Injected fixture home stays strictly offline unless a quota runner is supplied.
+            return Ok((Vec::new(), None));
+        } else {
+            if !codex_home.join("auth.json").is_file() || !binary_on_path("codex") {
+                return Ok((Vec::new(), None));
+            }
+            match run_codex_rate_limits_probe(codex_home) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok((Vec::new(), None)),
+            }
+        };
+        if output.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let now = time::OffsetDateTime::now_utc();
+        parse_codex_rate_limits_lines(account_id, &output, now)
+            .map_err(|reason| self.config_read(reason))
+    }
+
     /// Clone adapter configuration for a background login task.
     pub(crate) fn clone_for_login_task(&self) -> Self {
         Self {
@@ -142,6 +182,7 @@ impl CodexCliAdapter {
             data_dir: self.data_dir.clone(),
             injected_tool_running: self.injected_tool_running,
             login_runner: self.login_runner,
+            quota_runner: self.quota_runner,
             test_oauth_watch_cancel_driver: self.test_oauth_watch_cancel_driver,
             #[cfg(test)]
             fault: self.fault,
@@ -1323,10 +1364,249 @@ impl ProviderAdapter for CodexCliAdapter {
     }
 
     fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
-        // No local quota file was observed [verified-local], and response
-        // headers are only [inferred] (`docs/research/codex-cli.md` section 6).
-        Ok(Vec::new())
+        let Some(codex_home) = self.codex_home() else {
+            return Ok(Vec::new());
+        };
+        let (snapshots, _) = self.probe_rate_limits_at(ON_DISK_ACCOUNT_ID, &codex_home)?;
+        Ok(snapshots)
     }
+
+    fn plan_label(&self) -> Result<Option<String>> {
+        let Some(codex_home) = self.codex_home() else {
+            return Ok(None);
+        };
+        let (_, plan) = self.probe_rate_limits_at(ON_DISK_ACCOUNT_ID, &codex_home)?;
+        Ok(plan)
+    }
+
+    fn quota_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<Vec<crate::model::QuotaSnapshot>> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+        {
+            return Ok(Vec::new());
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(Vec::new());
+        };
+        let home = managed_account_dir(&data_dir, self.id(), &account.id);
+        let (snapshots, _) = self.probe_rate_limits_at(&account.id, &home)?;
+        Ok(snapshots)
+    }
+
+    fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+        {
+            return Ok(None);
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(None);
+        };
+        let home = managed_account_dir(&data_dir, self.id(), &account.id);
+        let (_, plan) = self.probe_rate_limits_at(&account.id, &home)?;
+        Ok(plan)
+    }
+}
+
+const CODEX_QUOTA_PROBE_MAX_BYTES: usize = 512 * 1024;
+const CODEX_QUOTA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn run_codex_rate_limits_probe(codex_home: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Write};
+
+    let mut child = Command::new("codex")
+        .arg("app-server")
+        .env("CODEX_HOME", codex_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = concat!(
+            "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"coding-agent-manager\",\"version\":\"0.1.0\"}}}\n",
+            "{\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
+        );
+        let _ = stdin.write_all(requests.as_bytes());
+        let _ = stdin.flush();
+        drop(stdin);
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("codex app-server stdout unavailable"))?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(CODEX_QUOTA_PROBE_MAX_BYTES as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + CODEX_QUOTA_PROBE_TIMEOUT;
+    loop {
+        if let Some(_status) = child.try_wait()? {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    Ok(reader.join().unwrap_or_default())
+}
+
+/// Parse JSON-RPC lines emitted by `codex app-server` for `account/rateLimits/read`.
+pub fn parse_codex_rate_limits_lines(
+    account_id: &str,
+    bytes: &[u8],
+    captured_at: time::OffsetDateTime,
+) -> std::result::Result<(Vec<crate::model::QuotaSnapshot>, Option<String>), String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "codex rate-limit probe returned non-UTF-8 output".to_string())?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let is_rate_limits_reply = value.get("id").and_then(serde_json::Value::as_u64) == Some(2)
+            && value.get("result").is_some();
+        let is_rate_limits_notice = value.get("method").and_then(serde_json::Value::as_str)
+            == Some("account/rateLimits/updated");
+        if is_rate_limits_reply {
+            if let Some(result) = value.get("result") {
+                return parse_codex_rate_limits_response(account_id, result, captured_at);
+            }
+        } else if is_rate_limits_notice {
+            if let Some(params) = value.get("params") {
+                return parse_codex_rate_limits_response(account_id, params, captured_at);
+            }
+        }
+    }
+    Ok((Vec::new(), None))
+}
+
+/// Parse a validated `account/rateLimits/read` or `account/rateLimits/updated` payload.
+pub fn parse_codex_rate_limits_response(
+    account_id: &str,
+    payload: &serde_json::Value,
+    captured_at: time::OffsetDateTime,
+) -> std::result::Result<(Vec<crate::model::QuotaSnapshot>, Option<String>), String> {
+    use crate::model::{QuotaSnapshot, QuotaSource};
+    use time::format_description::well_known::Rfc3339;
+
+    let captured_at_str = captured_at
+        .format(&Rfc3339)
+        .map_err(|_| "failed to format capture timestamp".to_string())?;
+
+    let mut buckets: Vec<&serde_json::Value> = Vec::new();
+    if let Some(single) = payload.get("rateLimits").filter(|v| v.is_object()) {
+        buckets.push(single);
+    }
+    if let Some(by_id) = payload
+        .get("rateLimitsByLimitId")
+        .and_then(serde_json::Value::as_object)
+    {
+        for value in by_id.values() {
+            if value.is_object() {
+                buckets.push(value);
+            }
+        }
+    }
+    if buckets.is_empty()
+        && (payload.get("primary").is_some() || payload.get("secondary").is_some())
+    {
+        buckets.push(payload);
+    }
+
+    let mut snapshots = Vec::new();
+    let mut plan_label = None;
+
+    for bucket in buckets {
+        if plan_label.is_none() {
+            if let Some(plan) = bucket
+                .get("planType")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                plan_label = Some(plan.to_owned());
+            }
+        }
+        let model = bucket
+            .get("normalModelSlug")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        for (slot_key, fallback_label) in [("primary", "primary"), ("secondary", "secondary")] {
+            let Some(window) = bucket.get(slot_key).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            let used_percent = window
+                .get("usedPercent")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| {
+                    format!("codex rateLimits.{slot_key}.usedPercent must be numeric")
+                })?;
+            if !used_percent.is_finite() || !(0.0..=100.0).contains(&used_percent) {
+                return Err(format!(
+                    "codex rateLimits.{slot_key}.usedPercent is out of 0..=100 range"
+                ));
+            }
+            let utilization = (used_percent / 100.0) as f32;
+            let window_label = match window
+                .get("windowDurationMins")
+                .and_then(serde_json::Value::as_i64)
+            {
+                Some(300) => "5h".to_owned(),
+                Some(10_080) => "7d".to_owned(),
+                Some(60) => "1h".to_owned(),
+                Some(mins) if mins > 0 && mins % 1440 == 0 => format!("{}d", mins / 1440),
+                Some(mins) if mins > 0 && mins % 60 == 0 => format!("{}h", mins / 60),
+                Some(mins) if mins > 0 => format!("{mins}m"),
+                _ => fallback_label.to_owned(),
+            };
+            let resets_at = match window.get("resetsAt").filter(|v| !v.is_null()) {
+                Some(raw) => {
+                    let epoch = raw.as_i64().ok_or_else(|| {
+                        format!("codex rateLimits.{slot_key}.resetsAt must be Unix seconds")
+                    })?;
+                    let dt = time::OffsetDateTime::from_unix_timestamp(epoch).map_err(|_| {
+                        format!("codex rateLimits.{slot_key}.resetsAt is not a valid timestamp")
+                    })?;
+                    Some(
+                        dt.format(&Rfc3339)
+                            .map_err(|_| "failed to format resetsAt".to_string())?,
+                    )
+                }
+                None => None,
+            };
+            snapshots.push(QuotaSnapshot {
+                account_id: account_id.to_owned(),
+                model: model.clone(),
+                utilization,
+                window_label: Some(window_label),
+                resets_at,
+                captured_at: captured_at_str.clone(),
+                source: QuotaSource::Api,
+            });
+        }
+    }
+
+    Ok((snapshots, plan_label))
 }
 
 #[cfg(any(unix, test))]

@@ -21,6 +21,7 @@ pub mod login;
 pub mod model;
 pub mod paths;
 pub mod providers;
+pub mod quota_cache;
 pub mod relay;
 pub mod router;
 pub mod storage;

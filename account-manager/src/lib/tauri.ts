@@ -24,6 +24,7 @@ import type {
   ProviderAccountList,
   ProviderDescriptor,
   ProviderQuotaList,
+  RelaySettings,
   RelayStatus,
   RouteRule,
   SelectedAccountBinding,
@@ -164,6 +165,14 @@ export function replaceRouteRules(rules: RouteRule[]): Promise<void> {
 
 export function relayStatus(): Promise<RelayStatus> {
   return invoke<RelayStatus>('relay_status')
+}
+
+export function getRelaySettings(): Promise<RelaySettings> {
+  return invoke<RelaySettings>('get_relay_settings')
+}
+
+export function updateRelaySettings(settings: RelaySettings): Promise<void> {
+  return invoke<void>('update_relay_settings', { settings })
 }
 
 /** Starts only the Rust core's safe default loopback configuration. */

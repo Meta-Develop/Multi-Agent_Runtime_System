@@ -153,7 +153,52 @@ pub struct LaunchedProcess {
     pub process_id: u32,
 }
 
-/// One user-authored routing rule, evaluated in list order (FR-7).
+/// Categorical reasoning effort accepted by OpenAI and Gemini targets (FR-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// User-authored reasoning/thinking policy (FR-9).
+///
+/// Mutually exclusive between categorical effort and explicit token budget so
+/// callers never supply contradictory settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ReasoningBudgetConfig {
+    Effort {
+        effort: ReasoningEffort,
+    },
+    BudgetTokens {
+        #[serde(rename = "budgetTokens")]
+        budget_tokens: u64,
+    },
+}
+
+/// Persisted user defaults for the local relay (FR-9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelaySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_budget: Option<ReasoningBudgetConfig>,
+}
+
+/// One user-authored routing rule, evaluated in list order (FR-7, FR-9).
 ///
 /// A rule identifies a provider, not a credential. The native router resolves
 /// that provider to exactly one configured account before a request can be
@@ -169,6 +214,9 @@ pub struct RouteRule {
     pub target_model: String,
     /// Optional maximum consumed fraction, inclusive, in `0.0..=1.0`.
     pub max_utilization: Option<f32>,
+    /// Optional per-route reasoning budget/effort override (FR-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget: Option<ReasoningBudgetConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

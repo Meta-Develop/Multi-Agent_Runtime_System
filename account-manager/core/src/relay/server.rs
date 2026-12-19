@@ -31,6 +31,7 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::targets::resolve_routed_targets_from_accounts;
 use super::{
     translate_request, translate_response, RelayConfig, SourceEvent,
     StreamTranslator as CoreStreamTranslator, TranslatedEvent, TranslatedRequest,
@@ -38,11 +39,20 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::model::{
-    ProviderQuotaList, QuotaListError, QuotaListErrorKind, QuotaListOutcome, RelayStatus, RouteRule,
+    ProviderQuotaList, QuotaListError, QuotaListErrorKind, QuotaListOutcome, RelaySettings,
+    RelayStatus, RouteRule,
 };
+use crate::paths;
 use crate::providers;
-use crate::router::{validate_rules, RouteAccount, RouteError, RouteSelection, RouterState};
-use crate::storage::Secret;
+use crate::quota_cache::{
+    global_observed_quota_cache, merge_quota_snapshots, parse_rate_limit_headers,
+    ObservedQuotaCache,
+};
+use crate::router::{
+    reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
+    RouterState,
+};
+use crate::storage::{self, Secret};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -257,6 +267,14 @@ impl RoutedRelayTarget {
             target: Arc::new(target),
         })
     }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
 }
 
 /// Supplies one secret-free M4 quota snapshot for a routed request.
@@ -268,14 +286,23 @@ pub trait RelayQuotaSource: Send + Sync + 'static {
     fn snapshot(&self) -> Vec<ProviderQuotaList>;
 }
 
-/// Production quota source backed by the compiled provider registry.
+/// Production quota source backed by the compiled provider registry merged with
+/// live HTTP rate-limit header observations captured by the local relay.
 pub struct AdapterQuotaSource;
 
 impl RelayQuotaSource for AdapterQuotaSource {
     fn snapshot(&self) -> Vec<ProviderQuotaList> {
+        let cache = global_observed_quota_cache();
         providers::registry()
             .into_iter()
-            .map(|adapter| quota_listing(adapter.id(), adapter.quota()))
+            .map(|adapter| {
+                let provider_id = adapter.id();
+                let observed = cache.snapshots_for_provider(provider_id);
+                let merged = adapter
+                    .quota()
+                    .map(|primary| merge_quota_snapshots(primary, observed));
+                quota_listing(provider_id, merged)
+            })
             .collect()
     }
 }
@@ -460,19 +487,30 @@ enum RelayRequestMode {
 
 struct RoutedServerState {
     rules: Vec<RouteRule>,
+    settings: RelaySettings,
     accounts: Vec<RouteAccount>,
     targets: HashMap<(String, String), Arc<RelayTarget>>,
     quota_source: Arc<dyn RelayQuotaSource>,
+    observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
 }
 
 impl RoutedServerState {
     fn new(
         rules: Vec<RouteRule>,
+        settings: RelaySettings,
         targets: Vec<RoutedRelayTarget>,
         quota_source: Arc<dyn RelayQuotaSource>,
+        observed_quotas: Arc<ObservedQuotaCache>,
     ) -> Result<Self> {
         validate_rules(&rules).map_err(route_configuration_error)?;
+        if settings
+            .default_reasoning_budget
+            .as_ref()
+            .is_some_and(|budget| !reasoning_budget_is_valid(budget))
+        {
+            return Err(relay_error("relay default reasoning budget is invalid"));
+        }
 
         let mut providers = HashSet::new();
         let mut accounts = Vec::with_capacity(targets.len());
@@ -505,9 +543,11 @@ impl RoutedServerState {
 
         Ok(Self {
             rules,
+            settings,
             accounts,
             targets: target_map,
             quota_source,
+            observed_quotas,
             router: Mutex::new(RouterState::default()),
         })
     }
@@ -568,7 +608,31 @@ impl RelayServer {
         quota_source: Arc<dyn RelayQuotaSource>,
         translator: Arc<dyn RelayTranslator>,
     ) -> Result<Self> {
-        let routed = RoutedServerState::new(rules, targets, quota_source)?;
+        Self::start_routed_with_settings(
+            config,
+            rules,
+            RelaySettings::default(),
+            targets,
+            quota_source,
+            Arc::new(ObservedQuotaCache::new()),
+            translator,
+        )
+        .await
+    }
+
+    /// Start a rule-driven listener with explicit FR-9 relay defaults and a
+    /// shared observed-quota cache for capturing upstream rate-limit headers.
+    pub async fn start_routed_with_settings(
+        config: RelayConfig,
+        rules: Vec<RouteRule>,
+        settings: RelaySettings,
+        targets: Vec<RoutedRelayTarget>,
+        quota_source: Arc<dyn RelayQuotaSource>,
+        observed_quotas: Arc<ObservedQuotaCache>,
+        translator: Arc<dyn RelayTranslator>,
+    ) -> Result<Self> {
+        let routed =
+            RoutedServerState::new(rules, settings, targets, quota_source, observed_quotas)?;
         Self::start_with_mode(
             config,
             RelayRequestMode::Routed(routed),
@@ -693,12 +757,21 @@ pub async fn start_relay() -> Result<RelayStatus> {
     Ok(status)
 }
 
-/// Start the desktop-core relay in explicit rule-driven mode.
-///
-/// Targets are loaded only from provider-namespaced process environment
-/// configuration. The legacy singleton target variables are intentionally not
-/// consulted, so they can never become an implicit fallback.
+/// Start the desktop-core relay in explicit rule-driven mode using default relay settings.
 pub async fn start_routed_relay(rules: Vec<RouteRule>) -> Result<RelayStatus> {
+    start_routed_relay_with_settings(rules, RelaySettings::default()).await
+}
+
+/// Start the desktop-core relay in explicit rule-driven mode with FR-9 user defaults.
+///
+/// Explicit provider-namespaced environment targets take precedence; any
+/// remaining rule providers resolve strictly to their selected complete managed
+/// account in [`crate::account_authority::StoredAccountRegistry`]. The legacy
+/// singleton target variables are intentionally never consulted.
+pub async fn start_routed_relay_with_settings(
+    rules: Vec<RouteRule>,
+    settings: RelaySettings,
+) -> Result<RelayStatus> {
     let mut relay = relay_instance().lock().await;
     if let Some(server) = relay.as_ref() {
         if !server.task.is_finished() {
@@ -711,12 +784,22 @@ pub async fn start_routed_relay(rules: Vec<RouteRule>) -> Result<RelayStatus> {
         drop(stopped);
     }
 
-    let targets = routed_targets_from_environment(&rules)?;
-    let server = RelayServer::start_routed(
+    let env_targets = routed_targets_from_environment(&rules)?;
+    let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    let credential_store = storage::default_store().ok();
+    let targets = resolve_routed_targets_from_accounts(
+        &rules,
+        env_targets,
+        data_dir.as_deref(),
+        credential_store.as_deref(),
+    )?;
+    let server = RelayServer::start_routed_with_settings(
         RelayConfig::default(),
         rules,
+        settings,
         targets,
         Arc::new(AdapterQuotaSource),
+        global_observed_quota_cache(),
         Arc::new(CoreTranslator),
     )
     .await?;
@@ -833,6 +916,8 @@ async fn handle_fixed_request(
             source_model: inbound.source_model.as_deref(),
             target_model: target.target_model.as_deref(),
             source_stream: inbound.source_stream,
+            default_reasoning: None,
+            route_reasoning: None,
         },
         &body,
     ) {
@@ -922,6 +1007,8 @@ async fn handle_routed_request(
                 source_model: inbound.source_model.as_deref(),
                 target_model: Some(&selection.target_model),
                 source_stream: inbound.source_stream,
+                default_reasoning: routed.settings.default_reasoning_budget.as_ref(),
+                route_reasoning: selection.reasoning_budget.as_ref(),
             },
             &body,
         ) {
@@ -949,11 +1036,24 @@ async fn handle_routed_request(
             Err(_) => return json_error(StatusCode::BAD_GATEWAY, "relay upstream request failed"),
         };
 
+        let observed_at = OffsetDateTime::now_utc();
+        let header_snapshots = parse_rate_limit_headers(
+            upstream.headers(),
+            &selection.account_id,
+            Some(&selection.target_model),
+            upstream.status(),
+            observed_at,
+        );
+        if !header_snapshots.is_empty() {
+            routed
+                .observed_quotas
+                .record_all(&selection.provider_id, header_snapshots);
+        }
+
         if upstream.status() != StatusCode::TOO_MANY_REQUESTS {
             return upstream_response(state, inbound.dialect, target.dialect, upstream).await;
         }
 
-        let observed_at = OffsetDateTime::now_utc();
         let deadline = rate_limit_deadline(upstream.headers(), &selection, observed_at);
         let response = upstream_error(upstream.status(), upstream.headers());
         {
@@ -1730,6 +1830,7 @@ mod tests {
             account_id: "account-FAKE".to_owned(),
             target_model: "model-FAKE".to_owned(),
             quota_resets_at: Some(observed_at + TimeDuration::seconds(90)),
+            reasoning_budget: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
