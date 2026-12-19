@@ -54,7 +54,8 @@ use serde_json::{Map, Value};
 
 use super::{
     account_id_is_safe, binary_on_path, home_dir, managed_account_dir, process_named_is_running,
-    ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
+    ActivationMechanism, LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan,
+    PreparedPendingOAuthHome, ProviderAdapter,
 };
 use crate::backup::BackupStore;
 use crate::error::{Error, Result};
@@ -786,6 +787,54 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         "claude-code"
     }
 
+    fn activation_mechanism(&self) -> ActivationMechanism {
+        ActivationMechanism::LaunchEnvironment
+    }
+
+    fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+        {
+            return Err(
+                self.config_read("selected Claude Code account is not a complete managed account")
+            );
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|_| self.config_read("launch working directory is unavailable"))?;
+        match (account.auth_kind, account.material) {
+            (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+                let data_dir = self.resolved_data_dir().ok_or_else(|| {
+                    self.config_read("managed Claude Code data directory is unavailable")
+                })?;
+                if !data_dir.is_absolute() {
+                    return Err(
+                        self.config_read("managed Claude Code data directory must be absolute")
+                    );
+                }
+                let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+                if claude_switch::load_stored_pair(&dir, self.id())?.is_none() {
+                    return Err(Error::UnknownAccount(account.id.clone()));
+                }
+                Ok(LaunchSpec::new("claude")
+                    .current_dir(cwd)
+                    .credential_environment_inputs(["ANTHROPIC_API_KEY"])
+                    .set_plain_env("CLAUDE_CONFIG_DIR", dir.as_os_str())
+                    .set_plain_env("CLAUDE_SECURESTORAGE_CONFIG_DIR", dir.as_os_str())
+                    .remove_env("ANTHROPIC_API_KEY"))
+            }
+            (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+                Ok(LaunchSpec::new("claude")
+                    .current_dir(cwd)
+                    .credential_environment_inputs(["ANTHROPIC_API_KEY"])
+                    .set_secret_env("ANTHROPIC_API_KEY"))
+            }
+            _ => Err(self.config_read(
+                "selected Claude Code account has an unsupported auth/material combination",
+            )),
+        }
+    }
+
     fn descriptor(&self) -> ProviderDescriptor {
         ProviderDescriptor {
             id: self.id().to_string(),
@@ -801,6 +850,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 ProviderCapability::AddAccount,
                 ProviderCapability::SwitchAccount,
                 ProviderCapability::DeleteAccount,
+                ProviderCapability::LaunchTool,
             ],
         }
     }
@@ -1458,6 +1508,7 @@ mod tests {
                 ProviderCapability::AddAccount,
                 ProviderCapability::SwitchAccount,
                 ProviderCapability::DeleteAccount,
+                ProviderCapability::LaunchTool,
             ]
         );
         assert!(

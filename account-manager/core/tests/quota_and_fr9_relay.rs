@@ -1,0 +1,497 @@
+//! Integration tests for FR-5 quota observation, Claude LaunchTool switching,
+//! FR-9 reasoning budget precedence, and live relay header quota capture.
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::routing::post;
+use axum::{response::IntoResponse, Router};
+use coding_agent_manager_lib::model::{
+    AuthKind, ProviderQuotaList, QuotaListOutcome, QuotaSource, ReasoningBudgetConfig,
+    ReasoningEffort, RelaySettings, RouteRule, StoredAccountMaterial, StoredAccountMetadata,
+    StoredAccountState,
+};
+use coding_agent_manager_lib::providers::claude_code::ClaudeCodeAdapter;
+use coding_agent_manager_lib::providers::codex_cli::{
+    parse_codex_rate_limits_lines, CodexCliAdapter,
+};
+use coding_agent_manager_lib::providers::gemini_cli::{
+    parse_gemini_user_quota_response, GeminiCliAdapter,
+};
+use coding_agent_manager_lib::providers::{launch_spec_for, ProviderAdapter};
+use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
+use coding_agent_manager_lib::relay::{
+    translate_request, CoreTranslator, RelayConfig, RelayQuotaSource, RelayServer, RelayTarget,
+    RoutedRelayTarget, TranslationContext, WireFormat,
+};
+use serde_json::{json, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use tokio::net::TcpListener;
+
+fn fixed_time() -> OffsetDateTime {
+    OffsetDateTime::parse("2026-12-20T00:00:00Z", &Rfc3339).expect("fixed timestamp")
+}
+
+#[test]
+fn codex_quota_runner_parses_primary_secondary_and_plan_label() {
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+
+    fn stub_probe(_codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        Ok(concat!(
+            "{\"id\":1,\"result\":{\"userAgent\":\"codex\"}}\n",
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",",
+            "\"planType\":\"pro\",",
+            "\"primary\":{\"usedPercent\":24,\"windowDurationMins\":300,\"resetsAt\":1797735600},",
+            "\"secondary\":{\"usedPercent\":60,\"windowDurationMins\":10080,\"resetsAt\":1798336800}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
+
+    let adapter = CodexCliAdapter::with_home(home.path())
+        .with_data_dir(data.path())
+        .with_quota_runner(stub_probe);
+
+    let snapshots = adapter.quota().expect("codex quota");
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].window_label.as_deref(), Some("5h"));
+    assert!((snapshots[0].utilization - 0.24).abs() < 1e-6);
+    assert_eq!(snapshots[0].source, QuotaSource::Api);
+    assert!(snapshots[0].resets_at.is_some());
+    assert_eq!(snapshots[1].window_label.as_deref(), Some("7d"));
+    assert!((snapshots[1].utilization - 0.60).abs() < 1e-6);
+    assert_eq!(adapter.plan_label().expect("plan").as_deref(), Some("pro"));
+
+    let bad = br#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":140}}}}"#;
+    assert!(parse_codex_rate_limits_lines("acct", bad, fixed_time()).is_err());
+}
+
+#[test]
+fn gemini_quota_parser_reads_buckets_and_ignores_synthesized_limit_placeholders() {
+    let payload = json!({
+        "buckets": [
+            {
+                "modelId": "gemini-2.5-pro",
+                "tokenType": "REQUESTS",
+                "remainingFraction": 0.35,
+                "resetTime": "2026-12-20T05:00:00Z"
+            },
+            {
+                "modelId": "gemini-2.5-flash",
+                "limit": 100
+            }
+        ]
+    });
+
+    let snapshots =
+        parse_gemini_user_quota_response("gem-acct", &payload, fixed_time()).expect("parse");
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].account_id, "gem-acct");
+    assert_eq!(snapshots[0].model.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(snapshots[0].window_label.as_deref(), Some("REQUESTS"));
+    assert!((snapshots[0].utilization - 0.65).abs() < 1e-6);
+    assert_eq!(
+        snapshots[0].resets_at.as_deref(),
+        Some("2026-12-20T05:00:00Z")
+    );
+    assert_eq!(snapshots[0].source, QuotaSource::Api);
+
+    fn stub_gemini(_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        Ok(br#"{"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.8}]}"#.to_vec())
+    }
+    let home = tempfile::tempdir().expect("home");
+    let adapter = GeminiCliAdapter::with_home(home.path()).with_quota_runner(stub_gemini);
+    let live = adapter.quota().expect("gemini quota");
+    assert_eq!(live.len(), 1);
+    assert!((live[0].utilization - 0.2).abs() < 1e-6);
+
+    let out_of_range = json!({"buckets": [{"remainingFraction": 1.5}]});
+    assert!(parse_gemini_user_quota_response("gem-acct", &out_of_range, fixed_time()).is_err());
+}
+
+#[test]
+fn claude_code_launch_spec_validates_isolated_oauth_and_api_key_accounts() {
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    let managed = data.path().join("accounts/claude-code/work");
+    std::fs::create_dir_all(&managed).expect("mkdir managed");
+    std::fs::write(
+        managed.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"FAKE-token","refreshToken":"FAKE-refresh","expiresAt":1893456000000}}"#,
+    )
+    .expect("write credentials");
+    std::fs::write(
+        managed.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"acct-uuid","billingType":"max"}}"#,
+    )
+    .expect("write claude json");
+
+    let adapter = ClaudeCodeAdapter::with_home(home.path()).with_data_dir(data.path());
+
+    let oauth_account = StoredAccountMetadata {
+        id: "work".to_owned(),
+        provider_id: "claude-code".to_owned(),
+        label: "Work".to_owned(),
+        auth_kind: AuthKind::OAuth,
+        state: StoredAccountState::Complete,
+        material: StoredAccountMaterial::VendorHome,
+        is_selected: true,
+        account_incarnation: "0123456789abcdef0123456789abcdef".to_owned(),
+    };
+    assert!(launch_spec_for(&adapter, &oauth_account).is_ok());
+
+    let api_key_account = StoredAccountMetadata {
+        id: "api-work".to_owned(),
+        provider_id: "claude-code".to_owned(),
+        label: "API Work".to_owned(),
+        auth_kind: AuthKind::ApiKey,
+        state: StoredAccountState::Complete,
+        material: StoredAccountMaterial::CredentialStore,
+        is_selected: false,
+        account_incarnation: "fedcba9876543210fedcba9876543210".to_owned(),
+    };
+    assert!(launch_spec_for(&adapter, &api_key_account).is_ok());
+
+    let incomplete = StoredAccountMetadata {
+        state: StoredAccountState::Pending,
+        ..oauth_account
+    };
+    assert!(launch_spec_for(&adapter, &incomplete).is_err());
+}
+
+#[test]
+fn fr9_reasoning_precedence_applies_on_same_and_cross_dialect_requests() {
+    let default_low = ReasoningBudgetConfig::Effort {
+        effort: ReasoningEffort::Low,
+    };
+    let route_high = ReasoningBudgetConfig::Effort {
+        effort: ReasoningEffort::High,
+    };
+    let base_chat = serde_json::to_vec(&json!({
+        "model": "gpt-5",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("json");
+
+    // 1. User default applies on same-dialect when request & route omit reasoning.
+    let same_default = translate_request(
+        WireFormat::OpenAiChatCompletions,
+        WireFormat::OpenAiChatCompletions,
+        TranslationContext {
+            target_model: Some("gpt-5"),
+            default_reasoning: Some(&default_low),
+            ..TranslationContext::default()
+        },
+        &base_chat,
+    )
+    .expect("same-dialect default");
+    let parsed: Value = serde_json::from_slice(&same_default.body).expect("parse");
+    assert_eq!(parsed["reasoning_effort"], "low");
+
+    // 2. Per-route override beats user default.
+    let same_route = translate_request(
+        WireFormat::OpenAiChatCompletions,
+        WireFormat::OpenAiChatCompletions,
+        TranslationContext {
+            target_model: Some("gpt-5"),
+            default_reasoning: Some(&default_low),
+            route_reasoning: Some(&route_high),
+            ..TranslationContext::default()
+        },
+        &base_chat,
+    )
+    .expect("same-dialect route");
+    let parsed: Value = serde_json::from_slice(&same_route.body).expect("parse");
+    assert_eq!(parsed["reasoning_effort"], "high");
+
+    // 3. Explicit inbound request field beats both per-route override and user default.
+    let explicit_chat = serde_json::to_vec(&json!({
+        "model": "gpt-5",
+        "reasoning_effort": "minimal",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("json");
+    let same_explicit = translate_request(
+        WireFormat::OpenAiChatCompletions,
+        WireFormat::OpenAiChatCompletions,
+        TranslationContext {
+            target_model: Some("gpt-5"),
+            default_reasoning: Some(&default_low),
+            route_reasoning: Some(&route_high),
+            ..TranslationContext::default()
+        },
+        &explicit_chat,
+    )
+    .expect("same-dialect explicit");
+    let parsed: Value = serde_json::from_slice(&same_explicit.body).expect("parse");
+    assert_eq!(parsed["reasoning_effort"], "minimal");
+
+    // 4. Cross-dialect (OpenAI -> Anthropic) injects route budget_tokens cleanly.
+    let anthropic_budget = ReasoningBudgetConfig::BudgetTokens {
+        budget_tokens: 2048,
+    };
+    let chat_with_max = serde_json::to_vec(&json!({
+        "model": "claude-sonnet",
+        "max_completion_tokens": 4096,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("json");
+    let cross = translate_request(
+        WireFormat::OpenAiChatCompletions,
+        WireFormat::AnthropicMessages,
+        TranslationContext {
+            target_model: Some("claude-sonnet-4-6"),
+            default_reasoning: Some(&default_low),
+            route_reasoning: Some(&anthropic_budget),
+            ..TranslationContext::default()
+        },
+        &chat_with_max,
+    )
+    .expect("cross-dialect route budget");
+    let parsed: Value = serde_json::from_slice(&cross.body).expect("parse");
+    assert_eq!(parsed["thinking"]["type"], "enabled");
+    assert_eq!(parsed["thinking"]["budget_tokens"], 2048);
+
+    // 5. Incompatible categorical effort on Anthropic target fails explicitly.
+    let invalid_cross = translate_request(
+        WireFormat::OpenAiChatCompletions,
+        WireFormat::AnthropicMessages,
+        TranslationContext {
+            target_model: Some("claude-sonnet-4-6"),
+            default_reasoning: Some(&default_low),
+            ..TranslationContext::default()
+        },
+        &chat_with_max,
+    );
+    assert!(invalid_cross.is_err());
+}
+
+struct CacheBackedQuotaSource {
+    cache: Arc<ObservedQuotaCache>,
+}
+
+impl RelayQuotaSource for CacheBackedQuotaSource {
+    fn snapshot(&self) -> Vec<ProviderQuotaList> {
+        ["codex-cli", "grok-cli"]
+            .into_iter()
+            .map(|provider_id| {
+                let snapshots = self.cache.snapshots_for_provider(provider_id);
+                let outcome = if snapshots.is_empty() {
+                    QuotaListOutcome::NoSignal
+                } else {
+                    QuotaListOutcome::Available
+                };
+                ProviderQuotaList {
+                    provider_id: provider_id.to_owned(),
+                    plan_label: None,
+                    snapshots,
+                    outcome,
+                }
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_overrides() {
+    let seen_primary: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_primary_clone = Arc::clone(&seen_primary);
+
+    let primary_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let seen = Arc::clone(&seen_primary_clone);
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).expect("upstream body json");
+                seen.lock().expect("lock").push(parsed);
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("application/json"));
+                headers.insert("x-ratelimit-limit-requests", HeaderValue::from_static("100"));
+                headers.insert(
+                    "x-ratelimit-remaining-requests",
+                    HeaderValue::from_static("5"),
+                );
+                headers.insert("x-ratelimit-reset-requests", HeaderValue::from_static("60s"));
+                let response_body = serde_json::to_vec(&json!({
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "upstream-primary",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "primary"}, "finish_reason": "stop"}]
+                }))
+                .expect("resp json");
+                (StatusCode::OK, headers, response_body).into_response()
+            }
+        }),
+    );
+
+    let secondary_seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let secondary_seen_clone = Arc::clone(&secondary_seen);
+    let secondary_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let seen = Arc::clone(&secondary_seen_clone);
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).expect("secondary body json");
+                seen.lock().expect("lock").push(parsed);
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("application/json"));
+                let response_body = serde_json::to_vec(&json!({
+                    "id": "chatcmpl-2",
+                    "object": "chat.completion",
+                    "model": "upstream-secondary",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "secondary"}, "finish_reason": "stop"}]
+                }))
+                .expect("resp json");
+                (StatusCode::OK, headers, response_body).into_response()
+            }
+        }),
+    );
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind primary");
+    let primary_addr = primary_listener.local_addr().expect("addr");
+    let primary_task = tokio::spawn(async move {
+        let _ = axum::serve(primary_listener, primary_app).await;
+    });
+
+    let secondary_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind secondary");
+    let secondary_addr = secondary_listener.local_addr().expect("addr");
+    let secondary_task = tokio::spawn(async move {
+        let _ = axum::serve(secondary_listener, secondary_app).await;
+    });
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    // Seed codex-cli below the 0.80 ceiling so rule 1 is eligible for the first request.
+    cache.record_all(
+        "codex-cli",
+        [coding_agent_manager_lib::model::QuotaSnapshot {
+            account_id: "acct-primary".to_owned(),
+            model: Some("upstream-primary".to_owned()),
+            utilization: 0.20,
+            window_label: Some("requests".to_owned()),
+            resets_at: None,
+            captured_at: (OffsetDateTime::now_utc() - time::Duration::seconds(10))
+                .format(&Rfc3339)
+                .expect("seed timestamp"),
+            source: QuotaSource::Header,
+        }],
+    );
+
+    let rules = vec![
+        RouteRule {
+            match_model: "work-*".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            target_model: "upstream-primary".to_owned(),
+            max_utilization: Some(0.80),
+            reasoning_budget: Some(ReasoningBudgetConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+        },
+        RouteRule {
+            match_model: "work-*".to_owned(),
+            provider_id: "grok-cli".to_owned(),
+            target_model: "upstream-secondary".to_owned(),
+            max_utilization: None,
+            reasoning_budget: None,
+        },
+    ];
+    let targets = vec![
+        RoutedRelayTarget::new(
+            "codex-cli",
+            "acct-primary",
+            RelayTarget::new(
+                &format!("http://{primary_addr}/"),
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("primary target"),
+        )
+        .expect("routed primary"),
+        RoutedRelayTarget::new(
+            "grok-cli",
+            "acct-secondary",
+            RelayTarget::new(
+                &format!("http://{secondary_addr}/"),
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("secondary target"),
+        )
+        .expect("routed secondary"),
+    ];
+    let settings = RelaySettings {
+        default_reasoning_budget: Some(ReasoningBudgetConfig::Effort {
+            effort: ReasoningEffort::Low,
+        }),
+    };
+
+    let server = RelayServer::start_routed_with_settings(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        rules,
+        settings,
+        targets,
+        Arc::new(CacheBackedQuotaSource {
+            cache: Arc::clone(&cache),
+        }),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start relay");
+
+    let status = server.status();
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", status.port);
+    let payload = json!({
+        "model": "work-fast",
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+
+    // Request 1 hits primary (utilization 0.20 <= 0.80), receives per-route `high` reasoning,
+    // and primary's response headers report 95/100 used (utilization 0.95) into `cache`.
+    let first = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .expect("first request");
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body: Value = first.json().await.expect("first json");
+    assert_eq!(first_body["choices"][0]["message"]["content"], "primary");
+
+    // Request 2 sees the freshly captured 0.95 > 0.80 utilization on primary and routes to
+    // secondary, which has no per-route override so it inherits user default `low` reasoning.
+    let second = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .expect("second request");
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body: Value = second.json().await.expect("second json");
+    assert_eq!(second_body["choices"][0]["message"]["content"], "secondary");
+
+    {
+        let primary_reqs = seen_primary.lock().expect("lock");
+        assert_eq!(primary_reqs.len(), 1);
+        assert_eq!(primary_reqs[0]["reasoning_effort"], "high");
+
+        let secondary_reqs = secondary_seen.lock().expect("lock");
+        assert_eq!(secondary_reqs.len(), 1);
+        assert_eq!(secondary_reqs[0]["reasoning_effort"], "low");
+    }
+
+    let _ = server.stop().await;
+    primary_task.abort();
+    secondary_task.abort();
+}

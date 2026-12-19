@@ -6,6 +6,7 @@ use super::{
     refuse_unless_text_format, reject, WireFormat,
 };
 use crate::error::Result;
+use crate::model::ReasoningBudgetConfig;
 
 /// A translated body plus the model that belongs in the target URL.
 ///
@@ -24,12 +25,57 @@ pub struct TranslationContext<'a> {
     pub source_model: Option<&'a str>,
     pub target_model: Option<&'a str>,
     pub source_stream: bool,
+    /// User-configured global default reasoning policy (FR-9, lowest precedence).
+    pub default_reasoning: Option<&'a ReasoningBudgetConfig>,
+    /// Per-route reasoning override (FR-9, overrides user default, yields to request).
+    pub route_reasoning: Option<&'a ReasoningBudgetConfig>,
 }
 
 #[derive(Debug, Clone)]
 enum Reasoning {
     Budget(Value),
     Effort(String),
+}
+
+impl Reasoning {
+    fn from_config(config: &ReasoningBudgetConfig) -> Self {
+        match config {
+            ReasoningBudgetConfig::Effort { effort } => Self::Effort(effort.as_str().to_owned()),
+            ReasoningBudgetConfig::BudgetTokens { budget_tokens } => {
+                Self::Budget(Value::from(*budget_tokens))
+            }
+        }
+    }
+}
+
+/// Resolve FR-9 reasoning precedence:
+/// inbound request field > per-route override > user default > None.
+fn resolve_reasoning(
+    request_reasoning: Option<Reasoning>,
+    context: TranslationContext<'_>,
+) -> Option<Reasoning> {
+    request_reasoning.or_else(|| {
+        context
+            .route_reasoning
+            .or(context.default_reasoning)
+            .map(Reasoning::from_config)
+    })
+}
+
+fn same_dialect_has_reasoning(format: WireFormat, root: &Map<String, Value>) -> bool {
+    match format {
+        WireFormat::OpenAiChatCompletions => root
+            .get("reasoning_effort")
+            .is_some_and(|value| !value.is_null()),
+        WireFormat::OpenAiResponses => root.get("reasoning").is_some_and(|value| !value.is_null()),
+        WireFormat::AnthropicMessages => root.get("thinking").is_some_and(|value| !value.is_null()),
+        WireFormat::GeminiGenerateContent => root
+            .get("generationConfig")
+            .and_then(Value::as_object)
+            .and_then(|cfg| cfg.get("thinkingConfig"))
+            .is_some_and(|value| !value.is_null()),
+        WireFormat::OpenAiImagesGenerations => false,
+    }
 }
 
 /// Translate a request while carrying URL metadata that is not part of JSON.
@@ -53,14 +99,19 @@ pub fn translate_request(
                 Some(_) => return Err(reject("stream", "must be a boolean")),
             }
         };
-        let output = if let Some(target_model) = context.target_model {
+        let mut output = if let Some(target_model) = context.target_model {
             if to != WireFormat::GeminiGenerateContent {
                 root.insert("model".into(), Value::String(target_model.into()));
             }
-            serde_json::to_vec(&Value::Object(root))?
+            serde_json::to_vec(&Value::Object(root.clone()))?
         } else {
             body.to_vec()
         };
+        if !same_dialect_has_reasoning(from, &root) {
+            if let Some(fallback) = resolve_reasoning(None, context) {
+                insert_reasoning(to, &mut output, Some(fallback))?;
+            }
+        }
         return Ok(TranslatedRequest {
             body: output,
             target_model: (to == WireFormat::GeminiGenerateContent)
@@ -76,6 +127,7 @@ pub fn translate_request(
     }
 
     let (mut chat, reasoning, stream) = request_to_chat(from, context, body)?;
+    let reasoning = resolve_reasoning(reasoning, context);
     if let Some(target_model) = context.target_model {
         let mut root = parse_object(&chat)?;
         root.insert("model".into(), Value::String(target_model.into()));

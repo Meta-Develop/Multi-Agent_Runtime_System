@@ -108,7 +108,20 @@ export interface LaunchOperationStatus {
 
 export type LaunchedProcess = LocalLaunchedProcess | LaunchOperationStatus
 
-/** One user-authored routing rule, evaluated in list order (FR-7). */
+/** Categorical reasoning effort accepted by OpenAI and Gemini upstreams (FR-9). */
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high'
+
+/** Mutually exclusive reasoning policy (FR-9): categorical effort or explicit token budget. */
+export type ReasoningBudgetConfig =
+  | { kind: 'effort'; effort: ReasoningEffort }
+  | { kind: 'budget-tokens'; budgetTokens: number }
+
+/** Persisted user defaults for the local relay (FR-9). */
+export interface RelaySettings {
+  defaultReasoningBudget?: ReasoningBudgetConfig | null
+}
+
+/** One user-authored routing rule, evaluated in list order (FR-7, FR-9). */
 export interface RouteRule {
   /** Exact model name or one case-sensitive trailing-* prefix. */
   matchModel: string
@@ -118,6 +131,8 @@ export interface RouteRule {
   targetModel: string
   /** Optional inclusive maximum consumed fraction, in 0..1. */
   maxUtilization: number | null
+  /** Optional per-route reasoning override (FR-9). */
+  reasoningBudget?: ReasoningBudgetConfig | null
 }
 
 export interface QuotaSnapshot {

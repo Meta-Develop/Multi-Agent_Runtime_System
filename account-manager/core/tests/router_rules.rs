@@ -42,6 +42,7 @@ fn rule(pattern: &str, provider: &str, target: &str) -> RouteRule {
         provider_id: provider.to_owned(),
         target_model: target.to_owned(),
         max_utilization: None,
+        reasoning_budget: None,
     }
 }
 

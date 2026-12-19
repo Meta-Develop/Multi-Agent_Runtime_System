@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::model::{
     Account, AccountListError, AccountListErrorKind, AccountListOutcome, AuthKind,
     ProviderAccountList, ProviderDescriptor, ProviderQuotaList, QuotaListError, QuotaListErrorKind,
-    QuotaListOutcome, QuotaSnapshot, RelayStatus, RouteRule, StoredAccountMetadata,
+    QuotaListOutcome, QuotaSnapshot, RelaySettings, RelayStatus, RouteRule, StoredAccountMetadata,
     StoredAccountState,
 };
 use crate::orca_accounts_commands;
@@ -27,6 +27,7 @@ use crate::relay;
 use crate::router::{self, RouteError, RouteRuleField};
 use crate::storage;
 use crate::workbench_commands;
+use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
 use crate::authority_client;
@@ -49,12 +50,21 @@ const API_KEY_ONLY_LISTING: &[&str] = &[];
 
 const ROUTE_RULES_SCHEMA_VERSION: u32 = 1;
 const ROUTE_RULES_FILE: &str = "route-rules.json";
+const RELAY_SETTINGS_SCHEMA_VERSION: u32 = 1;
+const RELAY_SETTINGS_FILE: &str = "relay-settings.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RouteRulesDocument {
     schema_version: u32,
     rules: Vec<RouteRule>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RelaySettingsDocument {
+    schema_version: u32,
+    settings: RelaySettings,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -467,7 +477,11 @@ fn collect_quota_listings() -> Vec<ProviderQuotaList> {
 }
 
 fn quota_listing_for(adapter: &dyn ProviderAdapter) -> ProviderQuotaList {
-    quota_listing_from_results(adapter.id(), adapter.quota(), adapter.plan_label())
+    let observed = quota_cache::global_observed_quota_cache().snapshots_for_provider(adapter.id());
+    let merged = adapter
+        .quota()
+        .map(|primary| quota_cache::merge_quota_snapshots(primary, observed));
+    quota_listing_from_results(adapter.id(), merged, adapter.plan_label())
 }
 
 fn quota_listing_from_results(
@@ -658,6 +672,7 @@ fn route_rule_field_category(field: RouteRuleField) -> &'static str {
         RouteRuleField::ProviderId => "invalid provider id",
         RouteRuleField::TargetModel => "invalid target model",
         RouteRuleField::MaxUtilization => "invalid quota ceiling",
+        RouteRuleField::ReasoningBudget => "invalid reasoning budget",
     }
 }
 
@@ -679,15 +694,97 @@ fn route_rules_write_error(issue: RouteRulesValidationError) -> Error {
     }
 }
 
+/// Return persisted user defaults for the local relay (FR-9).
+#[tauri::command]
+pub fn get_relay_settings() -> Result<RelaySettings> {
+    load_relay_settings(&relay_settings_path()?)
+}
+
+/// Atomically persist validated user defaults for the local relay (FR-9).
+#[tauri::command]
+pub fn update_relay_settings(settings: RelaySettings) -> Result<()> {
+    save_relay_settings_at(&relay_settings_path()?, settings)
+}
+
+fn relay_settings_path() -> Result<PathBuf> {
+    crate::paths::project_dirs()
+        .map(|dirs| dirs.data_dir().join(RELAY_SETTINGS_FILE))
+        .ok_or_else(|| Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: "the application data directory could not be resolved".to_owned(),
+        })
+}
+
+fn load_relay_settings(path: &Path) -> Result<RelaySettings> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RelaySettings::default())
+        }
+        Err(error) => return Err(crate::fsx::io_at(path, error)),
+    };
+    let document: RelaySettingsDocument =
+        serde_json::from_slice(&bytes).map_err(|_| Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: format!("{}: invalid or unsupported relay settings", path.display()),
+        })?;
+    if document.schema_version != RELAY_SETTINGS_SCHEMA_VERSION {
+        return Err(Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: format!("{}: unsupported relay settings version", path.display()),
+        });
+    }
+    if document
+        .settings
+        .default_reasoning_budget
+        .as_ref()
+        .is_some_and(|budget| !router::reasoning_budget_is_valid(budget))
+    {
+        return Err(Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: format!("{}: invalid default reasoning budget", path.display()),
+        });
+    }
+    Ok(document.settings)
+}
+
+fn save_relay_settings_at(path: &Path, settings: RelaySettings) -> Result<()> {
+    let _existing = load_relay_settings(path)?;
+    if settings
+        .default_reasoning_budget
+        .as_ref()
+        .is_some_and(|budget| !router::reasoning_budget_is_valid(budget))
+    {
+        return Err(Error::ConfigWrite {
+            provider: "relay".to_owned(),
+            reason: "invalid default reasoning budget".to_owned(),
+        });
+    }
+    let document = RelaySettingsDocument {
+        schema_version: RELAY_SETTINGS_SCHEMA_VERSION,
+        settings,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&document)?;
+    bytes.push(b'\n');
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        crate::fsx::create_dir_all_private(parent)?;
+    }
+    crate::fsx::write_atomic(path, &bytes)
+}
+
 /// Start the rule-driven relay with its safe default loopback configuration.
 ///
-/// Rules come only from the validated durable native document. No listener
-/// configuration, account target, or authentication token crosses IPC, and
-/// the legacy singleton target can never become an implicit fallback.
+/// Rules and FR-9 defaults come only from validated durable native documents.
+/// No listener configuration, account target, or authentication token crosses
+/// IPC, and the legacy singleton target can never become an implicit fallback.
 #[tauri::command]
 pub async fn start_relay() -> Result<RelayStatus> {
     let rules = load_route_rules(&route_rules_path()?)?;
-    relay::start_routed_relay(rules).await
+    let settings = load_relay_settings(&relay_settings_path()?)?;
+    relay::start_routed_relay_with_settings(rules, settings).await
 }
 
 /// Stop the relay listener and return its resulting state.
@@ -740,6 +837,8 @@ pub fn invoke_handler<R: tauri::Runtime>(
         list_quota,
         list_route_rules,
         replace_route_rules,
+        get_relay_settings,
+        update_relay_settings,
         start_relay,
         stop_relay,
         relay_status,
@@ -909,6 +1008,7 @@ mod tests {
             provider_id: provider_id.to_owned(),
             target_model: target_model.to_owned(),
             max_utilization: None,
+            reasoning_budget: None,
         }
     }
 
@@ -1377,5 +1477,35 @@ mod tests {
             !metadata_path.exists(),
             "inert operations must not create metadata"
         );
+    }
+
+    #[test]
+    fn relay_settings_roundtrip_and_refuse_corrupt_or_oversized_budget() {
+        use crate::model::{ReasoningBudgetConfig, ReasoningEffort};
+
+        let temp = tempfile::tempdir().expect("relay settings TempDir");
+        let path = temp.path().join("private/relay-settings.json");
+        assert_eq!(
+            load_relay_settings(&path).expect("missing file defaults empty"),
+            RelaySettings::default()
+        );
+
+        let settings = RelaySettings {
+            default_reasoning_budget: Some(ReasoningBudgetConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+        };
+        save_relay_settings_at(&path, settings.clone()).expect("save effort");
+        assert_eq!(load_relay_settings(&path).expect("read effort"), settings);
+
+        let invalid = RelaySettings {
+            default_reasoning_budget: Some(ReasoningBudgetConfig::BudgetTokens {
+                budget_tokens: 9_999_999,
+            }),
+        };
+        assert!(save_relay_settings_at(&path, invalid).is_err());
+
+        fs::write(&path, b"{not valid json").expect("corrupt");
+        assert!(save_relay_settings_at(&path, RelaySettings::default()).is_err());
     }
 }
