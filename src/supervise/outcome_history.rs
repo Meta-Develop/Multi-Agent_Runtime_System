@@ -1554,6 +1554,12 @@ fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
     if observed != &binding.requested_candidate {
         return None;
     }
+    // Neither immutable Antigravity template renders reasoning effort and
+    // `init.model` lacks backend served-model provenance, so exclude legacy
+    // version-1 Antigravity observations synthesized from requested inputs.
+    if observed.runtime == "antigravity" || row.requested_runtime == "antigravity" {
+        return None;
+    }
     let requested_effort = match binding.requested_candidate.effort {
         crate::selection::ReasoningEffort::None => "none",
         crate::selection::ReasoningEffort::Minimal => "minimal",
@@ -2179,6 +2185,26 @@ mod tests {
         );
         assert!(observed_candidate.is_none());
         assert_eq!(cost, Some(6_750));
+
+        // Legacy version-1 Antigravity rows that still carry an observed_candidate
+        // synthesized from requested effort and init.model must be excluded from
+        // numeric calibration projection.
+        let mut legacy_row = fixture();
+        let legacy_candidate = CandidateKey {
+            runtime: "antigravity".to_string(),
+            model: "gemini-4-carbon-medium".to_string(),
+            effort: ReasoningEffort::Medium,
+        };
+        legacy_row.requested_runtime = "antigravity".to_string();
+        legacy_row.requested_model = Some("gemini-4-carbon-medium".to_string());
+        legacy_row.requested_effort = Some("medium".to_string());
+        legacy_row.observed_candidate = Some(legacy_candidate.clone());
+        legacy_row
+            .selection
+            .as_mut()
+            .expect("selection")
+            .requested_candidate = legacy_candidate;
+        assert!(project_numeric_row(&legacy_row).is_none());
         Ok(())
     }
 
