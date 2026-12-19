@@ -3867,44 +3867,6 @@ mod cursor_managed_usage_evidence {
                 report.reasons.contains(&BudgetReason::MissingActualCost),
                 expired_at_settlement
             );
-            if !expired_at_settlement {
-                // Without verified `actual_provider_model`, settlement must never
-                // promote the requested model to served or fabricate contract USD cost.
-                let mut unserved_ledger = RunBudgetLedger::new(budget.limits).unwrap();
-                unserved_ledger.operator_pricing = Some(view.clone());
-                let DispatchBudgetAdmission::Admitted(mut unserved_held) = reserve_dispatch_budget(
-                    &plan,
-                    &budget,
-                    &unserved_ledger,
-                    (AgentRole::Worker, SupervisorRuntime::Cursor),
-                    &command,
-                )
-                .unwrap() else {
-                    panic!("matching Cursor contract admission for unserved model check")
-                };
-                unserved_held
-                    .mark_invoked_for_runtime(SupervisorRuntime::Cursor)
-                    .unwrap();
-                let unserved_settled = unserved_held
-                    .settle_bound_runtime(&fixture(&command), &command)
-                    .unwrap();
-                assert_eq!(
-                    unserved_settled.reliability,
-                    DispatchUsageReliability::Reliable
-                );
-                assert_eq!(unserved_settled.model, None);
-                assert_eq!(unserved_settled.cost_usd, None);
-                let unserved_report = unserved_ledger.report().unwrap();
-                assert!(!unserved_report.cost_complete);
-                assert!(unserved_report
-                    .reasons
-                    .contains(&BudgetReason::MissingActualCost));
-                assert_eq!(
-                    unserved_report.charges[0].pricing.basis,
-                    ChargePricingBasis::Unpriced
-                );
-                assert_eq!(unserved_report.charges[0].pricing.model, None);
-            }
             drop(held);
             drop(ledger);
             let history = WorkspaceBudgetLedger::open_or_create(temp.path()).unwrap();
@@ -3944,6 +3906,105 @@ mod cursor_managed_usage_evidence {
                 None,
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cursor_settlement_without_verified_actual_model_leaves_contract_cost_incomplete() {
+        use crate::budget_ledger::{bind_rolling_budget, RollingBudgetQuota};
+        use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+        let temp = tempfile::tempdir().unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        let run_id = "synthetic-cursor-pricing-unserved-model";
+        let selected = SelectedAccountBinding {
+            provider_id: "cursor".into(),
+            account_id: "synthetic-cursor-account".into(),
+            account_incarnation: "synthetic-cursor-incarnation".into(),
+            selection_revision: 1,
+        };
+        crate::account_authority::record_observed_cursor_selection(
+            Some(run_id),
+            "cursor",
+            Some("synthetic-authority".into()),
+            Some(&selected),
+        );
+        let _rolling = bind_rolling_budget(
+            temp.path(),
+            RollingBudgetQuota {
+                max_tokens: None,
+                max_cost_usd: Some(1.0),
+                window_seconds: 3600,
+            },
+            run_id,
+        )
+        .unwrap();
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "model_pricing": {"synthetic-cursor-model": {
+                "input_usd_per_million_tokens": 2.0,
+                "output_usd_per_million_tokens": 3.0
+            }}
+        }))
+        .unwrap();
+        let input = operator_pricing::synthetic_input(&plan, &selected.account_id).unwrap();
+        let input = serde_json::to_value(input).unwrap();
+        let mut contract: Value =
+            serde_json::from_str(input["contract_json"].as_str().unwrap()).unwrap();
+        contract["scopes"][0]["runtime"] = json!("cursor");
+        let source = json!({
+            "pricing_contract": contract,
+            "pricing_plan_id": "synthetic-plan",
+            "model_pricing": plan.model_pricing,
+        });
+        let view = operator_pricing::load(&source.to_string(), &mut plan)
+            .unwrap()
+            .unwrap()
+            .bind(run_id)
+            .unwrap();
+        let budget = SupervisorBudgetConfig {
+            worker_live_token_limits: BTreeMap::new(),
+            limits: RunBudgetLimits {
+                hard_cost_usd: Some(1.0),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([(AgentRole::Worker, 64)]),
+        };
+        let mut ledger = RunBudgetLedger::new(budget.limits).unwrap();
+        ledger.operator_pricing = Some(view);
+        let mut command = command(temp.path());
+        command.model = Some("synthetic-cursor-model".into());
+        let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+            &plan,
+            &budget,
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::Cursor),
+            &command,
+        )
+        .unwrap() else {
+            panic!("matching Cursor contract admission for unserved model check")
+        };
+        held.mark_invoked_for_runtime(SupervisorRuntime::Cursor)
+            .unwrap();
+        let settled = held
+            .settle_bound_runtime(&fixture(&command), &command)
+            .unwrap();
+        assert_eq!(settled.reliability, DispatchUsageReliability::Reliable);
+        assert_eq!(settled.model, None);
+        assert_eq!(settled.cost_usd, None);
+        let report = ledger.report().unwrap();
+        assert!(!report.cost_complete);
+        assert!(report.reasons.contains(&BudgetReason::MissingActualCost));
+        assert_eq!(
+            report.charges[0].pricing.basis,
+            ChargePricingBasis::Unpriced
+        );
+        assert_eq!(report.charges[0].pricing.model, None);
+        crate::account_authority::record_observed_cursor_selection(
+            Some(run_id),
+            "cursor",
+            None,
+            None,
+        );
     }
 
     #[test]
