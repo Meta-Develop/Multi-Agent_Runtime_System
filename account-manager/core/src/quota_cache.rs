@@ -208,6 +208,33 @@ impl ObservedQuotaCache {
         }
     }
 
+    /// Return non-expired observed snapshots for `(provider_id, account_id)`
+    /// matching the exact optional `account_incarnation`.
+    pub fn snapshots_for_account_incarnation_at(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Vec<QuotaSnapshot> {
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter(|(key, snapshot)| {
+                key.provider_id == provider_id
+                    && key.account_id == account_id
+                    && key.account_incarnation.as_deref() == incarnation
+                    && !snapshot_is_expired_at(snapshot, now)
+            })
+            .map(|(_, snapshot)| snapshot.clone())
+            .collect()
+    }
+
     /// Return non-expired observed snapshots currently held for `provider_id` at `now`.
     pub fn snapshots_for_provider_at(
         &self,

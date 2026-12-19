@@ -1,5 +1,7 @@
 import type { ProviderQuotaList, QuotaSnapshot } from '@/types'
 
+const MAX_SNAPSHOT_AGE_WITHOUT_RESET_MS = 15 * 60 * 1000
+
 /** A compact gauge for the most consumed reported window of this account. */
 export default function AccountWindow({
   accountId,
@@ -18,18 +20,24 @@ export default function AccountWindow({
   const nowMs = Date.now()
   let tightest: QuotaSnapshot | undefined
   for (const snapshot of result.snapshots) {
-    const resetMs =
-      snapshot.resetsAt !== null && snapshot.resetsAt !== ''
-        ? Date.parse(snapshot.resetsAt)
-        : Number.NaN
     if (
       snapshot.accountId !== accountId ||
       !Number.isFinite(snapshot.utilization) ||
       snapshot.utilization < 0 ||
-      snapshot.utilization > 1 ||
-      (Number.isFinite(resetMs) && resetMs <= nowMs)
+      snapshot.utilization > 1
     )
       continue
+    if (snapshot.resetsAt !== null && snapshot.resetsAt !== '') {
+      const resetMs = Date.parse(snapshot.resetsAt)
+      if (!Number.isFinite(resetMs) || resetMs <= nowMs) continue
+    } else {
+      const capturedMs = Date.parse(snapshot.capturedAt)
+      if (
+        !Number.isFinite(capturedMs) ||
+        nowMs - capturedMs > MAX_SNAPSHOT_AGE_WITHOUT_RESET_MS
+      )
+        continue
+    }
     if (!tightest || snapshot.utilization > tightest.utilization)
       tightest = snapshot
   }

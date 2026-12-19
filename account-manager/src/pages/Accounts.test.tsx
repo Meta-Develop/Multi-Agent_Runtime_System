@@ -24,13 +24,15 @@ import type {
 describe('Accounts page', () => {
   it('opens a provider from its quota card and binds each gauge to its account', async () => {
     const user = userEvent.setup()
+    const freshCapturedAt = new Date(Date.now() - 60_000).toISOString()
+    const staleCapturedAt = new Date(Date.now() - 16 * 60_000).toISOString()
     const snapshot = {
       accountId: 'work',
       model: null,
       utilization: 0.205,
       windowLabel: '5 hours',
       resetsAt: null,
-      capturedAt: '2026-11-30T00:00:00Z',
+      capturedAt: freshCapturedAt,
       source: 'api' as const,
     }
     stubInvoke({
@@ -52,6 +54,12 @@ describe('Accounts page', () => {
             { ...snapshot, utilization: 0 },
             snapshot,
             { ...snapshot, utilization: 1.2 },
+            {
+              ...snapshot,
+              accountId: 'other',
+              utilization: 0.9,
+              capturedAt: staleCapturedAt,
+            },
           ],
         },
       ],

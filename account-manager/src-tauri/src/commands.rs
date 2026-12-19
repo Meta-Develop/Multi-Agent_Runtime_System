@@ -552,9 +552,20 @@ fn delete_account_with_authority(
             Ok(())
         }
         Err(Error::UnknownAccount(_)) => {
-            let registered = registry.load()?;
-            ensure_no_registered_path_alias(registry, &registered, provider_id, account_id)?;
-            adapter.delete_account(account_id)?;
+            // Hold the registry lock across alias verification and legacy disk
+            // removal so concurrent enrollment cannot race ownership changes.
+            registry.with_registry_lock(|registered| {
+                if registered
+                    .iter()
+                    .any(|account| account.provider_id == provider_id && account.id == account_id)
+                {
+                    return Err(Error::AccountAuthorityBusy {
+                        reason: "account was concurrently registered; retry deletion".to_owned(),
+                    });
+                }
+                ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
+                adapter.delete_account(account_id)
+            })?;
             quota_cache::global_observed_quota_cache().invalidate_account(provider_id, account_id);
             Ok(())
         }

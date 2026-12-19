@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 
 use super::targets::{
     resolve_routed_targets_from_authority, LeasedRelayBinding, ResolvedRoutedTargets,
+    ResolvedTargetEntry,
 };
 use super::{
     translate_request, translate_response, RelayConfig, SourceEvent,
@@ -288,6 +289,17 @@ impl RoutedRelayTarget {
 /// request and the router validates every numeric snapshot before using it.
 pub trait RelayQuotaSource: Send + Sync + 'static {
     fn snapshot(&self) -> Vec<ProviderQuotaList>;
+
+    /// Incarnation-scoped snapshot for the exact `(provider_id, account_id, incarnation)`
+    /// bindings currently routed by the relay. Defaults to [`Self::snapshot`] for
+    /// custom/test quota sources.
+    fn snapshot_for_incarnations(
+        &self,
+        bound_accounts: &[(String, String, Option<String>)],
+    ) -> Vec<ProviderQuotaList> {
+        let _ = bound_accounts;
+        self.snapshot()
+    }
 }
 
 /// Production quota source backed strictly by the in-memory disposable
@@ -303,7 +315,46 @@ impl RelayQuotaSource for AdapterQuotaSource {
             .into_iter()
             .map(|adapter| {
                 let provider_id = adapter.id();
-                let snapshots = cache.snapshots_for_provider_at(provider_id, now);
+                // Without incarnation bindings, only expose unbound observations (`None`).
+                let snapshots = cache.snapshots_for_provider_incarnations_at(provider_id, &[], now);
+                ProviderQuotaList {
+                    provider_id: provider_id.to_owned(),
+                    plan_label: None,
+                    outcome: if snapshots.is_empty() {
+                        QuotaListOutcome::NoSignal
+                    } else {
+                        QuotaListOutcome::Available
+                    },
+                    snapshots,
+                }
+            })
+            .collect()
+    }
+
+    fn snapshot_for_incarnations(
+        &self,
+        bound_accounts: &[(String, String, Option<String>)],
+    ) -> Vec<ProviderQuotaList> {
+        let cache = global_observed_quota_cache();
+        let now = OffsetDateTime::now_utc();
+        let mut by_provider: HashMap<&str, Vec<crate::model::QuotaSnapshot>> = HashMap::new();
+        for (provider_id, account_id, incarnation) in bound_accounts {
+            let snapshots = cache.snapshots_for_account_incarnation_at(
+                provider_id,
+                account_id,
+                incarnation.as_deref(),
+                now,
+            );
+            by_provider
+                .entry(provider_id.as_str())
+                .or_default()
+                .extend(snapshots);
+        }
+        providers::registry()
+            .into_iter()
+            .map(|adapter| {
+                let provider_id = adapter.id();
+                let snapshots = by_provider.remove(provider_id).unwrap_or_default();
                 ProviderQuotaList {
                     provider_id: provider_id.to_owned(),
                     plan_label: None,
@@ -467,14 +518,35 @@ enum RelayRequestMode {
     Routed(RoutedServerState),
 }
 
+enum BoundRelayTarget {
+    Explicit(Arc<RelayTarget>),
+    Managed {
+        target: Arc<RelayTarget>,
+        leased: LeasedRelayBinding,
+    },
+}
+
+impl BoundRelayTarget {
+    fn target(&self) -> Arc<RelayTarget> {
+        match self {
+            Self::Explicit(target) | Self::Managed { target, .. } => Arc::clone(target),
+        }
+    }
+
+    fn incarnation(&self) -> Option<&str> {
+        match self {
+            Self::Explicit(_) => None,
+            Self::Managed { leased, .. } => Some(leased.binding.account_incarnation.as_str()),
+        }
+    }
+}
+
 struct RoutedServerState {
     rules: Vec<RouteRule>,
     settings: RelaySettings,
     accounts: Vec<RouteAccount>,
-    targets: HashMap<(String, String), Arc<RelayTarget>>,
+    targets: HashMap<(String, String), BoundRelayTarget>,
     authority_registry: Option<Arc<StoredAccountRegistry>>,
-    leased_bindings: HashMap<String, LeasedRelayBinding>,
-    env_target_providers: HashSet<String>,
     quota_source: Arc<dyn RelayQuotaSource>,
     observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
@@ -499,23 +571,52 @@ impl RoutedServerState {
             return Err(relay_error("relay default reasoning budget is invalid"));
         }
 
-        let (targets, leased_bindings, env_target_providers) = resolved.into_parts();
+        let entries = resolved.into_entries();
         let mut providers = HashSet::new();
-        let mut accounts = Vec::with_capacity(targets.len());
-        let mut target_map = HashMap::with_capacity(targets.len());
-        for binding in targets {
-            if !providers.insert(binding.provider_id.clone()) {
+        let mut accounts = Vec::with_capacity(entries.len());
+        let mut target_map = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            let (provider_id, account_id, bound) = match entry {
+                ResolvedTargetEntry::Explicit(binding) => (
+                    binding.provider_id,
+                    binding.account_id,
+                    BoundRelayTarget::Explicit(binding.target),
+                ),
+                ResolvedTargetEntry::Managed { target, leased } => {
+                    if authority_registry.is_none() {
+                        return Err(relay_error(
+                            "managed routed relay targets require an active account authority",
+                        ));
+                    }
+                    if leased.binding.provider_id != target.provider_id
+                        || leased.binding.account_id != target.account_id
+                    {
+                        return Err(relay_error(
+                            "managed routed relay target does not match its leased account binding",
+                        ));
+                    }
+                    (
+                        target.provider_id,
+                        target.account_id,
+                        BoundRelayTarget::Managed {
+                            target: target.target,
+                            leased,
+                        },
+                    )
+                }
+            };
+            if !providers.insert(provider_id.clone()) {
                 return Err(relay_error(
                     "routed relay target configuration is ambiguous",
                 ));
             }
             let account = RouteAccount {
-                provider_id: binding.provider_id,
-                account_id: binding.account_id,
+                provider_id,
+                account_id,
             };
             target_map.insert(
                 (account.provider_id.clone(), account.account_id.clone()),
-                binding.target,
+                bound,
             );
             accounts.push(account);
         }
@@ -529,73 +630,60 @@ impl RoutedServerState {
             ));
         }
 
-        let leased_map: HashMap<String, LeasedRelayBinding> = leased_bindings
-            .into_iter()
-            .map(|leased| (leased.binding.provider_id.clone(), leased))
-            .collect();
-
-        // Fail closed at startup: every managed (non-env) target must hold a
-        // matching live lease bound to an active authority registry.
-        for account in &accounts {
-            if env_target_providers.contains(&account.provider_id) {
-                continue;
-            }
-            if authority_registry.is_none() {
-                return Err(relay_error(
-                    "managed routed relay targets require an active account authority",
-                ));
-            }
-            let Some(leased) = leased_map.get(&account.provider_id) else {
-                return Err(relay_error(
-                    "managed routed relay target is missing its authority lease",
-                ));
-            };
-            if leased.binding.account_id != account.account_id {
-                return Err(relay_error(
-                    "managed routed relay target does not match its leased account binding",
-                ));
-            }
-        }
-
         Ok(Self {
             rules,
             settings,
             accounts,
             targets: target_map,
             authority_registry,
-            leased_bindings: leased_map,
-            env_target_providers,
             quota_source,
             observed_quotas,
             router: Mutex::new(RouterState::default()),
         })
     }
 
-    fn target(&self, selection: &RouteSelection) -> Option<Arc<RelayTarget>> {
+    fn bound_target(&self, selection: &RouteSelection) -> Option<&BoundRelayTarget> {
         self.targets
             .get(&(selection.provider_id.clone(), selection.account_id.clone()))
-            .cloned()
+    }
+
+    fn bound_accounts_with_incarnations(&self) -> Vec<(String, String, Option<String>)> {
+        self.accounts
+            .iter()
+            .map(|account| {
+                let incarnation = self
+                    .targets
+                    .get(&(account.provider_id.clone(), account.account_id.clone()))
+                    .and_then(BoundRelayTarget::incarnation)
+                    .map(str::to_owned);
+                (
+                    account.provider_id.clone(),
+                    account.account_id.clone(),
+                    incarnation,
+                )
+            })
+            .collect()
     }
 
     /// Revalidate that a leased managed account binding still matches the live
     /// configured authority (`account_id`, `account_incarnation`, and
     /// `selection_revision`) before issuing an upstream request.
     ///
-    /// Explicit environment targets bypass registry revalidation; any non-env
-    /// target fails closed when its lease or authority is absent.
-    async fn verify_active_binding(&self, provider_id: &str) -> bool {
-        if self.env_target_providers.contains(provider_id) {
-            return true;
-        }
-        let Some(leased) = self.leased_bindings.get(provider_id) else {
+    /// Explicit environment targets bypass registry revalidation; managed
+    /// targets fail closed if their authority or selection changed.
+    async fn verify_active_binding(&self, selection: &RouteSelection) -> bool {
+        let Some(bound) = self.bound_target(selection) else {
             return false;
+        };
+        let BoundRelayTarget::Managed { leased, .. } = bound else {
+            return true;
         };
         let Some(registry) = self.authority_registry.as_ref() else {
             return false;
         };
         let registry = Arc::clone(registry);
         let expected = leased.binding.clone();
-        let provider_id = provider_id.to_owned();
+        let provider_id = selection.provider_id.clone();
         tokio::task::spawn_blocking(move || match registry.selected_binding(&provider_id) {
             Ok(Some(current)) => current == expected,
             _ => false,
@@ -604,10 +692,9 @@ impl RoutedServerState {
         .unwrap_or(false)
     }
 
-    fn incarnation_for_provider(&self, provider_id: &str) -> Option<&str> {
-        self.leased_bindings
-            .get(provider_id)
-            .map(|leased| leased.binding.account_incarnation.as_str())
+    fn incarnation_for_selection(&self, selection: &RouteSelection) -> Option<&str> {
+        self.bound_target(selection)
+            .and_then(BoundRelayTarget::incarnation)
     }
 }
 
@@ -1126,7 +1213,10 @@ async fn handle_routed_request(
         Ok(model) => model,
         Err(error) => return translation_error(error),
     };
-    let quotas = routed.quota_source.snapshot();
+    let bound_incarnations = routed.bound_accounts_with_incarnations();
+    let quotas = routed
+        .quota_source
+        .snapshot_for_incarnations(&bound_incarnations);
     let mut start_index = 0;
     let mut last_rate_limit = None;
 
@@ -1149,15 +1239,18 @@ async fn handle_routed_request(
                 return last_rate_limit.unwrap_or_else(|| routed_selection_error(error));
             }
         };
-        let Some(target) = routed.target(&selection) else {
+        let Some(bound) = routed.bound_target(&selection) else {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "selected routing target is unavailable",
             );
         };
-        if let Some(throttle_until) = routed.observed_quotas.throttle_until_at(
+        let target = bound.target();
+        let incarnation = routed.incarnation_for_selection(&selection);
+        if let Some(throttle_until) = routed.observed_quotas.throttle_until_for_incarnation_at(
             &selection.provider_id,
             &selection.account_id,
+            incarnation,
             now,
         ) {
             {
@@ -1167,7 +1260,7 @@ async fn handle_routed_request(
             start_index = selection.rule_index.saturating_add(1);
             continue;
         }
-        if !routed.verify_active_binding(&selection.provider_id).await {
+        if !routed.verify_active_binding(&selection).await {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "selected account binding changed; restart relay to refresh credentials",
@@ -1219,7 +1312,6 @@ async fn handle_routed_request(
         };
 
         let observed_at = OffsetDateTime::now_utc();
-        let incarnation = routed.incarnation_for_provider(&selection.provider_id);
         let header_snapshots = parse_rate_limit_headers(
             upstream.headers(),
             &selection.account_id,
@@ -2610,8 +2702,92 @@ mod tests {
             .await
             .expect("refused");
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let refused_body = refused.text().await.expect("refused body");
+        assert!(refused_body.contains("selected account binding changed"));
 
         let _ = server.stop().await;
+
+        // Restarting the relay on `acct-b` enforces cached 429 cooldowns strictly
+        // for `acct-b`'s live incarnation, ignoring stale predecessor incarnations.
+        let acct_b = registry.account("codex-cli", "acct-b").expect("acct b");
+        cache.record_throttle_until_for_incarnation(
+            "codex-cli",
+            "acct-b",
+            Some("stale-incarnation"),
+            OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        );
+        let mut resolved_b = resolve_routed_targets_from_authority(
+            &[RouteRule {
+                match_model: "work-*".to_owned(),
+                provider_id: "codex-cli".to_owned(),
+                target_model: "gpt-5".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            }],
+            Vec::new(),
+            Some(registry.as_ref()),
+            Some(dir.path()),
+            None,
+        )
+        .expect("resolve b");
+        resolved_b.rebind_provider_target_for_test(
+            "codex-cli",
+            RoutedRelayTarget::new(
+                "codex-cli",
+                "acct-b",
+                RelayTarget::new(
+                    &format!("http://{addr}/"),
+                    WireFormat::OpenAiChatCompletions,
+                )
+                .expect("target b"),
+            )
+            .expect("routed b"),
+        );
+        let server_b = RelayServer::start_routed_with_authority(
+            ephemeral_loopback(),
+            vec![RouteRule {
+                match_model: "work-*".to_owned(),
+                provider_id: "codex-cli".to_owned(),
+                target_model: "gpt-5".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            }],
+            RelaySettings::default(),
+            resolved_b,
+            Some(Arc::clone(&registry)),
+            Arc::new(AdapterQuotaSource),
+            Arc::clone(&cache),
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start relay b");
+        let url_b = format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            server_b.status().port
+        );
+        let ok_b = client
+            .post(&url_b)
+            .json(&payload)
+            .send()
+            .await
+            .expect("ok b");
+        assert_eq!(ok_b.status(), StatusCode::OK);
+
+        cache.record_throttle_until_for_incarnation(
+            "codex-cli",
+            "acct-b",
+            Some(&acct_b.account_incarnation),
+            OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        );
+        let throttled_b = client
+            .post(&url_b)
+            .json(&payload)
+            .send()
+            .await
+            .expect("throttled b");
+        assert_eq!(throttled_b.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let _ = server_b.stop().await;
         upstream_task.abort();
     }
 }
