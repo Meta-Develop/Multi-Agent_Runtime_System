@@ -232,7 +232,7 @@ export function computeQuotaUtilizationSummary(
       return Number.isFinite(expiryMs) && expiryMs > nowMs
     })
     const distinctOwners = new Set(
-      freshSnapshots.map(
+      provider.snapshots.map(
         (snap) =>
           `${snap.accountId}\0${normalizeRegisteredIncarnation(snap.accountIncarnation) ?? ''}`,
       ),

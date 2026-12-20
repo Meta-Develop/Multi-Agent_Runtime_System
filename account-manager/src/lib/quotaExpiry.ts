@@ -5,19 +5,15 @@ export const MAX_SNAPSHOT_AGE_WITHOUT_RESET_MS = 15 * 60 * 1000
 const MAX_TIMEOUT_MS = 2_147_483_647
 
 /**
- * Normalize an account incarnation token for quota attribution.
- *
- * Unregistered `legacy:...` slot tokens represent filesystem identity rather
- * than a registered authority incarnation, so they normalize to `null` just
- * like ambient/unregistered rows.
+ * Normalize an account incarnation or legacy-slot identity token for exact
+ * quota and plan attribution.
  */
 export function normalizeRegisteredIncarnation(
   value?: string | null,
 ): string | null {
   if (!value) return null
   const trimmed = value.trim()
-  if (trimmed === '' || trimmed.startsWith('legacy:')) return null
-  return trimmed
+  return trimmed === '' ? null : trimmed
 }
 
 /**

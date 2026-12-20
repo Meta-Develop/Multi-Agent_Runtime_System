@@ -169,10 +169,11 @@ impl CodexCliAdapter {
         self
     }
 
-    /// Resolve the verified active account ID currently represented by the live
-    /// `~/.codex` home. Fails closed when listing fails or the live auth file is
-    /// damaged; returns `Ok(None)` when no active live identity is established.
-    fn active_ambient_account_id(&self) -> Result<Option<String>> {
+    /// Resolve the verified active account `(id, account_incarnation)` currently
+    /// represented by the live `~/.codex` home. Fails closed when listing fails
+    /// or the live auth file is damaged; returns `Ok(None)` when no active live
+    /// identity is established.
+    fn active_ambient_account(&self) -> Result<Option<(String, Option<String>)>> {
         let (accounts, live_error) = self.list_accounts_detailed()?;
         if let Some(error) = live_error {
             return Err(error);
@@ -180,7 +181,7 @@ impl CodexCliAdapter {
         Ok(accounts
             .into_iter()
             .find(|account| account.is_active)
-            .map(|account| account.id))
+            .map(|account| (account.id, account.account_incarnation)))
     }
 
     /// Non-secret SHA-256 fingerprint of the live Codex `auth.json` bytes used
@@ -296,20 +297,27 @@ impl CodexCliAdapter {
         let Some(before_fingerprint) = self.ambient_auth_identity_fingerprint(&codex_home)? else {
             return Ok((Vec::new(), None));
         };
-        let Some(before_account_id) = self.active_ambient_account_id()? else {
+        let Some((before_account_id, before_incarnation)) = self.active_ambient_account()? else {
             return Ok((Vec::new(), None));
         };
-        let result = self.probe_rate_limits_at(&before_account_id, &codex_home, None)?;
+        let (mut snapshots, plan) =
+            self.probe_rate_limits_at(&before_account_id, &codex_home, None)?;
         let Some(after_fingerprint) = self.ambient_auth_identity_fingerprint(&codex_home)? else {
             return Ok((Vec::new(), None));
         };
-        let Some(after_account_id) = self.active_ambient_account_id()? else {
+        let Some((after_account_id, after_incarnation)) = self.active_ambient_account()? else {
             return Ok((Vec::new(), None));
         };
-        if before_fingerprint != after_fingerprint || before_account_id != after_account_id {
+        if before_fingerprint != after_fingerprint
+            || before_account_id != after_account_id
+            || before_incarnation != after_incarnation
+        {
             return Ok((Vec::new(), None));
         }
-        Ok(result)
+        for snapshot in &mut snapshots {
+            snapshot.account_incarnation = before_incarnation.clone();
+        }
+        Ok((snapshots, plan))
     }
 
     /// Collect rate-limit snapshots and plan label in one bounded probe for a

@@ -225,6 +225,14 @@ describe('analytics pure helpers', () => {
     expect(summary.entries.every((entry) => entry.planLabel === null)).toBe(
       true,
     )
+    // Expiring one account's snapshot must not reassign an ownerless plan label
+    // to the remaining account.
+    const afterOneExpired = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-18T01:30:00Z'),
+    )
+    expect(afterOneExpired.entries).toHaveLength(1)
+    expect(afterOneExpired.entries[0]?.planLabel).toBeNull()
   })
 
   it('attributes planLabel only to its explicit owner and drops expired snapshots', () => {
