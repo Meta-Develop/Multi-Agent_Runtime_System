@@ -840,20 +840,22 @@ fn quota_listing_for_with_cache(
     let mut live_incarnations_for_cache = snapshot.live_incarnations.clone();
 
     let (primary_snapshots, plan_label, ambient_owner) = if adapter.id() == "codex-cli" {
-        match selected {
+        let owned_codex_adapter = if codex_override.is_none() {
+            registry
+                .metadata_path()
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(CodexCliAdapter::for_authority_root)
+        } else {
+            None
+        };
+        let codex_adapter = codex_override.or(owned_codex_adapter.as_ref());
+
+        let selected_result = match selected {
             Some(account) => {
-                let probe_result = if let Some(custom) = codex_override {
-                    custom.quota_and_plan_for_account_verified(account, None)
-                } else {
-                    match registry
-                        .metadata_path()
-                        .parent()
-                        .filter(|path| !path.as_os_str().is_empty())
-                    {
-                        Some(data_dir) => CodexCliAdapter::for_authority_root(data_dir)
-                            .quota_and_plan_for_account_verified(account, None),
-                        None => Ok(providers::codex_cli::ManagedQuotaObservation::Unverified),
-                    }
+                let probe_result = match codex_adapter {
+                    Some(codex) => codex.quota_and_plan_for_account_verified(account, None),
+                    None => Ok(providers::codex_cli::ManagedQuotaObservation::Unverified),
                 };
                 match probe_result {
                     Ok(providers::codex_cli::ManagedQuotaObservation::Verified {
@@ -861,13 +863,31 @@ fn quota_listing_for_with_cache(
                         plan_label,
                         auth_fingerprint,
                     }) => {
-                        cache.reconcile_credential_fingerprint(
+                        match cache.commit_verified_credential_observation(
                             adapter.id(),
                             &account.id,
                             &account.account_incarnation,
                             auth_fingerprint,
-                        );
-                        (Ok(snapshots), Ok(plan_label), None)
+                            snapshots.clone(),
+                            || {
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(account).ok().flatten()
+                                })
+                            },
+                        ) {
+                            quota_cache::VerifiedCredentialCommit::Recorded => {
+                                (Ok(snapshots), Ok(plan_label), None)
+                            }
+                            quota_cache::VerifiedCredentialCommit::StaleCredential => {
+                                (Ok(Vec::new()), Ok(None), None)
+                            }
+                            quota_cache::VerifiedCredentialCommit::Invalidated => {
+                                live_incarnations_for_cache.retain(|(id, inc)| {
+                                    !(id == &account.id && inc == &account.account_incarnation)
+                                });
+                                (Ok(Vec::new()), Ok(None), None)
+                            }
+                        }
                     }
                     Ok(providers::codex_cli::ManagedQuotaObservation::Unverified) => {
                         cache.invalidate_account_incarnation(
@@ -906,7 +926,34 @@ fn quota_listing_for_with_cache(
                     }
                 }
             }
+        };
+
+        // Revalidate every non-selected complete managed Codex account against its
+        // current on-disk `auth.json` fingerprint before exposing any cached
+        // observations, evicting predecessor quota if credentials rotated or vanished.
+        for account in &snapshot.complete_accounts {
+            if selected.is_some_and(|sel| {
+                sel.id == account.id && sel.account_incarnation == account.account_incarnation
+            }) {
+                continue;
+            }
+            let still_valid = cache.reconcile_live_credential_fingerprint(
+                adapter.id(),
+                &account.id,
+                &account.account_incarnation,
+                || {
+                    codex_adapter
+                        .and_then(|codex| codex.managed_auth_fingerprint(account).ok().flatten())
+                },
+            );
+            if !still_valid {
+                live_incarnations_for_cache.retain(|(id, inc)| {
+                    !(id == &account.id && inc == &account.account_incarnation)
+                });
+            }
         }
+
+        selected_result
     } else if let Some(account) = selected {
         (
             adapter.quota_for_account(account),
@@ -956,10 +1003,10 @@ fn quota_listing_for_with_cache(
                 snap.account_incarnation = Some(incarnation.to_owned());
             }
             // Only persist observations into the reusable cross-request cache when
-            // bound to a verified leased incarnation. Unbound ambient observations
-            // are displayed directly for this refresh without poisoning future
-            // ambient identities.
-            if !primary.is_empty() {
+            // bound to a verified leased incarnation. Managed Codex snapshots are
+            // already atomically committed under their credential fingerprint above,
+            // so skip unfenced insertion for `codex-cli`.
+            if adapter.id() != "codex-cli" && !primary.is_empty() {
                 cache.record_all_for_incarnation(adapter.id(), Some(incarnation), primary.clone());
             }
         }
@@ -2744,5 +2791,226 @@ mod tests {
         assert!(!serialized.contains("alice"));
         assert!(!serialized.contains("corp.example"));
         assert!(!serialized.contains('@'));
+    }
+
+    #[test]
+    fn unselected_codex_account_credential_change_or_deletion_evicts_cached_quota() {
+        fn probe_by_account(codex_home: &Path) -> io::Result<Vec<u8>> {
+            let pct = if codex_home.ends_with("acct-a") {
+                42
+            } else {
+                18
+            };
+            Ok(format!(
+                "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{{\"usedPercent\":{pct},\"windowDurationMins\":300}}}}}}}}\n"
+            )
+            .into_bytes())
+        }
+
+        let temp = tempfile::tempdir().expect("isolated unselected codex test");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        for (id, tok) in [("acct-a", "tok-a-1"), ("acct-b", "tok-b-1")] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    crate::model::StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            let slot_dir = data.join("accounts/codex-cli").join(id);
+            fs::create_dir_all(&slot_dir).expect("mkdir");
+            fs::write(
+                slot_dir.join("auth.json"),
+                format!(r#"{{"tokens":{{"access_token":"{tok}","account_id":"{id}"}}}}"#),
+            )
+            .expect("write auth");
+            registry.complete_add("codex-cli", id).expect("complete");
+        }
+        registry
+            .select_complete("codex-cli", "acct-a")
+            .expect("select a");
+
+        let cache = quota_cache::ObservedQuotaCache::new();
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_quota_runner(probe_by_account);
+
+        // 1. Collect quota while acct-a is selected.
+        let first = quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(first.snapshots.len(), 1);
+        assert_eq!(first.snapshots[0].account_id, "acct-a");
+
+        // 2. Select acct-b; unchanged acct-a remains cached and visible alongside acct-b.
+        registry
+            .select_complete("codex-cli", "acct-b")
+            .expect("select b");
+        let both = quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(both.snapshots.len(), 2);
+        assert!(both.snapshots.iter().any(|s| s.account_id == "acct-a"));
+        assert!(both.snapshots.iter().any(|s| s.account_id == "acct-b"));
+
+        // 3. Replace unselected acct-a's auth.json under the same registry incarnation ->
+        // next refresh must evict acct-a's predecessor quota immediately.
+        let slot_a = data.join("accounts/codex-cli/acct-a");
+        fs::write(
+            slot_a.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-a-replaced","account_id":"acct-a-new"}}"#,
+        )
+        .expect("replace acct-a auth");
+        let after_replace =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(after_replace.snapshots.len(), 1);
+        assert_eq!(after_replace.snapshots[0].account_id, "acct-b");
+
+        // 4. Re-collect acct-a under replacement credentials, select acct-b, then delete
+        // unselected acct-a's auth.json -> next refresh must evict and exclude acct-a.
+        registry
+            .select_complete("codex-cli", "acct-a")
+            .expect("reselect a");
+        let repop = quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert!(repop.snapshots.iter().any(|s| s.account_id == "acct-a"));
+        registry
+            .select_complete("codex-cli", "acct-b")
+            .expect("reselect b");
+        fs::remove_file(slot_a.join("auth.json")).expect("delete acct-a auth");
+        let after_delete =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(after_delete.snapshots.len(), 1);
+        assert_eq!(after_delete.snapshots[0].account_id, "acct-b");
+    }
+
+    #[test]
+    fn concurrent_codex_refresh_cannot_resurrect_invalidated_predecessor_quota() {
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        struct RaceState {
+            slot_dir: PathBuf,
+            swapped: bool,
+        }
+        static RACE_STATE: OnceLock<Mutex<Option<RaceState>>> = OnceLock::new();
+
+        fn rotating_probe(codex_home: &Path) -> io::Result<Vec<u8>> {
+            let auth = fs::read_to_string(codex_home.join("auth.json"))?;
+            if auth.contains("tok-initial") {
+                if let Some(lock) = RACE_STATE.get() {
+                    if let Ok(mut guard) = lock.lock() {
+                        if let Some(state) = guard.as_mut() {
+                            if !state.swapped && state.slot_dir == codex_home {
+                                state.swapped = true;
+                                fs::write(
+                                    codex_home.join("auth.json"),
+                                    br#"{"tokens":{"access_token":"tok-replacement","account_id":"acct-2"}}"#,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                Ok(concat!(
+                    "{\"id\":2,\"result\":{\"rateLimits\":{",
+                    "\"limitId\":\"codex\",\"planType\":\"pro\",",
+                    "\"primary\":{\"usedPercent\":88,\"windowDurationMins\":300}",
+                    "}}}\n"
+                )
+                .as_bytes()
+                .to_vec())
+            } else {
+                Ok(concat!(
+                    "{\"id\":2,\"result\":{\"rateLimits\":{",
+                    "\"limitId\":\"codex\",\"planType\":\"team\",",
+                    "\"primary\":{\"usedPercent\":12,\"windowDurationMins\":300}",
+                    "}}}\n"
+                )
+                .as_bytes()
+                .to_vec())
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("isolated concurrent codex refresh");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        let slot_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-initial","account_id":"acct-1"}}"#,
+        )
+        .expect("write initial");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+
+        let cache = Arc::new(quota_cache::ObservedQuotaCache::new());
+        let state_cell = RACE_STATE.get_or_init(|| Mutex::new(None));
+        *state_cell.lock().expect("lock race state") = Some(RaceState {
+            slot_dir: slot_dir.clone(),
+            swapped: false,
+        });
+
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_quota_runner(rotating_probe);
+        let work_meta = registry.account("codex-cli", "work").expect("work meta");
+        let initial_fp = adapter
+            .managed_auth_fingerprint(&work_meta)
+            .expect("initial fp")
+            .expect("some initial fp");
+
+        // Refresh A sees auth rotate mid-probe -> must NOT persist or return 88% predecessor quota.
+        let rotated_refresh =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert!(
+            rotated_refresh.snapshots.is_empty(),
+            "rotated mid-probe refresh must not expose predecessor quota: {:?}",
+            rotated_refresh.snapshots
+        );
+
+        // Next refresh observes replacement credential cleanly and records 12%.
+        let replacement_refresh =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(replacement_refresh.snapshots.len(), 1);
+        assert!((replacement_refresh.snapshots[0].utilization - 0.12).abs() < 1e-6);
+
+        // Even if a stale caller tries to commit predecessor fingerprint afterward,
+        // cache rejects it atomically and retains only the replacement 12% observation.
+        let mut stale_snap = replacement_refresh.snapshots[0].clone();
+        stale_snap.utilization = 0.88;
+        assert_eq!(
+            cache.commit_verified_credential_observation(
+                "codex-cli",
+                "work",
+                &work_meta.account_incarnation,
+                initial_fp,
+                [stale_snap],
+                || adapter.managed_auth_fingerprint(&work_meta).ok().flatten(),
+            ),
+            quota_cache::VerifiedCredentialCommit::StaleCredential
+        );
+        let live = cache.snapshots_for_provider_incarnations(
+            "codex-cli",
+            &[("work".to_owned(), work_meta.account_incarnation)],
+        );
+        assert_eq!(live.len(), 1);
+        assert!((live[0].utilization - 0.12).abs() < 1e-6);
     }
 }

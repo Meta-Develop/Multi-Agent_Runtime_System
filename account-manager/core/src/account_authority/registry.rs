@@ -21,10 +21,11 @@ use super::use_lease::{
 
 static STORED_ACCOUNTS_IN_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Atomically captured live `(account_id, account_incarnation)` pairs paired
-/// with an optional shared [`SelectedUseLease`] on the selected account.
+/// Atomically captured live `Complete` accounts and `(account_id, account_incarnation)`
+/// pairs paired with an optional shared [`SelectedUseLease`] on the selected account.
 pub struct QuotaObservationSnapshot {
     pub live_incarnations: Vec<(String, String)>,
+    pub complete_accounts: Vec<StoredAccountMetadata>,
     pub selected: Option<(StoredAccountMetadata, SelectedUseLease)>,
 }
 
@@ -272,12 +273,16 @@ impl StoredAccountRegistry {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let document = self.read_document_under_lock()?;
-        let live_incarnations: Vec<(String, String)> = document
+        let complete_accounts: Vec<StoredAccountMetadata> = document
             .accounts
             .iter()
             .filter(|account| {
                 account.provider_id == provider_id && account.state == StoredAccountState::Complete
             })
+            .cloned()
+            .collect();
+        let live_incarnations: Vec<(String, String)> = complete_accounts
+            .iter()
             .map(|account| (account.id.clone(), account.account_incarnation.clone()))
             .collect();
         let selected = match selected_binding_from_document(&document, provider_id) {
@@ -305,6 +310,7 @@ impl StoredAccountRegistry {
         };
         Ok(QuotaObservationSnapshot {
             live_incarnations,
+            complete_accounts,
             selected,
         })
     }

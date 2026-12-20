@@ -383,6 +383,26 @@ impl CodexCliAdapter {
         Ok(Some(Sha256::digest(&bytes).into()))
     }
 
+    /// Return the current verified SHA-256 fingerprint of a complete managed
+    /// Codex account's backing `auth.json`, or `Ok(None)` when absent or ineligible.
+    pub fn managed_auth_fingerprint(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<Option<[u8; 32]>> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Ok(None);
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(None);
+        };
+        let home = managed_account_dir(&data_dir, self.id(), &account.id);
+        self.validate_managed_quota_home(account, &home)
+    }
+
     /// Collect rate-limit snapshots, plan label, and verified owner in one
     /// bounded probe for the live/on-disk Codex home, avoiding duplicate
     /// subprocess spawns and post-hoc owner lookups.
@@ -975,9 +995,15 @@ impl CodexCliAdapter {
         }
     }
 
-    /// Structure-only: `auth.json` exists, is a regular file, and is a JSON
-    /// object. Bytes are not inspected beyond that (NFR-1).
+    /// Validate that `dir` is a regular directory and `auth.json` exists, is a
+    /// regular non-symlink file, and holds structurally usable Codex OAuth
+    /// credential material without echoing secret bytes or serde errors (NFR-1).
     fn require_auth_json(&self, dir: &Path) -> Result<()> {
+        let dir_meta = fs::symlink_metadata(dir)
+            .map_err(|error| self.config_write(format!("{} ({})", dir.display(), error.kind())))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(self.config_write(format!("{} is not a regular directory", dir.display())));
+        }
         let path = dir.join("auth.json");
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -991,16 +1017,22 @@ impl CodexCliAdapter {
                 return Err(self.config_write(format!("{} ({})", path.display(), error.kind())));
             }
         };
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(self.config_write(format!("{} is not a regular file", path.display())));
         }
         let bytes = fs::read(&path)
             .map_err(|error| self.config_write(format!("{} ({})", path.display(), error.kind())))?;
-        // serde's error text can echo a token; never include it (NFR-1).
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| self.config_write(format!("{} is not valid JSON", path.display())))?;
-        if !value.is_object() {
-            return Err(self.config_write(format!("{} is not a JSON object", path.display())));
+        let auth_kind = self
+            .validate_codex_auth_document(&bytes, &path.display().to_string())
+            .map_err(|error| match error {
+                Error::ConfigRead { reason, .. } => self.config_write(reason),
+                other => other,
+            })?;
+        if auth_kind != AuthKind::OAuth {
+            return Err(self.config_write(format!(
+                "{} does not contain usable OAuth credential material",
+                path.display()
+            )));
         }
         Ok(())
     }
@@ -5069,5 +5101,61 @@ mod tests {
         drop(_exclusive);
         fs::remove_file(&lock_file)
             .expect("Job Object must terminate wrapper descendant so lock_file can be deleted");
+    }
+
+    #[test]
+    fn oauth_login_recovery_and_completion_reject_structurally_unusable_auth_documents() {
+        fn login_writes_empty_tokens(dir: &Path) -> std::io::Result<i32> {
+            fs::write(dir.join("auth.json"), br#"{"tokens":{}}"#)?;
+            Ok(0)
+        }
+
+        let env = AddEnv::new();
+        let pending = StoredAccountMetadata {
+            id: ADDED_ACCOUNT.to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            label: "Pending".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Pending,
+            is_selected: false,
+            account_incarnation: "inc-pending".to_owned(),
+        };
+
+        for bad_doc in [
+            br#"{"tokens":{}}"#.as_slice(),
+            br#"{}"#.as_slice(),
+            br#"{"tokens":{"access_token":"   "}}"#.as_slice(),
+            br#"{"OPENAI_API_KEY":"FAKE-api-key-only"}"#.as_slice(),
+        ] {
+            env.seed_managed(ADDED_ACCOUNT, bad_doc);
+            let adapter = env.adapter(login_must_not_run);
+            let recover_err = match adapter.prepare_pending_oauth_home(&pending) {
+                Err(error) => error,
+                Ok(_) => panic!("unusable auth.json must not recover as existing OAuth marker"),
+            };
+            assert!(
+                matches!(recover_err, Error::ConfigWrite { .. }),
+                "expected ConfigWrite on recovery, got {recover_err:?}"
+            );
+            let finish_err = adapter
+                .finish_pending_oauth_login(&env.managed_dir(ADDED_ACCOUNT))
+                .expect_err("unusable auth.json must fail finish_pending_oauth_login");
+            assert!(
+                matches!(finish_err, Error::ConfigWrite { .. }),
+                "expected ConfigWrite on finish, got {finish_err:?}"
+            );
+            assert_add_error_is_clean(&recover_err);
+            assert_add_error_is_clean(&finish_err);
+            fs::remove_dir_all(env.managed_dir(ADDED_ACCOUNT)).expect("reset slot");
+        }
+
+        // Legacy add_account flow must also reject a login runner that writes `{"tokens":{}}`.
+        let add_err = env
+            .adapter(login_writes_empty_tokens)
+            .add_account(ADDED_ACCOUNT)
+            .expect_err("add_account must reject empty tokens object");
+        assert!(matches!(add_err, Error::ConfigWrite { .. }));
+        assert_no_managed_leaf(&env, ADDED_ACCOUNT);
     }
 }

@@ -1051,3 +1051,41 @@ fn stale_resetless_quota_snapshot_older_than_fifteen_minutes_is_ineligible() {
         "reset-less snapshot older than 15 minutes must be treated as expired/ineligible"
     );
 }
+
+#[test]
+fn malformed_reset_header_cannot_satisfy_quota_gated_route() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use coding_agent_manager_lib::quota_cache::parse_rate_limit_headers;
+
+    let observed_at = OffsetDateTime::parse(
+        "2030-01-01T00:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("ts");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "anthropic-ratelimit-unified-5h-utilization",
+        HeaderValue::from_static("0.15"),
+    );
+    headers.insert(
+        "anthropic-ratelimit-unified-5h-reset",
+        HeaderValue::from_static("invalid-reset"),
+    );
+    let parsed = parse_rate_limit_headers(
+        &headers,
+        "acct-1",
+        Some("claude-sonnet"),
+        StatusCode::OK,
+        observed_at,
+    );
+    assert!(parsed.is_empty());
+
+    let mut router = RouterState::default();
+    let rules = vec![gated_rule("claude-*", "claude-code", "claude-sonnet", 0.8)];
+    let accounts = vec![account("claude-code", "acct-1")];
+    let quotas = vec![available("claude-code", parsed)];
+    assert_eq!(
+        router.select_next(&rules, &accounts, &quotas, "claude-sonnet", 0, observed_at),
+        Err(RouteError::NoEligibleRoute)
+    );
+}
