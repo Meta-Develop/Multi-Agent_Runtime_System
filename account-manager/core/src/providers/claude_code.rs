@@ -3240,4 +3240,74 @@ mod tests {
             None
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_spec_rejects_symlinked_credential_files_and_managed_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/work");
+        let decoy_dir = dir.path().join("decoy");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::create_dir_all(&decoy_dir).expect("mkdir decoy");
+
+        let valid_creds = br#"{"claudeAiOauth":{"accessToken":"tok-valid"}}"#;
+        let valid_id = br#"{"oauthAccount":{"emailAddress":"valid@example.com"}}"#;
+        fs::write(slot_dir.join(".credentials.json"), valid_creds).expect("write slot creds");
+        fs::write(slot_dir.join(".claude.json"), valid_id).expect("write slot id");
+        fs::write(decoy_dir.join(".credentials.json"), valid_creds).expect("write decoy creds");
+        fs::write(decoy_dir.join(".claude.json"), valid_id).expect("write decoy id");
+
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "claude-code".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+        let adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        adapter
+            .launch_spec(&account)
+            .expect("regular managed files pass launch_spec");
+
+        // Case 1: Symlinked .credentials.json must fail closed.
+        fs::remove_file(slot_dir.join(".credentials.json")).expect("rm creds");
+        symlink(
+            decoy_dir.join(".credentials.json"),
+            slot_dir.join(".credentials.json"),
+        )
+        .expect("symlink creds");
+        assert!(matches!(
+            adapter.launch_spec(&account),
+            Err(Error::ConfigRead { .. })
+        ));
+
+        // Case 2: Symlinked .claude.json must fail closed.
+        fs::remove_file(slot_dir.join(".credentials.json")).expect("rm creds link");
+        fs::write(slot_dir.join(".credentials.json"), valid_creds).expect("restore creds");
+        fs::remove_file(slot_dir.join(".claude.json")).expect("rm id");
+        symlink(
+            decoy_dir.join(".claude.json"),
+            slot_dir.join(".claude.json"),
+        )
+        .expect("symlink id");
+        assert!(matches!(
+            adapter.launch_spec(&account),
+            Err(Error::ConfigRead { .. })
+        ));
+
+        // Case 3: Symlinked managed account directory itself must fail closed.
+        fs::remove_dir_all(&slot_dir).expect("rm slot dir");
+        symlink(&decoy_dir, &slot_dir).expect("symlink slot dir");
+        assert!(matches!(
+            adapter.launch_spec(&account),
+            Err(Error::ConfigRead { .. })
+        ));
+    }
 }

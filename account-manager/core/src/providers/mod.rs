@@ -657,7 +657,7 @@ pub fn select_launch_account_fenced(
     registry.select_complete_fenced(
         adapter.id(),
         account_id,
-        expected_incarnation,
+        Some(target.account_incarnation.as_str()),
         Some(initial_revision),
     )?;
     Ok(())
@@ -1420,6 +1420,102 @@ mod tests {
             .expect("selected")
             .expect("some");
         assert_eq!(selected.id, "acct-c");
+    }
+
+    #[test]
+    fn select_launch_account_fenced_with_none_incarnation_rejects_target_replacement_during_validation(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TargetReplacingAdapter {
+            registry_path: PathBuf,
+            replaced: AtomicBool,
+        }
+        impl ProviderAdapter for TargetReplacingAdapter {
+            fn id(&self) -> &'static str {
+                "replace-provider"
+            }
+            fn activation_mechanism(&self) -> ActivationMechanism {
+                ActivationMechanism::LaunchEnvironment
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Installed
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+                if account.id == "acct-b" && !self.replaced.swap(true, Ordering::SeqCst) {
+                    // Delete and recreate unselected `acct-b` during validation so the
+                    // provider's selection_revision remains unchanged while `acct-b`
+                    // receives a brand-new unvalidated incarnation.
+                    let reg = StoredAccountRegistry::new(self.registry_path.clone());
+                    reg.begin_delete("replace-provider", "acct-b")
+                        .expect("begin delete old acct-b");
+                    reg.finish_delete("replace-provider", "acct-b")
+                        .expect("finish delete old acct-b");
+                    reg.begin_add(
+                        "replace-provider",
+                        "acct-b",
+                        "acct-b-replacement",
+                        AuthKind::OAuth,
+                        StoredAccountMaterial::VendorHome,
+                    )
+                    .expect("re-add acct-b");
+                    reg.complete_add("replace-provider", "acct-b")
+                        .expect("complete replacement acct-b");
+                }
+                let cwd = std::env::current_dir().expect("cwd");
+                Ok(LaunchSpec::new("echo").current_dir(cwd))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg_path = dir.path().join("stored-accounts.json");
+        let registry = StoredAccountRegistry::new(reg_path.clone());
+        for id in ["acct-a", "acct-b"] {
+            registry
+                .begin_add(
+                    "replace-provider",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            registry
+                .complete_add("replace-provider", id)
+                .expect("complete");
+        }
+        registry
+            .select_complete("replace-provider", "acct-a")
+            .expect("select a");
+
+        let adapter = TargetReplacingAdapter {
+            registry_path: reg_path,
+            replaced: AtomicBool::new(false),
+        };
+        let err = select_launch_account_fenced(&registry, &adapter, "acct-b", None).expect_err(
+            "target replacement during validation must fail even when expected_incarnation is None",
+        );
+        assert!(
+            matches!(err, Error::StaleAccount { ref account_id } if account_id == "acct-b"),
+            "expected StaleAccount for acct-b, got {err:?}"
+        );
+        let selected = registry
+            .selected("replace-provider")
+            .expect("selected")
+            .expect("some");
+        assert_eq!(selected.id, "acct-a");
     }
 
     #[test]

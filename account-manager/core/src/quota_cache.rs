@@ -29,13 +29,94 @@ struct CacheKey {
 type ThrottleKey = (String, String, Option<String>);
 type CredentialFingerprintKey = (String, String, String);
 
+/// Outcome of an atomic credential-bound observation commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedCredentialCommit {
+    /// Backing credential still matched the verified fingerprint; fingerprint
+    /// reconciliation and snapshot insertion committed atomically.
+    Recorded,
+    /// Backing credential changed between probing and commit; predecessor
+    /// snapshots were evicted, the new fingerprint was recorded, and stale
+    /// snapshots were rejected.
+    StaleCredential,
+    /// Backing credential vanished or became invalid between probing and
+    /// commit; all cached entries and throttles for this incarnation were evicted.
+    Invalidated,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    entries: BTreeMap<CacheKey, QuotaSnapshot>,
+    throttles: BTreeMap<ThrottleKey, OffsetDateTime>,
+    credential_fingerprints: BTreeMap<CredentialFingerprintKey, [u8; 32]>,
+}
+
 /// Process-local, secret-free, disposable cache of observed quota snapshots
 /// and explicit upstream HTTP 429 `Retry-After` cooldown deadlines.
 #[derive(Debug, Default)]
 pub struct ObservedQuotaCache {
-    entries: Mutex<BTreeMap<CacheKey, QuotaSnapshot>>,
-    throttles: Mutex<BTreeMap<ThrottleKey, OffsetDateTime>>,
-    credential_fingerprints: Mutex<BTreeMap<CredentialFingerprintKey, [u8; 32]>>,
+    state: Mutex<CacheState>,
+}
+
+fn evict_incarnation_locked(
+    state: &mut CacheState,
+    provider_id: &str,
+    account_id: &str,
+    incarnation: Option<&str>,
+    clear_fingerprint: bool,
+) {
+    state.entries.retain(|key, _| {
+        !(key.provider_id == provider_id
+            && key.account_id == account_id
+            && key.account_incarnation.as_deref() == incarnation)
+    });
+    state
+        .throttles
+        .retain(|(provider, account, stored_inc), _| {
+            !(provider == provider_id
+                && account == account_id
+                && stored_inc.as_deref() == incarnation)
+        });
+    if clear_fingerprint {
+        if let Some(inc) = incarnation {
+            state.credential_fingerprints.remove(&(
+                provider_id.to_owned(),
+                account_id.to_owned(),
+                inc.to_owned(),
+            ));
+        }
+    }
+}
+
+fn insert_snapshots_locked(
+    entries: &mut BTreeMap<CacheKey, QuotaSnapshot>,
+    provider_id: &str,
+    incarnation: Option<String>,
+    snapshots: impl IntoIterator<Item = QuotaSnapshot>,
+) {
+    for mut snapshot in snapshots {
+        if !snapshot_is_valid(&snapshot) {
+            continue;
+        }
+        snapshot.account_incarnation = incarnation.clone();
+        let key = CacheKey {
+            provider_id: provider_id.to_owned(),
+            account_id: snapshot.account_id.clone(),
+            account_incarnation: incarnation.clone(),
+            model: snapshot.model.clone(),
+            window_label: snapshot.window_label.clone(),
+        };
+        if let Some(existing) = entries.get(&key) {
+            if !is_newer_or_equal(&snapshot.captured_at, &existing.captured_at) {
+                continue;
+            }
+        } else if entries.len() >= MAX_CACHED_ENTRIES {
+            if let Some(oldest_key) = oldest_entry_key(entries) {
+                entries.remove(&oldest_key);
+            }
+        }
+        entries.insert(key, snapshot);
+    }
 }
 
 impl ObservedQuotaCache {
@@ -68,32 +149,167 @@ impl ObservedQuotaCache {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let Ok(mut entries) = self.entries.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
-        for mut snapshot in snapshots {
-            if !snapshot_is_valid(&snapshot) {
-                continue;
-            }
-            snapshot.account_incarnation = incarnation.clone();
-            let key = CacheKey {
-                provider_id: provider_id.to_owned(),
-                account_id: snapshot.account_id.clone(),
-                account_incarnation: incarnation.clone(),
-                model: snapshot.model.clone(),
-                window_label: snapshot.window_label.clone(),
-            };
-            if let Some(existing) = entries.get(&key) {
-                if !is_newer_or_equal(&snapshot.captured_at, &existing.captured_at) {
-                    continue;
-                }
-            } else if entries.len() >= MAX_CACHED_ENTRIES {
-                if let Some(oldest_key) = oldest_entry_key(&entries) {
-                    entries.remove(&oldest_key);
-                }
-            }
-            entries.insert(key, snapshot);
+        insert_snapshots_locked(&mut state.entries, provider_id, incarnation, snapshots);
+    }
+
+    /// Record validated snapshots for `(provider_id, account_id, account_incarnation)`
+    /// only when the cache's currently reconciled credential fingerprint still equals
+    /// `expected_fingerprint`, preventing concurrent refreshes from resurrecting
+    /// predecessor observations after a credential rotation or invalidation.
+    pub fn record_all_for_credential_fingerprint(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        expected_fingerprint: [u8; 32],
+        snapshots: impl IntoIterator<Item = QuotaSnapshot>,
+    ) -> bool {
+        if provider_id.trim().is_empty()
+            || account_id.trim().is_empty()
+            || account_incarnation.trim().is_empty()
+        {
+            return false;
         }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let key = (
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            account_incarnation.to_owned(),
+        );
+        if state.credential_fingerprints.get(&key) != Some(&expected_fingerprint) {
+            return false;
+        }
+        let matching = snapshots
+            .into_iter()
+            .filter(|snapshot| snapshot.account_id == account_id);
+        insert_snapshots_locked(
+            &mut state.entries,
+            provider_id,
+            Some(account_incarnation.to_owned()),
+            matching,
+        );
+        true
+    }
+
+    /// Atomically re-verify the live backing credential fingerprint under the
+    /// cache lock, reconcile fingerprint changes, and insert `snapshots` only if
+    /// the live credential still matches `expected_fingerprint`.
+    pub fn commit_verified_credential_observation<F>(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        expected_fingerprint: [u8; 32],
+        snapshots: impl IntoIterator<Item = QuotaSnapshot>,
+        current_fingerprint: F,
+    ) -> VerifiedCredentialCommit
+    where
+        F: FnOnce() -> Option<[u8; 32]>,
+    {
+        if provider_id.trim().is_empty()
+            || account_id.trim().is_empty()
+            || account_incarnation.trim().is_empty()
+        {
+            return VerifiedCredentialCommit::Invalidated;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return VerifiedCredentialCommit::Invalidated;
+        };
+        let key = (
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            account_incarnation.to_owned(),
+        );
+        let Some(live_fp) = current_fingerprint() else {
+            evict_incarnation_locked(
+                &mut state,
+                provider_id,
+                account_id,
+                Some(account_incarnation),
+                true,
+            );
+            return VerifiedCredentialCommit::Invalidated;
+        };
+        let previous = state.credential_fingerprints.insert(key, live_fp);
+        if previous != Some(live_fp) {
+            evict_incarnation_locked(
+                &mut state,
+                provider_id,
+                account_id,
+                Some(account_incarnation),
+                false,
+            );
+        }
+        if live_fp != expected_fingerprint {
+            return VerifiedCredentialCommit::StaleCredential;
+        }
+        let matching = snapshots
+            .into_iter()
+            .filter(|snapshot| snapshot.account_id == account_id);
+        insert_snapshots_locked(
+            &mut state.entries,
+            provider_id,
+            Some(account_incarnation.to_owned()),
+            matching,
+        );
+        VerifiedCredentialCommit::Recorded
+    }
+
+    /// Atomically re-verify the live backing credential fingerprint for one
+    /// registered `(provider_id, account_id, account_incarnation)` under the
+    /// cache lock. Returns `true` when the credential is still live (evicting
+    /// stale entries if the fingerprint changed or was previously unproven) and
+    /// `false` when the credential is missing or invalid (evicting all entries).
+    pub fn reconcile_live_credential_fingerprint<F>(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        current_fingerprint: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Option<[u8; 32]>,
+    {
+        if provider_id.trim().is_empty()
+            || account_id.trim().is_empty()
+            || account_incarnation.trim().is_empty()
+        {
+            return false;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(live_fp) = current_fingerprint() else {
+            evict_incarnation_locked(
+                &mut state,
+                provider_id,
+                account_id,
+                Some(account_incarnation),
+                true,
+            );
+            return false;
+        };
+        let key = (
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            account_incarnation.to_owned(),
+        );
+        let previous = state.credential_fingerprints.insert(key, live_fp);
+        if previous != Some(live_fp) {
+            evict_incarnation_locked(
+                &mut state,
+                provider_id,
+                account_id,
+                Some(account_incarnation),
+                false,
+            );
+        }
+        true
     }
 
     /// Record an explicit upstream HTTP 429 `Retry-After` cooldown without
@@ -123,16 +339,16 @@ impl ObservedQuotaCache {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let Ok(mut throttles) = self.throttles.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
-        if let Some(existing) = throttles.get(&key) {
+        if let Some(existing) = state.throttles.get(&key) {
             if *existing >= resets_at {
                 return;
             }
         }
-        throttles.insert(key, resets_at);
+        state.throttles.insert(key, resets_at);
     }
 
     /// Return the active cooldown deadline for `(provider_id, account_id)` at `now`,
@@ -159,14 +375,14 @@ impl ObservedQuotaCache {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let Ok(mut throttles) = self.throttles.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return None;
         };
         let key = (provider_id.to_owned(), account_id.to_owned(), incarnation);
-        match throttles.get(&key).copied() {
+        match state.throttles.get(&key).copied() {
             Some(deadline) if deadline > now => Some(deadline),
             Some(_) => {
-                throttles.remove(&key);
+                state.throttles.remove(&key);
                 None
             }
             None => None,
@@ -210,36 +426,17 @@ impl ObservedQuotaCache {
         let incarnation = account_incarnation
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.retain(|key, _| {
-                !(key.provider_id == provider_id
-                    && key.account_id == account_id
-                    && key.account_incarnation.as_deref() == incarnation)
-            });
-        }
-        if let Ok(mut throttles) = self.throttles.lock() {
-            throttles.retain(|(provider, account, stored_inc), _| {
-                !(provider == provider_id
-                    && account == account_id
-                    && stored_inc.as_deref() == incarnation)
-            });
-        }
-        if let Some(inc) = incarnation {
-            if let Ok(mut fps) = self.credential_fingerprints.lock() {
-                fps.remove(&(
-                    provider_id.to_owned(),
-                    account_id.to_owned(),
-                    inc.to_owned(),
-                ));
-            }
-        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        evict_incarnation_locked(&mut state, provider_id, account_id, incarnation, true);
     }
 
     /// Reconcile the verified backing credential fingerprint for one registered
     /// `(provider_id, account_id, incarnation)`. If the underlying credential
-    /// bytes changed since the previous verified observation, evict all cached
-    /// snapshots and cooldowns for that incarnation so predecessor quota cannot
-    /// resurface under the same registry incarnation.
+    /// bytes changed or were previously unproven, evict all cached snapshots
+    /// and cooldowns for that incarnation so predecessor quota cannot resurface
+    /// under the same registry incarnation.
     pub fn reconcile_credential_fingerprint(
         &self,
         provider_id: &str,
@@ -247,33 +444,23 @@ impl ObservedQuotaCache {
         account_incarnation: &str,
         fingerprint: [u8; 32],
     ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         let key = (
             provider_id.to_owned(),
             account_id.to_owned(),
             account_incarnation.to_owned(),
         );
-        let changed = match self.credential_fingerprints.lock() {
-            Ok(mut fps) => match fps.insert(key, fingerprint) {
-                Some(previous) => previous != fingerprint,
-                None => false,
-            },
-            Err(_) => true,
-        };
-        if changed {
-            if let Ok(mut entries) = self.entries.lock() {
-                entries.retain(|entry_key, _| {
-                    !(entry_key.provider_id == provider_id
-                        && entry_key.account_id == account_id
-                        && entry_key.account_incarnation.as_deref() == Some(account_incarnation))
-                });
-            }
-            if let Ok(mut throttles) = self.throttles.lock() {
-                throttles.retain(|(provider, account, stored_inc), _| {
-                    !(provider == provider_id
-                        && account == account_id
-                        && stored_inc.as_deref() == Some(account_incarnation))
-                });
-            }
+        let previous = state.credential_fingerprints.insert(key, fingerprint);
+        if previous != Some(fingerprint) {
+            evict_incarnation_locked(
+                &mut state,
+                provider_id,
+                account_id,
+                Some(account_incarnation),
+                false,
+            );
         }
     }
 
@@ -289,10 +476,11 @@ impl ObservedQuotaCache {
         let incarnation = account_incarnation
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let Ok(entries) = self.entries.lock() else {
+        let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        entries
+        state
+            .entries
             .iter()
             .filter(|(key, snapshot)| {
                 key.provider_id == provider_id
@@ -310,10 +498,11 @@ impl ObservedQuotaCache {
         provider_id: &str,
         now: OffsetDateTime,
     ) -> Vec<QuotaSnapshot> {
-        let Ok(entries) = self.entries.lock() else {
+        let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        entries
+        state
+            .entries
             .iter()
             .filter(|(key, snapshot)| {
                 key.provider_id == provider_id && !snapshot_is_expired_at(snapshot, now)
@@ -334,10 +523,11 @@ impl ObservedQuotaCache {
         live_incarnations: &[(String, String)],
         now: OffsetDateTime,
     ) -> Vec<QuotaSnapshot> {
-        let Ok(entries) = self.entries.lock() else {
+        let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        entries
+        state
+            .entries
             .iter()
             .filter(|(key, snapshot)| {
                 if key.provider_id != provider_id || snapshot_is_expired_at(snapshot, now) {
@@ -400,10 +590,14 @@ impl ObservedQuotaCache {
 
     /// Return all provider IDs currently present in the cache.
     pub fn provider_ids(&self) -> Vec<String> {
-        let Ok(entries) = self.entries.lock() else {
+        let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let mut ids: Vec<String> = entries.keys().map(|key| key.provider_id.clone()).collect();
+        let mut ids: Vec<String> = state
+            .entries
+            .keys()
+            .map(|key| key.provider_id.clone())
+            .collect();
         ids.sort();
         ids.dedup();
         ids
@@ -411,14 +605,10 @@ impl ObservedQuotaCache {
 
     /// Clear all cached observations and throttle deadlines.
     pub fn clear(&self) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.clear();
-        }
-        if let Ok(mut throttles) = self.throttles.lock() {
-            throttles.clear();
-        }
-        if let Ok(mut fps) = self.credential_fingerprints.lock() {
-            fps.clear();
+        if let Ok(mut state) = self.state.lock() {
+            state.entries.clear();
+            state.throttles.clear();
+            state.credential_fingerprints.clear();
         }
     }
 }
@@ -560,8 +750,10 @@ pub fn parse_rate_limit_headers(
         ),
     ] {
         if let Some(utilization) = parse_unit_fraction(header_str(headers, util_header)) {
-            let resets_at = header_str(headers, reset_header)
-                .and_then(|raw| parse_reset_timestamp(raw, observed_at));
+            let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at)
+            else {
+                continue;
+            };
             snapshots.push(QuotaSnapshot {
                 account_id: account_id.to_owned(),
                 model: None,
@@ -684,8 +876,9 @@ fn push_ratio_snapshot(
     if !utilization.is_finite() || !(0.0..=1.0).contains(&utilization) {
         return;
     }
-    let resets_at =
-        header_str(headers, reset_header).and_then(|raw| parse_reset_timestamp(raw, observed_at));
+    let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at) else {
+        return;
+    };
     snapshots.push(QuotaSnapshot {
         account_id: account_id.to_owned(),
         model: model.map(str::to_owned),
@@ -696,6 +889,32 @@ fn push_ratio_snapshot(
         source: QuotaSource::Header,
         account_incarnation: None,
     });
+}
+
+/// Distinguish an absent reset header (`Ok(None)`) from an explicitly supplied
+/// malformed, blank, non-UTF-8, or duplicate reset header (`Err(())`).
+fn parse_optional_reset_header(
+    headers: &HeaderMap,
+    name: &str,
+    observed_at: OffsetDateTime,
+) -> std::result::Result<Option<String>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    let Ok(raw) = first.to_str() else {
+        return Err(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    parse_reset_timestamp(trimmed, observed_at)
+        .map(Some)
+        .ok_or(())
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -1064,5 +1283,159 @@ mod tests {
             Some("inc-2"),
             fixed_time() + TimeDuration::minutes(1),
         ));
+    }
+
+    #[test]
+    fn stale_credential_fingerprint_cannot_resurrect_evicted_snapshots() {
+        let cache = ObservedQuotaCache::new();
+        let fp1 = [0x11_u8; 32];
+        let fp2 = [0x22_u8; 32];
+        let snap_1 = QuotaSnapshot {
+            account_id: "work".to_owned(),
+            model: None,
+            utilization: 0.42,
+            window_label: Some("5h".to_owned()),
+            resets_at: Some("2026-12-20T05:00:00Z".to_owned()),
+            captured_at: "2026-12-20T00:00:00Z".to_owned(),
+            source: QuotaSource::Api,
+            account_incarnation: Some("inc-1".to_owned()),
+        };
+        let snap_2 = QuotaSnapshot {
+            utilization: 0.15,
+            captured_at: "2026-12-20T00:01:00Z".to_owned(),
+            ..snap_1.clone()
+        };
+
+        // Refresh A reconciles fp1, Refresh B rotates to fp2 and evicts predecessor entries.
+        cache.reconcile_credential_fingerprint("codex-cli", "work", "inc-1", fp1);
+        cache.reconcile_credential_fingerprint("codex-cli", "work", "inc-1", fp2);
+
+        // Stale Refresh A must be rejected atomically when writing under fp1.
+        assert!(!cache.record_all_for_credential_fingerprint(
+            "codex-cli",
+            "work",
+            "inc-1",
+            fp1,
+            [snap_1.clone()],
+        ));
+        assert!(cache
+            .snapshots_for_provider_incarnations_at(
+                "codex-cli",
+                &[("work".to_owned(), "inc-1".to_owned())],
+                fixed_time() + TimeDuration::minutes(1),
+            )
+            .is_empty());
+
+        // Refresh B writes under matching fp2 and succeeds.
+        assert!(cache.record_all_for_credential_fingerprint(
+            "codex-cli",
+            "work",
+            "inc-1",
+            fp2,
+            [snap_2.clone()],
+        ));
+
+        // Atomic commit_verified_credential_observation rejects stale fp1 when disk holds fp2
+        // without evicting fp2's valid snapshot.
+        assert_eq!(
+            cache.commit_verified_credential_observation(
+                "codex-cli",
+                "work",
+                "inc-1",
+                fp1,
+                [snap_1.clone()],
+                || Some(fp2),
+            ),
+            VerifiedCredentialCommit::StaleCredential
+        );
+        let live = cache.snapshots_for_provider_incarnations_at(
+            "codex-cli",
+            &[("work".to_owned(), "inc-1".to_owned())],
+            fixed_time() + TimeDuration::minutes(2),
+        );
+        assert_eq!(live.len(), 1);
+        assert!((live[0].utilization - 0.15).abs() < 1e-6);
+
+        // Invalidation clears fingerprint; subsequent writes with fp2 are also rejected.
+        cache.invalidate_account_incarnation("codex-cli", "work", Some("inc-1"));
+        assert!(!cache.record_all_for_credential_fingerprint(
+            "codex-cli",
+            "work",
+            "inc-1",
+            fp2,
+            [snap_2],
+        ));
+        assert!(cache
+            .snapshots_for_provider_incarnations_at(
+                "codex-cli",
+                &[("work".to_owned(), "inc-1".to_owned())],
+                fixed_time() + TimeDuration::minutes(2),
+            )
+            .is_empty());
+    }
+
+    #[test]
+    fn malformed_reset_header_rejects_observation_instead_of_becoming_resetless() {
+        // 1. Anthropic unified header with malformed reset must be rejected while sibling valid window stays.
+        let mut unified = HeaderMap::new();
+        unified.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.35"),
+        );
+        unified.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            HeaderValue::from_static("not-a-timestamp"),
+        );
+        unified.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.20"),
+        );
+        let parsed_unified =
+            parse_rate_limit_headers(&unified, "claude-a", None, StatusCode::OK, fixed_time());
+        assert_eq!(parsed_unified.len(), 1);
+        assert_eq!(parsed_unified[0].window_label.as_deref(), Some("7d"));
+        assert_eq!(parsed_unified[0].resets_at, None);
+
+        // 2. OpenAI/Anthropic ratio header with malformed, blank, or duplicate reset must be rejected.
+        for bad_reset in ["garbage-reset", "   ", "-5s"] {
+            let mut ratio = HeaderMap::new();
+            ratio.insert(
+                "x-ratelimit-limit-requests",
+                HeaderValue::from_static("100"),
+            );
+            ratio.insert(
+                "x-ratelimit-remaining-requests",
+                HeaderValue::from_static("60"),
+            );
+            ratio.insert(
+                "x-ratelimit-reset-requests",
+                HeaderValue::from_str(bad_reset).expect("header"),
+            );
+            assert!(
+                parse_rate_limit_headers(
+                    &ratio,
+                    "codex-a",
+                    Some("gpt-5"),
+                    StatusCode::OK,
+                    fixed_time()
+                )
+                .is_empty(),
+                "malformed reset `{bad_reset}` must reject ratio observation"
+            );
+        }
+
+        let mut dup = HeaderMap::new();
+        dup.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("1000"));
+        dup.insert(
+            "x-ratelimit-remaining-tokens",
+            HeaderValue::from_static("700"),
+        );
+        dup.append("x-ratelimit-reset-tokens", HeaderValue::from_static("10s"));
+        dup.append("x-ratelimit-reset-tokens", HeaderValue::from_static("20s"));
+        assert!(
+            parse_rate_limit_headers(&dup, "codex-a", Some("gpt-5"), StatusCode::OK, fixed_time())
+                .is_empty(),
+            "duplicate reset headers must reject observation"
+        );
     }
 }
