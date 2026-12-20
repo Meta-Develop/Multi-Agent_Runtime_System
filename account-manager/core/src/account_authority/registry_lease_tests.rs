@@ -198,6 +198,9 @@ fn unknown_lease_state_refuses_selection_and_material_mutations() {
         registry.begin_delete(PROVIDER, "other").unwrap();
         let before = fs::read(registry.metadata_path()).unwrap();
         let locks = super::super::use_lease::use_lock_dir(registry.metadata_path());
+        if locks.exists() {
+            fs::remove_dir_all(&locks).unwrap();
+        }
         if invalid == "directory-root" {
             fs::write(&locks, b"FAKE-not-a-directory").unwrap();
         } else if invalid == "symlink-root" {

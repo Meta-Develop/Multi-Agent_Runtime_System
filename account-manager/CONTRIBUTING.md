@@ -19,14 +19,10 @@ They exist for a reason, and each states its reason.
    an issue, not "temporarily". Git history is permanent. Fixtures use obviously
    fake values with a `FAKE-` prefix; the leak test depends on that prefix
    meaning what it says.
-2. **Never paste code from another project**, including from
-   `lbjlaq/Antigravity-Manager`. This project is a clean-room implementation
-   (see [ADR 0006](docs/adr/0006-clean-room-independent-implementation.md)), and
-   a pull request containing third-party code is closed rather than reworked.
-3. **Research before you write an adapter.** A wrong path claim locks someone
+2. **Research before you write an adapter.** A wrong path claim locks someone
    out of a working tool. See
    [`docs/research/README.md`](docs/research/README.md).
-4. **Don't overstate what works.** Adapter maturity, and the `NotImplemented`
+3. **Don't overstate what works.** Adapter maturity, and the `NotImplemented`
    placeholders, exist so the UI cannot promise something it cannot do
    (`NFR-8`).
 
@@ -85,8 +81,7 @@ adapter still leaves the research behind.
 
 Sign your commits off with `git commit -s`, certifying the
 [Developer Certificate of Origin](https://developercertificate.org/). It is how
-we record that you have the right to contribute what you are contributing —
-which matters more than usual for a clean-room project.
+we record that you have the right to contribute what you are contributing.
 
 ## Code of conduct
 
