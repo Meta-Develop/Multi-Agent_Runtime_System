@@ -1589,6 +1589,7 @@ fn dispatch_isolated_parent_workers_inner(
                 }
                 let release_state = release_states[ordinal].1.clone();
                 let prior_binding = super::prior_input::captured_binding();
+                let quota_binding = super::current_operator_quota_config_binding();
                 let runtime_binding = super::runtime_executables::captured_binding();
                 #[cfg(all(test, target_os = "linux"))]
                 let cam_observe_fixture = super::scheduler::captured_cam_observe_test_harness();
@@ -1607,6 +1608,7 @@ fn dispatch_isolated_parent_workers_inner(
                             cam_observe_fixture,
                         );
                     let _prior = super::prior_input::install_captured(prior_binding);
+                    let _quota = super::install_operator_quota_config_binding(quota_binding);
                     let _runtime = super::runtime_executables::install_captured(runtime_binding);
                     let mut child_outcome = AssignmentExecutionOutcome {
                         gate_tracker: Some(GateCorrectionTracker::new(plan.max_gate_corrections)),

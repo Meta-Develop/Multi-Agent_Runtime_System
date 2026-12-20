@@ -204,6 +204,14 @@ pub(crate) fn current_operator_quota_config_binding() -> Option<OperatorQuotaCon
     OPERATOR_QUOTA_CONFIG_BINDING.with(|slot| slot.borrow().clone())
 }
 
+pub(crate) fn install_operator_quota_config_binding(
+    binding: Option<OperatorQuotaConfigBinding>,
+) -> OperatorQuotaConfigBindGuard {
+    OPERATOR_QUOTA_CONFIG_BINDING.with(|slot| OperatorQuotaConfigBindGuard {
+        previous: std::mem::replace(&mut *slot.borrow_mut(), binding),
+    })
+}
+
 pub(crate) fn live_quota_context_for_run(repo: &Path) -> Result<Option<LiveQuotaSelectionContext>> {
     let Some(binding) = current_operator_quota_config_binding() else {
         return Ok(None);

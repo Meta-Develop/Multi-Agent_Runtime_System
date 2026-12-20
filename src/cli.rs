@@ -2928,6 +2928,10 @@ fn run_supervise_command(
                 host_disk_per_child_mib: args.host_disk_per_child_mib,
                 host_fallback_children: args.host_fallback_children,
             };
+            let _quota_config_guard = quota_config
+                .as_deref()
+                .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
+                .transpose()?;
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
@@ -3028,10 +3032,6 @@ fn run_supervise_command(
                         resolved_run_id.as_str(),
                     )
                 })
-                .transpose()?;
-            let _quota_config_guard = quota_config
-                .as_deref()
-                .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
                 .transpose()?;
             let _prior_data_guard = if resume_existing {
                 supervise::bind_frozen_operator_prior_data_for_run(
