@@ -3285,9 +3285,7 @@ fn select_cross_runtime_weekly_continuation_policy(
             assignment_id: Some(&assignment.id),
             attempt,
             primary_cause: SupervisorSelectionEventCause::Retry,
-            retry_count: u32::from(
-                budget_policy.active_budget_signal == crate::selection::BudgetSignal::Degrade,
-            ),
+            retry_count: budget_policy.next_retry_count_for_role(assignment.role),
             budget_signal: budget_policy.active_budget_signal,
             environment_rejections: &[],
         },
@@ -10089,6 +10087,7 @@ fn execute_supervisor_assignment_inner(
         let mut structural_attempt = 1usize;
         let mut warning_streak: Option<crate::loop_guard::LoopGuardTracker> = None;
         let mut capacity_retry_used = false;
+        let mut continuation_adopted = false;
         let base_max_attempts = usize::from(plan.max_child_retries)
             .saturating_add(usize::from(plan.max_gate_corrections))
             .saturating_add(1);
@@ -10122,8 +10121,15 @@ fn execute_supervisor_assignment_inner(
                 let attempt = next_attempt;
                 next_attempt = attempt.saturating_add(attempt_step);
                 if attempt > 1 {
-                    let retry_count = u32::try_from(attempt.saturating_sub(1) / attempt_step)
+                    let base_retry_count = u32::try_from(attempt.saturating_sub(1) / attempt_step)
                         .context("assignment retry count does not fit selector input")?;
+                    let retry_count = if continuation_adopted {
+                        active_budget_policy
+                            .next_retry_count_for_role(assignment.role)
+                            .max(base_retry_count)
+                    } else {
+                        base_retry_count
+                    };
                     let decisions = active_budget_policy.reselect(
                         options.runtime,
                         runtime_model_catalog,
@@ -10180,19 +10186,28 @@ fn execute_supervisor_assignment_inner(
                 let requested_effort = prepared.command.reasoning_effort.clone();
                 let account_observe = active_budget_policy.account_observe_environment_decision();
                 let collected = match if managed_parent_cycle {
-                    managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
-                        context,
-                        outcome,
-                        &preflight,
-                        journal_parent_id,
-                        attempt,
-                        prepared,
-                        &mut active_budget_policy,
-                        max_attempts,
-                        &schema_path,
-                        &worker_schema_path,
-                        &auditor_schema_path,
-                    )
+                    let pre_dispatch_retry_count =
+                        active_budget_policy.current_retry_count_for_role(assignment.role);
+                    let dispatched =
+                        managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
+                            context,
+                            outcome,
+                            &preflight,
+                            journal_parent_id,
+                            attempt,
+                            prepared,
+                            &mut active_budget_policy,
+                            max_attempts,
+                            &schema_path,
+                            &worker_schema_path,
+                            &auditor_schema_path,
+                        );
+                    if active_budget_policy.current_retry_count_for_role(assignment.role)
+                        > pre_dispatch_retry_count
+                    {
+                        continuation_adopted = true;
+                    }
+                    dispatched
                 } else {
                     dispatch_and_collect_child_attempt(
                         context,
@@ -23054,16 +23069,28 @@ done
                 make_pool("codex", codex_ref, vec![grok_ref.clone()]),
                 make_pool("grok", grok_ref, Vec::new()),
             ],
-            ClassFitPrior {
-                task_class: "localized_code_change".to_string(),
-                effort: SelectorEffort::Low,
-                quality_basis_points: 9_100,
-                sample_size: 4,
-                execution_cost_microunits: 80_000,
-                review_cost_microunits: 20_000,
-                rework_cost_microunits: 10_000,
-                rereview_cost_microunits: 5_000,
-            },
+            vec![
+                ClassFitPrior {
+                    task_class: "localized_code_change".to_string(),
+                    effort: SelectorEffort::Low,
+                    quality_basis_points: 9_100,
+                    sample_size: 4,
+                    execution_cost_microunits: 80_000,
+                    review_cost_microunits: 20_000,
+                    rework_cost_microunits: 10_000,
+                    rereview_cost_microunits: 5_000,
+                },
+                ClassFitPrior {
+                    task_class: "localized_code_change".to_string(),
+                    effort: SelectorEffort::Medium,
+                    quality_basis_points: 9_100,
+                    sample_size: 4,
+                    execution_cost_microunits: 120_000,
+                    review_cost_microunits: 20_000,
+                    rework_cost_microunits: 10_000,
+                    rereview_cost_microunits: 5_000,
+                },
+            ],
         )?;
         let mut pre_exhaust_state = initial_state.clone();
         pre_exhaust_state.attach_quota_ledger_for_test(pre_exhaust_ledger);
@@ -23107,12 +23134,86 @@ done
         assert_eq!(choice_a.runtime, "codex");
         assert_eq!(choice_a.effort, SelectorEffort::Medium);
 
-        // Codex hits mid-execution weekly exhaustion under BudgetSignal::Degrade.
+        let options = launch_fixture_options(SupervisorRuntime::Codex);
+
+        // 1. Under BudgetSignal::Continue, weekly continuation must preserve retry_count > 0
+        //    and retry history so cross-runtime selection never reduces effort below choice A
+        //    (cheaper Grok Low must be rejected in favor of Grok Medium or higher).
+        let mut continue_policy = pre_policy.clone();
+        continue_policy.attach_quota_ledger_for_test(ledger.clone());
+        continue_policy.active_budget_signal = BudgetSignal::Continue;
+        let (continue_cont_policy, continue_target, continue_events) =
+            super::select_cross_runtime_weekly_continuation_policy(
+                &ledger.shared_account,
+                &plan.assignments[0],
+                &options,
+                &catalog,
+                &continue_policy,
+                SupervisorRuntime::Codex,
+                2,
+                now,
+            );
+        assert_eq!(continue_target, SupervisorRuntime::Grok);
+        let continue_signals = &continue_events[0].provenance.normalized_input.signals;
+        assert!(
+            continue_signals.retry_count >= 2,
+            "Continue weekly continuation must preserve prior retry count, got {}",
+            continue_signals.retry_count
+        );
+        assert_eq!(continue_signals.previous_choice.as_ref(), Some(&choice_a));
+        assert!(
+            !continue_signals.prior_failed_choices.is_empty(),
+            "Continue weekly continuation must preserve accumulated prior_failed_choices"
+        );
+        let continue_choice = continue_events[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("Continue weekly continuation Grok choice")?
+            .candidate
+            .clone();
+        assert_eq!(continue_choice.runtime, "grok");
+        assert!(
+            continue_choice.effort >= choice_a.effort,
+            "Continue weekly continuation must not reduce effort below choice A: {:?} < {:?}",
+            continue_choice.effort,
+            choice_a.effort
+        );
+        super::managed_parent_controller::adopt_prepared_continuation_policy(
+            &mut continue_policy,
+            continue_cont_policy,
+        );
+        let continue_corrective = continue_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 3,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: continue_policy
+                    .next_retry_count_for_role(AgentRole::ChildOrchestrator),
+                budget_signal: BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let continue_corrective_choice = continue_corrective[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("Continue post-continuation corrective choice")?
+            .candidate
+            .clone();
+        assert!(
+            continue_corrective_choice.effort >= continue_choice.effort,
+            "post-continuation Continue corrective retry must not reduce effort"
+        );
+
+        // 2. Under BudgetSignal::Degrade, Codex hits mid-execution weekly exhaustion and
+        //    degrades to cheaper Grok Low (< choice A), then hands off policy to attempt 3.
         pre_policy.attach_quota_ledger_for_test(ledger.clone());
         pre_policy.active_budget_signal = BudgetSignal::Degrade;
         let stale_policy_before_continuation = pre_policy.clone();
-
-        let options = launch_fixture_options(SupervisorRuntime::Codex);
 
         // Call the production cross-runtime weekly continuation selector + controller handoff.
         let (continuation_policy, target_runtime, continuation_events) =
@@ -23163,7 +23264,7 @@ done
                 assignment_id: Some("parent-a"),
                 attempt: 3,
                 primary_cause: SupervisorSelectionEventCause::Retry,
-                retry_count: 1,
+                retry_count: pre_policy.next_retry_count_for_role(AgentRole::ChildOrchestrator),
                 budget_signal: pre_policy.active_budget_signal,
                 environment_rejections: &[],
             },

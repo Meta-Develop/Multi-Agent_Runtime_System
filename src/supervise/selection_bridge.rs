@@ -1707,6 +1707,12 @@ impl SupervisorAutomaticSelectionState {
             .map(|choice| choice.candidate.clone())
     }
 
+    pub(super) fn current_retry_count_for_role(&self, role: AgentRole) -> u32 {
+        self.decisions
+            .get(&role)
+            .map_or(0, |decision| decision.normalized_input.signals.retry_count)
+    }
+
     #[cfg(test)]
     pub(super) fn attach_quota_ledger_for_test(&mut self, ledger: RunBudgetLedger) {
         self.quota_ledger = Some(ledger);
@@ -1718,7 +1724,7 @@ impl SupervisorAutomaticSelectionState {
         grok_model: &str,
         quota_source: crate::optimizer::quota_pools::PoolReference,
         pools: Vec<RuntimePoolState>,
-        grok_fit: selection::ClassFitPrior,
+        grok_fits: Vec<selection::ClassFitPrior>,
     ) -> Result<()> {
         let decision = self
             .decisions
@@ -1737,7 +1743,7 @@ impl SupervisorAutomaticSelectionState {
         alternate.runtime = "grok".into();
         alternate.model = grok_model.into();
         alternate.source_id = "synthetic-cross-runtime-weekly-handoff".into();
-        alternate.class_fit = vec![grok_fit];
+        alternate.class_fit = grok_fits;
         alternate.one_shot_environment_fallbacks.clear();
         input.priors.models.push(alternate);
         Ok(())
@@ -6083,20 +6089,26 @@ fn assignment_ledger_roles(assignment: &OrchestratorAssignment) -> Vec<AgentRole
     roles
 }
 
+pub(super) fn selection_event_matches_assignment(
+    event: &SupervisorSelectionEvent,
+    assignment_id: &str,
+) -> bool {
+    match event.parent_assignment_id.as_deref() {
+        Some(parent_id) => parent_id == assignment_id,
+        None => event
+            .assignment_id
+            .as_deref()
+            .is_none_or(|id| id == assignment_id),
+    }
+}
+
 fn decision_for_assignment_role<'a>(
     decisions: &'a [SupervisorSelectionEvent],
     assignment_id: &str,
     role: AgentRole,
 ) -> Option<&'a SupervisorSelectionEvent> {
     decisions.iter().rev().find(|event| {
-        event.role == role
-            && match event.parent_assignment_id.as_deref() {
-                Some(parent_id) => parent_id == assignment_id,
-                None => event
-                    .assignment_id
-                    .as_deref()
-                    .is_none_or(|id| id == assignment_id),
-            }
+        event.role == role && selection_event_matches_assignment(event, assignment_id)
     })
 }
 

@@ -771,6 +771,16 @@ impl AssignmentBudgetPolicy {
         effective
     }
 
+    pub(super) fn current_retry_count_for_role(&self, role: AgentRole) -> u32 {
+        self.selector_state
+            .as_ref()
+            .map_or(0, |state| state.current_retry_count_for_role(role))
+    }
+
+    pub(super) fn next_retry_count_for_role(&self, role: AgentRole) -> u32 {
+        self.current_retry_count_for_role(role).saturating_add(1)
+    }
+
     pub(super) fn reselect(
         &mut self,
         runtime: SupervisorRuntime,
@@ -3521,10 +3531,10 @@ fn assignment_specific_worker_role_binding(
         .filter(|entry| {
             selection_decisions.iter().rev().any(|event| {
                 event.role == AgentRole::Worker
-                    && event
-                        .assignment_id
-                        .as_deref()
-                        .is_none_or(|assignment_id| assignment_id == entry.assignment_id)
+                    && super::selection_bridge::selection_event_matches_assignment(
+                        event,
+                        &entry.assignment_id,
+                    )
                     && event.attempt == entry.attempt
                     && event.provenance.status == crate::selection::DecisionStatus::Selected
                     && event.provenance.choice.is_some()
@@ -12733,6 +12743,46 @@ mod selection_policy_tests {
         assert_eq!(
             ledger_b.selected_reasoning_effort,
             parent_b_exec_worker.reasoning_effort
+        );
+
+        // Final role-binding aggregation must match parent-qualified nested Worker
+        // retry events just like the ledger does, so Parent A's retried Worker binding
+        // is retained rather than dropped in favor of Parent B alone.
+        let aggregate = assignment_specific_worker_role_binding(&plan, &ledger, &all_decisions)
+            .context("aggregate assignment-specific Worker binding")?;
+        assert_eq!(
+            aggregate.observation,
+            RoleBindingObservation::AssignmentSpecific
+        );
+        assert_eq!(
+            aggregate.resolved_model, None,
+            "aggregate Worker binding must not falsely report Parent B as the sole model"
+        );
+        assert_eq!(aggregate.resolved_reasoning_effort, None);
+        assert!(
+            aggregate
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2 distinct")),
+            "aggregate Worker binding must report both distinct Worker bindings: {:?}",
+            aggregate.unavailable_reason
+        );
+
+        // Single-parent contrast: Parent A's nested Worker retry alone must still be
+        // recognized by the aggregate binding projection.
+        let parent_a_only_ledger = vec![ledger_a.clone()];
+        let parent_a_aggregate =
+            assignment_specific_worker_role_binding(&plan, &parent_a_only_ledger, &all_decisions)
+                .context("Parent A single-binding aggregate Worker binding")?;
+        assert_eq!(
+            parent_a_aggregate.resolved_model.as_deref(),
+            Some(retried_worker_a.model.as_str())
+        );
+        assert_eq!(
+            parent_a_aggregate.resolved_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                retried_worker_a.effort
+            ))
         );
         Ok(())
     }
