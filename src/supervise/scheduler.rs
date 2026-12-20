@@ -898,12 +898,13 @@ impl AssignmentBudgetPolicy {
         self.selector_runtime_overrides.get(&role).copied()
     }
 
-    pub(super) fn account_observe_environment_decision(
+    pub(super) fn account_observe_environment_decision_for_runtime(
         &self,
+        runtime: SupervisorRuntime,
     ) -> Option<(AccountObserveOutcomeKind, Option<u64>)> {
         self.selector_state
             .as_ref()
-            .and_then(SupervisorAutomaticSelectionState::account_observe_environment_decision)
+            .and_then(|state| state.account_observe_environment_decision_for_runtime(runtime))
     }
 
     pub(super) fn refresh_observed_accepted_task_cost(

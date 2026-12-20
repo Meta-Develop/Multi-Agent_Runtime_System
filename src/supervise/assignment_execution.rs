@@ -4335,6 +4335,8 @@ fn resolve_collected_attempt_outcome_identity_fields<'budget>(
     ),
     active_budget_policy: &AssignmentBudgetPolicy,
 ) -> CollectedAttemptOutcomeIdentity<'budget> {
+    let account_observe = active_budget_policy
+        .account_observe_environment_decision_for_runtime(model_provenance.launch_runtime);
     CollectedAttemptOutcomeIdentity {
         outcome_attempt: if continuation_adopted_this_attempt {
             collected_attempt
@@ -4344,7 +4346,7 @@ fn resolve_collected_attempt_outcome_identity_fields<'budget>(
         model_provenance,
         requested_effort,
         settlement,
-        account_observe: active_budget_policy.account_observe_environment_decision(),
+        account_observe,
     }
 }
 
@@ -10245,7 +10247,10 @@ fn execute_supervisor_assignment_inner(
                     prepared.budget_reservation.reservation.id,
                 );
                 let requested_effort = prepared.command.reasoning_effort.clone();
-                let account_observe = active_budget_policy.account_observe_environment_decision();
+                let account_observe = active_budget_policy
+                    .account_observe_environment_decision_for_runtime(
+                        attempted_launch_model_provenance.launch_runtime,
+                    );
                 let mut this_attempt_adopted_continuation = false;
                 let collected = match if managed_parent_cycle {
                     let pre_dispatch_retry_count =
@@ -13738,7 +13743,7 @@ mod decomposition_tests {
             Some(attempt_parent_phase_continuation_from_count(Some(0))),
             child_context
                 .budget_policy
-                .account_observe_environment_decision(),
+                .account_observe_environment_decision_for_runtime(SupervisorRuntime::Grok),
             None,
         )
         .expect("record worker attempt outcome");
@@ -23429,13 +23434,16 @@ done
                 final_text: None,
                 stop_reason: None,
             });
+        let mut full_continuation_history = initial_events.clone();
+        full_continuation_history.extend(escalated_codex.clone());
+        full_continuation_history.extend(continuation_events.clone());
         let mut consistent_evidence =
             super::super::outcome_history::build_child_attempt_outcome_evidence(
                 &options.run_id,
                 "parent-a",
                 continuation_outcome_identity.outcome_attempt,
                 AgentRole::ChildOrchestrator,
-                &continuation_events,
+                &full_continuation_history,
                 &initial_events,
                 runtime_name(
                     continuation_outcome_identity
@@ -23466,6 +23474,17 @@ done
         assert_eq!(consistent_evidence.attempt, 2);
         assert_eq!(
             consistent_evidence
+                .selection
+                .as_ref()
+                .map(|binding| &binding.requested_candidate),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            consistent_evidence.observed_candidate.as_ref(),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            consistent_evidence
                 .pricing
                 .first()
                 .map(|entry| entry.reservation_id),
@@ -23482,15 +23501,17 @@ done
         assert_eq!(projected.candidate, continuation_choice);
 
         // Negative control: recording the replacement Grok run against attempt 1
-        // and attempt 1's Codex Medium effort/settlement produces mismatched
-        // candidate identity that numeric history projection rejects.
+        // with the complete selection history resolves attempt 1's Codex Medium
+        // selection (`choice_a`) alongside the observed Grok Low candidate
+        // (`continuation_choice`), proving numeric history projection rejects
+        // specifically due to the candidate-identity mismatch.
         let mut mismatched_evidence =
             super::super::outcome_history::build_child_attempt_outcome_evidence(
                 &options.run_id,
                 "parent-a",
                 1,
                 AgentRole::ChildOrchestrator,
-                &continuation_events,
+                &full_continuation_history,
                 &initial_events,
                 runtime_name(grok_provenance.launch_runtime),
                 grok_provenance.launched_model.as_deref(),
@@ -23511,12 +23532,26 @@ done
         mismatched_evidence.costs.review_cost_microunits = Some(0);
         mismatched_evidence.costs.rereview_cost_microunits = Some(0);
         mismatched_evidence.costs.environment_cost_microunits = Some(0);
+        let mismatched_selection = mismatched_evidence
+            .selection
+            .as_ref()
+            .context("negative control must resolve attempt-1 selection binding")?;
+        assert_eq!(mismatched_selection.requested_candidate, choice_a);
+        let mismatched_observed = mismatched_evidence
+            .observed_candidate
+            .as_ref()
+            .context("negative control must observe replacement Grok candidate")?;
+        assert_eq!(mismatched_observed, &continuation_choice);
+        assert_ne!(
+            &mismatched_selection.requested_candidate,
+            mismatched_observed
+        );
         assert!(
             super::super::outcome_history::outcome_record_from_this_run_attempt(
                 &mismatched_evidence
             )
             .is_none(),
-            "mismatched attempt-1 effort/selection with replacement Grok run must fail numeric history projection"
+            "mismatched attempt-1 selection vs replacement Grok candidate must fail numeric history projection"
         );
 
         // Subsequent corrective cycle (attempt 3) on adopted active_budget_policy chains from B.

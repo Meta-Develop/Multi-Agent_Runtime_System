@@ -1691,17 +1691,29 @@ impl SupervisorAutomaticSelectionState {
         self.this_run_exclusions = exclusions;
     }
 
-    pub(super) fn account_observe_environment_decision(
+    pub(super) fn account_observe_environment_decision_for_runtime(
         &self,
+        runtime: SupervisorRuntime,
     ) -> Option<(AccountObserveOutcomeKind, Option<u64>)> {
-        let observation = self.account_observation.as_ref();
         #[cfg(target_os = "linux")]
         {
-            observation.map(account_observe_environment_decision)
+            self.account_observations
+                .iter()
+                .find(|(observed_runtime, _)| *observed_runtime == runtime)
+                .map(|(_, observation)| account_observe_environment_decision(observation))
+                .or_else(|| {
+                    self.account_observation
+                        .as_ref()
+                        .filter(|observation| {
+                            runtime_for_account_provider(&observation.binding.provider_id)
+                                == Some(runtime)
+                        })
+                        .map(account_observe_environment_decision)
+                })
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = observation;
+            let _ = runtime;
             None
         }
     }
@@ -3275,6 +3287,12 @@ pub(super) fn select_normal_account_intake_with_history(
 }
 
 #[cfg(target_os = "linux")]
+struct NormalIntakeFeasibility {
+    forbidden_primaries: BTreeSet<String>,
+    feasible_primaries: Vec<SupervisorRuntime>,
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn select_normal_account_intake_with_assessment(
     plan: &SupervisorPlan,
     frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
@@ -3295,7 +3313,7 @@ pub(super) fn select_normal_account_intake_with_assessment(
         .first()
         .context("normal intake has no assignment")?
         .role;
-    let extra_forbidden = whole_plan_infeasible_normal_intake_runtimes(
+    let feasibility = evaluate_whole_plan_normal_intake_feasibility(
         plan,
         frozen,
         observations,
@@ -3304,7 +3322,7 @@ pub(super) fn select_normal_account_intake_with_assessment(
         history,
         assessment,
     )?;
-    select_account_intake_for_role_with_assessment_and_forbidden(
+    let (selected, decision) = select_account_intake_for_role_with_assessment_and_forbidden(
         plan,
         frozen,
         observations,
@@ -3313,13 +3331,54 @@ pub(super) fn select_normal_account_intake_with_assessment(
         history,
         role,
         assessment,
-        &extra_forbidden,
-    )
+        &feasibility.forbidden_primaries,
+    )?;
+    if selected.is_some() || feasibility.feasible_primaries.is_empty() {
+        return Ok((selected, decision));
+    }
+
+    // Whole-plan feasibility proved that at least one allowed primary can
+    // satisfy every required role using its surviving runtime set, even though
+    // a surviving secondary runtime (rather than the primary itself) executes
+    // the first assignment's role. Select the primary on the first required
+    // role where a feasible primary is directly eligible so mixed-runtime
+    // plans are not spuriously refused at intake.
+    let mut fallback_roles = vec![
+        AgentRole::Supervisor,
+        AgentRole::GateClassifier,
+        AgentRole::Auditor,
+    ];
+    for req_role in required_selector_roles(plan) {
+        if !fallback_roles.contains(&req_role) {
+            fallback_roles.push(req_role);
+        }
+    }
+    for fallback_role in fallback_roles {
+        if fallback_role == role {
+            continue;
+        }
+        let (fallback_selected, fallback_decision) =
+            select_account_intake_for_role_with_assessment_and_forbidden(
+                plan,
+                frozen,
+                observations,
+                admission,
+                objective,
+                history,
+                fallback_role,
+                assessment,
+                &feasibility.forbidden_primaries,
+            )?;
+        if fallback_selected.is_some() {
+            return Ok((fallback_selected, fallback_decision));
+        }
+    }
+    Ok((selected, decision))
 }
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-fn whole_plan_infeasible_normal_intake_runtimes(
+fn evaluate_whole_plan_normal_intake_feasibility(
     plan: &SupervisorPlan,
     frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
     observations: &[(SupervisorRuntime, AccountObserveResult)],
@@ -3327,7 +3386,7 @@ fn whole_plan_infeasible_normal_intake_runtimes(
     objective: &ResolvedObjectiveProfile,
     history: Option<&FrozenOutcomeHistory>,
     assessment: Option<&TaskRoutingAssessment>,
-) -> Result<BTreeSet<String>> {
+) -> Result<NormalIntakeFeasibility> {
     let mut available = Vec::new();
     for (runtime, _) in observations {
         if !available.contains(runtime) {
@@ -3352,17 +3411,22 @@ fn whole_plan_infeasible_normal_intake_runtimes(
         .copied()
         .filter(|runtime| !forbidden.contains(runtime_name(*runtime)))
         .collect();
-    if remaining.len() <= 1 {
-        return Ok(forbidden);
+    if remaining.is_empty() || (remaining.len() == 1 && forbidden.is_empty()) {
+        return Ok(NormalIntakeFeasibility {
+            forbidden_primaries: forbidden,
+            feasible_primaries: Vec::new(),
+        });
     }
 
     // Selecting a non-Codex primary drops secondary Codex before preflight
     // (`scheduler.rs:8300-8305`), and attached operator quota filtering drops
-    // unconfigured CAM runtimes before executable binding. When multiple
-    // primaries remain, verify every required plan role (including mandatory
-    // judgment roles Supervisor, GateClassifier, and Auditor) on each primary's
-    // surviving observations and exclude any primary whose surviving set cannot
-    // satisfy the whole plan whenever another primary can.
+    // unconfigured CAM runtimes before executable binding. Whenever multiple
+    // runtimes are observed (including when static launch/quota compatibility
+    // excluded other primaries that still survive as secondaries), verify every
+    // required plan role (including mandatory judgment roles Supervisor,
+    // GateClassifier, and Auditor) on each remaining primary's surviving
+    // observations and exclude any primary whose surviving set cannot satisfy
+    // the whole plan whenever another primary can.
     let required_roles = required_selector_roles(plan);
     let surviving_observations =
         |is_codex: bool| -> Vec<(SupervisorRuntime, AccountObserveResult)> {
@@ -3447,14 +3511,21 @@ fn whole_plan_infeasible_normal_intake_runtimes(
         };
         feasibility.push((*candidate, feasible));
     }
-    if feasibility.iter().any(|(_, feasible)| *feasible) {
+    let feasible_primaries: Vec<SupervisorRuntime> = feasibility
+        .iter()
+        .filter_map(|(candidate, feasible)| feasible.then_some(*candidate))
+        .collect();
+    if !feasible_primaries.is_empty() {
         for (candidate, feasible) in feasibility {
             if !feasible {
                 forbidden.insert(runtime_name(candidate).to_string());
             }
         }
     }
-    Ok(forbidden)
+    Ok(NormalIntakeFeasibility {
+        forbidden_primaries: forbidden,
+        feasible_primaries,
+    })
 }
 
 /// Select the required review role before evaluation. The caller must keep its
@@ -17782,7 +17853,7 @@ pub(super) mod tests {
                 "dataset_id": "whole-plan-operator-prior-fixture",
                 "revision": "synthetic-v2",
                 "published_on": "2026-12-19",
-                "models": [no_auditor_claude],
+                "models": [&no_auditor_claude],
                 "capability_policy": default_model_capability_policy(),
             }))?,
         )?;
@@ -17812,6 +17883,117 @@ pub(super) mod tests {
             .constraints
             .forbidden_runtimes
             .contains("claude-code"));
+
+        // Case 5 (P2-1 mixed-runtime feasibility when the sole viable primary
+        // cannot execute the first assignment's role directly): prohibit Codex
+        // from `TerminalLeaf` (Worker) while keeping Codex eligible for
+        // judgment roles, and keep Claude Code eligible for Worker while
+        // prohibiting Claude Code from `ReviewAuditor`. Codex primary retains
+        // both runtimes so every role is satisfiable; Claude primary loses
+        // Codex and fails Auditor. Normal intake must select Codex as primary
+        // rather than refusing the plan on Worker-only scoring.
+        let mut no_worker_codex = codex_prior_for(|_| true)?;
+        no_worker_codex.observed_on = "2026-12-19".into();
+        no_worker_codex.source_id = "synthetic-codex-prohibited-worker".into();
+        no_worker_codex
+            .prohibited_authority_roles
+            .insert(AuthorityRole::TerminalLeaf);
+        std::fs::write(
+            repo.join("mixed-split-priors.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "dataset_id": "whole-plan-mixed-split-fixture",
+                "revision": "synthetic-v3",
+                "published_on": "2026-12-19",
+                "models": [no_worker_codex, no_auditor_claude],
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _mixed_split_priors =
+            super::super::prior_input::bind_operator_prior_data(&repo, "mixed-split-priors.json")?;
+        let (selected_mixed_primary, mixed_primary_decision) =
+            select_normal_account_intake_with_assessment(
+                &worker_plan,
+                &frozen,
+                &observations_both_high,
+                &test_admission(),
+                &default_resolved_profile(),
+                None,
+                Some(&worker_assessment),
+            )?;
+        let selected_mixed_primary = selected_mixed_primary.context(
+            "Codex must be selected as primary for feasible mixed-runtime plan even when secondary Claude Code handles the first Worker assignment",
+        )?;
+        assert_eq!(selected_mixed_primary.candidate().runtime, "codex");
+        assert_eq!(mixed_primary_decision.status, DecisionStatus::Selected);
+        assert!(mixed_primary_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
+
+        // P2-2 per-runtime account observation lookup: when both Codex
+        // (`Observed`) and Grok (`Unavailable`) observations are frozen in the
+        // automatic selection state, `account_observe_environment_decision_for_runtime`
+        // resolves each runtime's own observation rather than retaining the
+        // primary's observation across cross-runtime switches.
+        drop(_mixed_split_priors);
+        drop(_prohibited_auditor_priors);
+        let _policy_guard = bind_routing_policy(Some(frozen.clone()))?;
+        let mut codex_observed = make_obs(
+            "codex-cli",
+            FRONTIER_PROFILE_MODEL,
+            &["low", "medium", "high", "xhigh"],
+        );
+        codex_observed.quota = Some(CategoryObservation::observed(
+            coding_agent_manager_lib::account_authority::QuotaObservation {
+                snapshots: Vec::new(),
+                plan_label: None,
+            },
+        ));
+        let mut grok_unavailable =
+            make_obs("grok-cli", "grok-code-fast-1", &["low", "medium", "high"]);
+        grok_unavailable.quota = Some(CategoryObservation::unavailable());
+        let mut multi_obs_plan = worker_plan.clone();
+        let multi_obs_resolution = initialize_supervisor_selection_with_assessment(
+            &mut multi_obs_plan,
+            SupervisorRuntime::Codex,
+            &codex_catalog()?,
+            &test_admission(),
+            &AdvertisedCatalogSet::empty(),
+            Some(&default_resolved_profile()),
+            SupervisorQuotaSelectionInput::default(),
+            None,
+            &[
+                (SupervisorRuntime::Codex, codex_observed),
+                (SupervisorRuntime::Grok, grok_unavailable),
+            ],
+            Some(&worker_assessment),
+        )?;
+        assert!(
+            multi_obs_resolution.selection_preflight_failure.is_none(),
+            "{:?}",
+            multi_obs_resolution.selection_preflight_failure
+        );
+        let multi_obs_state = multi_obs_resolution
+            .automatic_state
+            .context("multi-runtime account observation automatic state")?;
+        assert_eq!(
+            multi_obs_state
+                .account_observe_environment_decision_for_runtime(SupervisorRuntime::Codex),
+            Some((AccountObserveOutcomeKind::Observed, None))
+        );
+        assert_eq!(
+            multi_obs_state
+                .account_observe_environment_decision_for_runtime(SupervisorRuntime::Grok),
+            Some((AccountObserveOutcomeKind::Unavailable, None))
+        );
+        assert_eq!(
+            multi_obs_state
+                .account_observe_environment_decision_for_runtime(SupervisorRuntime::Vibe),
+            None,
+            "non-CAM runtime must not inherit primary Codex account observation"
+        );
         Ok(())
     }
 
