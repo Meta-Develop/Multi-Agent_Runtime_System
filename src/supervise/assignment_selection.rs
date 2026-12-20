@@ -7,6 +7,7 @@ use crate::selection::AssignmentShapeIdentity;
 pub(in crate::supervise) struct AssignmentSelectionShapes {
     entries: BTreeMap<String, (AgentRole, Option<ValidatedAssignmentShape>)>,
     nested_worker_parents: BTreeSet<String>,
+    nested_worker_parent_by_worker: BTreeMap<String, String>,
     researcher_source_input_assignments: BTreeSet<String>,
     schedule: Vec<AssignmentScheduleEntry>,
 }
@@ -17,6 +18,17 @@ impl AssignmentSelectionShapes {
         schedule: &[AssignmentScheduleEntry],
         frozen: Option<&crate::selection::routing_policy::FrozenRoutingPolicy>,
     ) -> Result<Self> {
+        let mut nested_worker_parent_by_worker = BTreeMap::new();
+        for assignment in &plan.assignments {
+            if assignment.role == AgentRole::ChildOrchestrator {
+                for worker in &assignment.worker_assignments {
+                    if worker.role == AgentRole::Worker {
+                        nested_worker_parent_by_worker
+                            .insert(worker.id.clone(), assignment.id.clone());
+                    }
+                }
+            }
+        }
         // Legacy plans retain their assessed fallback and never gain an exact
         // assignment identity. Unassessed legacy input remains Unknown.
         if plan
@@ -24,7 +36,10 @@ impl AssignmentSelectionShapes {
             .iter()
             .all(|assignment| assignment.assignment_shape.is_none())
         {
-            return Ok(Self::default());
+            return Ok(Self {
+                nested_worker_parent_by_worker,
+                ..Self::default()
+            });
         }
         let mut entries = BTreeMap::new();
         let mut nested_worker_parents = BTreeSet::new();
@@ -59,9 +74,16 @@ impl AssignmentSelectionShapes {
         Ok(Self {
             entries,
             nested_worker_parents,
+            nested_worker_parent_by_worker,
             researcher_source_input_assignments: BTreeSet::new(),
             schedule: schedule.to_vec(),
         })
+    }
+
+    pub(in crate::supervise) fn parent_of_nested_worker(&self, worker_id: &str) -> Option<&str> {
+        self.nested_worker_parent_by_worker
+            .get(worker_id)
+            .map(String::as_str)
     }
 
     pub(in crate::supervise) fn with_researcher_source_inputs(
@@ -96,11 +118,20 @@ impl AssignmentSelectionShapes {
         assignment_id: &str,
         role: AgentRole,
     ) -> Option<(TaskProfile, &AssignmentShapeIdentity)> {
-        let (assignment_role, shape) = self.entries.get(assignment_id)?;
+        let effective_id = if self.entries.contains_key(assignment_id) {
+            assignment_id
+        } else if role == AgentRole::Worker {
+            self.nested_worker_parent_by_worker
+                .get(assignment_id)
+                .map(String::as_str)?
+        } else {
+            return None;
+        };
+        let (assignment_role, shape) = self.entries.get(effective_id)?;
         let shape = shape.as_ref()?;
         let profile = if *assignment_role == role {
             shape.profile().clone()
-        } else if role == AgentRole::Worker && self.nested_worker_parents.contains(assignment_id) {
+        } else if role == AgentRole::Worker && self.nested_worker_parents.contains(effective_id) {
             // Nested work keeps terminal authority and its intrinsic minimums.
             // The enclosing declaration binds all nested inputs and raises bounds.
             let mut profile = task_profile_for_role(role);
@@ -227,7 +258,14 @@ impl AssignmentSelectionShapes {
         assignment_id: &str,
         event: &SupervisorSelectionEvent,
     ) -> Result<()> {
-        if !self.entries.is_empty() && !self.entries.contains_key(assignment_id) {
+        let is_registered_nested_worker = event.role == AgentRole::Worker
+            && self
+                .nested_worker_parent_by_worker
+                .contains_key(assignment_id);
+        if !self.entries.is_empty()
+            && !self.entries.contains_key(assignment_id)
+            && !is_registered_nested_worker
+        {
             bail!("completed selection has an unknown assignment identity");
         }
         let input = &event.provenance.normalized_input;

@@ -7056,9 +7056,20 @@ fn discover_normal_intake_observations(
     run_id: Option<&str>,
     codex_bin: Option<&Path>,
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    discover_normal_intake_observations_filtered(repo, run_id, codex_bin, false)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_normal_intake_observations_filtered(
+    repo: &Path,
+    run_id: Option<&str>,
+    codex_bin: Option<&Path>,
+    exclude_secondary_codex: bool,
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
         .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
+        .filter(|runtime| !exclude_secondary_codex || *runtime != SupervisorRuntime::Codex)
         .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
         .collect::<Vec<_>>();
     normal_intake_observations(
@@ -8077,16 +8088,13 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let account_observations = if plan_metadata.normal_intake_selection.is_some() {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut observations = discover_normal_intake_observations(
+                    discover_normal_intake_observations_filtered(
                         repo,
                         current_run.map(RunId::as_str),
                         codex_bin,
+                        runtime != SupervisorRuntime::Codex,
                     )?
-                    .0;
-                    if runtime != SupervisorRuntime::Codex {
-                        observations.retain(|(observed, _)| *observed != SupervisorRuntime::Codex);
-                    }
-                    observations
+                    .0
                 }
                 #[cfg(not(target_os = "linux"))]
                 {

@@ -3356,7 +3356,10 @@ fn prepare_child_attempt_with_purpose<'a>(
                     assignment_id: Some(&assignment.id),
                     attempt,
                     primary_cause: SupervisorSelectionEventCause::Retry,
-                    retry_count: 0,
+                    retry_count: u32::from(
+                        budget_policy.active_budget_signal
+                            == crate::selection::BudgetSignal::Degrade,
+                    ),
                     budget_signal: budget_policy.active_budget_signal,
                     environment_rejections: &[],
                 },

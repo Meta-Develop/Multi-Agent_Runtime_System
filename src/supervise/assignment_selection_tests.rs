@@ -656,3 +656,104 @@ fn undeclared_assignment_shape_remains_unknown() -> Result<()> {
     assert!(shapes.role_profile(&plan, AgentRole::Worker)?.is_none());
     Ok(())
 }
+
+#[test]
+fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignments() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let (mut plan, shapes, _) = delegating_shape_fixture(false, true)?;
+    let parent_id = plan.assignments[0].id.clone();
+    let child_a = plan.assignments[0].worker_assignments[0].id.clone();
+    let child_b = plan.assignments[0].worker_assignments[1].id.clone();
+    let catalog = codex_catalog()?;
+    let resolution = initialize_supervisor_selection_with_shapes(
+        &mut plan,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &test_admission(),
+        &AdvertisedCatalogSet::empty(),
+        Some(&default_resolved_profile()),
+        SupervisorQuotaSelectionInput::default(),
+        None,
+        &[],
+        None,
+        &shapes,
+    )?;
+    assert!(resolution.selection_preflight_failure.is_none());
+    let initial = resolution.automatic_state.context("delegating state")?;
+    let mut budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+    budget_report.action = BudgetAction::Degrade;
+    budget_report.reasons = vec![BudgetReason::SoftTokenCeilingReached];
+    let parent_policy = super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
+        initial.clone(),
+        &plan.assignments[0],
+        &budget_report,
+        &plan,
+        &catalog,
+        SupervisorRuntime::Codex,
+    )?;
+    assert_eq!(parent_policy.active_budget_signal, BudgetSignal::Degrade);
+
+    // Isolated worker capacity retry (attempt = parent_attempt = 1) +
+    // nested worker capacity retries for two distinct child workers (attempt = 2)
+    // must commit cleanly when combined into the parent's completed events.
+    let mut isolated_policy = parent_policy.clone();
+    let isolated_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+        SupervisorRuntime::Codex,
+        &catalog,
+        &mut isolated_policy,
+        &child_a,
+        1,
+    )?;
+    assert_eq!(isolated_retry[0].assignment_id.as_deref(), Some(child_a.as_str()));
+    assert_eq!(
+        isolated_retry[0]
+            .provenance
+            .normalized_input
+            .signals
+            .budget_signal,
+        BudgetSignal::Degrade
+    );
+
+    let mut nested_a_policy = parent_policy.clone();
+    let nested_a_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+        SupervisorRuntime::Codex,
+        &catalog,
+        &mut nested_a_policy,
+        &child_a,
+        2,
+    )?;
+    let mut nested_b_policy = parent_policy.clone();
+    let nested_b_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+        SupervisorRuntime::Codex,
+        &catalog,
+        &mut nested_b_policy,
+        &child_b,
+        2,
+    )?;
+
+    let mut isolated_events = parent_policy.selector_decisions.clone();
+    isolated_events.extend(isolated_retry);
+    let mut manager_isolated = initial.clone();
+    manager_isolated.commit_completed_selection_events(SupervisorRuntime::Codex, &isolated_events)?;
+
+    let mut nested_events = parent_policy.selector_decisions.clone();
+    nested_events.extend(nested_a_retry);
+    nested_events.extend(nested_b_retry);
+    let mut manager_nested = initial.clone();
+    manager_nested.commit_completed_selection_events(SupervisorRuntime::Codex, &nested_events)?;
+
+    // Foreign / unregistered child assignment IDs must still fail closed.
+    let mut foreign_events = parent_policy.selector_decisions.clone();
+    let mut forged = nested_events
+        .iter()
+        .find(|event| event.assignment_id.as_deref() == Some(child_a.as_str()))
+        .cloned()
+        .context("child event")?;
+    forged.assignment_id = Some(format!("{parent_id}-foreign-worker"));
+    foreign_events.push(forged);
+    let mut manager_foreign = initial;
+    assert!(manager_foreign
+        .commit_completed_selection_events(SupervisorRuntime::Codex, &foreign_events)
+        .is_err());
+    Ok(())
+}
