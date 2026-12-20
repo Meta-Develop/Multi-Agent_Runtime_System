@@ -40,8 +40,8 @@ use crate::error::{Error, Result};
 use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule};
 use crate::providers;
 use crate::quota_cache::{
-    global_observed_quota_cache, parse_rate_limit_headers, parse_rate_limit_reset_deadline,
-    parse_retry_after_deadline, ObservedQuotaCache,
+    classify_rate_limit_headers, global_observed_quota_cache, parse_rate_limit_reset_deadline,
+    parse_retry_after_deadline, ObservedQuotaCache, ParsedRateLimitHeaders,
 };
 use crate::router::{
     reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
@@ -1142,20 +1142,35 @@ async fn handle_routed_request(
         };
 
         let observed_at = OffsetDateTime::now_utc();
-        let header_snapshots = parse_rate_limit_headers(
+        let header_snapshots = match classify_rate_limit_headers(
             upstream.headers(),
             &selection.account_id,
             Some(&selection.target_model),
             upstream.status(),
             observed_at,
-        );
-        if !header_snapshots.is_empty() {
-            routed.observed_quotas.record_all_for_incarnation(
-                &selection.provider_id,
-                incarnation,
-                header_snapshots.clone(),
-            );
-        }
+        ) {
+            ParsedRateLimitHeaders::Observed(snapshots) => {
+                if !snapshots.is_empty() {
+                    routed.observed_quotas.record_all_for_incarnation(
+                        &selection.provider_id,
+                        incarnation,
+                        snapshots.clone(),
+                    );
+                }
+                snapshots
+            }
+            ParsedRateLimitHeaders::Malformed => {
+                // Invalidate previously cached low-utilization snapshots without
+                // clearing any active HTTP 429 cooldown deadline (ARCHITECTURE.md).
+                routed.observed_quotas.invalidate_snapshots_only(
+                    &selection.provider_id,
+                    &selection.account_id,
+                    incarnation,
+                );
+                Vec::new()
+            }
+            ParsedRateLimitHeaders::Absent => Vec::new(),
+        };
 
         if upstream.status() != StatusCode::TOO_MANY_REQUESTS {
             return upstream_response(state, inbound.dialect, target.dialect, upstream).await;
@@ -2422,7 +2437,7 @@ mod tests {
             "x-ratelimit-reset-requests",
             HeaderValue::from_static("300s"),
         );
-        let observed_snapshots = parse_rate_limit_headers(
+        let observed_snapshots = crate::quota_cache::parse_rate_limit_headers(
             &headers,
             "acct-a",
             Some("gpt-5"),
@@ -2463,5 +2478,13 @@ mod tests {
             .headers()
             .get(RETRY_AFTER)
             .is_none());
+
+        // Long valid numeric Retry-After (> 7 days) must be preserved, not shortened to 60s.
+        let mut long_retry = HeaderMap::new();
+        long_retry.insert(RETRY_AFTER, HeaderValue::from_static("691200"));
+        assert_eq!(
+            rate_limit_deadline(&long_retry, &[], &selection, observed_at),
+            observed_at + TimeDuration::seconds(691_200)
+        );
     }
 }

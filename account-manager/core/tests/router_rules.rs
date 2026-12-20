@@ -1254,3 +1254,125 @@ async fn routed_429_with_duplicate_retry_after_falls_back_to_sixty_second_cooldo
     let _ = shutdown_tx.send(());
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn routed_malformed_quota_headers_invalidate_previously_cached_low_utilization() {
+    use axum::body::Body;
+    use axum::http::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_handler = Arc::clone(&calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_handler);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Response 1: clean 10% utilization (eligible for 80% gate).
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .header("x-ratelimit-limit-requests", "100")
+                        .header("x-ratelimit-remaining-requests", "90")
+                        .header("x-ratelimit-reset-requests", "300s")
+                        .body(Body::from(
+                            r#"{"id":"1","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                        ))
+                        .expect("ok response 1")
+                } else {
+                    // Response 2: contradictory Anthropic 100% + OpenAI 10% headers.
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .header("anthropic-ratelimit-requests-limit", "100")
+                        .header("anthropic-ratelimit-requests-remaining", "0")
+                        .header("x-ratelimit-limit-requests", "100")
+                        .header("x-ratelimit-remaining-requests", "90")
+                        .body(Body::from(
+                            r#"{"id":"2","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                        ))
+                        .expect("ok response 2")
+                }
+            }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let rules = vec![
+        gated_rule("gpt-gated", "codex-cli", "gpt-5", 0.8),
+        rule("gpt-seed", "codex-cli", "gpt-5"),
+    ];
+    let relay_target = RelayTarget::new(
+        &format!("http://{addr}/"),
+        WireFormat::OpenAiChatCompletions,
+    )
+    .expect("relay target")
+    .with_auth(RelayUpstreamAuth::bearer(Secret::new(
+        b"FAKE-malformed-key".to_vec(),
+    )))
+    .expect("relay auth");
+    let target = RoutedRelayTarget::new("codex-cli", "acct-m", relay_target).expect("target");
+    let quota_source = Arc::new(coding_agent_manager_lib::relay::AdapterQuotaSource::new(
+        Arc::clone(&cache),
+    ));
+    let relay = RelayServer::start_routed_with_settings(
+        ephemeral_relay(),
+        rules,
+        coding_agent_manager_lib::model::RelaySettings::default(),
+        vec![target],
+        quota_source,
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start routed relay");
+
+    // 1. Seed 10% utilization via ungated request -> cached -> gated request succeeds.
+    assert_eq!(
+        routed_request(relay.status().port, "gpt-seed")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        cache.snapshots_for_provider("codex-cli").len(),
+        1,
+        "clean 10% observation must be cached"
+    );
+
+    // 2. Malformed contradictory headers on the next request must invalidate the
+    // cached 10% observation so the gated route is no longer eligible.
+    assert_eq!(
+        routed_request(relay.status().port, "gpt-gated")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert!(
+        cache.snapshots_for_provider("codex-cli").is_empty(),
+        "malformed contradictory headers must invalidate previously cached snapshots"
+    );
+    let blocked = routed_request(relay.status().port, "gpt-gated").await;
+    assert_eq!(blocked.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    relay.stop().await.expect("stop relay");
+    let _ = shutdown_tx.send(());
+    let _ = task.await;
+}

@@ -235,8 +235,10 @@ mod tests {
                 &adapter_for_registry(&registry)?,
                 &account,
             )?)?;
-            std::fs::create_dir_all(&home)?;
-            std::fs::write(home.join("auth.json"), b"synthetic-lifecycle-material")?;
+            std::fs::write(
+                home.join("auth.json"),
+                br#"{"tokens":{"access_token":"FAKE-synthetic-lifecycle","account_id":"acct-work"}}"#,
+            )?;
             exercise(
                 &registry,
                 CODEX_CLI_PROVIDER_ID,
@@ -274,6 +276,17 @@ mod tests {
                     StoredAccountMaterial::VendorHome,
                 )
                 .unwrap();
+            let managed_home = root
+                .path()
+                .join("accounts")
+                .join(CODEX_CLI_PROVIDER_ID)
+                .join(account);
+            std::fs::create_dir_all(&managed_home).unwrap();
+            std::fs::write(
+                managed_home.join("auth.json"),
+                format!(r#"{{"tokens":{{"access_token":"FAKE-{account}-oauth","account_id":"acct-{account}"}}}}"#),
+            )
+            .unwrap();
             registry
                 .complete_add(CODEX_CLI_PROVIDER_ID, account)
                 .unwrap();

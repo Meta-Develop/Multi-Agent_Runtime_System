@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use crate::account_authority::{
-    new_account_incarnation, ErrorCode, LaunchOperationStatus, OperationHandle,
-    SelectedAccountBinding,
+    new_account_incarnation, ErrorCode, LaunchOperationState, LaunchOperationStatus,
+    OperationHandle, SelectedAccountBinding,
 };
 use crate::authority_client::{AccountAuthority, AuthorityClient, LaunchRpcError};
 use crate::error::{Error, Result};
@@ -121,8 +121,29 @@ impl ManagedLaunchService {
                         .pending
                         .remove(adapter.id())
                         .expect("pending start");
-                    references.started.insert(status.handle.clone(), reference);
-                    return Ok(DesktopLaunch::Remote(status));
+                    let confirmed_terminal_refusal = status.state == LaunchOperationState::Failed
+                        && status.process_id.is_none()
+                        && matches!(
+                            status.failure_code,
+                            Some(
+                                ErrorCode::AccessDenied
+                                    | ErrorCode::Busy
+                                    | ErrorCode::Unavailable
+                                    | ErrorCode::UnknownAccount
+                                    | ErrorCode::StaleAccount
+                                    | ErrorCode::StaleSelection
+                            )
+                        );
+                    if confirmed_terminal_refusal
+                        && expected_incarnation
+                            .is_some_and(|expected| expected != pending_incarnation)
+                    {
+                        // Original unconfirmed start terminated with a confirmed pre-spawn
+                        // refusal; continue below to launch the caller's replacement binding.
+                    } else {
+                        references.started.insert(status.handle.clone(), reference);
+                        return Ok(DesktopLaunch::Remote(status));
+                    }
                 }
                 Err(error) => {
                     let confirmed_refusal = matches!(
