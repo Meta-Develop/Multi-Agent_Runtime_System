@@ -245,21 +245,37 @@ pub(super) fn reselect_capacity_worker(
     worker_id: &str,
     attempt: usize,
 ) -> Result<()> {
-    let decisions = policy.reselect(
+    let decisions = reselect_capacity_worker_with_policy(
         context.options.runtime,
         context.runtime_model_catalog,
+        policy,
+        worker_id,
+        attempt,
+    )?;
+    outcome.selection_decisions.extend(decisions);
+    Ok(())
+}
+
+pub(super) fn reselect_capacity_worker_with_policy(
+    runtime: SupervisorRuntime,
+    catalog: &super::RuntimeModelCatalog,
+    policy: &mut super::AssignmentBudgetPolicy,
+    worker_id: &str,
+    attempt: usize,
+) -> Result<Vec<super::SupervisorSelectionEvent>> {
+    policy.reselect(
+        runtime,
+        catalog,
         super::SelectorReselectionRequest {
             roles: &[super::AgentRole::Worker],
             assignment_id: Some(worker_id),
             attempt,
             primary_cause: super::SupervisorSelectionEventCause::Retry,
             retry_count: 1,
-            budget_signal: crate::selection::BudgetSignal::Continue,
+            budget_signal: policy.active_budget_signal,
             environment_rejections: &[],
         },
-    )?;
-    outcome.selection_decisions.extend(decisions);
-    Ok(())
+    )
 }
 
 /// Refuse every Vibe assignment that is not a direct execution-phase

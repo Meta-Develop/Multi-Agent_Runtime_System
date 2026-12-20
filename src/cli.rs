@@ -3052,15 +3052,6 @@ fn run_supervise_command(
                 args.runtime_bin.as_deref(),
             )
             .map(Path::to_path_buf);
-            #[cfg(target_os = "linux")]
-            let secondary_codex_bin_override = if args.runtime.is_none()
-                && normal_document.is_some()
-                && runtime != supervise::SupervisorRuntime::Codex
-            {
-                args.runtime_bin.clone()
-            } else {
-                None
-            };
             let _grok_acp_qualification = if args.qualify_grok47_acp {
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
                     bail!("--qualify-grok47-acp requires a fresh explicit supervisor plan");
@@ -3146,9 +3137,11 @@ fn run_supervise_command(
                             &options.repo,
                             options.run_id.as_str(),
                             options.runtime,
-                            secondary_codex_bin_override.as_deref(),
                         );
-                        if !discovered.is_empty() {
+                        if should_freeze_discovered_runtime_executables(
+                            normal_document.is_some(),
+                            discovered.len(),
+                        ) {
                             if let Some(primary) = resolve_primary_runtime_executable(
                                 &options.repo,
                                 options.runtime,
@@ -4138,6 +4131,18 @@ fn effective_primary_runtime_bin_override(
     supplied_runtime_bin
 }
 
+/// Freeze the resolved executable allowlist whenever secondary runtimes were
+/// discovered OR automatic normal intake already selected the primary runtime
+/// (so a second-pass discovery cannot re-admit a rejected Codex override via
+/// ambient PATH even when no secondary runtime was discovered).
+#[cfg(any(target_os = "linux", test))]
+fn should_freeze_discovered_runtime_executables(
+    normal_intake_selected: bool,
+    discovered_secondary_count: usize,
+) -> bool {
+    normal_intake_selected || discovered_secondary_count > 0
+}
+
 #[cfg(target_os = "linux")]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -4256,49 +4261,41 @@ fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_nonempty_json_object_file(path: &Path) -> bool {
+fn is_usable_antigravity_oauth_creds_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
     if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
         return false;
     }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|value| value.as_object().map(|object| !object.is_empty()))
-        .unwrap_or(false)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn is_nonempty_text_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.get("signed_in").and_then(serde_json::Value::as_bool) == Some(false) {
         return false;
     }
-    std::fs::read_to_string(path)
-        .map(|raw| !raw.trim().is_empty())
-        .unwrap_or(false)
+    ["access_token", "refresh_token", "id_token"]
+        .iter()
+        .any(|field| {
+            object
+                .get(*field)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|token| !token.trim().is_empty())
+        })
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn antigravity_local_auth_present(home: &Path) -> bool {
     let gemini_dir = home.join(".gemini");
-    is_nonempty_json_object_file(&gemini_dir.join("oauth_creds.json"))
-        || is_nonempty_json_object_file(
+    is_usable_antigravity_oauth_creds_file(&gemini_dir.join("oauth_creds.json"))
+        || is_usable_antigravity_oauth_creds_file(
             &gemini_dir.join("antigravity-cli").join("oauth_creds.json"),
-        )
-        || is_nonempty_text_file(
-            &gemini_dir
-                .join("antigravity")
-                .join("antigravity_state.pbtxt"),
-        )
-        || is_nonempty_text_file(
-            &gemini_dir
-                .join("antigravity-cli")
-                .join("antigravity_state.pbtxt"),
         )
 }
 
@@ -4315,10 +4312,11 @@ fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntim
         SupervisorRuntime::DeepSeek => {
             std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|v| is_valid_deepseek_api_key(&v))
         }
-        // Secondary Codex discovery under a non-Codex primary requires a CAM
-        // account observation; LocalAuth Codex has no independent secondary
-        // catalog acquisition path under adapter primaries.
-        SupervisorRuntime::Codex => has_selected_cam_account(run_id, "codex-cli"),
+        // Secondary Codex cannot launch under an adapter primary because
+        // `runtime_model_catalog_for_launch` requires an independently acquired
+        // `RuntimeModelCatalog::Codex`; do not advertise Codex as a secondary
+        // runtime until secondary Codex catalog acquisition exists.
+        SupervisorRuntime::Codex => false,
         SupervisorRuntime::Grok => has_selected_cam_account(run_id, "grok-cli"),
         SupervisorRuntime::Cursor => has_selected_cam_account(run_id, "cursor"),
         SupervisorRuntime::GeminiCli => has_selected_cam_account(run_id, "gemini-cli"),
@@ -4377,7 +4375,7 @@ fn resolve_primary_runtime_executable(
             )
             .ok()
         }
-        _ => resolve_secondary_runtime_executable(repo, runtime, None),
+        _ => resolve_secondary_runtime_executable(repo, runtime),
     }
 }
 
@@ -4385,7 +4383,6 @@ fn resolve_primary_runtime_executable(
 fn resolve_secondary_runtime_executable(
     repo: &Path,
     runtime: supervise::SupervisorRuntime,
-    codex_bin_override: Option<&Path>,
 ) -> Option<PathBuf> {
     use supervise::SupervisorRuntime;
     match runtime {
@@ -4433,11 +4430,9 @@ fn resolve_secondary_runtime_executable(
             }
         }
         SupervisorRuntime::Codex => {
-            let candidate =
-                codex_bin_override.unwrap_or_else(|| Path::new(runtime.default_binary()));
             crate::external_agent::qualify_runtime_executable_for_selection(
                 SupervisorRuntime::Codex,
-                candidate,
+                Path::new(runtime.default_binary()),
                 repo,
             )
             .ok()
@@ -4451,7 +4446,6 @@ fn discover_installed_secondary_runtimes(
     repo: &Path,
     run_id: &str,
     primary_runtime: supervise::SupervisorRuntime,
-    codex_bin_override: Option<&Path>,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
     use supervise::SupervisorRuntime;
     const CANDIDATES: &[SupervisorRuntime] = &[
@@ -4469,9 +4463,7 @@ fn discover_installed_secondary_runtimes(
         if runtime == primary_runtime || !has_local_auth_for_runtime(run_id, runtime) {
             continue;
         }
-        if let Some(resolved) =
-            resolve_secondary_runtime_executable(repo, runtime, codex_bin_override)
-        {
+        if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
             discovered.push((runtime, resolved));
         }
     }
@@ -9017,14 +9009,22 @@ mod cli_integration_tests {
             ),
             Some(grok_override)
         );
+        // Normal intake must freeze a primary-only executable allowlist even
+        // when no secondary runtimes were discovered, preventing a second-pass
+        // fallback to ambient Codex.
+        assert!(should_freeze_discovered_runtime_executables(true, 0));
+        assert!(should_freeze_discovered_runtime_executables(false, 1));
+        assert!(!should_freeze_discovered_runtime_executables(false, 0));
     }
 
     #[test]
-    fn antigravity_local_auth_present_requires_affirmative_nonempty_evidence() -> Result<()> {
+    fn antigravity_local_auth_present_requires_usable_oauth_credentials() -> Result<()> {
         let empty = tempfile::tempdir()?;
         assert!(!antigravity_local_auth_present(empty.path()));
 
-        // Negative cases: empty dir, zero-byte sentinel, empty JSON object, whitespace-only state.
+        // Negative cases: empty dir, zero-byte sentinel, empty JSON object,
+        // blank token values, signed_in=false, unrelated JSON keys, state-only
+        // pbtxt without credentials, and malformed JSON.
         let with_empty_cli_dir = tempfile::tempdir()?;
         std::fs::create_dir_all(with_empty_cli_dir.path().join(".gemini/antigravity-cli"))?;
         assert!(!antigravity_local_auth_present(with_empty_cli_dir.path()));
@@ -9041,35 +9041,35 @@ mod cli_integration_tests {
             with_zero_byte_unified.path()
         ));
 
-        let with_empty_oauth = tempfile::tempdir()?;
-        std::fs::create_dir_all(with_empty_oauth.path().join(".gemini"))?;
-        std::fs::write(
-            with_empty_oauth.path().join(".gemini/oauth_creds.json"),
-            b"{}",
-        )?;
-        assert!(!antigravity_local_auth_present(with_empty_oauth.path()));
+        for invalid_oauth in [
+            b"{}".as_slice(),
+            br#"{"access_token":""}"#,
+            br#"{"access_token":"   "}"#,
+            br#"{"signed_in":false,"access_token":"present"}"#,
+            br#"{"unrelated":"nonempty"}"#,
+            b"not json",
+        ] {
+            let dir = tempfile::tempdir()?;
+            std::fs::create_dir_all(dir.path().join(".gemini"))?;
+            std::fs::write(dir.path().join(".gemini/oauth_creds.json"), invalid_oauth)?;
+            assert!(
+                !antigravity_local_auth_present(dir.path()),
+                "invalid oauth fixture must be rejected: {}",
+                String::from_utf8_lossy(invalid_oauth)
+            );
+        }
 
-        let with_blank_state = tempfile::tempdir()?;
-        std::fs::create_dir_all(with_blank_state.path().join(".gemini/antigravity"))?;
+        let with_state_only = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_state_only.path().join(".gemini/antigravity"))?;
         std::fs::write(
-            with_blank_state
+            with_state_only
                 .path()
                 .join(".gemini/antigravity/antigravity_state.pbtxt"),
-            b"   \n\t ",
+            b"signed_in: false\n",
         )?;
-        assert!(!antigravity_local_auth_present(with_blank_state.path()));
+        assert!(!antigravity_local_auth_present(with_state_only.path()));
 
-        // Positive cases: populated state file or non-empty OAuth credentials JSON object.
-        let with_state_file = tempfile::tempdir()?;
-        std::fs::create_dir_all(with_state_file.path().join(".gemini/antigravity"))?;
-        std::fs::write(
-            with_state_file
-                .path()
-                .join(".gemini/antigravity/antigravity_state.pbtxt"),
-            b"active_profile: \"default\"\n",
-        )?;
-        assert!(antigravity_local_auth_present(with_state_file.path()));
-
+        // Positive cases: recognized non-empty OAuth credential fields.
         let with_cli_oauth = tempfile::tempdir()?;
         std::fs::create_dir_all(with_cli_oauth.path().join(".gemini/antigravity-cli"))?;
         std::fs::write(

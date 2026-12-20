@@ -1354,7 +1354,10 @@ fn initialize_supervisor_selection_with_task_binding(
             }
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
-                enforce_source_input_capable_researcher_selection(&mut input);
+                enforce_source_input_capable_researcher_selection(
+                    &mut input,
+                    quota_context.is_some(),
+                );
             }
             selection_preflight::apply_frozen_quota(
                 &mut input,
@@ -1888,7 +1891,10 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
                 },
             );
         if researcher_requires_source_inputs {
-            enforce_source_input_capable_researcher_selection(&mut input);
+            enforce_source_input_capable_researcher_selection(
+                &mut input,
+                state.quota_context.is_some(),
+            );
         }
         input.constraints.allow_debug_override = false;
         input.debug_override = None;
@@ -3999,20 +4005,35 @@ fn append_antigravity_catalog(
 
 /// Researcher assignments with declared `source_inputs` require a runtime that
 /// supports verified read-only snapshot confinement (`supports_researcher_source_inputs`:
-/// Codex, Claude Code, Vibe, Antigravity). Strip runtimes without verified
-/// source-input confinement (such as DeepSeek) across initial selection,
-/// account-backed selection, and reselection so automatic routing stays
-/// consistent with launch enforcement.
-fn enforce_source_input_capable_researcher_selection(input: &mut SelectionInput) {
+/// Codex, Claude Code, Vibe, Antigravity). Restrict runtimes without verified
+/// source-input confinement (such as DeepSeek or Grok) across initial selection,
+/// account-backed selection, and reselection. When an operator quota config is
+/// attached, preserve the complete catalog and pool sets for fail-closed quota
+/// parity and enforce the capability gate through `forbidden_runtimes` /
+/// `allowed_runtimes`.
+fn enforce_source_input_capable_researcher_selection(
+    input: &mut SelectionInput,
+    preserve_catalogs_for_quota: bool,
+) {
     let supports = |runtime: &str| {
         runtime_from_name(runtime).is_ok_and(SupervisorRuntime::supports_researcher_source_inputs)
     };
-    input.catalogs.retain(|catalog| supports(&catalog.runtime));
-    input.pools.retain(|pool| supports(&pool.runtime));
+    for catalog in &input.catalogs {
+        if !supports(&catalog.runtime) {
+            input
+                .constraints
+                .forbidden_runtimes
+                .insert(catalog.runtime.clone());
+        }
+    }
     input
         .constraints
         .allowed_runtimes
         .retain(|runtime| supports(runtime));
+    if !preserve_catalogs_for_quota {
+        input.catalogs.retain(|catalog| supports(&catalog.runtime));
+        input.pools.retain(|pool| supports(&pool.runtime));
+    }
 }
 
 fn vibe_lane_absence_for_ledger(
@@ -14807,6 +14828,46 @@ pub(super) mod tests {
             input.constraints.allowed_runtimes,
             BTreeSet::from(["codex".to_string()])
         );
+
+        // Researcher source_inputs capability filtering with attached two-runtime
+        // quota must preserve catalog parity while forbidding non-supporting Grok.
+        let mut researcher_input = auditor_baseline.normalized_input.clone();
+        researcher_input.quota_source = Some(crate::optimizer::quota_pools::PoolReference {
+            runtime: pools[0].runtime.clone(),
+            account: pools[0].account.clone(),
+            window: pools[0].window,
+        });
+        enforce_source_input_capable_researcher_selection(&mut researcher_input, true);
+        selection::apply_fail_closed_quota_pools(&mut researcher_input, &pools, &ledger).map_err(
+            |err| {
+                anyhow!(
+                    "researcher source_inputs quota projection must preserve catalog parity: {err}"
+                )
+            },
+        )?;
+        assert!(researcher_input
+            .constraints
+            .forbidden_runtimes
+            .contains("grok"));
+        assert!(!researcher_input
+            .constraints
+            .allowed_runtimes
+            .contains("grok"));
+        let researcher_decision = selection::select(&researcher_input)?;
+        assert_eq!(
+            researcher_decision
+                .choice
+                .as_ref()
+                .context("researcher choice")?
+                .candidate
+                .runtime,
+            "codex"
+        );
+        assert!(researcher_decision
+            .candidate_set
+            .iter()
+            .filter(|eval| eval.candidate.runtime == "grok")
+            .all(|eval| !eval.eligible));
         Ok(())
     }
 

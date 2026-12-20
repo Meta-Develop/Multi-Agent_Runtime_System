@@ -160,6 +160,40 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                         <= initial_worker_effort,
                     "retry under degraded budget policy must not escalate effort"
                 );
+                // Capacity retries (used by both isolated and nested worker execution)
+                // must also propagate active_budget_signal = BudgetSignal::Degrade.
+                let mut capacity_policy =
+                    super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
+                        initial.clone(),
+                        assignment,
+                        &budget_report,
+                        &plan,
+                        &catalog,
+                        SupervisorRuntime::Codex,
+                    )?;
+                let capacity_events =
+                    super::super::vibe_worker::reselect_capacity_worker_with_policy(
+                        SupervisorRuntime::Codex,
+                        &catalog,
+                        &mut capacity_policy,
+                        &assignment.id,
+                        2,
+                    )?;
+                let capacity_decision = &capacity_events[0].provenance;
+                assert_eq!(
+                    capacity_decision.normalized_input.signals.budget_signal,
+                    BudgetSignal::Degrade
+                );
+                assert!(
+                    capacity_decision
+                        .choice
+                        .as_ref()
+                        .expect("degraded capacity retry worker choice")
+                        .candidate
+                        .effort
+                        <= initial_worker_effort,
+                    "capacity retry under degraded budget policy must not escalate effort"
+                );
             }
             let mut state = initial.clone();
             if budget_signal == BudgetSignal::Degrade {

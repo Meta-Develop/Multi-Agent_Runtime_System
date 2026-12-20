@@ -7471,6 +7471,12 @@ pub(crate) fn account_observations_for_selection(
             else {
                 continue;
             };
+            // Secondary Codex cannot launch under an adapter primary because
+            // `runtime_model_catalog_for_launch` requires an independently
+            // acquired `RuntimeModelCatalog::Codex`.
+            if runtime == SupervisorRuntime::Codex && primary_runtime != SupervisorRuntime::Codex {
+                continue;
+            }
             if !super::runtime_executables::runtime_allowed(runtime) {
                 continue;
             }
@@ -8071,12 +8077,16 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let account_observations = if plan_metadata.normal_intake_selection.is_some() {
                 #[cfg(target_os = "linux")]
                 {
-                    discover_normal_intake_observations(
+                    let mut observations = discover_normal_intake_observations(
                         repo,
                         current_run.map(RunId::as_str),
                         codex_bin,
                     )?
-                    .0
+                    .0;
+                    if runtime != SupervisorRuntime::Codex {
+                        observations.retain(|(observed, _)| *observed != SupervisorRuntime::Codex);
+                    }
+                    observations
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
