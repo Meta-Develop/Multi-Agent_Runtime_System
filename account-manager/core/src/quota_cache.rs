@@ -591,6 +591,29 @@ impl ObservedQuotaCache {
             .is_some()
     }
 
+    /// Evict cached quota snapshots for one exact
+    /// `(provider_id, account_id, account_incarnation)` while preserving any
+    /// active HTTP 429 cooldown deadline (used when a response carries
+    /// malformed/contradictory rate-limit headers).
+    pub fn invalidate_snapshots_only(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: Option<&str>,
+    ) {
+        let incarnation = account_incarnation
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.entries.retain(|key, _| {
+            !(key.provider_id == provider_id
+                && key.account_id == account_id
+                && key.account_incarnation.as_deref() == incarnation)
+        });
+    }
+
     /// Evict cached observations and cooldowns for one exact
     /// `(provider_id, account_id, account_incarnation)` so deleting an account
     /// never clears observations recorded for a concurrently recreated incarnation.
@@ -844,10 +867,11 @@ pub fn parse_retry_after_deadline(
         return None;
     }
     let seconds: u64 = trimmed.parse().ok()?;
-    if seconds == 0 || seconds > 7 * 24 * 3600 {
+    if seconds == 0 {
         return None;
     }
-    observed_at.checked_add(TimeDuration::seconds(seconds as i64))
+    let seconds = i64::try_from(seconds).ok()?;
+    observed_at.checked_add(TimeDuration::seconds(seconds))
 }
 
 /// Shared process-wide disposable cache linking the local relay and dashboard.
@@ -894,9 +918,22 @@ pub fn merge_quota_snapshots_at(
     merged.into_values().collect()
 }
 
+/// Classification of upstream rate-limit headers on one HTTP response.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedRateLimitHeaders {
+    /// No rate-limit headers were present on the response.
+    Absent,
+    /// One or more valid, unambiguous rate-limit observations were parsed.
+    Observed(Vec<QuotaSnapshot>),
+    /// One or more rate-limit headers were malformed, duplicated, incomplete, or
+    /// contradicted another header family; callers must invalidate previously
+    /// cached quota snapshots for this target while preserving active throttles.
+    Malformed,
+}
+
 /// Extract verified vendor rate-limit signals from an upstream HTTP response.
 ///
-/// Absence of headers returns an empty vector; values are never fabricated.
+/// Absence or malformation of headers returns an empty vector; values are never fabricated.
 pub fn parse_rate_limit_headers(
     headers: &HeaderMap,
     account_id: &str,
@@ -904,11 +941,27 @@ pub fn parse_rate_limit_headers(
     status: StatusCode,
     observed_at: OffsetDateTime,
 ) -> Vec<QuotaSnapshot> {
+    match classify_rate_limit_headers(headers, account_id, model, status, observed_at) {
+        ParsedRateLimitHeaders::Observed(snapshots) => snapshots,
+        ParsedRateLimitHeaders::Absent | ParsedRateLimitHeaders::Malformed => Vec::new(),
+    }
+}
+
+/// Classify upstream rate-limit headers, distinguishing absent headers from
+/// malformed/conflicting header sets so callers can invalidate stale cached
+/// snapshots on malformed responses without clearing existing 429 cooldowns.
+pub fn classify_rate_limit_headers(
+    headers: &HeaderMap,
+    account_id: &str,
+    model: Option<&str>,
+    status: StatusCode,
+    observed_at: OffsetDateTime,
+) -> ParsedRateLimitHeaders {
     if account_id.trim().is_empty() {
-        return Vec::new();
+        return ParsedRateLimitHeaders::Absent;
     }
     let Ok(captured_at) = observed_at.format(&Rfc3339) else {
-        return Vec::new();
+        return ParsedRateLimitHeaders::Absent;
     };
     let model = model
         .map(str::trim)
@@ -955,7 +1008,7 @@ pub fn parse_rate_limit_headers(
     if (has_anthropic_requests && has_openai_requests)
         || (has_anthropic_tokens && has_openai_tokens)
     {
-        return Vec::new();
+        return ParsedRateLimitHeaders::Malformed;
     }
 
     // 1. Anthropic unified subscription windows (direct utilization fraction 0..=1).
@@ -980,11 +1033,11 @@ pub fn parse_rate_limit_headers(
         ),
     ] {
         let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at) else {
-            return Vec::new();
+            return ParsedRateLimitHeaders::Malformed;
         };
         if headers.contains_key(util_header) {
             let Some(utilization) = parse_unit_fraction(header_str(headers, util_header)) else {
-                return Vec::new();
+                return ParsedRateLimitHeaders::Malformed;
             };
             snapshots.push(QuotaSnapshot {
                 account_id: account_id.to_owned(),
@@ -1039,12 +1092,16 @@ pub fn parse_rate_limit_headers(
         ) {
             ParsedWindow::Absent => {}
             ParsedWindow::Valid(snapshot) => snapshots.push(snapshot),
-            ParsedWindow::Malformed => return Vec::new(),
+            ParsedWindow::Malformed => return ParsedRateLimitHeaders::Malformed,
         }
     }
 
     let _ = status;
-    snapshots
+    if snapshots.is_empty() {
+        ParsedRateLimitHeaders::Absent
+    } else {
+        ParsedRateLimitHeaders::Observed(snapshots)
+    }
 }
 
 /// Extract the latest future rate-limit reset timestamp from vendor reset
@@ -1714,6 +1771,14 @@ mod tests {
             parse_retry_after_deadline(&dup_retry, StatusCode::TOO_MANY_REQUESTS, fixed_time()),
             None,
             "duplicate Retry-After headers must be ignored"
+        );
+
+        // Long representable Retry-After delays (> 7 days) must be honored rather than shortened.
+        let mut long_retry = HeaderMap::new();
+        long_retry.insert("retry-after", HeaderValue::from_static("691200"));
+        assert_eq!(
+            parse_retry_after_deadline(&long_retry, StatusCode::TOO_MANY_REQUESTS, fixed_time()),
+            Some(fixed_time() + TimeDuration::seconds(691_200))
         );
 
         // Duplicate conflicting numeric utilization, limit, or remaining headers must be rejected.

@@ -742,6 +742,16 @@ impl ClaudeCodeAdapter {
                         let Some((observed, registered)) =
                             self.observe_consistent_managed_slot(&dir, &registry, account_id)?
                         else {
+                            if let Some(binding) = registered_binding_for(
+                                &registry.provider_accounts_snapshot(self.id())?,
+                                account_id,
+                            ) {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: String::new(),
+                                    registered: Some(binding),
+                                });
+                            }
                             continue;
                         };
                         if let Some(binding) = &registered {
@@ -3309,5 +3319,53 @@ mod tests {
             adapter.launch_spec(&account),
             Err(Error::ConfigRead { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_or_symlinked_registered_claude_slot_stays_visible_as_incomplete() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let work = registry
+            .begin_add(
+                "claude-code",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        registry
+            .complete_add("claude-code", "work")
+            .expect("complete");
+
+        let slot_dir = data.join("accounts/claude-code/work");
+        let decoy = dir.path().join("decoy.json");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(&decoy, br#"{"claudeAiOauth":{"accessToken":"tok"}}"#).expect("write decoy");
+        symlink(&decoy, slot_dir.join(".credentials.json")).expect("symlink creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"a@example.com"}}"#,
+        )
+        .expect("write id");
+
+        let adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let listed = adapter.list_accounts().expect("list unreadable claude");
+        let row = listed
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("registered unreadable claude slot must stay visible for deletion recovery");
+        assert!(row.is_stored);
+        assert!(row.is_incomplete);
+        assert!(!row.is_selected_for_launch);
+        assert_eq!(
+            row.account_incarnation.as_deref(),
+            Some(work.account_incarnation.as_str())
+        );
     }
 }
