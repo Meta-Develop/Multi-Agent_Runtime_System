@@ -1038,6 +1038,53 @@ describe('Accounts page', () => {
     ).toBeInTheDocument()
   })
 
+  it('forwards the confirmed accountIncarnation when activating an account', async () => {
+    const user = userEvent.setup()
+    const activate = vi.fn(async () => {})
+    stubInvoke({
+      providers: [launchProviderDescriptor('claude-code', 'Claude Code')],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'legacy-work',
+              providerId: 'claude-code',
+              label: 'Legacy Work',
+              isStored: true,
+              isSelectedForLaunch: false,
+              accountIncarnation: 'legacy:abcdef0123456789',
+            }),
+          ],
+        }),
+      ],
+      activate,
+    })
+
+    renderApp()
+
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Select Legacy Work for app launch',
+      }),
+    )
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Confirm selection of Legacy Work for app launch',
+      }),
+    )
+
+    expect(activate).toHaveBeenCalledWith(
+      'claude-code',
+      'legacy-work',
+      'legacy:abcdef0123456789',
+    )
+    expect(callsOf('activate_account').at(-1)?.[1]).toEqual({
+      providerId: 'claude-code',
+      accountId: 'legacy-work',
+      expectedIncarnation: 'legacy:abcdef0123456789',
+    })
+  })
+
   it('launches only the selected complete account with provider-id-only IPC', async () => {
     const user = userEvent.setup()
     const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
@@ -1760,7 +1807,11 @@ function stubInvoke(options: {
     accountId: string,
     authKind?: string,
   ) => Promise<void>
-  activate?: (providerId: string, accountId: string) => Promise<void>
+  activate?: (
+    providerId: string,
+    accountId: string,
+    expectedIncarnation?: string | null,
+  ) => Promise<void>
   remove?: (
     providerId: string,
     accountId: string,
@@ -1819,10 +1870,18 @@ function stubInvoke(options: {
         return undefined
       case 'activate_account':
         if (options.activate) {
-          await options.activate(
-            payload.providerId ?? '',
-            payload.accountId ?? '',
-          )
+          if (payload.expectedIncarnation !== undefined) {
+            await options.activate(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+              payload.expectedIncarnation,
+            )
+          } else {
+            await options.activate(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+            )
+          }
         }
         return undefined
       case 'delete_account':

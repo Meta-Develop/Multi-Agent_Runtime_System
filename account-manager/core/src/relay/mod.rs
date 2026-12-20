@@ -95,19 +95,14 @@ use crate::error::{Error, Result};
 
 mod server;
 mod stream;
-pub mod targets;
 mod translate;
 
 pub use server::{
-    relay_status, start_relay, start_routed_relay, start_routed_relay_with_authority,
-    start_routed_relay_with_settings, stop_relay, AdapterQuotaSource, CoreTranslator,
-    RelayQuotaSource, RelayServer, RelayStreamTranslator, RelayTarget, RelayTranslator,
-    RelayUpstreamAuth, RoutedRelayTarget,
+    relay_status, start_relay, start_routed_relay, start_routed_relay_with_settings, stop_relay,
+    AdapterQuotaSource, CoreTranslator, RelayQuotaSource, RelayServer, RelayStreamTranslator,
+    RelayTarget, RelayTranslator, RelayUpstreamAuth, RoutedRelayTarget,
 };
 pub use stream::{SourceEvent, StreamTranslator, TranslatedEvent};
-pub use targets::{
-    resolve_routed_targets_from_authority, LeasedRelayBinding, ResolvedRoutedTargets,
-};
 pub use translate::{
     translate_image_request, translate_image_response, translate_request, translate_response,
     TranslatedRequest, TranslationContext,

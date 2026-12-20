@@ -125,6 +125,10 @@ impl StoredAccountRegistry {
     /// Atomically validate and enroll an already-complete legacy disk slot under
     /// the registry write lock so concurrent deletion cannot race between disk
     /// validation and persisting metadata.
+    ///
+    /// Returns `Ok(Some(incarnation))` when newly enrolled, or `Ok(None)` when
+    /// an account with the same id or directory is already registered or
+    /// `validate_for_label` declines enrollment.
     pub fn enroll_complete_under_lock(
         &self,
         provider_id: &str,
@@ -132,7 +136,7 @@ impl StoredAccountRegistry {
         auth_kind: AuthKind,
         material: StoredAccountMaterial,
         validate_for_label: impl FnOnce(&[StoredAccountMetadata]) -> Result<Option<String>>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         validate_metadata_fields(provider_id, account_id, account_id)?;
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
@@ -142,13 +146,14 @@ impl StoredAccountRegistry {
                 && (account.id.eq_ignore_ascii_case(account_id)
                     || self.accounts_share_directory(provider_id, &account.id, account_id)?)
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let Some(label) = validate_for_label(&document.accounts)? else {
-            return Ok(false);
+            return Ok(None);
         };
         validate_metadata_fields(provider_id, account_id, &label)?;
+        let incarnation = new_account_incarnation();
         document.accounts.push(StoredAccountMetadata {
             id: account_id.to_string(),
             provider_id: provider_id.to_string(),
@@ -157,10 +162,10 @@ impl StoredAccountRegistry {
             state: StoredAccountState::Complete,
             material,
             is_selected: false,
-            account_incarnation: new_account_incarnation(),
+            account_incarnation: incarnation.clone(),
         });
         self.write_document(&document)?;
-        Ok(true)
+        Ok(Some(incarnation))
     }
 
     /// Execute a single-owner, incarnation-fenced deletion for hybrid disk+registry
@@ -650,6 +655,26 @@ impl StoredAccountRegistry {
         account_id: &str,
         expected_revision: Option<u64>,
     ) -> Result<SelectedAccountBinding> {
+        self.select_complete_fenced(provider_id, account_id, None, expected_revision)
+    }
+
+    /// Select a complete account while atomically fencing on both optional
+    /// `expected_incarnation` and optional `expected_revision` under the
+    /// registry write lock.
+    pub fn select_complete_fenced(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<SelectedAccountBinding> {
+        if let Some(expected) = expected_incarnation {
+            if expected.trim().is_empty() {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+        }
         self.with_locked_mut(|document| {
             validate_provider_use_leases(&self.path, provider_id)?;
             if let Some(expected) = expected_revision {
@@ -659,13 +684,29 @@ impl StoredAccountRegistry {
                     });
                 }
             }
-            let selected = document.accounts.iter().any(|account| {
-                account.provider_id == provider_id
-                    && account.id == account_id
-                    && account.state == StoredAccountState::Complete
-            });
-            if !selected {
-                return Err(Error::UnknownAccount(account_id.to_string()));
+            let target = document
+                .accounts
+                .iter()
+                .find(|account| account.provider_id == provider_id && account.id == account_id);
+            match target {
+                Some(account) if account.state == StoredAccountState::Complete => {
+                    if let Some(expected) = expected_incarnation {
+                        if account.account_incarnation != expected {
+                            return Err(Error::StaleAccount {
+                                account_id: account_id.to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    return Err(if expected_incarnation.is_some() {
+                        Error::StaleAccount {
+                            account_id: account_id.to_string(),
+                        }
+                    } else {
+                        Error::UnknownAccount(account_id.to_string())
+                    });
+                }
             }
             for account in document
                 .accounts

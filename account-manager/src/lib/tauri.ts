@@ -104,8 +104,14 @@ export function addAccount(
 export function activateAccount(
   providerId: string,
   accountId: string,
+  expectedIncarnation?: string | null,
 ): Promise<void> {
-  return invoke<void>('activate_account', { providerId, accountId })
+  return invoke<void>(
+    'activate_account',
+    expectedIncarnation
+      ? { providerId, accountId, expectedIncarnation }
+      : { providerId, accountId },
+  )
 }
 
 export function deleteAccount(

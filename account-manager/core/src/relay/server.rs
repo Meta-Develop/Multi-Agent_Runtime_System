@@ -31,24 +31,14 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use super::targets::{
-    resolve_routed_targets_from_authority, LeasedRelayBinding, ResolvedRoutedTargets,
-    ResolvedTargetEntry,
-};
 use super::{
     translate_request, translate_response, RelayConfig, SourceEvent,
     StreamTranslator as CoreStreamTranslator, TranslatedEvent, TranslatedRequest,
     TranslationContext, WireFormat,
 };
-use crate::account_authority::StoredAccountRegistry;
 use crate::error::{Error, Result};
-use crate::model::{
-    ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule,
-    StoredAccountMetadata,
-};
-use crate::paths;
+use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule};
 use crate::providers;
-use crate::providers::codex_cli::CodexCliAdapter;
 use crate::quota_cache::{
     global_observed_quota_cache, parse_rate_limit_headers, parse_rate_limit_reset_deadline,
     ObservedQuotaCache,
@@ -57,7 +47,7 @@ use crate::router::{
     reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
     RouterState,
 };
-use crate::storage::{self, Secret};
+use crate::storage::Secret;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -551,49 +541,21 @@ enum RelayRequestMode {
     Routed(RoutedServerState),
 }
 
-enum BoundRelayTarget {
-    Explicit(Arc<RelayTarget>),
-    Managed {
-        target: Arc<RelayTarget>,
-        leased: LeasedRelayBinding,
-    },
-}
-
-impl BoundRelayTarget {
-    /// Borrow the underlying target strictly for the lifetime of this bound
-    /// entry so a managed credential cannot be cloned or detached from its lease.
-    fn target(&self) -> &RelayTarget {
-        match self {
-            Self::Explicit(target) | Self::Managed { target, .. } => target.as_ref(),
-        }
-    }
-
-    fn incarnation(&self) -> Option<&str> {
-        match self {
-            Self::Explicit(_) => None,
-            Self::Managed { leased, .. } => Some(leased.binding.account_incarnation.as_str()),
-        }
-    }
-}
-
 struct RoutedServerState {
     rules: Vec<RouteRule>,
     settings: RelaySettings,
     accounts: Vec<RouteAccount>,
-    targets: HashMap<(String, String), BoundRelayTarget>,
-    authority_registry: Option<Arc<StoredAccountRegistry>>,
+    targets: HashMap<(String, String), Arc<RelayTarget>>,
     quota_source: Arc<dyn RelayQuotaSource>,
     observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
 }
 
 impl RoutedServerState {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         rules: Vec<RouteRule>,
         settings: RelaySettings,
-        resolved: ResolvedRoutedTargets,
-        authority_registry: Option<Arc<StoredAccountRegistry>>,
+        targets: Vec<RoutedRelayTarget>,
         quota_source: Arc<dyn RelayQuotaSource>,
         observed_quotas: Arc<ObservedQuotaCache>,
     ) -> Result<Self> {
@@ -613,52 +575,22 @@ impl RoutedServerState {
             }
         }
 
-        let entries = resolved.into_entries();
         let mut providers = HashSet::new();
-        let mut accounts = Vec::with_capacity(entries.len());
-        let mut target_map = HashMap::with_capacity(entries.len());
-        for entry in entries {
-            let (provider_id, account_id, bound) = match entry {
-                ResolvedTargetEntry::Explicit(binding) => (
-                    binding.provider_id,
-                    binding.account_id,
-                    BoundRelayTarget::Explicit(binding.target),
-                ),
-                ResolvedTargetEntry::Managed { target, leased } => {
-                    if authority_registry.is_none() {
-                        return Err(relay_error(
-                            "managed routed relay targets require an active account authority",
-                        ));
-                    }
-                    if leased.binding.provider_id != target.provider_id
-                        || leased.binding.account_id != target.account_id
-                    {
-                        return Err(relay_error(
-                            "managed routed relay target does not match its leased account binding",
-                        ));
-                    }
-                    (
-                        target.provider_id,
-                        target.account_id,
-                        BoundRelayTarget::Managed {
-                            target: target.target,
-                            leased,
-                        },
-                    )
-                }
-            };
-            if !providers.insert(provider_id.clone()) {
+        let mut accounts = Vec::with_capacity(targets.len());
+        let mut target_map = HashMap::with_capacity(targets.len());
+        for binding in targets {
+            if !providers.insert(binding.provider_id.clone()) {
                 return Err(relay_error(
                     "routed relay target configuration is ambiguous",
                 ));
             }
             let account = RouteAccount {
-                provider_id,
-                account_id,
+                provider_id: binding.provider_id,
+                account_id: binding.account_id,
             };
             target_map.insert(
                 (account.provider_id.clone(), account.account_id.clone()),
-                bound,
+                binding.target,
             );
             accounts.push(account);
         }
@@ -677,66 +609,29 @@ impl RoutedServerState {
             settings,
             accounts,
             targets: target_map,
-            authority_registry,
             quota_source,
             observed_quotas,
             router: Mutex::new(RouterState::default()),
         })
     }
 
-    fn bound_target(&self, selection: &RouteSelection) -> Option<&BoundRelayTarget> {
+    fn target(&self, selection: &RouteSelection) -> Option<&RelayTarget> {
         self.targets
             .get(&(selection.provider_id.clone(), selection.account_id.clone()))
+            .map(Arc::as_ref)
     }
 
     fn bound_accounts_with_incarnations(&self) -> Vec<(String, String, Option<String>)> {
         self.accounts
             .iter()
             .map(|account| {
-                let incarnation = self
-                    .targets
-                    .get(&(account.provider_id.clone(), account.account_id.clone()))
-                    .and_then(BoundRelayTarget::incarnation)
-                    .map(str::to_owned);
                 (
                     account.provider_id.clone(),
                     account.account_id.clone(),
-                    incarnation,
+                    None,
                 )
             })
             .collect()
-    }
-
-    /// Revalidate that a leased managed account binding still matches the live
-    /// configured authority (`account_id`, `account_incarnation`, and
-    /// `selection_revision`) before issuing an upstream request.
-    ///
-    /// Explicit environment targets bypass registry revalidation; managed
-    /// targets fail closed if their authority or selection changed.
-    async fn verify_active_binding(&self, selection: &RouteSelection) -> bool {
-        let Some(bound) = self.bound_target(selection) else {
-            return false;
-        };
-        let BoundRelayTarget::Managed { leased, .. } = bound else {
-            return true;
-        };
-        let Some(registry) = self.authority_registry.as_ref() else {
-            return false;
-        };
-        let registry = Arc::clone(registry);
-        let expected = leased.binding.clone();
-        let provider_id = selection.provider_id.clone();
-        tokio::task::spawn_blocking(move || match registry.selected_binding(&provider_id) {
-            Ok(Some(current)) => current == expected,
-            _ => false,
-        })
-        .await
-        .unwrap_or(false)
-    }
-
-    fn incarnation_for_selection(&self, selection: &RouteSelection) -> Option<&str> {
-        self.bound_target(selection)
-            .and_then(BoundRelayTarget::incarnation)
     }
 }
 
@@ -805,7 +700,7 @@ impl RelayServer {
     }
 
     /// Start a rule-driven listener with explicit FR-9 relay defaults and a
-    /// shared observed-quota cache for explicit (non-authority) targets.
+    /// shared observed-quota cache for explicit runtime targets.
     pub async fn start_routed_with_settings(
         config: RelayConfig,
         rules: Vec<RouteRule>,
@@ -815,45 +710,8 @@ impl RelayServer {
         observed_quotas: Arc<ObservedQuotaCache>,
         translator: Arc<dyn RelayTranslator>,
     ) -> Result<Self> {
-        let routed = RoutedServerState::new(
-            rules,
-            settings,
-            ResolvedRoutedTargets::from_explicit_targets(targets),
-            None,
-            quota_source,
-            observed_quotas,
-        )?;
-        Self::start_with_mode(
-            config,
-            RelayRequestMode::Routed(routed),
-            RelayModeKind::Routed,
-            translator,
-        )
-        .await
-    }
-
-    /// Start a rule-driven listener backed by an opaque [`ResolvedRoutedTargets`]
-    /// bundle so managed targets and their [`SelectedUseLease`]s cannot be
-    /// separated.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn start_routed_with_authority(
-        config: RelayConfig,
-        rules: Vec<RouteRule>,
-        settings: RelaySettings,
-        resolved: ResolvedRoutedTargets,
-        authority_registry: Option<Arc<StoredAccountRegistry>>,
-        quota_source: Arc<dyn RelayQuotaSource>,
-        observed_quotas: Arc<ObservedQuotaCache>,
-        translator: Arc<dyn RelayTranslator>,
-    ) -> Result<Self> {
-        let routed = RoutedServerState::new(
-            rules,
-            settings,
-            resolved,
-            authority_registry,
-            quota_source,
-            observed_quotas,
-        )?;
+        let routed =
+            RoutedServerState::new(rules, settings, targets, quota_source, observed_quotas)?;
         Self::start_with_mode(
             config,
             RelayRequestMode::Routed(routed),
@@ -983,29 +841,15 @@ pub async fn start_routed_relay(rules: Vec<RouteRule>) -> Result<RelayStatus> {
     start_routed_relay_with_settings(rules, RelaySettings::default()).await
 }
 
-/// Start the desktop-core relay in explicit rule-driven mode with FR-9 user defaults,
-/// resolving managed targets strictly through the local default account registry.
+/// Start the desktop-core relay in explicit rule-driven mode with FR-9 user defaults.
+///
+/// Targets and any upstream authentication come strictly from explicit runtime
+/// environment groups (`CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*`); the relay
+/// never reads `CredentialStore` or managed vendor account homes (`SECURITY_MODEL.md`,
+/// `ARCHITECTURE.md`) and fails closed when a rule's provider has no configured target.
 pub async fn start_routed_relay_with_settings(
     rules: Vec<RouteRule>,
     settings: RelaySettings,
-) -> Result<RelayStatus> {
-    let registry = paths::project_dirs()
-        .map(|dirs| StoredAccountRegistry::new(paths::stored_accounts_path(dirs.data_dir())));
-    start_routed_relay_with_authority(rules, settings, registry).await
-}
-
-/// Start the desktop-core relay in explicit rule-driven mode bound to an
-/// explicit account authority.
-///
-/// Explicit provider-namespaced environment targets take precedence. Remaining
-/// providers resolve strictly through `authority_registry`, acquiring live
-/// selected-use leases and warming account-scoped quota snapshots outside the
-/// async request path. Passing `None` (for example under a remote authority)
-/// permits only explicit environment targets and never reads local account state.
-pub async fn start_routed_relay_with_authority(
-    rules: Vec<RouteRule>,
-    settings: RelaySettings,
-    authority_registry: Option<StoredAccountRegistry>,
 ) -> Result<RelayStatus> {
     let mut relay = relay_instance().lock().await;
     if let Some(server) = relay.as_ref() {
@@ -1019,59 +863,13 @@ pub async fn start_routed_relay_with_authority(
         drop(stopped);
     }
 
-    let env_targets = routed_targets_from_environment(&rules)?;
-    let authority_arc = authority_registry.map(Arc::new);
-    // Derive the credential root strictly from the supplied authority registry
-    // so a non-default authority can never lease one account while reading
-    // credential material from a different data directory.
-    let data_dir = authority_arc.as_ref().and_then(|registry| {
-        registry
-            .metadata_path()
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(std::path::Path::to_path_buf)
-    });
-    let rules_for_resolve = rules.clone();
-    let authority_for_resolve = authority_arc.clone();
-    let data_dir_for_warm = data_dir.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        let credential_store = authority_for_resolve
-            .as_ref()
-            .and_then(|_| storage::default_store().ok());
-        resolve_routed_targets_from_authority(
-            &rules_for_resolve,
-            env_targets,
-            authority_for_resolve.as_deref(),
-            data_dir.as_deref(),
-            credential_store.as_deref(),
-        )
-    })
-    .await
-    .map_err(|_| relay_error("relay target resolution worker failed"))??;
-
-    // Bind quota warming, production quota reads, and live response-header
-    // recording to the exact same cache and authority root.
+    let targets = routed_targets_from_environment(&rules)?;
     let cache = global_observed_quota_cache();
-    let accounts_to_warm = resolved.leased_accounts();
-    if !accounts_to_warm.is_empty() {
-        let warm_cache = Arc::clone(&cache);
-        let _ = tokio::task::spawn_blocking(move || {
-            warm_account_scoped_quotas_for_root(
-                &accounts_to_warm,
-                data_dir_for_warm.as_deref(),
-                &warm_cache,
-                None,
-            );
-        })
-        .await;
-    }
-
-    let server = RelayServer::start_routed_with_authority(
+    let server = RelayServer::start_routed_with_settings(
         RelayConfig::default(),
         rules,
         settings,
-        resolved,
-        authority_arc,
+        targets,
         Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
         cache,
         Arc::new(CoreTranslator),
@@ -1080,44 +878,6 @@ pub async fn start_routed_relay_with_authority(
     let status = server.status();
     *relay = Some(server);
     Ok(status)
-}
-
-type CodexQuotaProbeRunner = fn(&std::path::Path) -> std::io::Result<Vec<u8>>;
-
-fn warm_account_scoped_quotas_for_root(
-    accounts: &[StoredAccountMetadata],
-    authority_data_dir: Option<&std::path::Path>,
-    cache: &ObservedQuotaCache,
-    codex_runner: Option<CodexQuotaProbeRunner>,
-) {
-    let Some(data_dir) = authority_data_dir else {
-        return;
-    };
-    for account in accounts {
-        // Only run probes that are explicitly bound to `authority_data_dir`.
-        // Skip unsupported root-bound providers instead of falling back to
-        // default application directories (`paths::project_dirs()`).
-        let snapshots = if account.provider_id == "codex-cli" {
-            let mut adapter = CodexCliAdapter::for_authority_root(data_dir);
-            if let Some(runner) = codex_runner {
-                adapter = adapter.with_quota_runner(runner);
-            }
-            adapter
-                .quota_and_plan_for_account(account)
-                .map(|(snapshots, _)| snapshots)
-        } else {
-            continue;
-        };
-        if let Ok(snapshots) = snapshots {
-            if !snapshots.is_empty() {
-                cache.record_all_for_incarnation(
-                    &account.provider_id,
-                    Some(&account.account_incarnation),
-                    snapshots,
-                );
-            }
-        }
-    }
 }
 
 /// Stop the desktop relay. Repeated stops are harmless.
@@ -1316,14 +1076,13 @@ async fn handle_routed_request(
                 return last_rate_limit.unwrap_or_else(|| routed_selection_error(error));
             }
         };
-        let Some(bound) = routed.bound_target(&selection) else {
+        let Some(target) = routed.target(&selection) else {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "selected routing target is unavailable",
             );
         };
-        let target = bound.target();
-        let incarnation = routed.incarnation_for_selection(&selection);
+        let incarnation: Option<&str> = None;
         if let Some(throttle_until) = routed.observed_quotas.throttle_until_for_incarnation_at(
             &selection.provider_id,
             &selection.account_id,
@@ -1336,12 +1095,6 @@ async fn handle_routed_request(
             }
             start_index = selection.rule_index.saturating_add(1);
             continue;
-        }
-        if !routed.verify_active_binding(&selection).await {
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "selected account binding changed; restart relay to refresh credentials",
-            );
         }
 
         let translated = match state.translator.request(
@@ -2652,236 +2405,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn routed_relay_with_authority_revalidates_binding_and_records_incarnation_scoped_headers(
-    ) {
-        use crate::model::{AuthKind, StoredAccountMaterial};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let registry = Arc::new(StoredAccountRegistry::new(
-            dir.path().join("stored-accounts.json"),
-        ));
-        for account_id in ["acct-a", "acct-b"] {
-            registry
-                .begin_add(
-                    "codex-cli",
-                    account_id,
-                    account_id,
-                    AuthKind::ApiKey,
-                    StoredAccountMaterial::VendorHome,
-                )
-                .expect("begin");
-            let account_dir = dir.path().join("accounts/codex-cli").join(account_id);
-            std::fs::create_dir_all(&account_dir).expect("mkdir");
-            std::fs::write(
-                account_dir.join("auth.json"),
-                format!(r#"{{"OPENAI_API_KEY":"sk-{account_id}"}}"#),
-            )
-            .expect("write auth");
-            registry
-                .complete_add("codex-cli", account_id)
-                .expect("complete");
-        }
-        registry
-            .select_complete("codex-cli", "acct-a")
-            .expect("select a");
-        let acct_a = registry.account("codex-cli", "acct-a").expect("acct a");
-
-        let upstream_app = Router::new().route(
-            "/v1/chat/completions",
-            post(|| async {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, "application/json")
-                    .header("x-ratelimit-limit-requests", "100")
-                    .header("x-ratelimit-remaining-requests", "40")
-                    .header("x-ratelimit-reset-requests", "120s")
-                    .body(Body::from(
-                        r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
-                    ))
-                    .unwrap()
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let upstream_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, upstream_app).await;
-        });
-
-        let rules = vec![RouteRule {
-            match_model: "work-*".to_owned(),
-            provider_id: "codex-cli".to_owned(),
-            target_model: "gpt-5".to_owned(),
-            max_utilization: None,
-            reasoning_budget: None,
-        }];
-        let mut resolved = resolve_routed_targets_from_authority(
-            &rules,
-            Vec::new(),
-            Some(registry.as_ref()),
-            Some(dir.path()),
-            None,
-        )
-        .expect("resolve");
-        assert_eq!(resolved.leased_binding_count(), 1);
-        resolved.rebind_provider_target_for_test(
-            "codex-cli",
-            RoutedRelayTarget::new(
-                "codex-cli",
-                "acct-a",
-                RelayTarget::new(
-                    &format!("http://{addr}/"),
-                    WireFormat::OpenAiChatCompletions,
-                )
-                .expect("target"),
-            )
-            .expect("routed"),
-        );
-
-        let cache = Arc::new(ObservedQuotaCache::new());
-        let server = RelayServer::start_routed_with_authority(
-            ephemeral_loopback(),
-            rules,
-            RelaySettings::default(),
-            resolved,
-            Some(Arc::clone(&registry)),
-            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
-            Arc::clone(&cache),
-            Arc::new(CoreTranslator),
-        )
-        .await
-        .expect("start relay");
-
-        let client = reqwest::Client::new();
-        let url = format!(
-            "http://127.0.0.1:{}/v1/chat/completions",
-            server.status().port
-        );
-        let payload = json!({
-            "model": "work-1",
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-
-        let ok_resp = client.post(&url).json(&payload).send().await.expect("ok");
-        assert_eq!(ok_resp.status(), StatusCode::OK);
-
-        // Observed header is bound strictly to `acct-a`'s exact incarnation.
-        assert_eq!(
-            cache
-                .snapshots_for_provider_incarnations(
-                    "codex-cli",
-                    &[("acct-a".to_owned(), acct_a.account_incarnation.clone())],
-                )
-                .len(),
-            1
-        );
-        assert!(cache
-            .snapshots_for_provider_incarnations(
-                "codex-cli",
-                &[("acct-a".to_owned(), "replacement-incarnation".to_owned())],
-            )
-            .is_empty());
-
-        // Switching selection immediately invalidates the running relay's binding.
-        registry
-            .select_complete("codex-cli", "acct-b")
-            .expect("select b");
-        let refused = client
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .expect("refused");
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let refused_body = refused.text().await.expect("refused body");
-        assert!(refused_body.contains("selected account binding changed"));
-
-        let _ = server.stop().await;
-
-        // Restarting the relay on `acct-b` enforces cached 429 cooldowns strictly
-        // for `acct-b`'s live incarnation, ignoring stale predecessor incarnations.
-        let acct_b = registry.account("codex-cli", "acct-b").expect("acct b");
-        cache.record_throttle_until_for_incarnation(
-            "codex-cli",
-            "acct-b",
-            Some("stale-incarnation"),
-            OffsetDateTime::now_utc() + time::Duration::seconds(60),
-        );
-        let mut resolved_b = resolve_routed_targets_from_authority(
-            &[RouteRule {
-                match_model: "work-*".to_owned(),
-                provider_id: "codex-cli".to_owned(),
-                target_model: "gpt-5".to_owned(),
-                max_utilization: None,
-                reasoning_budget: None,
-            }],
-            Vec::new(),
-            Some(registry.as_ref()),
-            Some(dir.path()),
-            None,
-        )
-        .expect("resolve b");
-        resolved_b.rebind_provider_target_for_test(
-            "codex-cli",
-            RoutedRelayTarget::new(
-                "codex-cli",
-                "acct-b",
-                RelayTarget::new(
-                    &format!("http://{addr}/"),
-                    WireFormat::OpenAiChatCompletions,
-                )
-                .expect("target b"),
-            )
-            .expect("routed b"),
-        );
-        let server_b = RelayServer::start_routed_with_authority(
-            ephemeral_loopback(),
-            vec![RouteRule {
-                match_model: "work-*".to_owned(),
-                provider_id: "codex-cli".to_owned(),
-                target_model: "gpt-5".to_owned(),
-                max_utilization: None,
-                reasoning_budget: None,
-            }],
-            RelaySettings::default(),
-            resolved_b,
-            Some(Arc::clone(&registry)),
-            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
-            Arc::clone(&cache),
-            Arc::new(CoreTranslator),
-        )
-        .await
-        .expect("start relay b");
-        let url_b = format!(
-            "http://127.0.0.1:{}/v1/chat/completions",
-            server_b.status().port
-        );
-        let ok_b = client
-            .post(&url_b)
-            .json(&payload)
-            .send()
-            .await
-            .expect("ok b");
-        assert_eq!(ok_b.status(), StatusCode::OK);
-
-        cache.record_throttle_until_for_incarnation(
-            "codex-cli",
-            "acct-b",
-            Some(&acct_b.account_incarnation),
-            OffsetDateTime::now_utc() + time::Duration::seconds(60),
-        );
-        let throttled_b = client
-            .post(&url_b)
-            .json(&payload)
-            .send()
-            .await
-            .expect("throttled b");
-        assert_eq!(throttled_b.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        let _ = server_b.stop().await;
-        upstream_task.abort();
-    }
-
     #[test]
     fn rate_limit_deadline_uses_observed_response_header_reset_when_retry_after_absent() {
         let observed_at = OffsetDateTime::parse(
@@ -2930,113 +2453,6 @@ mod tests {
         assert_eq!(
             reset_only_deadline,
             observed_at + TimeDuration::seconds(300)
-        );
-    }
-
-    #[test]
-    fn warm_account_scoped_quotas_binds_strictly_to_each_authority_root() {
-        use crate::model::{AuthKind, StoredAccountMaterial, StoredAccountState};
-
-        let root_a = tempfile::tempdir().expect("root a");
-        let root_b = tempfile::tempdir().expect("root b");
-        let home_a = root_a.path().join("accounts/codex-cli/shared");
-        let home_b = root_b.path().join("accounts/codex-cli/shared");
-        std::fs::create_dir_all(&home_a).expect("mkdir a");
-        std::fs::create_dir_all(&home_b).expect("mkdir b");
-        std::fs::write(
-            home_a.join("auth.json"),
-            br#"{"tokens":{"access_token":"tok-a","account_id":"acct-a"}}"#,
-        )
-        .expect("auth a");
-        std::fs::write(
-            home_b.join("auth.json"),
-            br#"{"tokens":{"access_token":"tok-b","account_id":"acct-b"}}"#,
-        )
-        .expect("auth b");
-        std::fs::write(home_a.join("marker.txt"), b"20").expect("marker a");
-        std::fs::write(home_b.join("marker.txt"), b"85").expect("marker b");
-
-        fn marker_runner(codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
-            let pct = std::fs::read_to_string(codex_home.join("marker.txt"))?;
-            let line = format!(
-                "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{{\"usedPercent\":{},\"windowDurationMins\":300}}}}}}}}\n",
-                pct.trim()
-            );
-            Ok(line.into_bytes())
-        }
-
-        let account_a = StoredAccountMetadata {
-            id: "shared".to_owned(),
-            provider_id: "codex-cli".to_owned(),
-            label: "Shared".to_owned(),
-            auth_kind: AuthKind::OAuth,
-            state: StoredAccountState::Complete,
-            material: StoredAccountMaterial::VendorHome,
-            is_selected: true,
-            account_incarnation: "inc-root-a".to_owned(),
-        };
-        let account_b = StoredAccountMetadata {
-            account_incarnation: "inc-root-b".to_owned(),
-            ..account_a.clone()
-        };
-
-        let cache = ObservedQuotaCache::new();
-        warm_account_scoped_quotas_for_root(
-            std::slice::from_ref(&account_a),
-            Some(root_a.path()),
-            &cache,
-            Some(marker_runner),
-        );
-        warm_account_scoped_quotas_for_root(
-            std::slice::from_ref(&account_b),
-            Some(root_b.path()),
-            &cache,
-            Some(marker_runner),
-        );
-
-        let snap_a = cache.snapshots_for_account_incarnation_at(
-            "codex-cli",
-            "shared",
-            Some("inc-root-a"),
-            OffsetDateTime::now_utc(),
-        );
-        let snap_b = cache.snapshots_for_account_incarnation_at(
-            "codex-cli",
-            "shared",
-            Some("inc-root-b"),
-            OffsetDateTime::now_utc(),
-        );
-        assert_eq!(snap_a.len(), 1);
-        assert_eq!(snap_b.len(), 1);
-        assert!((snap_a[0].utilization - 0.20).abs() < 1e-6);
-        assert!((snap_b[0].utilization - 0.85).abs() < 1e-6);
-
-        // Missing authority root must skip warming instead of falling back to default app dirs.
-        let skipped_cache = ObservedQuotaCache::new();
-        warm_account_scoped_quotas_for_root(
-            std::slice::from_ref(&account_a),
-            None,
-            &skipped_cache,
-            Some(marker_runner),
-        );
-        assert!(skipped_cache.snapshots_for_provider("codex-cli").is_empty());
-
-        // A CredentialStore Codex API-key account must NEVER probe an unrelated vendor home.
-        let cred_store_account = StoredAccountMetadata {
-            auth_kind: AuthKind::ApiKey,
-            material: StoredAccountMaterial::CredentialStore,
-            account_incarnation: "inc-cred-store".to_owned(),
-            ..account_a
-        };
-        warm_account_scoped_quotas_for_root(
-            std::slice::from_ref(&cred_store_account),
-            Some(root_a.path()),
-            &skipped_cache,
-            Some(marker_runner),
-        );
-        assert!(
-            skipped_cache.snapshots_for_provider("codex-cli").is_empty(),
-            "CredentialStore Codex account must not attribute VendorHome quota"
         );
     }
 }
