@@ -1517,9 +1517,6 @@ fn evaluate_loaded_policy_candidate(
                 }
             }
         } else if highest_failed_any.is_some_and(|highest_failed| candidate.effort < highest_failed)
-            && (input.debug_override.is_some()
-                || environment_fallback_transition(input)
-                    .is_none_or(|transition| transition.target != candidate))
         {
             reject(
                 &mut reasons,

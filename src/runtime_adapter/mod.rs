@@ -462,6 +462,20 @@ impl RuntimeId {
 
     /// Runtimes that support verified read-only `source_inputs` Researcher launches
     /// under MARS outer confinement (with Codex additionally verifying its inner sandbox).
+    /// Whether this runtime supports read-only `Researcher` execution under
+    /// strict Linux read-only containment (`assignment_execution.rs`).
+    pub const fn supports_researcher_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Codex
+                | Self::GeminiCli
+                | Self::DeepSeek
+                | Self::Antigravity
+                | Self::ClaudeCode
+                | Self::Vibe
+        )
+    }
+
     pub const fn supports_researcher_source_inputs(self) -> bool {
         matches!(
             self,
