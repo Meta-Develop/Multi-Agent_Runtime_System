@@ -39,8 +39,8 @@ Preview workflow artifacts do not satisfy these release gates.
 2. Move `CHANGELOG.md`'s `Unreleased` section under the new version heading with
    today's date. Every user-visible change is listed; "various fixes" is not a
    changelog entry.
-3. Bump the version in the three files above in one commit:
-   `chore(release): v0.2.0`.
+3. Bump the version in the three files above in one commit (for example,
+   `Bump MARS Workbench version to 0.2.0`).
 4. After implementing and validating a release workflow, tag `v0.2.0` and push
    the tag. That workflow must build every platform, attach checksummed
    artifacts, and open a draft release. Current tag CI only provides checks

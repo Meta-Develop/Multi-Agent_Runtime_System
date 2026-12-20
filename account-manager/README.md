@@ -156,11 +156,6 @@ backup for every managed-tool configuration replacement. The reasoning is in
 [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md); to report a vulnerability,
 see [`SECURITY.md`](SECURITY.md).
 
-## Contributing
-
-Contributions are welcome, especially provider research and new adapters. Start
-with [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
 ## Relationship to other projects
 
 MARS Workbench applies a provider-adapter design across multiple AI agents.

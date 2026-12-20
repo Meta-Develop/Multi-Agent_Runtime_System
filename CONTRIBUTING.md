@@ -36,10 +36,9 @@ gate, and the supply-chain job. The development shell pins `cargo-audit` and
 `cargo-deny` to the same releases CI installs.
 
 They cannot compile or link target-specific code on actual macOS or Windows
-runners. Before treating a branch as fully CI-green, push it or open a draft
-pull request and wait for both the `macos-latest` and `windows-latest`
-`portable-build` jobs; a draft pull request is the cheapest honest way to close
-that residual gap.
+runners. Validate platform-specific changes locally on native macOS, Linux, and
+Windows hosts when those targets are affected; hosted GitHub Actions runs are
+optional unless required by repository branch protection.
 
 ## Tests
 
