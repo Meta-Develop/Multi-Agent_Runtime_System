@@ -695,6 +695,7 @@ pub(super) struct AssignmentBudgetPolicy {
     selector_runtime_overrides: BTreeMap<AgentRole, SupervisorRuntime>,
     pub(super) selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) initial_selector_decisions: Vec<SupervisorSelectionEvent>,
+    pub(super) active_budget_signal: crate::selection::BudgetSignal,
     this_run_run_dir: Option<PathBuf>,
 }
 
@@ -1116,6 +1117,7 @@ impl BudgetDegradationController {
             policy.worker_effort_degradation_steps = 0;
         }
         policy.assignment_reasoning_effort = requested_reasoning_effort;
+        policy.active_budget_signal = budget_signal;
         policy.selector_decisions = selector_decisions;
         if mechanical_duties.is_some()
             && self.records.len() == records_before

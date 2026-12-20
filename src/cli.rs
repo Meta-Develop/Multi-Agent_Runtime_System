@@ -3045,7 +3045,22 @@ fn run_supervise_command(
                     .map(|path| supervise::bind_operator_prior_data(&resolved_repo, path))
                     .transpose()?
             };
-            let supplied_runtime_bin = args.runtime_bin.clone();
+            let supplied_runtime_bin = effective_primary_runtime_bin_override(
+                args.runtime,
+                runtime,
+                normal_document.is_some(),
+                args.runtime_bin.as_deref(),
+            )
+            .map(Path::to_path_buf);
+            #[cfg(target_os = "linux")]
+            let secondary_codex_bin_override = if args.runtime.is_none()
+                && normal_document.is_some()
+                && runtime != supervise::SupervisorRuntime::Codex
+            {
+                args.runtime_bin.clone()
+            } else {
+                None
+            };
             let _grok_acp_qualification = if args.qualify_grok47_acp {
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
                     bail!("--qualify-grok47-acp requires a fresh explicit supervisor plan");
@@ -3085,7 +3100,7 @@ fn run_supervise_command(
                 plan_file,
                 run_id: resolved_run_id.clone(),
                 parent_node: args.parent_node.map(Into::into),
-                codex_bin: args.runtime_bin.unwrap_or_else(|| {
+                codex_bin: supplied_runtime_bin.clone().unwrap_or_else(|| {
                     if runtime.is_adapter_subprocess() {
                         PathBuf::from(runtime.default_binary())
                     } else {
@@ -3131,6 +3146,7 @@ fn run_supervise_command(
                             &options.repo,
                             options.run_id.as_str(),
                             options.runtime,
+                            secondary_codex_bin_override.as_deref(),
                         );
                         if !discovered.is_empty() {
                             if let Some(primary) = resolve_primary_runtime_executable(
@@ -4103,6 +4119,25 @@ impl AskConsultArgs {
     }
 }
 
+/// Scope `--runtime-bin` consistently with automatic normal intake: when
+/// `--runtime` was omitted and normal intake selected a non-Codex runtime,
+/// `--runtime-bin` was passed solely as the Codex candidate path and must not
+/// be bound as the winning non-Codex runtime's executable.
+fn effective_primary_runtime_bin_override(
+    explicit_runtime: Option<supervise::SupervisorRuntime>,
+    resolved_runtime: supervise::SupervisorRuntime,
+    normal_intake_selected: bool,
+    supplied_runtime_bin: Option<&Path>,
+) -> Option<&Path> {
+    if explicit_runtime.is_none()
+        && normal_intake_selected
+        && resolved_runtime != supervise::SupervisorRuntime::Codex
+    {
+        return None;
+    }
+    supplied_runtime_bin
+}
+
 #[cfg(target_os = "linux")]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -4117,7 +4152,15 @@ fn canonical_executable(path: &Path) -> Option<PathBuf> {
     (canonical.is_absolute() && is_executable_file(&canonical)).then_some(canonical)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+fn qualified_external_executable(path: &Path) -> Option<PathBuf> {
+    let canonical = canonical_executable(path)?;
+    crate::external_agent::validate_external_program_identity(&canonical, false)
+        .is_ok()
+        .then_some(canonical)
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn standard_runtime_search_dirs(
     path_env: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
@@ -4157,7 +4200,7 @@ fn standard_runtime_search_dirs(
 #[cfg(target_os = "linux")]
 fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
     if program.is_absolute() {
-        return canonical_executable(program);
+        return qualified_external_executable(program);
     }
     // Reject relative multi-component paths (e.g. `./agy`); only bare binary names
     // are searched across absolute PATH entries and standard user/system bin dirs.
@@ -4168,8 +4211,8 @@ fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for dir in standard_runtime_search_dirs(path_env.as_deref(), home.as_deref()) {
         let candidate = dir.join(program);
-        if let Some(canonical) = canonical_executable(&candidate) {
-            return Some(canonical);
+        if let Some(qualified) = qualified_external_executable(&candidate) {
+            return Some(qualified);
         }
     }
     None
@@ -4213,15 +4256,50 @@ fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn is_nonempty_json_object_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value.as_object().map(|object| !object.is_empty()))
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_nonempty_text_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .map(|raw| !raw.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn antigravity_local_auth_present(home: &Path) -> bool {
     let gemini_dir = home.join(".gemini");
-    gemini_dir.join("oauth_creds.json").is_file()
-        || gemini_dir.join("antigravity-cli").is_dir()
-        || gemini_dir
-            .join("antigravity")
-            .join("antigravity_state.pbtxt")
-            .is_file()
-        || gemini_dir.join("antigravity-unified-session").is_file()
+    is_nonempty_json_object_file(&gemini_dir.join("oauth_creds.json"))
+        || is_nonempty_json_object_file(
+            &gemini_dir.join("antigravity-cli").join("oauth_creds.json"),
+        )
+        || is_nonempty_text_file(
+            &gemini_dir
+                .join("antigravity")
+                .join("antigravity_state.pbtxt"),
+        )
+        || is_nonempty_text_file(
+            &gemini_dir
+                .join("antigravity-cli")
+                .join("antigravity_state.pbtxt"),
+        )
 }
 
 #[cfg(target_os = "linux")]
@@ -4237,17 +4315,10 @@ fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntim
         SupervisorRuntime::DeepSeek => {
             std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|v| is_valid_deepseek_api_key(&v))
         }
-        SupervisorRuntime::Codex => {
-            has_selected_cam_account(run_id, "codex-cli")
-                || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
-                || std::env::var_os("CODEX_HOME")
-                    .map(PathBuf::from)
-                    .filter(|dir| dir.is_absolute())
-                    .is_some_and(|dir| dir.join("auth.json").is_file())
-                || home
-                    .as_ref()
-                    .is_some_and(|home| home.join(".codex/auth.json").is_file())
-        }
+        // Secondary Codex discovery under a non-Codex primary requires a CAM
+        // account observation; LocalAuth Codex has no independent secondary
+        // catalog acquisition path under adapter primaries.
+        SupervisorRuntime::Codex => has_selected_cam_account(run_id, "codex-cli"),
         SupervisorRuntime::Grok => has_selected_cam_account(run_id, "grok-cli"),
         SupervisorRuntime::Cursor => has_selected_cam_account(run_id, "cursor"),
         SupervisorRuntime::GeminiCli => has_selected_cam_account(run_id, "gemini-cli"),
@@ -4270,21 +4341,21 @@ fn resolve_primary_runtime_executable(
                     supplied.as_os_str(),
                 ))
                 .ok()
-                .and_then(|path| canonical_executable(&path))
+                .and_then(|path| qualified_external_executable(&path))
             }
             SupervisorRuntime::Grok => {
                 crate::runtime_adapter::grok::resolve_configured_grok_executable(Some(
                     supplied.as_os_str(),
                 ))
                 .ok()
-                .and_then(|path| canonical_executable(&path))
+                .and_then(|path| qualified_external_executable(&path))
             }
             SupervisorRuntime::ClaudeCode => {
                 crate::runtime_adapter::claude::resolve_configured_claude_executable(Some(
                     supplied.as_os_str(),
                 ))
                 .ok()
-                .and_then(|path| canonical_executable(&path))
+                .and_then(|path| qualified_external_executable(&path))
             }
             SupervisorRuntime::Codex => {
                 crate::external_agent::qualify_runtime_executable_for_selection(
@@ -4306,7 +4377,7 @@ fn resolve_primary_runtime_executable(
             )
             .ok()
         }
-        _ => resolve_secondary_runtime_executable(repo, runtime),
+        _ => resolve_secondary_runtime_executable(repo, runtime, None),
     }
 }
 
@@ -4314,6 +4385,7 @@ fn resolve_primary_runtime_executable(
 fn resolve_secondary_runtime_executable(
     repo: &Path,
     runtime: supervise::SupervisorRuntime,
+    codex_bin_override: Option<&Path>,
 ) -> Option<PathBuf> {
     use supervise::SupervisorRuntime;
     match runtime {
@@ -4322,14 +4394,14 @@ fn resolve_secondary_runtime_executable(
                 std::env::var_os("MARS_DSH_BIN").as_deref(),
             )
             .ok()
-            .and_then(|path| canonical_executable(&path))
+            .and_then(|path| qualified_external_executable(&path))
         }
         SupervisorRuntime::Grok => {
             crate::runtime_adapter::grok::resolve_configured_grok_executable(
                 std::env::var_os("MARS_GROK_BIN").as_deref(),
             )
             .ok()
-            .and_then(|path| canonical_executable(&path))
+            .and_then(|path| qualified_external_executable(&path))
         }
         SupervisorRuntime::ClaudeCode => {
             let override_bin = std::env::var_os("MARS_CLAUDE_BIN").filter(|v| !v.is_empty());
@@ -4337,19 +4409,12 @@ fn resolve_secondary_runtime_executable(
                 override_bin.as_deref(),
             )
             .ok()
-            .and_then(|path| canonical_executable(&path))
-            .filter(|path| {
-                crate::external_agent::validate_external_program_identity(path, false).is_ok()
-            })
+            .and_then(|path| qualified_external_executable(&path))
             .or_else(|| {
                 if override_bin.is_some() {
                     None
                 } else {
                     resolve_executable_in_standard_paths(Path::new(runtime.default_binary()))
-                        .filter(|path| {
-                            crate::external_agent::validate_external_program_identity(path, false)
-                                .is_ok()
-                        })
                 }
             })
         }
@@ -4368,9 +4433,11 @@ fn resolve_secondary_runtime_executable(
             }
         }
         SupervisorRuntime::Codex => {
+            let candidate =
+                codex_bin_override.unwrap_or_else(|| Path::new(runtime.default_binary()));
             crate::external_agent::qualify_runtime_executable_for_selection(
                 SupervisorRuntime::Codex,
-                Path::new(runtime.default_binary()),
+                candidate,
                 repo,
             )
             .ok()
@@ -4384,6 +4451,7 @@ fn discover_installed_secondary_runtimes(
     repo: &Path,
     run_id: &str,
     primary_runtime: supervise::SupervisorRuntime,
+    codex_bin_override: Option<&Path>,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
     use supervise::SupervisorRuntime;
     const CANDIDATES: &[SupervisorRuntime] = &[
@@ -4401,7 +4469,9 @@ fn discover_installed_secondary_runtimes(
         if runtime == primary_runtime || !has_local_auth_for_runtime(run_id, runtime) {
             continue;
         }
-        if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
+        if let Some(resolved) =
+            resolve_secondary_runtime_executable(repo, runtime, codex_bin_override)
+        {
             discovered.push((runtime, resolved));
         }
     }
@@ -8874,6 +8944,7 @@ mod cli_integration_tests {
         assert!(eval_harness_manifest_version(br#"{"experiment_id":"x"}"#).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn standard_runtime_search_dirs_includes_user_and_system_fallbacks_without_duplicates() {
         let home = PathBuf::from("/home/tester");
@@ -8903,37 +8974,118 @@ mod cli_integration_tests {
     }
 
     #[test]
-    fn antigravity_local_auth_present_detects_cli_and_state_locations() -> Result<()> {
+    fn effective_primary_runtime_bin_override_does_not_leak_codex_override_to_other_intake_winners()
+    {
+        let codex_override = Path::new("/opt/bin/codex");
+        // Automatic normal intake where Grok or Claude wins must not bind Codex's override.
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                supervise::SupervisorRuntime::Grok,
+                true,
+                Some(codex_override),
+            ),
+            None
+        );
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                supervise::SupervisorRuntime::ClaudeCode,
+                true,
+                Some(codex_override),
+            ),
+            None
+        );
+        // Automatic normal intake where Codex wins preserves the Codex override.
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                supervise::SupervisorRuntime::Codex,
+                true,
+                Some(codex_override),
+            ),
+            Some(codex_override)
+        );
+        // Explicit --runtime grok --runtime-bin /opt/bin/grok keeps the override.
+        let grok_override = Path::new("/opt/bin/grok");
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                Some(supervise::SupervisorRuntime::Grok),
+                supervise::SupervisorRuntime::Grok,
+                false,
+                Some(grok_override),
+            ),
+            Some(grok_override)
+        );
+    }
+
+    #[test]
+    fn antigravity_local_auth_present_requires_affirmative_nonempty_evidence() -> Result<()> {
         let empty = tempfile::tempdir()?;
         assert!(!antigravity_local_auth_present(empty.path()));
 
-        let with_cli_dir = tempfile::tempdir()?;
-        std::fs::create_dir_all(with_cli_dir.path().join(".gemini/antigravity-cli"))?;
-        assert!(antigravity_local_auth_present(with_cli_dir.path()));
+        // Negative cases: empty dir, zero-byte sentinel, empty JSON object, whitespace-only state.
+        let with_empty_cli_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_empty_cli_dir.path().join(".gemini/antigravity-cli"))?;
+        assert!(!antigravity_local_auth_present(with_empty_cli_dir.path()));
 
+        let with_zero_byte_unified = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_zero_byte_unified.path().join(".gemini"))?;
+        std::fs::write(
+            with_zero_byte_unified
+                .path()
+                .join(".gemini/antigravity-unified-session"),
+            b"",
+        )?;
+        assert!(!antigravity_local_auth_present(
+            with_zero_byte_unified.path()
+        ));
+
+        let with_empty_oauth = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_empty_oauth.path().join(".gemini"))?;
+        std::fs::write(
+            with_empty_oauth.path().join(".gemini/oauth_creds.json"),
+            b"{}",
+        )?;
+        assert!(!antigravity_local_auth_present(with_empty_oauth.path()));
+
+        let with_blank_state = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_blank_state.path().join(".gemini/antigravity"))?;
+        std::fs::write(
+            with_blank_state
+                .path()
+                .join(".gemini/antigravity/antigravity_state.pbtxt"),
+            b"   \n\t ",
+        )?;
+        assert!(!antigravity_local_auth_present(with_blank_state.path()));
+
+        // Positive cases: populated state file or non-empty OAuth credentials JSON object.
         let with_state_file = tempfile::tempdir()?;
         std::fs::create_dir_all(with_state_file.path().join(".gemini/antigravity"))?;
         std::fs::write(
             with_state_file
                 .path()
                 .join(".gemini/antigravity/antigravity_state.pbtxt"),
-            b"state",
+            b"active_profile: \"default\"\n",
         )?;
         assert!(antigravity_local_auth_present(with_state_file.path()));
 
-        let with_unified = tempfile::tempdir()?;
-        std::fs::create_dir_all(with_unified.path().join(".gemini"))?;
+        let with_cli_oauth = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_cli_oauth.path().join(".gemini/antigravity-cli"))?;
         std::fs::write(
-            with_unified
+            with_cli_oauth
                 .path()
-                .join(".gemini/antigravity-unified-session"),
-            b"",
+                .join(".gemini/antigravity-cli/oauth_creds.json"),
+            br#"{"access_token":"present"}"#,
         )?;
-        assert!(antigravity_local_auth_present(with_unified.path()));
+        assert!(antigravity_local_auth_present(with_cli_oauth.path()));
 
         let with_oauth = tempfile::tempdir()?;
         std::fs::create_dir_all(with_oauth.path().join(".gemini"))?;
-        std::fs::write(with_oauth.path().join(".gemini/oauth_creds.json"), b"{}")?;
+        std::fs::write(
+            with_oauth.path().join(".gemini/oauth_creds.json"),
+            br#"{"refresh_token":"present"}"#,
+        )?;
         assert!(antigravity_local_auth_present(with_oauth.path()));
         Ok(())
     }

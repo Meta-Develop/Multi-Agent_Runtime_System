@@ -616,9 +616,10 @@ pub struct OutcomeRecord {
     pub fixed_cause_relaunch: Option<FixedCauseRelaunchEvidence>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetSignal {
+    #[default]
     Continue,
     Degrade,
     OwnerEscalation,

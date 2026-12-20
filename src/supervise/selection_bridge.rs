@@ -2396,8 +2396,11 @@ pub(super) fn select_authored_review_lens(
     }
     // Reuse the real assessment projection, frozen objective, priors, history
     // and constraints. No task morphology or authority is invented for a lens.
+    // Refresh only the target lens runtime catalog so multi-runtime operator
+    // quota pools remain aligned with the assessed catalog set while
+    // `allowed_runtimes` restricts lens eligibility strictly to `runtime`.
     let mut input = baseline.normalized_input.clone();
-    input.catalogs = if let Some(observation) = observation {
+    let refreshed = if let Some(observation) = observation {
         catalogs_from_account_observation(observation, runtime, &input.task, &input.priors)?
     } else {
         if input
@@ -2423,6 +2426,7 @@ pub(super) fn select_authored_review_lens(
             &input.priors,
         )?]
     };
+    input.catalogs = refresh_runtime_catalogs(input.catalogs, runtime.as_str(), refreshed);
     input
         .constraints
         .allowed_runtimes
@@ -3516,6 +3520,30 @@ fn selection_input_for_role_with_assessment_and_accounts(
     }
     input.operational_observations = Some(live_operational_observations(&input));
     Ok(input)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refresh_runtime_catalogs(
+    existing_catalogs: Vec<RuntimeCatalog>,
+    target_runtime: &str,
+    refreshed: Vec<RuntimeCatalog>,
+) -> Vec<RuntimeCatalog> {
+    let mut updated = Vec::with_capacity(existing_catalogs.len().max(refreshed.len()));
+    let mut replaced = false;
+    for existing in existing_catalogs {
+        if existing.runtime == target_runtime {
+            if !replaced {
+                updated.extend(refreshed.iter().cloned());
+                replaced = true;
+            }
+        } else {
+            updated.push(existing);
+        }
+    }
+    if !replaced {
+        updated.extend(refreshed);
+    }
+    updated
 }
 
 struct SelectionCatalogRebuild<'a> {
@@ -8916,6 +8944,9 @@ pub(super) mod tests {
         }
         let mut strict = frozen.clone();
         strict.policy.default_role.minimum_effort = Some(SelectorEffort::Xhigh);
+        if let Some(auditor) = strict.policy.role_preferences.get_mut("auditor") {
+            auditor.minimum_effort = Some(SelectorEffort::Xhigh);
+        }
         strict.sha256 =
             crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&strict.policy)?);
         let _strict_policy = bind_routing_policy(Some(strict.clone()))?;
@@ -14637,7 +14668,144 @@ pub(super) mod tests {
                 .normalized_input
                 .signals
                 .prior_failed_choices,
-            vec![attempt1, attempt2]
+            vec![attempt1.clone(), attempt2.clone()]
+        );
+
+        // Attempt 5 at saturation stays pinned at xhigh instead of dropping back.
+        let retry4 = reselect_roles_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Worker],
+            4,
+            BudgetSignal::Continue,
+            &[],
+        )?;
+        let attempt5 = retry4.decisions[0]
+            .1
+            .choice
+            .as_ref()
+            .context("attempt 5 worker choice")?
+            .candidate
+            .clone();
+        assert_eq!(attempt5.effort, selection::ReasoningEffort::Xhigh);
+        assert_eq!(
+            retry4.decisions[0]
+                .1
+                .normalized_input
+                .signals
+                .prior_failed_choices,
+            vec![attempt1, attempt2, attempt3]
+        );
+
+        // Cross-assignment isolation: starting a fresh retry sequence at retry_count=1
+        // clears accumulated prior_failed_choices from an earlier assignment's retries.
+        let fresh_retry1 = reselect_roles_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Worker],
+            1,
+            BudgetSignal::Continue,
+            &[],
+        )?;
+        assert!(
+            fresh_retry1.decisions[0]
+                .1
+                .normalized_input
+                .signals
+                .prior_failed_choices
+                .is_empty(),
+            "retry_count=1 must reset prior_failed_choices so earlier assignments do not leak"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_runtime_catalogs_preserves_multi_runtime_quota_parity() -> Result<()> {
+        use crate::optimizer::{
+            ids::RuntimeSlug,
+            quota_pools::{
+                AccountId, ConsumptionLedger, EntitlementDescriptor, ExhaustionBehavior,
+                NominalCapacity, PoolKind, RateLimits, ResetWindow,
+            },
+        };
+
+        let _policy = bind_fixture_routing_policy()?;
+        let catalog = codex_catalog()?;
+        let advertised = advertised_with_grok(discover_grok_observation(&grok_listing(
+            "grok-4.6",
+            &["  * grok-4.6 (default)"],
+        ))?);
+        let mut plan = test_plan();
+        let resolution = initialize_supervisor_selection(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &advertised,
+        )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        let auditor_baseline = &resolution
+            .decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Auditor)
+            .context("auditor baseline")?
+            .provenance;
+        let mut input = auditor_baseline.normalized_input.clone();
+        let refreshed_codex = vec![runtime_catalog_from_priors(
+            "codex",
+            &catalog,
+            &input.task,
+            &input.priors,
+        )?];
+        input.catalogs = refresh_runtime_catalogs(input.catalogs, "codex", refreshed_codex);
+        input
+            .constraints
+            .allowed_runtimes
+            .retain(|allowed| allowed == "codex");
+        let runtimes: BTreeSet<&str> = input.catalogs.iter().map(|c| c.runtime.as_str()).collect();
+        assert!(runtimes.contains("codex") && runtimes.contains("grok"));
+        let pools = vec![
+            EntitlementDescriptor {
+                runtime: RuntimeSlug::new("codex")?,
+                account: AccountId::new("primary-codex")?,
+                pool_kind: PoolKind::SubscriptionIncluded,
+                window: ResetWindow::None,
+                nominal_capacity: NominalCapacity::Units(100),
+                rate_limits: RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: None,
+            },
+            EntitlementDescriptor {
+                runtime: RuntimeSlug::new("grok")?,
+                account: AccountId::new("secondary-grok")?,
+                pool_kind: PoolKind::SubscriptionIncluded,
+                window: ResetWindow::None,
+                nominal_capacity: NominalCapacity::Units(100),
+                rate_limits: RateLimits::default(),
+                priority_tier: None,
+                exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                authorized_alternatives: Vec::new(),
+                declared_list_price_microunits: None,
+            },
+        ];
+        input.quota_source = Some(crate::optimizer::quota_pools::PoolReference {
+            runtime: pools[0].runtime.clone(),
+            account: pools[0].account.clone(),
+            window: pools[0].window,
+        });
+        let mut ledger = ConsumptionLedger::new();
+        for pool in &pools {
+            ledger.record_delta(pool.key(), 0, 0, "rev-1")?;
+        }
+        selection::apply_fail_closed_quota_pools(&mut input, &pools, &ledger)
+            .map_err(|err| anyhow!("two-runtime quota projection must succeed: {err}"))?;
+        assert_eq!(
+            input.constraints.allowed_runtimes,
+            BTreeSet::from(["codex".to_string()])
         );
         Ok(())
     }
@@ -14646,6 +14814,14 @@ pub(super) mod tests {
     #[test]
     fn local_auth_codex_with_bound_secondary_cam_account_merges_both_catalogs() -> Result<()> {
         use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
+        use crate::optimizer::{
+            ids::RuntimeSlug,
+            quota_pools::{
+                AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+                QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+            },
+        };
+        use crate::selection::routing_policy::AccountBinding;
         use std::os::unix::fs::PermissionsExt;
 
         let _socket = CamAuthoritySocketTestGuard::install(None);
@@ -14658,6 +14834,13 @@ pub(super) mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
         }
         let run_id = RunId::new("local-auth-codex-plus-bound-claude")?;
+        crate::account_authority::record_observed_codex_selection_from_source(
+            Some(run_id.as_str()),
+            "codex-cli",
+            None,
+            None,
+            None,
+        );
         let _binding = super::super::runtime_executables::bind_new(
             &repo,
             &run_id,
@@ -14665,10 +14848,50 @@ pub(super) mod tests {
             &codex_bin,
             &[(SupervisorRuntime::ClaudeCode, claude_bin)],
         )?;
-        let accounts = vec![(
-            SupervisorRuntime::ClaudeCode,
-            qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high"),
-        )];
+        let claude_observation =
+            qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high");
+        let accounts = vec![(SupervisorRuntime::ClaudeCode, claude_observation.clone())];
+        let quota_config = QuotaConfig {
+            version: QUOTA_CONFIG_VERSION,
+            pools: vec![
+                EntitlementDescriptor {
+                    runtime: RuntimeSlug::new("codex")?,
+                    account: AccountId::new("local-codex")?,
+                    pool_kind: PoolKind::SubscriptionIncluded,
+                    window: ResetWindow::None,
+                    nominal_capacity: NominalCapacity::Units(100),
+                    rate_limits: RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                },
+                EntitlementDescriptor {
+                    runtime: RuntimeSlug::new("claude-code")?,
+                    account: AccountId::new("cam-claude")?,
+                    pool_kind: PoolKind::SubscriptionIncluded,
+                    window: ResetWindow::None,
+                    nominal_capacity: NominalCapacity::Units(100),
+                    rate_limits: RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                },
+            ],
+        };
+        quota_config.validate()?;
+        let mut quota_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        quota_ledger.attach_quota_config(&repo, run_id.as_str(), &quota_config)?;
+        let quota_context = LiveQuotaSelectionContext {
+            repo: repo.clone(),
+            relative_path: PathBuf::from("config/operator-quota.json"),
+            config: quota_config,
+        };
+        let quota_input = SupervisorQuotaSelectionInput {
+            context: Some(&quota_context),
+            ledger: Some(&quota_ledger),
+        };
         let catalog = codex_catalog()?;
         let mut plan = test_plan();
         let resolution = initialize_supervisor_selection_with_accounts(
@@ -14678,7 +14901,7 @@ pub(super) mod tests {
             &test_admission(),
             &AdvertisedCatalogSet::empty(),
             Some(&default_resolved_profile()),
-            SupervisorQuotaSelectionInput::default(),
+            quota_input,
             None,
             &accounts,
         )?;
@@ -14700,6 +14923,77 @@ pub(super) mod tests {
                 "expected both LocalAuth codex and bound CAM claude-code catalogs, got {runtimes:?}"
             );
         }
+        let auditor_baseline = &resolution
+            .decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Auditor)
+            .context("auditor baseline")?
+            .provenance;
+        let codex_lens = ReviewLensConfig {
+            id: "mixed-quota-codex-lens".to_string(),
+            backend: ReviewLensBackendConfig::Model {
+                backend_id: "openai".to_string(),
+                model: FRONTIER_PROFILE_MODEL.to_string(),
+                model_provider: None,
+                reasoning_effort: Some("xhigh".to_string()),
+            },
+            information_scope: ReviewInformationScope::DiffOnly,
+        };
+        let codex_selected = select_authored_review_lens(
+            &codex_lens,
+            "xhigh",
+            SupervisorRuntime::Codex,
+            &catalog,
+            auditor_baseline,
+            ReviewLensAccount::LocalAuth {
+                run_id: run_id.as_str(),
+            },
+            quota_input,
+        )?;
+        assert_eq!(
+            codex_selected
+                .decision
+                .choice
+                .as_ref()
+                .context("codex lens choice")?
+                .candidate
+                .runtime,
+            "codex"
+        );
+        let claude_lens = ReviewLensConfig {
+            id: "mixed-quota-claude-lens".to_string(),
+            backend: ReviewLensBackendConfig::Model {
+                backend_id: "anthropic".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                model_provider: None,
+                reasoning_effort: Some("high".to_string()),
+            },
+            information_scope: ReviewInformationScope::DiffOnly,
+        };
+        let claude_binding = AccountBinding::from(&claude_observation.binding);
+        let claude_selected = select_authored_review_lens(
+            &claude_lens,
+            "high",
+            SupervisorRuntime::ClaudeCode,
+            &RuntimeModelCatalog::OperatorDeclared,
+            auditor_baseline,
+            ReviewLensAccount::Selected {
+                observation: &claude_observation,
+                expected_binding: &claude_binding,
+            },
+            quota_input,
+        )?;
+        assert_eq!(
+            claude_selected
+                .decision
+                .choice
+                .as_ref()
+                .context("claude lens choice")?
+                .candidate
+                .runtime,
+            "claude-code"
+        );
+
         let mut state = resolution.automatic_state.context("automatic state")?;
         let replay = reselect_roles_from_supplied_catalog_snapshot(
             &mut state,

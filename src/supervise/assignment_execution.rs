@@ -3357,7 +3357,7 @@ fn prepare_child_attempt_with_purpose<'a>(
                     attempt,
                     primary_cause: SupervisorSelectionEventCause::Retry,
                     retry_count: 0,
-                    budget_signal: crate::selection::BudgetSignal::Continue,
+                    budget_signal: budget_policy.active_budget_signal,
                     environment_rejections: &[],
                 },
                 Some(source),
@@ -10074,7 +10074,7 @@ fn execute_supervisor_assignment_inner(
                             attempt,
                             primary_cause: SupervisorSelectionEventCause::Retry,
                             retry_count,
-                            budget_signal: crate::selection::BudgetSignal::Continue,
+                            budget_signal: active_budget_policy.active_budget_signal,
                             environment_rejections: &[],
                         },
                     )?;
