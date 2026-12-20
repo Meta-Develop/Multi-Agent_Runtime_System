@@ -3118,11 +3118,18 @@ fn run_supervise_command(
                 .map(|binding| (binding.runtime, binding.executable.clone()))
                 .collect::<Vec<_>>();
             let _runtime_executable_guard = if resume_existing {
+                let resume_primary_bin = resolve_resume_primary_runtime_bin(
+                    &options.repo,
+                    options.runtime,
+                    supplied_runtime_bin.as_deref(),
+                    &options.codex_bin,
+                    additional_runtime_bins.is_empty() && args.only_runtime.is_none(),
+                );
                 supervise::bind_frozen_runtime_executables_for_run(
                     &options.repo,
                     &options.run_id,
                     options.runtime,
-                    supplied_runtime_bin.as_deref(),
+                    resume_primary_bin.as_deref(),
                     &additional_runtime_bins,
                 )?
                 .map(|(guard, primary)| {
@@ -4141,6 +4148,31 @@ fn effective_primary_runtime_bin_override(
         return None;
     }
     supplied_runtime_bin
+}
+
+/// Normalize a resume `--runtime-bin` override consistently with fresh
+/// qualification when no explicit mixed-runtime allowlist flags were passed,
+/// so repeating a resolvable bare override (e.g. `--runtime-bin claude`) on
+/// resume matches the archived canonical binding while identity changes still
+/// fail closed.
+fn resolve_resume_primary_runtime_bin(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+    supplied_runtime_bin: Option<&Path>,
+    default_codex_bin: &Path,
+    ordinary_resume: bool,
+) -> Option<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (repo, runtime, default_codex_bin, ordinary_resume);
+    let supplied = supplied_runtime_bin?;
+    #[cfg(target_os = "linux")]
+    if ordinary_resume && runtime != supervise::SupervisorRuntime::Fake {
+        return Some(
+            resolve_primary_runtime_executable(repo, runtime, Some(supplied), default_codex_bin)
+                .unwrap_or_else(|| supplied.to_path_buf()),
+        );
+    }
+    Some(supplied.to_path_buf())
 }
 
 /// Freeze the resolved executable allowlist whenever secondary runtimes were
@@ -9136,6 +9168,30 @@ mod cli_integration_tests {
         assert!(!should_freeze_discovered_runtime_executables(
             false, false, 0
         ));
+
+        // Explicit mixed-runtime / only-runtime resume keeps raw supplied path,
+        // while ordinary resume passes through consistent normalization.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            resolve_resume_primary_runtime_bin(
+                repo,
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                Path::new("codex"),
+                false,
+            ),
+            Some(PathBuf::from("claude"))
+        );
+        assert_eq!(
+            resolve_resume_primary_runtime_bin(
+                repo,
+                supervise::SupervisorRuntime::ClaudeCode,
+                None,
+                Path::new("codex"),
+                true,
+            ),
+            None
+        );
     }
 
     #[test]

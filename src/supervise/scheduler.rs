@@ -945,6 +945,27 @@ impl AssignmentBudgetPolicy {
     pub(super) fn set_selector_state_for_test(&mut self, state: SupervisorAutomaticSelectionState) {
         self.selector_state = Some(state);
     }
+
+    #[cfg(test)]
+    pub(super) fn from_selector_state_for_test(
+        state: SupervisorAutomaticSelectionState,
+        runtime: SupervisorRuntime,
+    ) -> Result<Self> {
+        let bindings = state.executable_bindings(runtime)?;
+        Ok(Self {
+            selector_state: Some(state),
+            selector_overrides: bindings.model_overrides,
+            selector_runtime_overrides: bindings.runtime_overrides,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_quota_ledger_for_test(&mut self, ledger: RunBudgetLedger) {
+        if let Some(state) = self.selector_state.as_mut() {
+            state.attach_quota_ledger_for_test(ledger);
+        }
+    }
 }
 
 pub(super) struct SelectorReselectionRequest<'a> {
@@ -1129,8 +1150,7 @@ impl BudgetDegradationController {
         {
             selection_roles.push(AgentRole::Researcher);
         }
-        if assignment.assignment_shape.is_some()
-            && assignment.role == AgentRole::ChildOrchestrator
+        if assignment.role == AgentRole::ChildOrchestrator
             && assignment
                 .worker_assignments
                 .iter()
@@ -12430,6 +12450,289 @@ mod selection_policy_tests {
                 "schedule-0-attempt-2-worker",
                 "schedule-1-attempt-1-auditor",
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_legacy_delegating_parents_keep_execution_and_ledger_worker_aligned() -> Result<()>
+    {
+        let mut codex =
+            CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+        codex.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex);
+        let frozen = crate::selection::routing_policy::load_routing_policy(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Update two legacy modules sequentially",
+            "assignments": [
+                {
+                    "id": "legacy-parent-a",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Update module A",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": [
+                        {"id": "worker-a", "role": "worker", "assigned_paths": ["src/a.rs"]}
+                    ]
+                },
+                {
+                    "id": "legacy-parent-b",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Update module B",
+                    "assigned_paths": ["src/b.rs"],
+                    "worker_assignments": [
+                        {"id": "worker-b", "role": "worker", "assigned_paths": ["src/b.rs"]}
+                    ]
+                }
+            ]
+        }))?;
+        let schedule = plan
+            .assignments
+            .iter()
+            .enumerate()
+            .map(|(flattened_index, assignment)| AssignmentScheduleEntry {
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+                flattened_index,
+            })
+            .collect::<Vec<_>>();
+        let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
+            "fragments": [
+                {"id": "f1", "text": "Update module A"},
+                {"id": "f2", "text": "Update module B"}
+            ],
+            "assignments": [
+                {
+                    "id": "worker-a",
+                    "task": "Update module A",
+                    "fragment_ids": ["f1"],
+                    "assigned_paths": ["src/a.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "worker-b",
+                    "task": "Update module B",
+                    "fragment_ids": ["f2"],
+                    "assigned_paths": ["src/b.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                }
+            ],
+            "diagnostics": {"degraded": false, "notes": []},
+            "disjointness": {"disjoint": true, "conflicts": []}
+        }))?;
+        let assessment =
+            super::super::task_routing::assess_task_routing(&plan.task, &proposal, &frozen)?;
+        let admission = SupervisorAdmissionPolicyInput {
+            entrypoint_bound: 1,
+            plan: SupervisorAdmissionConfig::default(),
+            cli: SupervisorAdmissionConfig::default(),
+            effective: SupervisorAdmissionConfig::default(),
+            provider_inflight_bound: 1,
+            provider_inflight_source: AdmissionInputSource::ConservativeDefault,
+            quota_inflight_bound: None,
+            quota_inflight_source: None,
+            quota_config_path: None,
+            host: SupervisorHostResourcePolicyInput {
+                memory_available_mib: None,
+                memory_available_source: AdmissionInputSource::ConservativeDefault,
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                memory_bound: None,
+                fd_available: None,
+                fd_available_source: AdmissionInputSource::ConservativeDefault,
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                fd_bound: None,
+                disk_available_mib: None,
+                disk_available_source: AdmissionInputSource::ConservativeDefault,
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                disk_bound: None,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                resolved_bound: 1,
+            },
+            resolved_bound: 1,
+        };
+        let resolved_objective_profile = default_resolved_objective_profile()?;
+        let resolution =
+            super::super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &admission,
+                &AdvertisedCatalogSet::empty(),
+                Some(&resolved_objective_profile),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&assessment),
+                &shapes,
+            )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        let state = resolution
+            .automatic_state
+            .context("legacy automatic state")?;
+        let mut controller = BudgetDegradationController::new_with_selection_state(
+            1,
+            Some(state),
+            SupervisorRuntime::Codex,
+        )?;
+        let budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+        let requested_plan = plan.clone();
+        let assignment_metadata = AssignmentMetadata::default();
+
+        // 1. Dispatch legacy Parent A under Continue.
+        let mut policy_a = controller
+            .assignment_policy(AssignmentBudgetPolicyRequest {
+                assignment: &plan.assignments[0],
+                requested_reasoning_effort: None,
+                report: &budget_report,
+                plan: &plan,
+                requested_plan: &requested_plan,
+                assignment_metadata: &assignment_metadata,
+                catalog: &catalog,
+                runtime: SupervisorRuntime::Codex,
+            })?
+            .context("legacy parent A dispatch policy")?;
+        let initial_worker_a = policy_a
+            .selector_decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Worker)
+            .and_then(|event| event.provenance.choice.as_ref())
+            .context("legacy parent A initial worker decision")?
+            .candidate
+            .clone();
+
+        // 2. Parent A's nested Worker capacity-retries, genuinely changing candidate (Low -> Medium).
+        let retry_a = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut policy_a,
+            "legacy-parent-a",
+            "worker-a",
+            1,
+        )?;
+        let retried_worker_a = retry_a[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("legacy parent A retried worker choice")?
+            .candidate
+            .clone();
+        assert_ne!(
+            retried_worker_a, initial_worker_a,
+            "nested Worker retry must genuinely change candidate"
+        );
+        let mut parent_a_events = policy_a.selector_decisions.clone();
+        parent_a_events.extend(retry_a);
+
+        // 3. Commit Parent A via scheduler prefix commit, promoting changed Worker into manager state.
+        let mut indexed_outcomes = vec![
+            Some(AssignmentExecutionOutcome {
+                selection_decisions: parent_a_events.clone(),
+                ..AssignmentExecutionOutcome::default()
+            }),
+            None,
+        ];
+        controller.commit_completed_selection_prefix(
+            &indexed_outcomes,
+            SupervisorRuntime::Codex,
+            Path::new("/nonexistent-mars-cpo-refresh"),
+        )?;
+
+        // 4. Dispatch sequential legacy Parent B under Continue: Parent B must explicitly
+        //    reselect and record its effective Worker binding so execution and ledger match.
+        let policy_b = controller
+            .assignment_policy(AssignmentBudgetPolicyRequest {
+                assignment: &plan.assignments[1],
+                requested_reasoning_effort: None,
+                report: &budget_report,
+                plan: &plan,
+                requested_plan: &requested_plan,
+                assignment_metadata: &assignment_metadata,
+                catalog: &catalog,
+                runtime: SupervisorRuntime::Codex,
+            })?
+            .context("legacy parent B dispatch policy")?;
+        let parent_b_worker_event = policy_b
+            .selector_decisions
+            .iter()
+            .find(|event| {
+                event.role == AgentRole::Worker
+                    && event.assignment_id.as_deref() == Some("legacy-parent-b")
+            })
+            .context("legacy parent B must record its effective Worker selection event")?;
+        let parent_b_exec_plan = policy_b.apply(&plan);
+        let parent_b_exec_worker = parent_b_exec_plan
+            .role_models
+            .get(&AgentRole::Worker)
+            .context("parent B execution worker binding")?;
+        let parent_b_event_choice = parent_b_worker_event
+            .provenance
+            .choice
+            .as_ref()
+            .context("parent B worker event choice")?;
+        assert_eq!(
+            parent_b_exec_worker.model.as_deref(),
+            Some(parent_b_event_choice.candidate.model.as_str())
+        );
+        assert_eq!(
+            parent_b_exec_worker.reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                parent_b_event_choice.candidate.effort
+            ))
+        );
+
+        indexed_outcomes[1] = Some(AssignmentExecutionOutcome {
+            selection_decisions: policy_b.selector_decisions.clone(),
+            ..AssignmentExecutionOutcome::default()
+        });
+        controller.commit_completed_selection_prefix(
+            &indexed_outcomes,
+            SupervisorRuntime::Codex,
+            Path::new("/nonexistent-mars-cpo-refresh"),
+        )?;
+
+        let mut all_decisions = resolution.decisions;
+        all_decisions.extend(parent_a_events);
+        all_decisions.extend(policy_b.selector_decisions);
+        let ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &all_decisions,
+            SupervisorRuntime::Codex,
+        );
+        let ledger_a = ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "legacy-parent-a" && entry.role == AgentRole::Worker
+            })
+            .context("ledger row for legacy-parent-a Worker")?;
+        assert_eq!(ledger_a.selection_source, AssignmentSelectionSource::Retry);
+        assert_eq!(
+            ledger_a.selected_model.as_deref(),
+            Some(retried_worker_a.model.as_str())
+        );
+        assert_eq!(
+            ledger_a.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                retried_worker_a.effort
+            ))
+        );
+        let ledger_b = ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "legacy-parent-b" && entry.role == AgentRole::Worker
+            })
+            .context("ledger row for legacy-parent-b Worker")?;
+        assert_eq!(ledger_b.selected_model, parent_b_exec_worker.model);
+        assert_eq!(
+            ledger_b.selected_reasoning_effort,
+            parent_b_exec_worker.reasoning_effort
         );
         Ok(())
     }

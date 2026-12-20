@@ -100,6 +100,9 @@ pub(super) fn configure_weekly_pre_entry_fixture(
     match WEEKLY_CONTINUATION_FIXTURE.get() {
         Some(WeeklyContinuationFixture::TransportRefused) => {
             prepared.weekly_continuation_fallback = true;
+            let mut updated = AssignmentBudgetPolicy::default();
+            updated.active_budget_signal = crate::selection::BudgetSignal::Degrade;
+            prepared.updated_budget_policy = Some(updated);
             prepared.command.model = None;
         }
         Some(WeeklyContinuationFixture::AdmissionRefused) => {
@@ -240,6 +243,13 @@ pub(super) fn exercise(
         &schemas.join("auditor-report.schema.json"),
     );
     WEEKLY_CONTINUATION_FIXTURE.set(original_weekly_fixture);
+    if case == "managed-cycle-isolated-weekly-transport" {
+        assert_eq!(
+            budget_policy.active_budget_signal,
+            crate::selection::BudgetSignal::Degrade,
+            "isolated controller must carry prepared.updated_budget_policy into caller budget_policy"
+        );
+    }
     overlapping_workers.check()?;
     let observed = calls.lock().unwrap().clone();
     if case.starts_with("managed-cycle-isolated-") {
