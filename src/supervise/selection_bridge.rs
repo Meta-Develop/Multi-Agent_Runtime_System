@@ -1382,25 +1382,15 @@ fn initialize_supervisor_selection_with_task_binding(
             }
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
-            if role == AgentRole::Researcher {
-                enforce_researcher_launch_capable_selection(&mut input, quota_context.is_some());
-                if !planning_researcher_assignments.is_empty() {
-                    enforce_non_vibe_planning_researcher_selection(
-                        &mut input,
-                        quota_context.is_some(),
-                    );
-                }
-                if assignment_shapes.has_any_researcher_source_inputs() {
-                    enforce_source_input_capable_researcher_selection(
-                        &mut input,
-                        quota_context.is_some(),
-                    );
-                }
-            }
-            if role == AgentRole::ChildOrchestrator
-                && !unmanaged_child_orchestrator_assignments.is_empty()
+            apply_plan_launch_compatibility_for_role(
+                plan,
+                role,
+                &mut input,
+                quota_context.is_some(),
+            );
+            if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
-                enforce_unmanaged_child_orchestrator_launch_selection(
+                enforce_source_input_capable_researcher_selection(
                     &mut input,
                     quota_context.is_some(),
                 );
@@ -3514,6 +3504,7 @@ fn select_account_intake_for_role_with_assessment(
     let mut input = combined.context(
         "normal intake requires a selected account with observed supported model/effort metadata",
     )?;
+    apply_plan_launch_compatibility_for_role(plan, role, &mut input, false);
     selection::runtime_model_policy::constrain(&mut input);
     let mut decision = selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
     decision.outcome_history = history.map(|snapshot| snapshot.provenance.clone());
@@ -4394,6 +4385,28 @@ fn append_antigravity_catalog(
         catalogs.push(catalog);
     }
     Ok(())
+}
+
+fn apply_plan_launch_compatibility_for_role(
+    plan: &SupervisorPlan,
+    role: AgentRole,
+    input: &mut SelectionInput,
+    preserve_catalogs_for_quota: bool,
+) {
+    if role == AgentRole::Researcher {
+        enforce_researcher_launch_capable_selection(input, preserve_catalogs_for_quota);
+        if plan.assignments.iter().any(|assignment| {
+            assignment.role == AgentRole::Researcher
+                && assignment.phase == AssignmentPhase::Planning
+        }) {
+            enforce_non_vibe_planning_researcher_selection(input, preserve_catalogs_for_quota);
+        }
+    }
+    if role == AgentRole::ChildOrchestrator
+        && plan.assignments.iter().any(is_unmanaged_child_orchestrator)
+    {
+        enforce_unmanaged_child_orchestrator_launch_selection(input, preserve_catalogs_for_quota);
+    }
 }
 
 /// Non-managed `ChildOrchestrator` assignments (such as coordinated planning
@@ -5600,14 +5613,27 @@ pub(super) fn build_assignment_selection_ledger(
     decisions: &[SupervisorSelectionEvent],
     runtime: SupervisorRuntime,
 ) -> Vec<AssignmentSelectionLedgerEntry> {
-    plan.assignments
-        .iter()
-        .flat_map(|assignment| {
-            assignment_ledger_roles(assignment).into_iter().map(|role| {
-                ledger_entry_for_assignment(assignment.id.as_str(), role, decisions, runtime, plan)
-            })
-        })
-        .collect()
+    let mut entries = Vec::new();
+    for assignment in &plan.assignments {
+        for role in assignment_ledger_roles(assignment) {
+            if role == AgentRole::Worker && !assignment.worker_assignments.is_empty() {
+                if let Some(sibling_entries) =
+                    mixed_nested_worker_ledger_entries(assignment, decisions, runtime, plan)
+                {
+                    entries.extend(sibling_entries);
+                    continue;
+                }
+            }
+            entries.push(ledger_entry_for_assignment(
+                assignment.id.as_str(),
+                role,
+                decisions,
+                runtime,
+                plan,
+            ));
+        }
+    }
+    entries
 }
 
 pub(super) fn apply_budget_degradations_to_selection_ledger(
@@ -6337,6 +6363,112 @@ fn decision_for_assignment_role<'a>(
     })
 }
 
+fn baseline_worker_event_for_parent<'a>(
+    decisions: &'a [SupervisorSelectionEvent],
+    parent_assignment_id: &str,
+) -> Option<&'a SupervisorSelectionEvent> {
+    decisions.iter().rev().find(|event| {
+        event.role == AgentRole::Worker
+            && event.parent_assignment_id.is_none()
+            && event
+                .assignment_id
+                .as_deref()
+                .is_none_or(|id| id == parent_assignment_id)
+    })
+}
+
+fn current_cycle_nested_worker_event<'a>(
+    decisions: &'a [SupervisorSelectionEvent],
+    parent_assignment_id: &str,
+    worker_id: &str,
+    latest_parent_cycle_start: Option<usize>,
+) -> Option<&'a SupervisorSelectionEvent> {
+    decisions.iter().rev().find(|event| {
+        event.role == AgentRole::Worker
+            && event.parent_assignment_id.as_deref() == Some(parent_assignment_id)
+            && event.assignment_id.as_deref() == Some(worker_id)
+            && latest_parent_cycle_start.is_none_or(|cycle_start| event.attempt >= cycle_start)
+    })
+}
+
+fn mixed_nested_worker_ledger_entries(
+    assignment: &OrchestratorAssignment,
+    decisions: &[SupervisorSelectionEvent],
+    runtime: SupervisorRuntime,
+    plan: &SupervisorPlan,
+) -> Option<Vec<AssignmentSelectionLedgerEntry>> {
+    if runtime == SupervisorRuntime::Fake {
+        return None;
+    }
+    let authored_workers: Vec<&WorkerAssignment> = assignment
+        .worker_assignments
+        .iter()
+        .filter(|worker| worker.role == AgentRole::Worker)
+        .collect();
+    if authored_workers.len() < 2 {
+        return None;
+    }
+    let latest_parent_cycle_start =
+        latest_parent_cycle_start_for_worker(decisions, assignment.id.as_str());
+    let baseline = baseline_worker_event_for_parent(decisions, assignment.id.as_str());
+    let resolved: Vec<(&WorkerAssignment, Option<&SupervisorSelectionEvent>)> = authored_workers
+        .into_iter()
+        .map(|worker| {
+            let event = current_cycle_nested_worker_event(
+                decisions,
+                assignment.id.as_str(),
+                worker.id.as_str(),
+                latest_parent_cycle_start,
+            )
+            .or(baseline);
+            (worker, event)
+        })
+        .collect();
+    let distinct_bindings: BTreeSet<(String, String, String)> = resolved
+        .iter()
+        .filter_map(|(_, event)| {
+            let choice = (*event)?.provenance.choice.as_ref()?;
+            Some((
+                choice.candidate.runtime.clone(),
+                choice.candidate.model.clone(),
+                selector_effort_as_str(choice.candidate.effort).to_string(),
+            ))
+        })
+        .collect();
+    if distinct_bindings.len() < 2 {
+        return None;
+    }
+    Some(
+        resolved
+            .into_iter()
+            .map(|(worker, event)| {
+                let sibling_assignment_id = format!("{}::{}", assignment.id, worker.id);
+                let category_override = worker.category_override();
+                let provenance = if category_override.is_some() {
+                    RoleAssignmentProvenance::operator_override()
+                } else {
+                    RoleAssignmentProvenance::granted_by("supervisor")
+                };
+                let role_assignment = assign_role_category_with_provenance(
+                    &sibling_assignment_id,
+                    AgentRole::Worker,
+                    category_override,
+                    provenance,
+                )
+                .ok();
+                ledger_entry_for_event(
+                    &sibling_assignment_id,
+                    AgentRole::Worker,
+                    event,
+                    role_assignment,
+                    runtime,
+                    plan,
+                )
+            })
+            .collect(),
+    )
+}
+
 fn recorded_role_assignment(
     assignment_id: &str,
     role: AgentRole,
@@ -6379,6 +6511,17 @@ fn ledger_entry_for_assignment(
 ) -> AssignmentSelectionLedgerEntry {
     let event = decision_for_assignment_role(decisions, assignment_id, role);
     let role_assignment = recorded_role_assignment(assignment_id, role, plan);
+    ledger_entry_for_event(assignment_id, role, event, role_assignment, runtime, plan)
+}
+
+fn ledger_entry_for_event(
+    assignment_id: &str,
+    role: AgentRole,
+    event: Option<&SupervisorSelectionEvent>,
+    role_assignment: Option<RoleAssignmentRecord>,
+    runtime: SupervisorRuntime,
+    plan: &SupervisorPlan,
+) -> AssignmentSelectionLedgerEntry {
     let source = selection_source_for(
         event,
         runtime,
@@ -6984,8 +7127,23 @@ pub(super) mod tests {
                     selection::DebugOverrideDisposition::Rejected
                 );
             }
-            // ChildOrchestrator shares AUTOMATIC_SELECTION_TASK_CLASS and is admitted when prior-backed.
-            let admitted = resolve(&mut plan_for(AgentRole::ChildOrchestrator)?, &[], false)?;
+            // Unmanaged ChildOrchestrator (no nested workers) is rejected by Vibe launch
+            // admission and must also be refused by preflight.
+            let unmanaged_refused =
+                resolve(&mut plan_for(AgentRole::ChildOrchestrator)?, &[], false)?;
+            assert!(
+                unmanaged_refused.selection_preflight_failure.is_some(),
+                "unmanaged ChildOrchestrator without nested workers must be refused for Vibe"
+            );
+            // Managed execution ChildOrchestrator with nested workers shares
+            // AUTOMATIC_SELECTION_TASK_CLASS and is admitted when prior-backed.
+            let mut managed_plan = plan_for(AgentRole::ChildOrchestrator)?;
+            managed_plan.assignments[0].worker_assignments = vec![serde_json::from_value(json!({
+                "id": "vibe-nested-worker",
+                "role": "worker",
+                "assigned_paths": ["README.md"]
+            }))?];
+            let admitted = resolve(&mut managed_plan, &[], false)?;
             assert!(
                 admitted.selection_preflight_failure.is_none(),
                 "{:?}",
@@ -15923,6 +16081,71 @@ pub(super) mod tests {
                         candidate.candidate.runtime == "antigravity" && candidate.eligible
                     }),
                 "managed execution ChildOrchestrator sibling must retain eligible Antigravity candidates"
+            );
+
+            // Primary-selection launch compatibility (normal intake path): when a
+            // coordinated planning-root plan ranks Codex against a cheaper Claude Code
+            // candidate before primary selection, apply_plan_launch_compatibility_for_role
+            // must exclude unlaunchable Claude Code so Codex wins primary selection.
+            let mut intake_input = initial_coord.provenance.normalized_input.clone();
+            let claude_catalog = runtime_catalog_from_priors(
+                "claude-code",
+                &RuntimeModelCatalog::OperatorDeclared,
+                &intake_input.task,
+                &intake_input.priors,
+            )?;
+            intake_input.catalogs.push(claude_catalog);
+            intake_input
+                .constraints
+                .allowed_runtimes
+                .insert("claude-code".to_string());
+            intake_input.constraints.forbidden_runtimes.clear();
+            let mut claude_pool = intake_input.pools[0].clone();
+            claude_pool.runtime = "claude-code".to_string();
+            intake_input.pools.push(claude_pool);
+            for prior in intake_input
+                .priors
+                .models
+                .iter_mut()
+                .filter(|prior| prior.runtime == "claude-code")
+            {
+                for fit in &mut prior.class_fit {
+                    fit.execution_cost_microunits = 1_000;
+                    fit.review_cost_microunits = 1_000;
+                    fit.rework_cost_microunits = 1_000;
+                    fit.rereview_cost_microunits = 1_000;
+                }
+            }
+            apply_plan_launch_compatibility_for_role(
+                &coord_plan,
+                AgentRole::ChildOrchestrator,
+                &mut intake_input,
+                false,
+            );
+            assert!(
+                intake_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("claude-code"),
+                "normal intake launch compatibility must exclude Claude Code for planning coordinators"
+            );
+            let intake_receipt = initial_coord
+                .provenance
+                .routing_policy
+                .as_ref()
+                .context("intake routing policy receipt")?;
+            let intake_decision = selection::select_with_loaded_routing_policy(
+                &intake_input,
+                &[],
+                Some(intake_receipt),
+            )?;
+            assert_eq!(
+                intake_decision
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex"),
+                "normal intake must select launchable Codex rather than cheaper unlaunchable Claude Code"
             );
         }
         Ok(())
