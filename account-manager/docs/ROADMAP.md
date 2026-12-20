@@ -136,14 +136,31 @@ Satisfies: `FR-5`, `NFR-8`.
 - Dashboard with list and grid views, plan labels, reset times, error states.
 - Explicit "no quota signal available" rendering — never a fabricated number.
 
-All five current adapters return an explicit empty snapshot vector because no
-numeric quota signal has a verified research basis. Claude Code may additionally
-show the non-credential `billingType` plan label. Snapshots are collected on
-demand and are not cached or persisted.
+Verified signals are limited to two sources:
+
+- Codex CLI: a bounded rate-limit probe of the user's `codex` binary (primary
+  and secondary windows plus a plan label), keyed to the managed or ambient
+  account it was run for. It returns no signal when `auth.json` or the binary
+  is absent.
+- Live relay responses: recognized OpenAI-style `x-ratelimit-*` and Anthropic
+  `anthropic-ratelimit-*` response headers, recorded as `header`-sourced
+  snapshots. Conflicting or malformed header sets are discarded rather than
+  partially trusted.
+
+Gemini CLI has a parser for the Code Assist quota response, but the shipped
+adapter has no production probe runner, so it reports no signal unless one is
+injected. Claude Code (plan label only), Grok CLI, and Cursor report no numeric
+signal. Observations live in `ObservedQuotaCache`, a disposable in-memory cache
+(512 entries; entries without a reset time expire after 15 minutes) that also
+tracks 429 throttle deadlines. It is never persisted, and there is no refresh
+scheduler. Absent, failed, stale, or malformed data renders as "no signal" or a
+failure and gates quota-limited routes closed; it is never converted to a
+number.
 
 **Exit criteria.** Every provider either shows a sourced number with its
-`capturedAt` age, or states that it publishes no signal. Met: the current state
-for every provider is no signal, and collection failures render separately.
+`capturedAt` age, or states that it publishes no signal. Met. Codex and relay
+headers are exercised against fakes; no real vendor account was used to verify
+a live quota value.
 
 ---
 
@@ -167,10 +184,18 @@ errors. Gemini-target tool-call streams that would require partial argument
 assembly are also rejected. Image translation is limited to OpenAI Images and
 Gemini; Anthropic image endpoints are rejected.
 
+`FR-9` is implemented in the core relay and both UI surfaces: a persisted user
+default reasoning budget (`relay-settings.json`, edited on the Relay page) and
+an optional per-route override (`route-rules.json`, edited on the Router Rules
+page). Precedence is an explicit field in the inbound request, then the route
+override, then the user default. Image routes reject reasoning settings
+explicitly. Both documents are strict schema-version-1 files; changes apply on
+the next relay start. Coverage is local fake-upstream tests only.
+
 Still open:
 
-- `FR-9` user defaults, per-route overrides, and precedence.
 - Integration between relay targets and provider-selected managed accounts.
+  Targets come only from explicit runtime environment groups.
 - A real AI agent driven through the relay against another provider. This
   check is deferred because it requires real accounts.
 
@@ -224,7 +249,17 @@ Satisfies: `FR-10`, and `FR-4` for Cursor.
   `.deb` / `.rpm` / AppImage, Docker image for the headless relay.
 - Release workflow producing checksummed artifacts.
 
-M7 is partial. Cursor detection and read-only Cursor CLI account listing through
+M7 is partial. The headless relay binary `cam-relay` (`core/src/bin/cam_relay.rs`)
+and a multi-stage `Dockerfile` that builds it are implemented; see the README
+for usage. `cam-relay` binds loopback by default and refuses a non-loopback bind
+unless `--allow-non-loopback` is given and a non-empty auth token is read from
+an environment variable. It runs `--mode routed` by default and never falls back
+to the legacy singleton target unless `--mode fixed` is explicit. It reads no
+`CredentialStore` or vendor account home. Black-box tests cover validation, secret
+redaction, live forwarding, bearer authentication, and SIGTERM/SIGINT shutdown.
+The image has not yet been built or published by CI.
+
+Cursor detection and read-only Cursor CLI account listing through
 `cursor-agent status` are implemented. The adapter is `experimental`, masks the
 reported identity, and advertises no capabilities. Adding, switching, and
 deleting remain blocked until the credential store and write path are
@@ -234,8 +269,8 @@ The `macos-dmg-preview` CI job builds unsigned preview `.dmg` artifacts for
 `aarch64` and `x86_64` on `macos-latest`, with verified `SHA256SUMS.txt` manifests
 and 7-day workflow-artifact retention. The job's existence does not establish
 a successful CI run or real-Mac acceptance. Signed/notarized macOS releases,
-Windows NSIS and Linux installers, the headless Docker image, and the release
-workflow remain open. Real-Mac installation, Keychain, and account-authority
+Windows NSIS and Linux installers, a published (multi-architecture) container
+image, and the release workflow remain open. Real-Mac installation, Keychain, and account-authority
 verification also remain open.
 
 **Exit criteria.** A user can install from a release artifact on each platform

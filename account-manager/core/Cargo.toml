@@ -17,6 +17,10 @@ name = "account-authority"
 path = "src/bin/account_authority.rs"
 
 [[bin]]
+name = "cam-relay"
+path = "src/bin/cam_relay.rs"
+
+[[bin]]
 name = "cam-grok-setup"
 path = "src/bin/grok_setup.rs"
 
@@ -41,7 +45,7 @@ sha2 = "0.10.9"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["async-await", "std"] }
 fs2 = "0.4"
 

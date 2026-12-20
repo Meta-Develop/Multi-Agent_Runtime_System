@@ -199,7 +199,12 @@ impl RelayTarget {
         Ok(self)
     }
 
-    fn from_environment() -> Result<Option<Self>> {
+    /// Read the optional legacy singleton upstream from
+    /// `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` process environment variables.
+    ///
+    /// Returns `Ok(None)` when no endpoint is configured. Errors never contain
+    /// variable values.
+    pub fn from_environment() -> Result<Option<Self>> {
         let endpoint = match std::env::var(UPSTREAM_URL_ENV) {
             Ok(value) if !value.is_empty() => value,
             Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(None),
@@ -472,7 +477,12 @@ fn parse_dialect(value: &str) -> Result<WireFormat> {
     }
 }
 
-fn routed_targets_from_environment(rules: &[RouteRule]) -> Result<Vec<RoutedRelayTarget>> {
+/// Resolve one explicit upstream target per provider named by `rules` from
+/// `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` process environment variables.
+///
+/// Providers with no configured variables are omitted so server start fails
+/// closed for them. Errors never contain variable values.
+pub fn routed_targets_from_environment(rules: &[RouteRule]) -> Result<Vec<RoutedRelayTarget>> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     for rule in rules {
@@ -1802,7 +1812,7 @@ fn json_error(status: StatusCode, message: &str) -> Response<Body> {
     response
 }
 
-fn bearer_header_value(token: &str) -> Result<HeaderValue> {
+pub(super) fn bearer_header_value(token: &str) -> Result<HeaderValue> {
     let mut value = Zeroizing::new(Vec::with_capacity(7 + token.len()));
     value.extend_from_slice(b"Bearer ");
     value.extend_from_slice(token.as_bytes());

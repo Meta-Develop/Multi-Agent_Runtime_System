@@ -1,0 +1,12 @@
+# Allow-list for `docker build -f account-manager/Dockerfile .` run from the
+# repository root: nothing is sent except what the builder stage copies.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!benches
+!account-manager/core
+**/target
+**/.env
+**/.env.*

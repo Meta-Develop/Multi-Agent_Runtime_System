@@ -1,0 +1,15 @@
+# Used when this directory is the build context. The Dockerfile itself expects
+# the repository root as its context and is filtered by
+# `Dockerfile.dockerignore` instead.
+node_modules
+dist
+dist-ssr
+target
+src-tauri
+.git
+.github
+.env
+.env.*
+*.pem
+*.key
+*.local
