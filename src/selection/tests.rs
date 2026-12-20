@@ -5509,7 +5509,11 @@ fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::R
     );
 
     let attempt4 = select_with_loaded_routing_policy(
-        &make_input(3, Some(attempt3.clone()), vec![attempt1, attempt2]),
+        &make_input(
+            3,
+            Some(attempt3.clone()),
+            vec![attempt1.clone(), attempt2.clone()],
+        ),
         &[],
         Some(&receipt),
     )?
@@ -5518,8 +5522,23 @@ fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::R
     .candidate;
     assert_eq!(attempt4.effort, ReasoningEffort::Xhigh);
 
-    // Moderate-intensity task starts at medium and escalates to high on retry
-    // (must not de-escalate to low).
+    // Saturation at ceiling must remain at xhigh instead of falling back to an earlier effort.
+    let attempt5 = select_with_loaded_routing_policy(
+        &make_input(
+            4,
+            Some(attempt4.clone()),
+            vec![attempt1, attempt2, attempt3],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 5 choice")
+    .candidate;
+    assert_eq!(attempt5.effort, ReasoningEffort::Xhigh);
+
+    // Moderate-intensity task starts at medium and escalates monotonically:
+    // medium -> high -> xhigh -> xhigh (never de-escalating to low).
     receipt.features.complexity = 5_000;
     let mod1 =
         select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
@@ -5528,14 +5547,38 @@ fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::R
             .candidate;
     assert_eq!(mod1.effort, ReasoningEffort::Medium);
 
-    let mod2 =
-        select_with_loaded_routing_policy(&make_input(1, Some(mod1), vec![]), &[], Some(&receipt))?
-            .choice
-            .expect("moderate attempt 2 choice")
-            .candidate;
+    let mod2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(mod1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 2 choice")
+    .candidate;
     assert_eq!(mod2.effort, ReasoningEffort::High);
 
-    // High-intensity task starts directly at high.
+    let mod3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(mod2.clone()), vec![mod1.clone()]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 3 choice")
+    .candidate;
+    assert_eq!(mod3.effort, ReasoningEffort::Xhigh);
+
+    let mod4 = select_with_loaded_routing_policy(
+        &make_input(3, Some(mod3), vec![mod1, mod2]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 4 choice")
+    .candidate;
+    assert_eq!(mod4.effort, ReasoningEffort::Xhigh);
+
+    // High-intensity task starts at high, escalates to xhigh, and stays at xhigh
+    // upon saturation (must not de-escalate to medium on attempt 3).
     receipt.features.complexity = 8_000;
     let hard1 =
         select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
@@ -5543,6 +5586,178 @@ fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::R
             .expect("complex attempt 1 choice")
             .candidate;
     assert_eq!(hard1.effort, ReasoningEffort::High);
+
+    let hard2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(hard1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("complex attempt 2 choice")
+    .candidate;
+    assert_eq!(hard2.effort, ReasoningEffort::Xhigh);
+
+    let hard3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(hard2), vec![hard1]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("complex attempt 3 choice")
+    .candidate;
+    assert_eq!(
+        hard3.effort,
+        ReasoningEffort::Xhigh,
+        "high-intensity retry saturation must stay at xhigh instead of dropping to medium"
+    );
+
+    // Maximum-intensity task starts at xhigh and stays pinned at xhigh on retry.
+    receipt.features.complexity = 10_000;
+    let max1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("max attempt 1 choice")
+            .candidate;
+    assert_eq!(max1.effort, ReasoningEffort::Xhigh);
+
+    let max2 =
+        select_with_loaded_routing_policy(&make_input(1, Some(max1), vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("max attempt 2 choice")
+            .candidate;
+    assert_eq!(max2.effort, ReasoningEffort::Xhigh);
+    Ok(())
+}
+
+#[test]
+fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_history(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    let make_input = |retry_count: u32,
+                      budget_signal: BudgetSignal,
+                      previous_choice: Option<CandidateKey>,
+                      prior_failed_choices: Vec<CandidateKey>| {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        input.signals.retry_count = retry_count;
+        input.signals.budget_signal = budget_signal;
+        input.signals.previous_choice = previous_choice;
+        input.signals.prior_failed_choices = prior_failed_choices;
+        input
+    };
+
+    // Under BudgetSignal::Degrade, a failed Low attempt must NOT escalate to Medium.
+    let low_attempt1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded initial choice")
+    .candidate;
+    assert_eq!(low_attempt1.effort, ReasoningEffort::Low);
+
+    let degraded_retry = select_with_loaded_routing_policy(
+        &make_input(1, BudgetSignal::Degrade, Some(low_attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?;
+    assert_eq!(
+        degraded_retry
+            .choice
+            .as_ref()
+            .expect("degraded retry choice")
+            .candidate
+            .effort,
+        ReasoningEffort::Low,
+        "BudgetSignal::Degrade must not escalate a failed Low attempt to Medium"
+    );
+    for eval in &degraded_retry.candidate_set {
+        if eval.candidate.effort > ReasoningEffort::Low {
+            assert!(
+                !eval.eligible,
+                "BudgetSignal::Degrade must mark {:?} ineligible above failed Low",
+                eval.candidate.effort
+            );
+        }
+    }
+
+    // High-intensity task under BudgetSignal::Degrade must not escalate High -> Xhigh.
+    receipt.features.complexity = 8_000;
+    let high_attempt1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded high initial choice")
+    .candidate;
+    assert_eq!(high_attempt1.effort, ReasoningEffort::High);
+
+    let degraded_high_retry = select_with_loaded_routing_policy(
+        &make_input(
+            1,
+            BudgetSignal::Degrade,
+            Some(high_attempt1.clone()),
+            vec![],
+        ),
+        &[],
+        Some(&receipt),
+    )?;
+    assert!(
+        degraded_high_retry
+            .choice
+            .as_ref()
+            .expect("degraded high retry choice")
+            .candidate
+            .effort
+            <= ReasoningEffort::High,
+        "BudgetSignal::Degrade must not escalate High to Xhigh"
+    );
+    assert!(degraded_high_retry
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate.effort == ReasoningEffort::Xhigh)
+        .is_some_and(|eval| !eval.eligible));
+
+    // History count consistency checks reject malformed retry histories.
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(0, BudgetSignal::Continue, None, vec![low_attempt1.clone()]),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(
+                1,
+                BudgetSignal::Continue,
+                Some(high_attempt1),
+                vec![low_attempt1],
+            ),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
     Ok(())
 }
 

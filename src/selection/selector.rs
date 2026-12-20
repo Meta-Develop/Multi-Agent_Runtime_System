@@ -961,6 +961,21 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
     for prior_failed in &input.signals.prior_failed_choices {
         validate_candidate_key("signals.prior_failed_choices", prior_failed)?;
     }
+    if input.signals.retry_count == 0 && !input.signals.prior_failed_choices.is_empty() {
+        return invalid(
+            "signals.prior_failed_choices requires signals.retry_count to be greater than zero",
+        );
+    }
+    let max_prior_failed = if input.signals.previous_choice.is_some() {
+        usize::try_from(input.signals.retry_count.saturating_sub(1)).unwrap_or(usize::MAX)
+    } else {
+        usize::try_from(input.signals.retry_count).unwrap_or(usize::MAX)
+    };
+    if input.signals.prior_failed_choices.len() > max_prior_failed {
+        return invalid(
+            "signals.prior_failed_choices exceeds the retries recorded by signals.retry_count",
+        );
+    }
     if let Some(previous_digest) = &input.signals.previous_catalog_digest {
         validate_sha256_digest("signals.previous_catalog_digest", previous_digest)?;
     }
@@ -1445,6 +1460,30 @@ fn evaluate_loaded_policy_candidate(
             "task authority must be known; model choice cannot grant authority",
         );
     }
+    let intensity = receipt
+        .features
+        .complexity
+        .max(receipt.features.risk)
+        .max(receipt.features.horizon)
+        .max(
+            u16::try_from(
+                (u128::from(receipt.features.context_tokens) * 10_000)
+                    / u128::from(policy.tree.coordinated_context_tokens_min.max(1)),
+            )
+            .unwrap_or(10_000)
+            .min(10_000),
+        );
+    let mut supported = model.supported_efforts.clone();
+    supported.sort();
+    let base_desired = role.preferred_effort.unwrap_or_else(|| {
+        let index = usize::from(intensity) * supported.len().saturating_sub(1) / 10_000;
+        supported[index]
+    });
+    let floor_desired = role
+        .minimum_effort
+        .map_or(base_desired, |minimum| base_desired.max(minimum));
+    let highest_failed_same_model =
+        highest_failed_effort_for_model(&input.signals, &candidate.runtime, &candidate.model);
     if role
         .minimum_effort
         .is_some_and(|minimum| candidate.effort < minimum)
@@ -1454,6 +1493,24 @@ fn evaluate_loaded_policy_candidate(
             IneligibilityCode::OperatorConstraint,
             "effort is below the loaded policy preference",
         );
+    }
+    if let Some(highest_failed) = highest_failed_same_model {
+        if input.signals.budget_signal == BudgetSignal::Degrade {
+            let degraded_cap = highest_failed.max(floor_desired);
+            if candidate.effort > degraded_cap {
+                reject(
+                    &mut reasons,
+                    IneligibilityCode::OperatorConstraint,
+                    "budget degradation forbids escalating to a higher effort on retry",
+                );
+            }
+        } else if candidate.effort < highest_failed {
+            reject(
+                &mut reasons,
+                IneligibilityCode::OperatorConstraint,
+                "effort is below a previously failed retry effort for this model",
+            );
+        }
     }
     if input
         .signals
@@ -1574,45 +1631,29 @@ fn evaluate_loaded_policy_candidate(
         let pool = pool.ok_or_else(|| {
             SelectionError::InvalidInput("selected policy candidate lost pool".into())
         })?;
-        let intensity = receipt
-            .features
-            .complexity
-            .max(receipt.features.risk)
-            .max(receipt.features.horizon)
-            .max(
-                u16::try_from(
-                    (u128::from(receipt.features.context_tokens) * 10_000)
-                        / u128::from(policy.tree.coordinated_context_tokens_min.max(1)),
-                )
-                .unwrap_or(10_000)
-                .min(10_000),
-            );
-        let mut supported = model.supported_efforts.clone();
-        supported.sort();
-        let base_desired = role.preferred_effort.unwrap_or_else(|| {
-            let index = usize::from(intensity) * supported.len().saturating_sub(1) / 10_000;
-            supported[index]
-        });
-        let floor_desired = role
-            .minimum_effort
-            .map_or(base_desired, |minimum| base_desired.max(minimum));
-        let retry_step = if input.signals.budget_signal == BudgetSignal::Degrade {
-            0
-        } else {
-            usize::try_from(input.signals.retry_count).unwrap_or(usize::MAX)
-        };
-        let desired = if retry_step > 0 && !supported.is_empty() {
-            let base_index = supported
-                .iter()
-                .position(|effort| *effort >= floor_desired)
-                .unwrap_or(supported.len().saturating_sub(1));
-            let index = base_index
-                .saturating_add(retry_step)
-                .min(supported.len().saturating_sub(1));
-            supported[index]
-        } else {
-            floor_desired
-        };
+        let desired =
+            if input.signals.budget_signal == BudgetSignal::Degrade || supported.is_empty() {
+                floor_desired
+            } else if let Some(highest_failed) = highest_failed_same_model {
+                let anchor = highest_failed.max(floor_desired);
+                let next_index = supported
+                    .iter()
+                    .position(|effort| *effort > anchor)
+                    .unwrap_or(supported.len().saturating_sub(1));
+                supported[next_index]
+            } else if input.signals.retry_count > 0 {
+                let retry_step = usize::try_from(input.signals.retry_count).unwrap_or(usize::MAX);
+                let base_index = supported
+                    .iter()
+                    .position(|effort| *effort >= floor_desired)
+                    .unwrap_or(supported.len().saturating_sub(1));
+                let index = base_index
+                    .saturating_add(retry_step)
+                    .min(supported.len().saturating_sub(1));
+                supported[index]
+            } else {
+                floor_desired
+            };
         let distance = candidate.effort.rank().abs_diff(desired.rank());
         let weighted = |value: u64, weight: u64| {
             value.checked_mul(weight).ok_or_else(|| {
@@ -2303,6 +2344,23 @@ fn is_retried_failed_candidate(signals: &DynamicSignals, candidate: &CandidateKe
     signals.retry_count > 0
         && (signals.previous_choice.as_ref() == Some(candidate)
             || signals.prior_failed_choices.contains(candidate))
+}
+
+fn highest_failed_effort_for_model(
+    signals: &DynamicSignals,
+    runtime: &str,
+    model: &str,
+) -> Option<ReasoningEffort> {
+    if signals.retry_count == 0 {
+        return None;
+    }
+    signals
+        .previous_choice
+        .iter()
+        .chain(signals.prior_failed_choices.iter())
+        .filter(|prior| prior.runtime == runtime && prior.model == model)
+        .map(|prior| prior.effort)
+        .max()
 }
 
 fn canonical_switch_transition(

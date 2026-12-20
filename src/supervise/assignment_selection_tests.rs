@@ -103,7 +103,7 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                     RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
                 budget_report.action = BudgetAction::Degrade;
                 budget_report.reasons = vec![BudgetReason::SoftTokenCeilingReached];
-                let dispatch =
+                let mut dispatch =
                     super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
                         initial.clone(),
                         assignment,
@@ -112,6 +112,7 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                         &catalog,
                         SupervisorRuntime::Codex,
                     )?;
+                assert_eq!(dispatch.active_budget_signal, BudgetSignal::Degrade);
                 assert!(dispatch.selector_decisions.iter().all(|event| {
                     event.role == AgentRole::Worker || event.role == AgentRole::Auditor
                 }));
@@ -123,6 +124,42 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                                 .normalized_input
                                 .assignment_shape_identity
                 }));
+                let initial_worker_effort = dispatch
+                    .selector_decisions
+                    .iter()
+                    .find(|event| event.role == AgentRole::Worker)
+                    .and_then(|event| event.provenance.choice.as_ref())
+                    .expect("degraded initial worker choice")
+                    .candidate
+                    .effort;
+                let retry_events = dispatch.reselect(
+                    SupervisorRuntime::Codex,
+                    &catalog,
+                    super::super::scheduler::SelectorReselectionRequest {
+                        roles: &[AgentRole::Worker],
+                        assignment_id: Some(&assignment.id),
+                        attempt: 2,
+                        primary_cause: SupervisorSelectionEventCause::Retry,
+                        retry_count: 1,
+                        budget_signal: dispatch.active_budget_signal,
+                        environment_rejections: &[],
+                    },
+                )?;
+                let retry_decision = &retry_events[0].provenance;
+                assert_eq!(
+                    retry_decision.normalized_input.signals.budget_signal,
+                    BudgetSignal::Degrade
+                );
+                assert!(
+                    retry_decision
+                        .choice
+                        .as_ref()
+                        .expect("degraded retry worker choice")
+                        .candidate
+                        .effort
+                        <= initial_worker_effort,
+                    "retry under degraded budget policy must not escalate effort"
+                );
             }
             let mut state = initial.clone();
             if budget_signal == BudgetSignal::Degrade {
