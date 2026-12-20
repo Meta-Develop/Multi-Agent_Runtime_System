@@ -1192,6 +1192,17 @@ impl CodexCliAdapter {
                             self.config_read(format!("{} ({})", root.display(), error.kind()))
                         })?;
                         if !file_type.is_dir() {
+                            if let Some(binding) = registered_binding_for(
+                                &registry.provider_accounts_snapshot(self.id())?,
+                                account_id,
+                            ) {
+                                seen_disk_ids.insert(account_id.to_string());
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: String::new(),
+                                    registered: Some(binding),
+                                });
+                            }
                             continue;
                         }
                         seen_disk_ids.insert(account_id.to_string());

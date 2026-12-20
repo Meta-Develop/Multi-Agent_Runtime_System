@@ -735,6 +735,17 @@ impl ClaudeCodeAdapter {
                             self.config_read(format!("{} ({})", root.display(), error.kind()))
                         })?;
                         if !file_type.is_dir() {
+                            if let Some(binding) = registered_binding_for(
+                                &registry.provider_accounts_snapshot(self.id())?,
+                                account_id,
+                            ) {
+                                seen_disk_ids.insert(account_id.to_string());
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: String::new(),
+                                    registered: Some(binding),
+                                });
+                            }
                             continue;
                         }
                         seen_disk_ids.insert(account_id.to_string());
@@ -3365,6 +3376,36 @@ mod tests {
         assert!(!row.is_selected_for_launch);
         assert_eq!(
             row.account_incarnation.as_deref(),
+            Some(work.account_incarnation.as_str())
+        );
+
+        // Replacing the managed slot directory itself with a symlink must also keep
+        // the registered account visible as incomplete without following the symlink.
+        let decoy_dir = dir.path().join("decoy-slot");
+        fs::create_dir_all(&decoy_dir).expect("mkdir decoy slot");
+        fs::write(
+            decoy_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-decoy"}}"#,
+        )
+        .expect("write decoy creds");
+        fs::write(
+            decoy_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"decoy@example.com"}}"#,
+        )
+        .expect("write decoy id");
+        fs::remove_dir_all(&slot_dir).expect("rm slot dir");
+        symlink(&decoy_dir, &slot_dir).expect("symlink slot dir");
+
+        let listed_symlink_dir = adapter.list_accounts().expect("list symlinked claude dir");
+        let dir_row = listed_symlink_dir
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("registered symlinked claude slot dir must stay visible for deletion recovery");
+        assert!(dir_row.is_stored);
+        assert!(dir_row.is_incomplete);
+        assert!(!dir_row.is_selected_for_launch);
+        assert_eq!(
+            dir_row.account_incarnation.as_deref(),
             Some(work.account_incarnation.as_str())
         );
     }

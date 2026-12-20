@@ -237,7 +237,7 @@ mod tests {
             )?)?;
             std::fs::write(
                 home.join("auth.json"),
-                br#"{"tokens":{"access_token":"FAKE-synthetic-lifecycle","account_id":"acct-work"}}"#,
+                br#"{"tokens":{"access_token":"synthetic-lifecycle-material","account_id":"acct-work"}}"#,
             )?;
             exercise(
                 &registry,
@@ -247,9 +247,14 @@ mod tests {
                     let authority =
                         finish_codex_launch_authority(&registry, &frozen, None, Some(admission))?;
                     let material = authority.launch.construct(|| {
-                        Ok(std::fs::read_to_string(
+                        let raw = std::fs::read_to_string(
                             authority.managed_codex_home().join("auth.json"),
-                        )?)
+                        )?;
+                        let doc: serde_json::Value = serde_json::from_str(&raw)?;
+                        Ok(doc["tokens"]["access_token"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string())
                     })?;
                     Ok((authority, material))
                 },
