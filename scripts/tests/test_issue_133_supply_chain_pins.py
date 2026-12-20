@@ -78,14 +78,23 @@ class SupplyChainPinContractTests(unittest.TestCase):
         source = CONTRIBUTING.read_text(encoding="utf-8")
         active = self._active_text(source)
         self.assertIn(
-            "nix develop path:$PWD -c cargo audit --deny warnings",
+            "nix develop . -c cargo audit --deny warnings",
             active,
         )
         self.assertIn(
-            "nix develop path:$PWD -c cargo deny --locked check -D warnings "
+            "nix develop . -c cargo deny --locked check -D warnings "
             "advisories bans licenses sources",
             active,
         )
+
+    def test_documented_nix_commands_avoid_path_fetcher(self) -> None:
+        for document in (CONTRIBUTING, ROOT / "README.md", ROOT / "docs/PACKAGING.md"):
+            with self.subTest(document=document.relative_to(ROOT)):
+                active = self._active_text(document.read_text(encoding="utf-8"))
+                self.assertNotRegex(
+                    active,
+                    r"(?m)^[ \t]*nix[ \t]+[^\n]*path:\$PWD",
+                )
 
     def test_commented_pin_reads_are_rejected(self) -> None:
         source = WORKFLOW.read_text(encoding="utf-8")

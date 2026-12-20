@@ -996,7 +996,7 @@ contract.
 On Nix:
 
 ```bash
-nix profile install path:$PWD#mars
+nix profile install .#mars
 mars --version
 ```
 
@@ -1052,7 +1052,7 @@ The authoritative local environment for CI parity is the repository's Nix
 development shell:
 
 ```bash
-nix develop path:$PWD
+nix develop .
 ```
 
 It provides the Rust toolchain selected by `rust-toolchain.toml`, including
@@ -1064,14 +1064,14 @@ Run the Linux toolchain and repository-portability checks with:
 
 ```bash
 export CARGO_INCREMENTAL=0
-nix develop path:$PWD -c rustc --version --verbose
-nix develop path:$PWD -c cargo --version --verbose
-nix develop path:$PWD -c cargo clippy --version
-nix develop path:$PWD -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-nix develop path:$PWD -c python3 scripts/check_repository_portability.py
-nix develop path:$PWD -c cargo fmt --all -- --check
-nix develop path:$PWD -c cargo check --locked --all-targets
-nix develop path:$PWD -c cargo clippy --locked --all-targets -- -D warnings
+nix develop . -c rustc --version --verbose
+nix develop . -c cargo --version --verbose
+nix develop . -c cargo clippy --version
+nix develop . -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+nix develop . -c python3 scripts/check_repository_portability.py
+nix develop . -c cargo fmt --all -- --check
+nix develop . -c cargo check --locked --all-targets
+nix develop . -c cargo clippy --locked --all-targets -- -D warnings
 ```
 
 For containment-test parity, the Linux host must already have an active,
@@ -1082,7 +1082,7 @@ same Nix toolchain:
 
 ```bash
 systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$PWD" -- \
-  nix develop "path:$PWD" -c cargo test --locked --all-targets
+  nix develop . -c cargo test --locked --all-targets
 ```
 
 Full verification is a one-shot sweep, so CI and this recipe disable Cargo's
@@ -1116,12 +1116,17 @@ The Nix development shell also pins the supply-chain tools through
 with:
 
 ```bash
-nix develop path:$PWD -c cargo audit --deny warnings
-nix develop path:$PWD -c cargo deny --locked check -D warnings advisories bans licenses sources
+nix develop . -c cargo audit --deny warnings
+nix develop . -c cargo deny --locked check -D warnings advisories bans licenses sources
 ```
 
-The `path:$PWD` flake reference addresses the current worktree explicitly. The
-flake exports the installable `mars` package and `apps` outputs documented in
+The `.` flake reference addresses the current Git checkout or linked worktree
+via `git+file://`. The Git fetcher copies only Git-tracked files and preserves
+source revision metadata for clean checkouts. Avoid `path:$PWD` because Nix's
+`path:` fetcher ignores `.gitignore` and copies build artifacts such as
+`target/` and directories such as `.worktrees/` into `/nix/store`.
+
+The flake exports the installable `mars` package and `apps` outputs documented in
 [`docs/PACKAGING.md`](docs/PACKAGING.md), plus the development shell used by
 these gates. Release contents of the Cargo package remain selected
 independently by Cargo, whose package manifest excludes `.agents`, `.github`,
