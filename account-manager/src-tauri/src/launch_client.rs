@@ -68,12 +68,45 @@ impl ManagedLaunchService {
     }
 
     pub fn start(&self, adapter: &dyn ProviderAdapter) -> Result<DesktopLaunch> {
+        self.start_fenced(adapter, None)
+    }
+
+    /// Start a provider tool for its selected stored account, failing closed
+    /// with [`Error::StaleSelection`] if `expected_incarnation` is provided and
+    /// does not match the currently selected binding (preventing a stale UI row
+    /// from launching a concurrently switched account).
+    pub fn start_fenced(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        expected_incarnation: Option<&str>,
+    ) -> Result<DesktopLaunch> {
         if adapter.activation_mechanism() != ActivationMechanism::LaunchEnvironment {
             return Err(Error::NotImplemented("launch_provider"));
         }
+        let expected_incarnation = match expected_incarnation {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::StaleSelection {
+                        provider: adapter.id().to_owned(),
+                    });
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let mut references = self.references.lock().map_err(|_| reference_error())?;
         // Resolve only for a new start. Pending work always uses its retained
         // client even if configuration is removed or replaced during an outage.
+        if let Some(pending) = references.pending.get(adapter.id()) {
+            if let Some(expected) = expected_incarnation {
+                if pending.binding.account_incarnation != expected {
+                    return Err(Error::StaleSelection {
+                        provider: adapter.id().to_owned(),
+                    });
+                }
+            }
+        }
         let discovered;
         let authority = if references.pending.contains_key(adapter.id()) {
             None
@@ -91,6 +124,13 @@ impl ManagedLaunchService {
                 let binding = registry
                     .selected_binding(adapter.id())?
                     .ok_or_else(|| Error::NoSelectedAccount(adapter.id().to_string()))?;
+                if let Some(expected) = expected_incarnation {
+                    if binding.account_incarnation != expected {
+                        return Err(Error::StaleSelection {
+                            provider: adapter.id().to_owned(),
+                        });
+                    }
+                }
                 let mut child = providers::spawn_selected_launch(
                     registry,
                     adapter,
@@ -120,6 +160,13 @@ impl ManagedLaunchService {
             let binding = client
                 .selected_binding(adapter.id())?
                 .ok_or_else(|| Error::NoSelectedAccount(adapter.id().to_string()))?;
+            if let Some(expected) = expected_incarnation {
+                if binding.account_incarnation != expected {
+                    return Err(Error::StaleSelection {
+                        provider: adapter.id().to_owned(),
+                    });
+                }
+            }
             references.pending.insert(
                 adapter.id().to_string(),
                 RemoteLaunch {

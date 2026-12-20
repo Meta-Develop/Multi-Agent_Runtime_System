@@ -359,6 +359,38 @@ fn fr9_reasoning_precedence_applies_on_same_and_cross_dialect_requests() {
     assert_eq!(parsed["reasoning"]["summary"], "auto");
     assert_eq!(parsed["reasoning"]["effort"], "high");
 
+    // 7. Image routes must explicitly reject reasoning overrides/defaults instead of
+    // silently discarding them (ARCHITECTURE.md).
+    let image_override_err = translate_request(
+        WireFormat::OpenAiImagesGenerations,
+        WireFormat::OpenAiImagesGenerations,
+        TranslationContext {
+            target_model: Some("gpt-image-1"),
+            route_reasoning: Some(&route_high),
+            ..TranslationContext::default()
+        },
+        br#"{"model":"gpt-image-1","prompt":"sunset"}"#,
+    )
+    .expect_err("explicit reasoning override on same-dialect image route must fail");
+    assert!(image_override_err
+        .to_string()
+        .contains("image generation has no reasoning-budget field"));
+
+    let cross_image_default_err = translate_request(
+        WireFormat::OpenAiImagesGenerations,
+        WireFormat::GeminiGenerateContent,
+        TranslationContext {
+            target_model: Some("gemini-2.5-flash-image"),
+            default_reasoning: Some(&anthropic_budget),
+            ..TranslationContext::default()
+        },
+        br#"{"model":"gpt-image-1","prompt":"sunset"}"#,
+    )
+    .expect_err("default reasoning policy on cross-dialect image route must fail");
+    assert!(cross_image_default_err
+        .to_string()
+        .contains("image generation has no reasoning-budget field"));
+
     // 7. Same-dialect Gemini with non-budget `thinkingConfig` preserves sibling keys and injects budget.
     let gemini_with_thoughts = serde_json::to_vec(&json!({
         "contents": [{"role": "user", "parts": [{"text": "hello"}]}],

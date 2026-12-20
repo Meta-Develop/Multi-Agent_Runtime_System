@@ -1225,6 +1225,21 @@ impl CodexCliAdapter {
                         let Some(object) = value.as_object() else {
                             continue;
                         };
+                        if let Some(binding) = registered.as_ref() {
+                            if binding.state == StoredAccountState::Complete {
+                                let matches_binding = self
+                                    .validate_codex_auth_document(&bytes, "managed codex auth.json")
+                                    .is_ok_and(|kind| kind == binding.auth_kind);
+                                if !matches_binding {
+                                    slots.push(ManagedSlot::Incomplete {
+                                        account_id: account_id.to_string(),
+                                        legacy_token: observed.token,
+                                        registered,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
                         slots.push(ManagedSlot::Complete {
                             account_id: account_id.to_string(),
                             bytes,
@@ -1636,9 +1651,15 @@ impl ProviderAdapter for CodexCliAdapter {
         if !data_dir.is_absolute() {
             return Err(self.config_read("managed Codex data directory must be absolute"));
         }
-        // A declaration only: the MARS consumer captures auth through its existing
-        // trusted no-follow file reader. Never consult the live/ambient Codex home.
+        // Revalidate the managed home and backing auth.json before launch
+        // (non-symlink dir/file + structurally usable OAuth document matching
+        // `account.auth_kind`, SECURITY_MODEL T13). Never consult the ambient home.
         let home = managed_account_dir(&data_dir, self.id(), &account.id);
+        if self.validate_managed_quota_home(account, &home)?.is_none() {
+            return Err(
+                self.config_read("selected Codex account is missing managed OAuth credentials")
+            );
+        }
         let cwd = std::env::current_dir()
             .map_err(|_| self.config_read("launch working directory is unavailable"))?;
         Ok(LaunchSpec::new("codex")
@@ -3154,6 +3175,20 @@ mod tests {
         let account = registry.complete("codex-cli", "work").expect("account");
         let before = digest_codex(ambient.path());
         let adapter = CodexCliAdapter::with_home(ambient.path()).with_data_dir(data.path());
+
+        // Missing managed home must fail closed without creating any directory.
+        let managed_dir = managed_account_dir(data.path(), "codex-cli", "work");
+        assert!(adapter.launch_spec(&account).is_err());
+        assert!(!managed_dir.exists());
+
+        // Seed a structurally valid OAuth auth.json in the managed home.
+        fs::create_dir_all(&managed_dir).expect("managed dir");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"FAKE-oauth-token","account_id":"acct-work"}}"#,
+        )
+        .expect("managed auth");
+
         let cwd = std::env::current_dir().expect("current launch working directory");
         assert!(cwd.is_absolute());
         let spec = launch_spec_for(&adapter, &account).expect("selected launch declaration");
@@ -3166,13 +3201,12 @@ mod tests {
             spec.plain_environment(),
             vec![(
                 "CODEX_HOME".to_string(),
-                managed_account_dir(data.path(), "codex-cli", "work").into_os_string()
+                managed_dir.clone().into_os_string()
             )]
         );
         assert!(!spec.requires_credential());
         assert!(spec.environment_removals().is_empty());
         assert_eq!(digest_codex(ambient.path()), before);
-        assert!(!managed_account_dir(data.path(), "codex-cli", "work").exists());
 
         for field in ["provider", "state", "material", "auth", "id"] {
             let mut invalid = account.clone();
@@ -3184,6 +3218,35 @@ mod tests {
                 _ => invalid.id = "../other".to_string(),
             }
             assert!(adapter.launch_spec(&invalid).is_err(), "{field}");
+        }
+
+        // Replacing registered OAuth auth.json with an API-key document or empty
+        // tokens object must fail closed in both launch_spec() and list_accounts().
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select work");
+        for bad_doc in [
+            br#"{"OPENAI_API_KEY":"FAKE-api-key-not-oauth"}"#.as_slice(),
+            br#"{"tokens":{}}"#.as_slice(),
+        ] {
+            fs::write(managed_dir.join("auth.json"), bad_doc).expect("write incompatible auth");
+            assert!(
+                adapter.launch_spec(&account).is_err(),
+                "incompatible backing auth.json must fail launch_spec"
+            );
+            let listed = adapter.list_accounts().expect("list incompatible");
+            let work = listed
+                .iter()
+                .find(|row| row.id == "work")
+                .expect("work row present");
+            assert!(
+                work.is_incomplete,
+                "incompatible backing auth.json must be listed as incomplete"
+            );
+            assert!(
+                !work.is_selected_for_launch,
+                "incompatible backing auth.json must not be marked selected for launch"
+            );
         }
         assert_eq!(digest_codex(ambient.path()), before);
     }

@@ -147,7 +147,7 @@ fn insert_snapshots_locked(
             window_label: snapshot.window_label.clone(),
         };
         if let Some(existing) = entries.get(&key) {
-            if !is_newer_or_equal(&snapshot.captured_at, &existing.captured_at) {
+            if !should_replace_snapshot(&snapshot, existing) {
                 continue;
             }
         } else if entries.len() >= MAX_CACHED_ENTRIES {
@@ -885,7 +885,7 @@ pub fn merge_quota_snapshots_at(
             snapshot.window_label.clone(),
         );
         match merged.get(&key) {
-            Some(existing) if !is_newer_or_equal(&snapshot.captured_at, &existing.captured_at) => {}
+            Some(existing) if !should_replace_snapshot(&snapshot, existing) => {}
             _ => {
                 merged.insert(key, snapshot);
             }
@@ -952,57 +952,100 @@ pub fn parse_rate_limit_headers(
         }
     }
 
-    // 2. Anthropic standard API rate-limit headers (limit + remaining).
-    push_ratio_snapshot(
-        &mut snapshots,
+    // Reject conflicting cross-family rate-limit headers for the same window
+    // (for example both Anthropic and OpenAI `requests` or `tokens` headers on
+    // a single response) so contradictory signals cannot overwrite a high-water
+    // utilization observation (ARCHITECTURE.md).
+    let has_anthropic_requests = has_any_header(
         headers,
-        "anthropic-ratelimit-requests-limit",
-        "anthropic-ratelimit-requests-remaining",
-        "anthropic-ratelimit-requests-reset",
-        "requests",
-        account_id,
-        model.as_deref(),
-        &captured_at,
-        observed_at,
+        &[
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-requests-remaining",
+            "anthropic-ratelimit-requests-reset",
+        ],
     );
-    push_ratio_snapshot(
-        &mut snapshots,
+    let has_openai_requests = has_any_header(
         headers,
-        "anthropic-ratelimit-tokens-limit",
-        "anthropic-ratelimit-tokens-remaining",
-        "anthropic-ratelimit-tokens-reset",
-        "tokens",
-        account_id,
-        model.as_deref(),
-        &captured_at,
-        observed_at,
+        &[
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+        ],
+    );
+    let has_anthropic_tokens = has_any_header(
+        headers,
+        &[
+            "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-tokens-remaining",
+            "anthropic-ratelimit-tokens-reset",
+        ],
+    );
+    let has_openai_tokens = has_any_header(
+        headers,
+        &[
+            "x-ratelimit-limit-tokens",
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-reset-tokens",
+        ],
     );
 
-    // 3. OpenAI / Grok / Codex standard API rate-limit headers.
-    push_ratio_snapshot(
-        &mut snapshots,
-        headers,
-        "x-ratelimit-limit-requests",
-        "x-ratelimit-remaining-requests",
-        "x-ratelimit-reset-requests",
-        "requests",
-        account_id,
-        model.as_deref(),
-        &captured_at,
-        observed_at,
-    );
-    push_ratio_snapshot(
-        &mut snapshots,
-        headers,
-        "x-ratelimit-limit-tokens",
-        "x-ratelimit-remaining-tokens",
-        "x-ratelimit-reset-tokens",
-        "tokens",
-        account_id,
-        model.as_deref(),
-        &captured_at,
-        observed_at,
-    );
+    if !(has_anthropic_requests && has_openai_requests) {
+        // 2a. Anthropic standard API requests rate-limit headers.
+        push_ratio_snapshot(
+            &mut snapshots,
+            headers,
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-requests-remaining",
+            "anthropic-ratelimit-requests-reset",
+            "requests",
+            account_id,
+            model.as_deref(),
+            &captured_at,
+            observed_at,
+        );
+        // 3a. OpenAI / Grok / Codex standard API requests rate-limit headers.
+        push_ratio_snapshot(
+            &mut snapshots,
+            headers,
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+            "requests",
+            account_id,
+            model.as_deref(),
+            &captured_at,
+            observed_at,
+        );
+    }
+
+    if !(has_anthropic_tokens && has_openai_tokens) {
+        // 2b. Anthropic standard API tokens rate-limit headers.
+        push_ratio_snapshot(
+            &mut snapshots,
+            headers,
+            "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-tokens-remaining",
+            "anthropic-ratelimit-tokens-reset",
+            "tokens",
+            account_id,
+            model.as_deref(),
+            &captured_at,
+            observed_at,
+        );
+        // 3b. OpenAI / Grok / Codex standard API tokens rate-limit headers.
+        push_ratio_snapshot(
+            &mut snapshots,
+            headers,
+            "x-ratelimit-limit-tokens",
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-reset-tokens",
+            "tokens",
+            account_id,
+            model.as_deref(),
+            &captured_at,
+            observed_at,
+        );
+    }
 
     let _ = status;
     snapshots
@@ -1103,6 +1146,10 @@ fn parse_optional_reset_header(
     parse_reset_timestamp(trimmed, observed_at)
         .map(Some)
         .ok_or(())
+}
+
+fn has_any_header(headers: &HeaderMap, names: &[&str]) -> bool {
+    names.iter().any(|name| headers.contains_key(*name))
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -1209,12 +1256,13 @@ fn snapshot_is_valid(snapshot: &QuotaSnapshot) -> bool {
             .is_none_or(|ts| OffsetDateTime::parse(ts, &Rfc3339).is_ok())
 }
 
-fn is_newer_or_equal(candidate: &str, existing: &str) -> bool {
+fn should_replace_snapshot(candidate: &QuotaSnapshot, existing: &QuotaSnapshot) -> bool {
     match (
-        OffsetDateTime::parse(candidate, &Rfc3339),
-        OffsetDateTime::parse(existing, &Rfc3339),
+        OffsetDateTime::parse(&candidate.captured_at, &Rfc3339),
+        OffsetDateTime::parse(&existing.captured_at, &Rfc3339),
     ) {
-        (Ok(a), Ok(b)) => a >= b,
+        (Ok(a), Ok(b)) if a > b => true,
+        (Ok(a), Ok(b)) if a == b => candidate.utilization >= existing.utilization,
         _ => false,
     }
 }
@@ -1682,6 +1730,62 @@ mod tests {
                 .is_empty(),
             "duplicate unified utilization headers must reject observation"
         );
+
+        // Conflicting cross-family headers on the same response (Anthropic 100% + OpenAI 10%)
+        // must reject the colliding window rather than letting 10% overwrite 100%.
+        let mut cross_family = HeaderMap::new();
+        cross_family.insert(
+            "anthropic-ratelimit-requests-limit",
+            HeaderValue::from_static("100"),
+        );
+        cross_family.insert(
+            "anthropic-ratelimit-requests-remaining",
+            HeaderValue::from_static("0"),
+        );
+        cross_family.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("100"),
+        );
+        cross_family.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("90"),
+        );
+        assert!(
+            parse_rate_limit_headers(
+                &cross_family,
+                "acct-1",
+                Some("claude-sonnet"),
+                StatusCode::OK,
+                fixed_time(),
+            )
+            .is_empty(),
+            "conflicting Anthropic + OpenAI requests headers must be rejected"
+        );
+
+        // At equal timestamps, a lower utilization must never overwrite a higher utilization.
+        let high = QuotaSnapshot {
+            account_id: "acct-1".to_owned(),
+            model: Some("m1".to_owned()),
+            utilization: 1.0,
+            window_label: Some("requests".to_owned()),
+            resets_at: Some("2026-12-20T00:05:00Z".to_owned()),
+            captured_at: "2026-12-20T00:00:00Z".to_owned(),
+            source: QuotaSource::Header,
+            account_incarnation: None,
+        };
+        let low = QuotaSnapshot {
+            utilization: 0.1,
+            ..high.clone()
+        };
+        let eq_cache = ObservedQuotaCache::new();
+        eq_cache.record_all("claude-code", [high.clone(), low.clone()]);
+        let stored = eq_cache.snapshots_for_provider_at("claude-code", fixed_time());
+        assert_eq!(stored.len(), 1);
+        assert!((stored[0].utilization - 1.0).abs() < 1e-6);
+
+        let merged = merge_quota_snapshots_at(vec![high], vec![low], fixed_time());
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].utilization - 1.0).abs() < 1e-6);
     }
 
     #[test]

@@ -89,6 +89,7 @@ interface AccountMutationValue {
   runLaunch: (
     provider: ProviderDescriptor,
     accountName: string,
+    expectedIncarnation?: string,
   ) => Promise<boolean>
   cancelOAuthLogin: () => void
   checkOAuthLoginStatus: () => void
@@ -668,6 +669,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
     async (
       provider: ProviderDescriptor,
       accountName: string,
+      expectedIncarnation?: string,
     ): Promise<boolean> => {
       if (busyRef.current) {
         return false
@@ -681,7 +683,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       })
       try {
         try {
-          const process = await launchProvider(provider.id)
+          const process = await launchProvider(provider.id, expectedIncarnation)
           if ('handle' in process) {
             updateRemoteLaunch(process)
             setNotice({

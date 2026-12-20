@@ -214,7 +214,11 @@ export default function Accounts() {
                 runMutation('add', provider, accountId, accountId, authKind)
               }
               onLaunch={(account) => {
-                void runLaunch(provider, accountDisplayName(account))
+                void runLaunch(
+                  provider,
+                  accountDisplayName(account),
+                  account.accountIncarnation ?? undefined,
+                )
               }}
               onRequest={(accountId, kind, authKind, expectedIncarnation) =>
                 requestPending({

@@ -749,12 +749,18 @@ fn delete_account_with_authority(
 #[tauri::command]
 pub async fn launch_provider(
     provider_id: String,
+    expected_incarnation: Option<String>,
     service: tauri::State<'_, ManagedLaunchService>,
 ) -> Result<DesktopLaunch> {
     let service = service.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || service.start(adapter_for(&provider_id)?.as_ref()))
-        .await
-        .expect("launch_provider worker")
+    tauri::async_runtime::spawn_blocking(move || {
+        service.start_fenced(
+            adapter_for(&provider_id)?.as_ref(),
+            expected_incarnation.as_deref(),
+        )
+    })
+    .await
+    .expect("launch_provider worker")
 }
 
 /// Refresh only a launch reference issued by this desktop process.
