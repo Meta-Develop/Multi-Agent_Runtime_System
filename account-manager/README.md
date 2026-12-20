@@ -153,8 +153,7 @@ This application handles credentials. Its controls include no telemetry,
 keeping secrets out of logs, binding the relay to loopback unless it is
 explicitly configured otherwise with an auth token, and using a recoverable
 backup for every managed-tool configuration replacement. The reasoning is in
-[`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md); to report a vulnerability,
-see [`SECURITY.md`](SECURITY.md).
+[`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md).
 
 ## Relationship to other projects
 
