@@ -790,6 +790,50 @@ fn selection_set_compares_incarnation_and_does_not_activate() {
     assert_eq!(selected["result"]["selected"], true);
     assert_eq!(selected["result"]["accountId"], "work");
     assert!(!activated.load(Ordering::SeqCst));
+
+    // Replacing an unselected target under the same ID leaves selectionRevision unchanged,
+    // so selection.set MUST atomically compare incarnation and refuse the predecessor token.
+    let old_inc = seed_complete(&ctx.registry, "secondary");
+    let rev_before = ctx
+        .registry
+        .selection_revision("gemini-cli")
+        .expect("rev before");
+    ctx.registry
+        .begin_delete("gemini-cli", "secondary")
+        .expect("begin delete unselected");
+    ctx.registry
+        .finish_delete("gemini-cli", "secondary")
+        .expect("finish delete unselected");
+    let new_inc = seed_complete(&ctx.registry, "secondary");
+    assert_ne!(old_inc, new_inc);
+    assert_eq!(
+        ctx.registry
+            .selection_revision("gemini-cli")
+            .expect("rev after"),
+        rev_before,
+        "replacing an unselected target must not change selectionRevision"
+    );
+
+    let replaced = dispatch_json(
+        &ctx,
+        &serde_json::json!({
+            "protocolVersion": 1,
+            "requestId": "replaced-unselected",
+            "operation": "selection.set",
+            "providerId": "gemini-cli",
+            "accountId": "secondary",
+            "accountIncarnation": old_inc,
+            "selectionRevision": rev_before
+        })
+        .to_string(),
+    );
+    assert_eq!(replaced["error"]["code"], "stale-account");
+    let current = ctx
+        .registry
+        .selected("gemini-cli")
+        .expect("selected")
+        .expect("still work");
+    assert_eq!(current.id, "work");
 }
 
 #[test]

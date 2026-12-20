@@ -27,6 +27,7 @@ struct CacheKey {
 }
 
 type ThrottleKey = (String, String, Option<String>);
+type CredentialFingerprintKey = (String, String, String);
 
 /// Process-local, secret-free, disposable cache of observed quota snapshots
 /// and explicit upstream HTTP 429 `Retry-After` cooldown deadlines.
@@ -34,6 +35,7 @@ type ThrottleKey = (String, String, Option<String>);
 pub struct ObservedQuotaCache {
     entries: Mutex<BTreeMap<CacheKey, QuotaSnapshot>>,
     throttles: Mutex<BTreeMap<ThrottleKey, OffsetDateTime>>,
+    credential_fingerprints: Mutex<BTreeMap<CredentialFingerprintKey, [u8; 32]>>,
 }
 
 impl ObservedQuotaCache {
@@ -222,6 +224,57 @@ impl ObservedQuotaCache {
                     && stored_inc.as_deref() == incarnation)
             });
         }
+        if let Some(inc) = incarnation {
+            if let Ok(mut fps) = self.credential_fingerprints.lock() {
+                fps.remove(&(
+                    provider_id.to_owned(),
+                    account_id.to_owned(),
+                    inc.to_owned(),
+                ));
+            }
+        }
+    }
+
+    /// Reconcile the verified backing credential fingerprint for one registered
+    /// `(provider_id, account_id, incarnation)`. If the underlying credential
+    /// bytes changed since the previous verified observation, evict all cached
+    /// snapshots and cooldowns for that incarnation so predecessor quota cannot
+    /// resurface under the same registry incarnation.
+    pub fn reconcile_credential_fingerprint(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        account_incarnation: &str,
+        fingerprint: [u8; 32],
+    ) {
+        let key = (
+            provider_id.to_owned(),
+            account_id.to_owned(),
+            account_incarnation.to_owned(),
+        );
+        let changed = match self.credential_fingerprints.lock() {
+            Ok(mut fps) => match fps.insert(key, fingerprint) {
+                Some(previous) => previous != fingerprint,
+                None => false,
+            },
+            Err(_) => true,
+        };
+        if changed {
+            if let Ok(mut entries) = self.entries.lock() {
+                entries.retain(|entry_key, _| {
+                    !(entry_key.provider_id == provider_id
+                        && entry_key.account_id == account_id
+                        && entry_key.account_incarnation.as_deref() == Some(account_incarnation))
+                });
+            }
+            if let Ok(mut throttles) = self.throttles.lock() {
+                throttles.retain(|(provider, account, stored_inc), _| {
+                    !(provider == provider_id
+                        && account == account_id
+                        && stored_inc.as_deref() == Some(account_incarnation))
+                });
+            }
+        }
     }
 
     /// Return non-expired observed snapshots for `(provider_id, account_id)`
@@ -322,6 +375,29 @@ impl ObservedQuotaCache {
         )
     }
 
+    /// Return non-expired observed snapshots safe to cross webview IPC (NFR-1).
+    ///
+    /// Registered entries keep their validated application-assigned account IDs;
+    /// unbound explicit relay target observations replace raw runtime target
+    /// strings with an opaque, non-secret `relay-<hex>` identifier so emails or
+    /// vendor IDs configured on runtime targets never leave Rust.
+    pub fn snapshots_for_provider_incarnations_for_ipc(
+        &self,
+        provider_id: &str,
+        live_incarnations: &[(String, String)],
+    ) -> Vec<QuotaSnapshot> {
+        self.snapshots_for_provider_incarnations(provider_id, live_incarnations)
+            .into_iter()
+            .map(|mut snapshot| {
+                if snapshot.account_incarnation.is_none() {
+                    snapshot.account_id =
+                        opaque_ipc_relay_account_id(provider_id, &snapshot.account_id);
+                }
+                snapshot
+            })
+            .collect()
+    }
+
     /// Return all provider IDs currently present in the cache.
     pub fn provider_ids(&self) -> Vec<String> {
         let Ok(entries) = self.entries.lock() else {
@@ -341,7 +417,27 @@ impl ObservedQuotaCache {
         if let Ok(mut throttles) = self.throttles.lock() {
             throttles.clear();
         }
+        if let Ok(mut fps) = self.credential_fingerprints.lock() {
+            fps.clear();
+        }
     }
+}
+
+/// Convert an arbitrary runtime relay target `account_id` into an opaque,
+/// non-secret identifier safe to cross webview IPC (NFR-1).
+pub fn opaque_ipc_relay_account_id(provider_id: &str, raw_account_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"cam-relay-ipc-account-v1\0");
+    hasher.update(provider_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(raw_account_id.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "relay-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
 }
 
 /// Returns `true` when `snapshot` is expired at `now`:

@@ -234,11 +234,14 @@ pub(super) fn stored_pair_from_objects(
     provider: &str,
 ) -> Result<StoredPair> {
     let oauth = require_object_member(credentials, OAUTH_KEY, credentials_path, provider)?;
-    if !oauth.get("accessToken").is_some_and(Value::is_string) {
+    if !matches!(
+        oauth.get("accessToken"),
+        Some(Value::String(raw)) if !raw.trim().is_empty()
+    ) {
         return Err(config_read(
             provider,
             format!(
-                "{} {OAUTH_KEY} is missing an accessToken string",
+                "{} {OAUTH_KEY} is missing a non-empty accessToken string",
                 credentials_path.display()
             ),
         ));

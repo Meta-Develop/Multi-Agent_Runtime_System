@@ -728,6 +728,29 @@ impl StoredAccountRegistry {
         }))
     }
 
+    /// Atomically read both the currently selected complete account and the
+    /// provider's selection revision under one registry lock so callers can
+    /// validate the current selection and commit CAS against the exact revision
+    /// they validated.
+    pub fn selected_with_revision(
+        &self,
+        provider_id: &str,
+    ) -> Result<(Option<StoredAccountMetadata>, u64)> {
+        self.with_locked(|document| {
+            let selected = document
+                .accounts
+                .iter()
+                .find(|account| {
+                    account.provider_id == provider_id
+                        && account.state == StoredAccountState::Complete
+                        && account.is_selected
+                })
+                .cloned();
+            let revision = selection_revision_for(document, provider_id);
+            Ok((selected, revision))
+        })
+    }
+
     pub fn selected_binding(&self, provider_id: &str) -> Result<Option<SelectedAccountBinding>> {
         self.with_locked(|document| Ok(selected_binding_from_document(document, provider_id)))
     }

@@ -797,6 +797,36 @@ fn claude_plan_label_for_account_reads_managed_home_not_ambient_home() {
         is_selected: true,
         account_incarnation: "inc-claude-1".to_owned(),
     };
+    // Orphaned .claude.json without usable .credentials.json must return None.
+    assert_eq!(
+        adapter
+            .plan_label_for_account(&account)
+            .expect("missing credentials fails closed"),
+        None
+    );
+
+    // Empty, blank, or malformed credentials must also refuse to attribute a plan.
+    for payload in [
+        b"{}".as_slice(),
+        br#"{"claudeAiOauth":{}}"#.as_slice(),
+        br#"{"claudeAiOauth":{"accessToken":"   "}}"#.as_slice(),
+        b"{not valid json".as_slice(),
+    ] {
+        std::fs::write(managed_dir.join(".credentials.json"), payload).expect("write bad creds");
+        assert_eq!(
+            adapter
+                .plan_label_for_account(&account)
+                .expect("unusable credentials fails closed"),
+            None
+        );
+    }
+
+    // Valid usable OAuth credentials alongside .claude.json yield the managed plan.
+    std::fs::write(
+        managed_dir.join(".credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"tok-managed-valid"}}"#,
+    )
+    .expect("write valid creds");
     assert_eq!(
         adapter
             .plan_label_for_account(&account)

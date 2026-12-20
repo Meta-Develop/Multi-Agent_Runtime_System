@@ -4285,16 +4285,27 @@ fn account_observation_primary_pool(
         .context("failed to normalize account observation for selection")?;
     let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            let (pressure, reset_remaining) = category
+            let now_unix_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|dur| dur.as_secs() as i64)
+                .unwrap_or(0);
+            match category
                 .content
                 .as_ref()
-                .map(observed_quota_pressure_and_reset_basis_points)
-                .unwrap_or((0, None));
-            (
-                pressure,
-                reset_remaining,
-                "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
-            )
+                .and_then(|content| {
+                    observed_quota_pressure_and_reset_basis_points_at(content, now_unix_secs)
+                }) {
+                Some((pressure, reset_remaining)) => (
+                    pressure,
+                    reset_remaining,
+                    "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
+                ),
+                None => (
+                    0,
+                    None,
+                    "supervisor admission supplies a bounded active-runtime inflight pool; observed quota snapshots were expired",
+                ),
+            }
         }
         _ => (
             0,
@@ -4327,11 +4338,40 @@ fn account_observation_primary_pool(
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+const MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS: i64 = 15 * 60;
+
+#[cfg(any(target_os = "linux", test))]
+fn quota_snapshot_is_fresh_at(
+    resets_at: Option<&str>,
+    captured_at: &str,
+    now_unix_secs: i64,
+) -> bool {
+    if let Some(raw_reset) = resets_at {
+        return parse_quota_rfc3339_seconds(raw_reset)
+            .is_some_and(|reset_secs| reset_secs > now_unix_secs);
+    }
+    let Some(captured_secs) = parse_quota_rfc3339_seconds(captured_at) else {
+        return false;
+    };
+    now_unix_secs.saturating_sub(captured_secs) <= MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS
+}
+
 #[cfg(target_os = "linux")]
-fn observed_quota_pressure_and_reset_basis_points(quota: &QuotaObservation) -> (u16, Option<u16>) {
+fn observed_quota_pressure_and_reset_basis_points_at(
+    quota: &QuotaObservation,
+    now_unix_secs: i64,
+) -> Option<(u16, Option<u16>)> {
     quota
         .snapshots
         .iter()
+        .filter(|snapshot| {
+            quota_snapshot_is_fresh_at(
+                snapshot.resets_at.as_deref(),
+                &snapshot.captured_at,
+                now_unix_secs,
+            )
+        })
         .map(|snapshot| {
             let scaled = (f64::from(snapshot.utilization) * 10_000.0).round();
             let raw_bp = if scaled.is_finite() {
@@ -4347,7 +4387,6 @@ fn observed_quota_pressure_and_reset_basis_points(quota: &QuotaObservation) -> (
             (raw_bp, reset_bp)
         })
         .max_by_key(|&(raw_bp, reset_bp)| effective_window_pressure_bp(raw_bp, reset_bp))
-        .unwrap_or((0, None))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -14277,6 +14316,30 @@ pub(super) mod tests {
             ),
             Some(9_500)
         );
+
+        // Freshness predicate matches cache/router rules: expired explicit reset or
+        // reset-less snapshots older than 15 minutes are rejected.
+        let now = parse_quota_rfc3339_seconds("2026-12-19T00:20:00Z").unwrap();
+        assert!(!quota_snapshot_is_fresh_at(
+            Some("2026-12-19T00:19:59Z"),
+            "2026-12-19T00:19:00Z",
+            now,
+        ));
+        assert!(quota_snapshot_is_fresh_at(
+            Some("2026-12-19T00:20:01Z"),
+            "2026-12-19T00:00:00Z",
+            now,
+        ));
+        assert!(!quota_snapshot_is_fresh_at(
+            None,
+            "2026-12-19T00:04:59Z",
+            now,
+        ));
+        assert!(quota_snapshot_is_fresh_at(
+            None,
+            "2026-12-19T00:05:00Z",
+            now,
+        ));
     }
 
     #[cfg(target_os = "linux")]

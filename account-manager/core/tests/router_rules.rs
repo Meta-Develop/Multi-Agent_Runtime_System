@@ -1018,3 +1018,36 @@ async fn routed_missing_or_ambiguous_target_catalog_is_rejected_before_bind() {
 
     available.stop().await;
 }
+
+#[test]
+fn stale_resetless_quota_snapshot_older_than_fifteen_minutes_is_ineligible() {
+    let mut router = RouterState::default();
+    let rules = vec![gated_rule("claude-*", "claude-code", "claude-sonnet", 0.8)];
+    let accounts = vec![account("claude-code", "acct-1")];
+    let mut stale = snapshot("acct-1", Some("claude-sonnet"), 0.25, None);
+    stale.captured_at = "2030-01-01T00:00:00Z".to_owned();
+    let quotas = vec![available("claude-code", vec![stale])];
+
+    let fresh_now = OffsetDateTime::parse(
+        "2030-01-01T00:15:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("fresh ts");
+    assert!(
+        router
+            .select_next(&rules, &accounts, &quotas, "claude-sonnet", 0, fresh_now)
+            .is_ok(),
+        "reset-less snapshot within 15 minutes remains eligible"
+    );
+
+    let stale_now = OffsetDateTime::parse(
+        "2030-01-01T00:15:01Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("stale ts");
+    assert_eq!(
+        router.select_next(&rules, &accounts, &quotas, "claude-sonnet", 0, stale_now),
+        Err(RouteError::NoEligibleRoute),
+        "reset-less snapshot older than 15 minutes must be treated as expired/ineligible"
+    );
+}

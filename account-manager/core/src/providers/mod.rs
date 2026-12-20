@@ -261,6 +261,13 @@ pub trait ProviderAdapter: Send + Sync {
         Err(Error::NotImplemented("provision_stored_account"))
     }
 
+    /// Validate that a pre-existing unregistered legacy OAuth slot on disk
+    /// contains structurally usable OAuth credential material before legacy
+    /// enrollment promotes it to a `Complete` stored account.
+    fn validate_legacy_oauth_enrollment(&self, _account_id: &str) -> Result<()> {
+        Err(Error::NotImplemented("validate_legacy_oauth_enrollment"))
+    }
+
     /// Read-only refusal/gating hook run before deletion becomes durable.
     ///
     /// A vendor-home implementation may check locks or active sessions, but
@@ -445,10 +452,21 @@ pub trait ProviderAdapter: Send + Sync {
                                 message: message.to_string(),
                             })
                         } else {
-                            CategoryObservation::observed(QuotaObservation {
-                                snapshots,
-                                plan_label,
-                            })
+                            let now = time::OffsetDateTime::now_utc();
+                            let fresh: Vec<QuotaSnapshot> = snapshots
+                                .into_iter()
+                                .filter(|snap| {
+                                    !crate::quota_cache::snapshot_is_expired_at(snap, now)
+                                })
+                                .collect();
+                            if fresh.is_empty() {
+                                CategoryObservation::unknown()
+                            } else {
+                                CategoryObservation::observed(QuotaObservation {
+                                    snapshots: fresh,
+                                    plan_label,
+                                })
+                            }
                         }
                     }
                     Err(Error::NotImplemented(_)) => CategoryObservation::unavailable(),
@@ -629,18 +647,18 @@ pub fn select_launch_account_fenced(
             });
         }
     }
-    if let Some(current) = registry.selected(adapter.id())? {
+    let (current, initial_revision) = registry.selected_with_revision(adapter.id())?;
+    if let Some(current) = current {
         if current.id != target.id {
             let _validated_current = launch_spec_for(adapter, &current)?;
         }
     }
     let _validated_target = launch_spec_for(adapter, &target)?;
-    let current_revision = registry.selection_revision(adapter.id())?;
     registry.select_complete_fenced(
         adapter.id(),
         account_id,
         expected_incarnation,
-        Some(current_revision),
+        Some(initial_revision),
     )?;
     Ok(())
 }
@@ -1317,5 +1335,175 @@ mod tests {
             Some(shim_path),
             "Unix discovery continues to resolve literal codex when all three files coexist"
         );
+    }
+
+    #[test]
+    fn select_launch_account_fenced_rejects_concurrent_selection_change_during_validation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RacingValidationAdapter {
+            registry_path: PathBuf,
+            switched: AtomicBool,
+        }
+        impl ProviderAdapter for RacingValidationAdapter {
+            fn id(&self) -> &'static str {
+                "race-provider"
+            }
+            fn activation_mechanism(&self) -> ActivationMechanism {
+                ActivationMechanism::LaunchEnvironment
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Installed
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+                if account.id == "acct-a" && !self.switched.swap(true, Ordering::SeqCst) {
+                    // Simulate another actor changing selection from A -> C while A is being validated.
+                    let reg = StoredAccountRegistry::new(self.registry_path.clone());
+                    reg.select_complete("race-provider", "acct-c")
+                        .expect("concurrent select c");
+                }
+                let cwd = std::env::current_dir().expect("cwd");
+                Ok(LaunchSpec::new("echo").current_dir(cwd))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg_path = dir.path().join("stored-accounts.json");
+        let registry = StoredAccountRegistry::new(reg_path.clone());
+        for id in ["acct-a", "acct-b", "acct-c"] {
+            registry
+                .begin_add(
+                    "race-provider",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            registry
+                .complete_add("race-provider", id)
+                .expect("complete");
+        }
+        registry
+            .select_complete("race-provider", "acct-a")
+            .expect("select a");
+        let inc_b = registry
+            .account("race-provider", "acct-b")
+            .expect("acct b")
+            .account_incarnation;
+
+        let adapter = RacingValidationAdapter {
+            registry_path: reg_path,
+            switched: AtomicBool::new(false),
+        };
+        let err = select_launch_account_fenced(&registry, &adapter, "acct-b", Some(&inc_b))
+            .expect_err("concurrent selection change during validation must fail closed");
+        assert!(
+            matches!(err, Error::StaleSelection { .. }),
+            "expected StaleSelection, got {err:?}"
+        );
+        // Selection must remain at `acct-c`, never silently overwritten without validating C.
+        let selected = registry
+            .selected("race-provider")
+            .expect("selected")
+            .expect("some");
+        assert_eq!(selected.id, "acct-c");
+    }
+
+    #[test]
+    fn observe_account_quota_filters_expired_and_stale_resetless_snapshots_to_unknown() {
+        use crate::account_authority::ObservationOutcome;
+        use crate::model::QuotaSource;
+        use time::format_description::well_known::Rfc3339;
+        use time::{Duration as TimeDuration, OffsetDateTime};
+
+        struct ExpiredQuotaAdapter;
+        impl ProviderAdapter for ExpiredQuotaAdapter {
+            fn id(&self) -> &'static str {
+                "expired-quota-provider"
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Unknown
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn quota_for_account(
+                &self,
+                account: &StoredAccountMetadata,
+            ) -> Result<Vec<QuotaSnapshot>> {
+                let now = OffsetDateTime::now_utc();
+                let expired_reset = (now - TimeDuration::seconds(30))
+                    .format(&Rfc3339)
+                    .expect("fmt");
+                let old_captured = (now - TimeDuration::minutes(20))
+                    .format(&Rfc3339)
+                    .expect("fmt");
+                let recent_captured = (now - TimeDuration::minutes(1))
+                    .format(&Rfc3339)
+                    .expect("fmt");
+                Ok(vec![
+                    QuotaSnapshot {
+                        account_id: account.id.clone(),
+                        model: None,
+                        utilization: 0.9,
+                        window_label: Some("5h".to_owned()),
+                        resets_at: Some(expired_reset),
+                        captured_at: recent_captured,
+                        source: QuotaSource::Api,
+                        account_incarnation: Some(account.account_incarnation.clone()),
+                    },
+                    QuotaSnapshot {
+                        account_id: account.id.clone(),
+                        model: None,
+                        utilization: 0.8,
+                        window_label: Some("requests".to_owned()),
+                        resets_at: None,
+                        captured_at: old_captured,
+                        source: QuotaSource::Header,
+                        account_incarnation: Some(account.account_incarnation.clone()),
+                    },
+                ])
+            }
+        }
+
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "expired-quota-provider".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+        let categories = BTreeSet::from([ObserveCategory::Quota]);
+        let payload = ExpiredQuotaAdapter
+            .observe_account(&account, &categories, None)
+            .expect("observe");
+        let quota = payload.quota.expect("quota category");
+        assert_eq!(quota.outcome, ObservationOutcome::Unknown);
+        assert!(quota.content.is_none());
     }
 }
