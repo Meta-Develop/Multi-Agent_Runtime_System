@@ -261,6 +261,7 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                 );
                 let event = SupervisorSelectionEvent {
                     assignment_id: Some(assignment.id.clone()),
+                    parent_assignment_id: None,
                     attempt: retry as usize,
                     role: AgentRole::Worker,
                     primary_cause: SupervisorSelectionEventCause::Initial,
@@ -806,6 +807,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
     )?;
     let valid_legacy_event = SupervisorSelectionEvent {
         assignment_id: Some("legacy-parent".to_string()),
+        parent_assignment_id: None,
         attempt: 2,
         role: AgentRole::ChildOrchestrator,
         primary_cause: SupervisorSelectionEventCause::Retry,
@@ -815,6 +817,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
     manager_legacy_ok.commit_completed_selection_events_for_assignment(
         SupervisorRuntime::Codex,
         Some("legacy-parent"),
+        None,
         std::slice::from_ref(&valid_legacy_event),
     )?;
 
@@ -827,8 +830,12 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
         .is_err());
 
     // A legacy ChildOrchestrator whose only reselection is a nested Worker capacity retry
-    // must be rejected as a standalone batch (no expected root) and accepted when the
-    // scheduler supplies the enclosing top-level parent identity.
+    // must be rejected as a standalone batch (no expected root), rejected if its initial
+    // previous_choice is tampered OR its parent_assignment_id is stripped, and accepted when
+    // the scheduler supplies the enclosing top-level parent identity + dispatch Worker baseline.
+    let dispatched_worker = legacy_initial
+        .selected_candidate_for(AgentRole::Worker)
+        .context("legacy initial worker choice")?;
     let mut legacy_nested_state = legacy_initial.clone();
     let legacy_nested = reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         &mut legacy_nested_state,
@@ -844,6 +851,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
     )?;
     let legacy_nested_event = SupervisorSelectionEvent {
         assignment_id: Some("legacy-worker".to_string()),
+        parent_assignment_id: Some("legacy-parent".to_string()),
         attempt: 1,
         role: AgentRole::Worker,
         primary_cause: SupervisorSelectionEventCause::Retry,
@@ -856,12 +864,77 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
             std::slice::from_ref(&legacy_nested_event),
         )
         .is_err());
+    let mut stripped_parent_event = legacy_nested_event.clone();
+    stripped_parent_event.parent_assignment_id = None;
+    let mut manager_stripped_parent = legacy_initial.clone();
+    assert!(manager_stripped_parent
+        .commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("legacy-parent"),
+            Some(&dispatched_worker),
+            &[stripped_parent_event],
+        )
+        .is_err());
+    let mut tampered_initial_prev = legacy_nested_event.clone();
+    tampered_initial_prev
+        .provenance
+        .normalized_input
+        .signals
+        .previous_choice = Some(CandidateKey {
+        runtime: "codex".to_string(),
+        model: "tampered-legacy-initial".to_string(),
+        effort: SelectorEffort::Low,
+    });
+    let mut manager_tampered_legacy = legacy_initial.clone();
+    assert!(manager_tampered_legacy
+        .commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("legacy-parent"),
+            Some(&dispatched_worker),
+            &[tampered_initial_prev.clone()],
+        )
+        .is_err());
+    assert!(manager_tampered_legacy
+        .commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("legacy-parent"),
+            None,
+            &[tampered_initial_prev],
+        )
+        .is_err());
+    // Even if another concurrent assignment already advanced manager's Worker state,
+    // the scheduler's per-assignment dispatched_worker snapshot still validates the
+    // legacy child-only retry cleanly.
     let mut manager_nested_expected = legacy_initial;
     manager_nested_expected.commit_completed_selection_events_for_assignment(
         SupervisorRuntime::Codex,
         Some("legacy-parent"),
+        Some(&dispatched_worker),
         std::slice::from_ref(&legacy_nested_event),
     )?;
+    // After committing once, manager's Worker state has moved; committing a concurrent
+    // sibling with the original dispatched_worker snapshot still succeeds, while passing
+    // None (relying on post-commit manager state) fails closed.
+    let mut manager_concurrent = manager_nested_expected.clone();
+    assert!(manager_concurrent
+        .commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("legacy-parent"),
+            Some(&dispatched_worker),
+            std::slice::from_ref(&legacy_nested_event),
+        )
+        .is_ok());
+    assert!(
+        manager_nested_expected
+            .commit_completed_selection_events_for_assignment(
+                SupervisorRuntime::Codex,
+                Some("legacy-parent"),
+                None,
+                std::slice::from_ref(&legacy_nested_event),
+            )
+            .is_err(),
+        "without the per-assignment dispatched_worker snapshot, post-commit manager state must reject stale previous_choice"
+    );
 
     // 2. Shaped plan: a registered nested Worker cannot pose as its own standalone root batch,
     //    and a valid top-level batch must fail when the scheduler expects a different root ID.
@@ -901,6 +974,10 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
         "first-worker",
         1,
     )?;
+    assert_eq!(
+        nested_retry[0].parent_assignment_id.as_deref(),
+        Some("declared-parent")
+    );
     let mut manager_standalone_nested = shaped_initial.clone();
     assert!(manager_standalone_nested
         .commit_completed_selection_events(SupervisorRuntime::Codex, &nested_retry)
@@ -910,7 +987,112 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
         .commit_completed_selection_events_for_assignment(
             SupervisorRuntime::Codex,
             Some("other-parent"),
+            None,
             &parent_policy.selector_decisions,
+        )
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn crossed_legacy_sibling_nested_workers_with_colliding_id_fail_closed() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let catalog = codex_catalog()?;
+    let mut plan = test_plan();
+    plan.task = "Update two legacy sibling parents".into();
+    plan.assignments = vec![
+        serde_json::from_value(json!({
+            "id": "legacy-parent-a",
+            "role": "child_orchestrator",
+            "phase": "execution",
+            "task": "Update module A",
+            "assigned_paths": ["src/a.rs"],
+            "worker_assignments": [
+                {"id": "shared-worker", "role": "worker", "assigned_paths": ["src/a.rs"]}
+            ]
+        }))?,
+        serde_json::from_value(json!({
+            "id": "legacy-parent-b",
+            "role": "child_orchestrator",
+            "phase": "execution",
+            "task": "Update module B",
+            "assigned_paths": ["src/b.rs"],
+            "worker_assignments": [
+                {"id": "shared-worker", "role": "worker", "assigned_paths": ["src/b.rs"]}
+            ]
+        }))?,
+    ];
+    let schedule = plan
+        .assignments
+        .iter()
+        .enumerate()
+        .map(|(flattened_index, assignment)| AssignmentScheduleEntry {
+            assignment_id: assignment.id.clone(),
+            parent_assignment_id: None,
+            depth: MIN_SUPERVISOR_DEPTH,
+            flattened_index,
+        })
+        .collect::<Vec<_>>();
+    let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+    let (assessment, _, _) = fixture_task_assessment(&plan)?;
+    let resolution = initialize_supervisor_selection_with_shapes(
+        &mut plan,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &test_admission(),
+        &AdvertisedCatalogSet::empty(),
+        Some(&default_resolved_profile()),
+        SupervisorQuotaSelectionInput::default(),
+        None,
+        &[],
+        Some(&assessment),
+        &shapes,
+    )?;
+    assert!(resolution.selection_preflight_failure.is_none());
+    let initial = resolution
+        .automatic_state
+        .context("legacy sibling automatic state")?;
+    let dispatched_worker = initial
+        .selected_candidate_for(AgentRole::Worker)
+        .context("legacy sibling initial worker")?;
+    let report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+    let mut parent_a_policy =
+        super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
+            initial.clone(),
+            &plan.assignments[0],
+            &report,
+            &plan,
+            &catalog,
+            SupervisorRuntime::Codex,
+        )?;
+    let retry_under_a = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+        SupervisorRuntime::Codex,
+        &catalog,
+        &mut parent_a_policy,
+        "legacy-parent-a",
+        "shared-worker",
+        1,
+    )?;
+    assert_eq!(
+        retry_under_a[0].parent_assignment_id.as_deref(),
+        Some("legacy-parent-a")
+    );
+    // Committing under its true parent succeeds.
+    let mut manager_ok = initial.clone();
+    manager_ok.commit_completed_selection_events_for_assignment(
+        SupervisorRuntime::Codex,
+        Some("legacy-parent-a"),
+        Some(&dispatched_worker),
+        &retry_under_a,
+    )?;
+    // Crossing legacy-parent-a's shared-worker retry into legacy-parent-b MUST fail closed.
+    let mut manager_crossed = initial;
+    assert!(manager_crossed
+        .commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("legacy-parent-b"),
+            Some(&dispatched_worker),
+            &retry_under_a,
         )
         .is_err());
     Ok(())
@@ -1082,15 +1264,17 @@ fn parent_qualified_nested_worker_identities_isolate_colliding_worker_ids_across
     manager.commit_completed_selection_events_for_assignment(
         SupervisorRuntime::Codex,
         Some("parent-tight"),
+        None,
         &tight_batch,
     )?;
     manager.commit_completed_selection_events_for_assignment(
         SupervisorRuntime::Codex,
         Some("parent-raised"),
+        None,
         &raised_batch,
     )?;
 
-    // Swapping tight's shared-worker retry into raised's batch must fail shape validation.
+    // Swapping tight's shared-worker retry into raised's batch must fail validation.
     let mut crossed_batch = raised_policy.selector_decisions.clone();
     crossed_batch.extend(tight_retry);
     let mut manager_crossed = initial;
@@ -1098,6 +1282,7 @@ fn parent_qualified_nested_worker_identities_isolate_colliding_worker_ids_across
         .commit_completed_selection_events_for_assignment(
             SupervisorRuntime::Codex,
             Some("parent-raised"),
+            None,
             &crossed_batch,
         )
         .is_err());
@@ -1172,6 +1357,7 @@ fn repeated_child_capacity_retries_across_enclosing_attempts_commit_and_reject_t
     manager_ok.commit_completed_selection_events_for_assignment(
         SupervisorRuntime::Codex,
         Some(&parent_id),
+        None,
         &events,
     )?;
 
@@ -1195,6 +1381,7 @@ fn repeated_child_capacity_retries_across_enclosing_attempts_commit_and_reject_t
         .commit_completed_selection_events_for_assignment(
             SupervisorRuntime::Codex,
             Some(&parent_id),
+            None,
             &tampered_events,
         )
         .is_err());
@@ -1322,6 +1509,7 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
     manager_carried.commit_completed_selection_events_for_assignment(
         SupervisorRuntime::Codex,
         Some(&parent_id),
+        None,
         &carried_batch,
     )?;
 
@@ -1353,6 +1541,7 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
         .commit_completed_selection_events_for_assignment(
             SupervisorRuntime::Codex,
             Some(&parent_id),
+            None,
             &stale_batch,
         )
         .is_err());

@@ -6062,3 +6062,61 @@ fn standard_routing_policy_enforces_auditor_and_gate_minimum_high_effort() -> an
     }
     Ok(())
 }
+
+#[test]
+fn degraded_retry_without_previous_choice_still_caps_cross_model_candidates() -> anyhow::Result<()>
+{
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                false,
+            ),
+        ],
+    )];
+    input.pools = vec![pool("codex", 0)];
+    input.signals.retry_count = 1;
+    input.signals.budget_signal = BudgetSignal::Degrade;
+    input.signals.previous_choice = None;
+    input.signals.prior_failed_choices = vec![CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Low,
+    }];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision
+        .choice
+        .as_ref()
+        .expect("degraded retry without previous_choice should still select a low candidate");
+    assert_eq!(
+        chosen.candidate.effort,
+        ReasoningEffort::Low,
+        "degraded retry with prior_failed_choices=[Model A / Low] and no previous_choice must not escalate cross-model to High"
+    );
+    for eval in &decision.candidate_set {
+        if eval.candidate.effort > ReasoningEffort::Low {
+            assert!(
+                !eval.eligible,
+                "candidate {:?} must be capped by cross-model degraded prior_failed_choices ceiling",
+                eval.candidate
+            );
+        }
+    }
+    Ok(())
+}

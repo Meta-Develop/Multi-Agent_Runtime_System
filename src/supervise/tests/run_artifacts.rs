@@ -1357,6 +1357,7 @@ fn finalized_artifacts_round_trip_typed_context_switch_selection_evidence() {
 
     let event = SupervisorSelectionEvent {
         assignment_id: Some("child-a".to_string()),
+        parent_assignment_id: None,
         attempt: 1,
         role: AgentRole::Worker,
         primary_cause: SupervisorSelectionEventCause::Retry,

@@ -993,7 +993,7 @@ pub(crate) fn accepted_task_cost_lane_schema_value(role: Value) -> Value {
 }
 
 pub(crate) fn selection_event_schema_value() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "assignment_id" => nullable(nonempty_string()),
         "attempt" => nonnegative_integer(),
         "role" => enum_schema(&[
@@ -1001,7 +1001,9 @@ pub(crate) fn selection_event_schema_value() -> Value {
         ]),
         "primary_cause" => enum_schema(&["initial", "debug_override", "budget_degrade", "retry"]),
         "provenance" => selection_provenance_schema_value(),
-    )
+    );
+    schema["properties"]["parent_assignment_id"] = nullable(nonempty_string());
+    schema
 }
 
 #[cfg(test)]
@@ -1029,7 +1031,9 @@ mod tests {
                         let properties =
                             object["properties"].as_object().expect("object properties");
                         let required = object["required"].as_array().expect("object required");
-                        let optional = if path == "$/properties/provenance" {
+                        let optional = if path == "$" {
+                            &["parent_assignment_id"][..]
+                        } else if path == "$/properties/provenance" {
                         &["outcome_history", "operator_prior_data", "routing_policy"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input" {
                         &["assignment_shape_identity"][..]

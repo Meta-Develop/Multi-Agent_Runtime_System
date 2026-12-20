@@ -225,6 +225,7 @@ pub(super) fn exercise(
     }
     let original_weekly_fixture =
         WEEKLY_CONTINUATION_FIXTURE.replace(WeeklyContinuationFixture::for_case(case));
+    let mut budget_policy = context.budget_policy.clone();
     let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
         context,
         outcome,
@@ -232,7 +233,7 @@ pub(super) fn exercise(
         context.options.run_id.as_str(),
         1,
         prepared,
-        &context.budget_policy,
+        &mut budget_policy,
         1,
         &schemas.join("orchestrator-review-report.schema.json"),
         &schemas.join("worker-report.schema.json"),
@@ -989,6 +990,7 @@ fn isolated_worker_capacity_outcome_merge_retains_retry_selection_in_final_repor
     let provenance = crate::selection::select(&crate::selection::selection_test_base_input())?;
     let initial = SupervisorSelectionEvent {
         assignment_id: Some("parent".into()),
+        parent_assignment_id: None,
         attempt: 1,
         role: AgentRole::ChildOrchestrator,
         primary_cause: SupervisorSelectionEventCause::Initial,
@@ -996,6 +998,7 @@ fn isolated_worker_capacity_outcome_merge_retains_retry_selection_in_final_repor
     };
     let retry = SupervisorSelectionEvent {
         assignment_id: Some("worker".into()),
+        parent_assignment_id: Some("parent".into()),
         attempt: 1,
         role: AgentRole::Worker,
         primary_cause: SupervisorSelectionEventCause::Retry,
@@ -1309,6 +1312,7 @@ fn exercise_retained_failure(
         ..*context
     };
     let schemas = &context.dirs.schemas;
+    let mut budget_policy = context.budget_policy.clone();
     let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
         &wrapped,
         outcome,
@@ -1316,7 +1320,7 @@ fn exercise_retained_failure(
         context.options.run_id.as_str(),
         1,
         prepared,
-        &context.budget_policy,
+        &mut budget_policy,
         1,
         &schemas.join("orchestrator-review-report.schema.json"),
         &schemas.join("worker-report.schema.json"),

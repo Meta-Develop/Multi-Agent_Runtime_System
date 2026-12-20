@@ -319,6 +319,9 @@ impl AssignmentSelectionShapes {
         assignment_id: &str,
         event: &SupervisorSelectionEvent,
     ) -> Result<()> {
+        if event.parent_assignment_id.is_some() {
+            bail!("top-level completed selection event must not carry a nested parent identity");
+        }
         if self.has_registered_top_level_assignments()
             && !self.has_top_level_assignment(assignment_id)
         {
@@ -336,7 +339,10 @@ impl AssignmentSelectionShapes {
         worker_id: &str,
         event: &SupervisorSelectionEvent,
     ) -> Result<()> {
-        if event.role != AgentRole::Worker || !self.is_nested_worker_of(parent_id, worker_id) {
+        if event.role != AgentRole::Worker
+            || event.parent_assignment_id.as_deref() != Some(parent_id)
+            || !self.is_nested_worker_of(parent_id, worker_id)
+        {
             bail!(
                 "completed selection nested worker '{}' is not registered under parent '{}'",
                 worker_id,
