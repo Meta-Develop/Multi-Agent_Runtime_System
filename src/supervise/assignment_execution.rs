@@ -2103,6 +2103,8 @@ fn execute_isolated_worker_capture(
     if candidate_before.inspection_problem().is_some() {
         bail!("isolated candidate snapshot is incomplete");
     }
+    let _worker_auth_scope =
+        crate::selection::routing_policy::scope_selected_authorization(AgentRole::Worker.as_str());
     let mut capacity_retry_used = false;
     let mut active_policy = policy.clone();
     let (capture, journals, candidate_after) = loop {
