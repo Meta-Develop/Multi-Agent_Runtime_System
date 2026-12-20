@@ -424,4 +424,102 @@ describe('Analytics page', () => {
       ),
     ).toBeInTheDocument()
   })
+
+  it('renders short discriminators and distinct accessible labels for same-ID colliding incarnations', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
+
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [],
+      selected: null,
+      local: 'not_configured',
+      remote: 'not_configured',
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([
+      {
+        providerId: 'codex-cli',
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-work-2',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-1',
+            model: 'gpt-5',
+            utilization: 0.75,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-2',
+            model: 'gpt-5',
+            utilization: 0.25,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+      {
+        providerId: 'claude-code',
+        planLabel: 'UnownedPlan',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'solo',
+            accountIncarnation: 'ambient:abcdef0123456789',
+            model: 'claude-sonnet',
+            utilization: 0.1,
+            windowLabel: '7d',
+            resetsAt: '2026-12-27T00:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'header',
+          },
+        ],
+      },
+    ])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Colliding same-ID rows must be visually and accessibly distinguishable.
+    expect(
+      screen.getByText(/codex-cli · work \(#inc-work-1\) · gpt-5 \(5h\)/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /codex-cli · work \(#inc-work-2\) · Pro · gpt-5 \(5h\)/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('progressbar', {
+        name: 'codex-cli · work · #inc-work-1 · gpt-5 · 5h · quota utilization',
+      }),
+    ).toHaveAttribute('aria-valuenow', '75')
+    expect(
+      screen.getByRole('progressbar', {
+        name: 'codex-cli · work · #inc-work-2 · gpt-5 · 5h · quota utilization',
+      }),
+    ).toHaveAttribute('aria-valuenow', '25')
+    expect(
+      screen.getByRole('progressbar', {
+        name: 'claude-code · solo · claude-sonnet · 7d · quota utilization',
+      }),
+    ).toHaveAttribute('aria-valuenow', '10')
+    // Incarnation-bearing observation without explicit plan owner must not display unowned plan.
+    expect(screen.queryByText(/UnownedPlan/i)).not.toBeInTheDocument()
+  })
 })

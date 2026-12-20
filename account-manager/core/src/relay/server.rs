@@ -300,6 +300,15 @@ pub trait RelayQuotaSource: Send + Sync + 'static {
         let _ = bound_accounts;
         self.snapshot()
     }
+
+    /// Backing [`ObservedQuotaCache`] shared by this quota source, if any.
+    ///
+    /// Returning `Some(cache)` guarantees that routed relay constructors record
+    /// live upstream response headers into the exact same cache read during
+    /// quota-aware route selection.
+    fn observed_quota_cache(&self) -> Option<Arc<ObservedQuotaCache>> {
+        None
+    }
 }
 
 /// Production quota source backed strictly by an injected in-memory disposable
@@ -387,6 +396,10 @@ impl RelayQuotaSource for AdapterQuotaSource {
                 }
             })
             .collect()
+    }
+
+    fn observed_quota_cache(&self) -> Option<Arc<ObservedQuotaCache>> {
+        Some(Arc::clone(&self.cache))
     }
 }
 
@@ -592,6 +605,13 @@ impl RoutedServerState {
         {
             return Err(relay_error("relay default reasoning budget is invalid"));
         }
+        if let Some(source_cache) = quota_source.observed_quota_cache() {
+            if !Arc::ptr_eq(&source_cache, &observed_quotas) {
+                return Err(relay_error(
+                    "routed relay quota source and response-header recorder must share one observed quota cache",
+                ));
+            }
+        }
 
         let entries = resolved.into_entries();
         let mut providers = HashSet::new();
@@ -769,13 +789,16 @@ impl RelayServer {
         quota_source: Arc<dyn RelayQuotaSource>,
         translator: Arc<dyn RelayTranslator>,
     ) -> Result<Self> {
+        let observed_quotas = quota_source
+            .observed_quota_cache()
+            .unwrap_or_else(|| Arc::new(ObservedQuotaCache::new()));
         Self::start_routed_with_settings(
             config,
             rules,
             RelaySettings::default(),
             targets,
             quota_source,
-            Arc::new(ObservedQuotaCache::new()),
+            observed_quotas,
             translator,
         )
         .await

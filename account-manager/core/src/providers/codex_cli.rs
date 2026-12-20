@@ -21,10 +21,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(test)]
+use super::read_consistent_legacy_slot_with_hook;
 use super::{
-    account_id_is_safe, binary_on_path, home_dir, legacy_slot_identity_token, managed_account_dir,
-    process_named_is_running, resolve_binary_on_path, ActivationMechanism, LaunchSpec,
-    ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
+    account_id_is_safe, ambient_identity_token, binary_on_path, home_dir, managed_account_dir,
+    process_named_is_running, read_consistent_legacy_slot, resolve_binary_on_path,
+    ActivationMechanism, LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan,
+    PreparedPendingOAuthHome, ProviderAdapter,
 };
 use crate::backup::{BackupId, BackupStore};
 use crate::error::{Error, Result};
@@ -44,6 +47,26 @@ use crate::paths;
 const ON_DISK_ACCOUNT_ID: &str = "codex-cli-on-disk";
 
 type CodexQuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestPathHook(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestPathHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestPathHook(..)")
+    }
+}
+
+/// Ambient Codex quota observation paired with its atomically verified active
+/// owner `(account_id, account_incarnation)`.
+#[derive(Debug, Default)]
+pub struct AmbientQuotaObservation {
+    pub snapshots: Vec<crate::model::QuotaSnapshot>,
+    pub plan_label: Option<String>,
+    pub owner: Option<(String, Option<String>)>,
+}
 
 #[derive(Debug, Default)]
 pub struct CodexCliAdapter {
@@ -81,6 +104,8 @@ pub struct CodexCliAdapter {
     test_oauth_watch_cancel_driver: bool,
     #[cfg(test)]
     fault: SwitchFault,
+    #[cfg(test)]
+    legacy_slot_read_hook: Option<TestPathHook>,
 }
 
 /// Test-only injection that fires during `activate_account`.
@@ -169,11 +194,83 @@ impl CodexCliAdapter {
         self
     }
 
-    /// Resolve the verified active account `(id, account_incarnation)` currently
-    /// represented by the live `~/.codex` home. Fails closed when listing fails
-    /// or the live auth file is damaged; returns `Ok(None)` when no active live
-    /// identity is established.
-    fn active_ambient_account(&self) -> Result<Option<(String, Option<String>)>> {
+    /// Structural authentication validator shared across ambient and managed
+    /// Codex quota collection. Requires an unambiguous supported authentication
+    /// kind (`OAuth` with a non-empty `access_token` or `refresh_token`, or
+    /// `ApiKey` with a non-empty `OPENAI_API_KEY`) without echoing secret bytes
+    /// or serde parse details (NFR-1).
+    fn validate_codex_auth_document(&self, bytes: &[u8], context: &str) -> Result<AuthKind> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|_| self.config_read(format!("{context} is not valid JSON")))?;
+        let Some(object) = value.as_object() else {
+            return Err(self.config_read(format!("{context} is not a JSON object")));
+        };
+
+        let has_api_key = match object.get("OPENAI_API_KEY") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => true,
+            Some(serde_json::Value::String(_)) => {
+                return Err(self.config_read(format!("{context} contains a blank OPENAI_API_KEY")));
+            }
+            Some(_) => {
+                return Err(self.config_read(format!("{context} OPENAI_API_KEY is not a string")));
+            }
+        };
+
+        let has_tokens = match object.get("tokens") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Object(tokens)) => {
+                let mut usable = false;
+                for field in ["access_token", "refresh_token"] {
+                    match tokens.get(field) {
+                        None | Some(serde_json::Value::Null) => {}
+                        Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => {
+                            usable = true;
+                        }
+                        Some(serde_json::Value::String(_)) => {
+                            return Err(
+                                self.config_read(format!("{context} tokens.{field} is blank"))
+                            );
+                        }
+                        Some(_) => {
+                            return Err(self
+                                .config_read(format!("{context} tokens.{field} is not a string")));
+                        }
+                    }
+                }
+                if !usable {
+                    return Err(self.config_read(format!(
+                        "{context} tokens object contains no usable OAuth token"
+                    )));
+                }
+                true
+            }
+            Some(_) => {
+                return Err(self.config_read(format!("{context} tokens is not a JSON object")));
+            }
+        };
+
+        if has_api_key && has_tokens {
+            return Err(self.config_read(format!(
+                "{context} ambiguously contains both API key and OAuth tokens"
+            )));
+        }
+        if has_api_key {
+            Ok(AuthKind::ApiKey)
+        } else if has_tokens {
+            Ok(AuthKind::OAuth)
+        } else {
+            Err(self.config_read(format!(
+                "{context} does not contain usable authentication material"
+            )))
+        }
+    }
+
+    /// Resolve the verified active account `(id, account_incarnation, auth_kind)`
+    /// currently represented by the live `~/.codex` home. Fails closed when
+    /// listing fails or the live auth file is damaged; returns `Ok(None)` when
+    /// no active live identity is established.
+    fn active_ambient_account(&self) -> Result<Option<(String, Option<String>, AuthKind)>> {
         let (accounts, live_error) = self.list_accounts_detailed()?;
         if let Some(error) = live_error {
             return Err(error);
@@ -181,14 +278,18 @@ impl CodexCliAdapter {
         Ok(accounts
             .into_iter()
             .find(|account| account.is_active)
-            .map(|account| (account.id, account.account_incarnation)))
+            .map(|account| (account.id, account.account_incarnation, account.auth_kind)))
     }
 
-    /// Non-secret SHA-256 fingerprint of the live Codex `auth.json` bytes used
-    /// strictly to detect mid-probe ambient identity changes without retaining
-    /// or logging tokens. Fails closed on symlinks or I/O errors; returns
+    /// Non-secret SHA-256 fingerprint and verified [`AuthKind`] of the live
+    /// Codex `auth.json` bytes used to validate structural usability and detect
+    /// mid-probe ambient identity changes without retaining or logging tokens.
+    /// Fails closed on symlinks, unusable auth material, or I/O errors; returns
     /// `Ok(None)` only when `auth.json` does not exist.
-    fn ambient_auth_identity_fingerprint(&self, codex_home: &Path) -> Result<Option<[u8; 32]>> {
+    fn ambient_auth_identity_fingerprint(
+        &self,
+        codex_home: &Path,
+    ) -> Result<Option<([u8; 32], AuthKind)>> {
         use sha2::{Digest, Sha256};
 
         let auth_path = codex_home.join("auth.json");
@@ -211,12 +312,13 @@ impl CodexCliAdapter {
                 error.kind()
             ))
         })?;
-        Ok(Some(Sha256::digest(&bytes).into()))
+        let auth_kind = self.validate_codex_auth_document(&bytes, "codex live auth.json")?;
+        Ok(Some((Sha256::digest(&bytes).into(), auth_kind)))
     }
 
     /// Validate that a managed Codex account's backing vendor home and `auth.json`
-    /// exist, are non-symlink regular entries, and match the leased account's
-    /// `auth_kind` before launching a quota probe.
+    /// exist, are non-symlink regular entries, contain usable auth material, and
+    /// match the leased account's `auth_kind` before launching a quota probe.
     fn validate_managed_quota_home(
         &self,
         account: &StoredAccountMetadata,
@@ -258,66 +360,79 @@ impl CodexCliAdapter {
                 error.kind()
             ))
         })?;
-        // Never echo parse details that could include token content (NFR-1).
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| self.config_read("managed codex auth.json is not valid JSON"))?;
-        let Some(object) = value.as_object() else {
-            return Err(self.config_read("managed codex auth.json is not a JSON object"));
-        };
-        let has_api_key = matches!(
-            object.get("OPENAI_API_KEY"),
-            Some(serde_json::Value::String(raw)) if !raw.trim().is_empty()
-        );
-        let has_tokens = object
-            .get("tokens")
-            .is_some_and(serde_json::Value::is_object);
-        if has_api_key && has_tokens {
+        let auth_kind = self.validate_codex_auth_document(&bytes, "managed codex auth.json")?;
+        if auth_kind != account.auth_kind {
             return Err(self.config_read(
-                "managed codex auth.json ambiguously contains both API key and OAuth tokens",
+                "managed codex auth.json does not match the registered account auth kind",
             ));
         }
-        match account.auth_kind {
-            AuthKind::OAuth if has_tokens => Ok(true),
-            AuthKind::ApiKey if has_api_key => Ok(true),
-            _ => Err(self.config_read(
-                "managed codex auth.json does not match the registered account auth kind",
-            )),
-        }
+        Ok(true)
     }
 
-    /// Collect rate-limit snapshots and plan label in one bounded probe for the
-    /// live/on-disk Codex home, avoiding duplicate subprocess spawns.
+    /// Collect rate-limit snapshots, plan label, and verified owner in one
+    /// bounded probe for the live/on-disk Codex home, avoiding duplicate
+    /// subprocess spawns and post-hoc owner lookups.
     ///
-    /// Requires verified live identity before and after the probe; discards
-    /// snapshots if the ambient identity changes or cannot be established.
-    pub fn quota_and_plan(&self) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+    /// Requires structurally usable live auth and verified active identity
+    /// before and after the probe; discards snapshots and plan if the ambient
+    /// identity changes or cannot be established.
+    pub fn quota_and_plan_with_owner(&self) -> Result<AmbientQuotaObservation> {
         let Some(codex_home) = self.codex_home() else {
-            return Ok((Vec::new(), None));
+            return Ok(AmbientQuotaObservation::default());
         };
-        let Some(before_fingerprint) = self.ambient_auth_identity_fingerprint(&codex_home)? else {
-            return Ok((Vec::new(), None));
+        let Some((before_fingerprint, before_kind)) =
+            self.ambient_auth_identity_fingerprint(&codex_home)?
+        else {
+            return Ok(AmbientQuotaObservation::default());
         };
-        let Some((before_account_id, before_incarnation)) = self.active_ambient_account()? else {
-            return Ok((Vec::new(), None));
+        let Some((before_account_id, before_incarnation, before_listed_kind)) =
+            self.active_ambient_account()?
+        else {
+            return Ok(AmbientQuotaObservation::default());
         };
-        let (mut snapshots, plan) =
+        if before_incarnation.is_none() || before_listed_kind != before_kind {
+            return Ok(AmbientQuotaObservation::default());
+        }
+        let (mut snapshots, plan_label) =
             self.probe_rate_limits_at(&before_account_id, &codex_home, None)?;
-        let Some(after_fingerprint) = self.ambient_auth_identity_fingerprint(&codex_home)? else {
-            return Ok((Vec::new(), None));
+        let Some((after_fingerprint, after_kind)) =
+            self.ambient_auth_identity_fingerprint(&codex_home)?
+        else {
+            return Ok(AmbientQuotaObservation::default());
         };
-        let Some((after_account_id, after_incarnation)) = self.active_ambient_account()? else {
-            return Ok((Vec::new(), None));
+        let Some((after_account_id, after_incarnation, after_listed_kind)) =
+            self.active_ambient_account()?
+        else {
+            return Ok(AmbientQuotaObservation::default());
         };
         if before_fingerprint != after_fingerprint
+            || before_kind != after_kind
             || before_account_id != after_account_id
             || before_incarnation != after_incarnation
+            || after_listed_kind != after_kind
         {
-            return Ok((Vec::new(), None));
+            return Ok(AmbientQuotaObservation::default());
         }
         for snapshot in &mut snapshots {
             snapshot.account_incarnation = before_incarnation.clone();
         }
-        Ok((snapshots, plan))
+        let owner = if !snapshots.is_empty() || plan_label.is_some() {
+            Some((before_account_id, before_incarnation))
+        } else {
+            None
+        };
+        Ok(AmbientQuotaObservation {
+            snapshots,
+            plan_label,
+            owner,
+        })
+    }
+
+    /// Collect rate-limit snapshots and plan label in one bounded probe for the
+    /// live/on-disk Codex home, avoiding duplicate subprocess spawns.
+    pub fn quota_and_plan(&self) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
+        let observation = self.quota_and_plan_with_owner()?;
+        Ok((observation.snapshots, observation.plan_label))
     }
 
     /// Collect rate-limit snapshots and plan label in one bounded probe for a
@@ -428,6 +543,8 @@ impl CodexCliAdapter {
             test_oauth_watch_cancel_driver: self.test_oauth_watch_cancel_driver,
             #[cfg(test)]
             fault: self.fault,
+            #[cfg(test)]
+            legacy_slot_read_hook: self.legacy_slot_read_hook.clone(),
         }
     }
 
@@ -880,17 +997,25 @@ impl CodexCliAdapter {
                 self.config_read(format!("{} is not a JSON object", path.display())),
             );
         };
-        LiveSlot::Present {
-            bytes,
-            account: account_from_auth(
-                self.id(),
-                ON_DISK_ACCOUNT_ID,
-                "Codex CLI",
-                object,
-                true,
-                false,
-            ),
+        let mut account = account_from_auth(
+            self.id(),
+            ON_DISK_ACCOUNT_ID,
+            "Codex CLI",
+            object,
+            true,
+            false,
+        );
+        account.account_incarnation = Some(ambient_identity_token(self.id(), &[&bytes]));
+        LiveSlot::Present { bytes, account }
+    }
+
+    fn observe_legacy_slot(&self, dir: &Path) -> Option<super::ObservedLegacySlot> {
+        let files = &["auth.json"];
+        #[cfg(test)]
+        if let Some(hook) = &self.legacy_slot_read_hook {
+            return read_consistent_legacy_slot_with_hook(dir, files, || (hook.0)(dir));
         }
+        read_consistent_legacy_slot(dir, files)
     }
 
     /// Enumerate live and stored accounts. A damaged live document is
@@ -977,18 +1102,15 @@ impl CodexCliAdapter {
             if !file_type.is_dir() {
                 continue;
             }
-            let path = managed_account_dir(&data_dir, self.id(), account_id).join("auth.json");
-            match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    slots.push(ManagedSlot::Incomplete {
-                        account_id: account_id.to_string(),
-                    });
-                    continue;
-                }
-                Err(_) => continue,
-                Ok(_) => {}
-            }
-            let Ok(bytes) = fs::read(&path) else {
+            let dir = managed_account_dir(&data_dir, self.id(), account_id);
+            let Some(observed) = self.observe_legacy_slot(&dir) else {
+                continue;
+            };
+            let Some(bytes) = observed.files.into_iter().next().flatten() else {
+                slots.push(ManagedSlot::Incomplete {
+                    account_id: account_id.to_string(),
+                    legacy_token: observed.token,
+                });
                 continue;
             };
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -1001,6 +1123,7 @@ impl CodexCliAdapter {
                 account_id: account_id.to_string(),
                 bytes,
                 object: object.clone(),
+                legacy_token: observed.token,
             });
         }
         slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
@@ -1009,23 +1132,22 @@ impl CodexCliAdapter {
         let mut accounts = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
-                ManagedSlot::Incomplete { account_id } => {
+                ManagedSlot::Incomplete {
+                    account_id,
+                    legacy_token,
+                } => {
                     let mut account = incomplete_account(self.id(), &account_id);
                     account.account_incarnation = incarnations_by_id
                         .get(account_id.as_str())
                         .map(|inc| (*inc).to_string())
-                        .or_else(|| {
-                            legacy_slot_identity_token(
-                                &managed_account_dir(&data_dir, self.id(), &account_id),
-                                &["auth.json"],
-                            )
-                        });
+                        .or(Some(legacy_token));
                     accounts.push(account);
                 }
                 ManagedSlot::Complete {
                     account_id,
                     bytes,
                     object,
+                    legacy_token,
                 } => {
                     let is_active = live_bytes == Some(bytes.as_slice()) && !claimed_active;
                     if is_active {
@@ -1044,12 +1166,7 @@ impl CodexCliAdapter {
                     account.account_incarnation = incarnations_by_id
                         .get(account_id.as_str())
                         .map(|inc| (*inc).to_string())
-                        .or_else(|| {
-                            legacy_slot_identity_token(
-                                &managed_account_dir(&data_dir, self.id(), &account_id),
-                                &["auth.json"],
-                            )
-                        });
+                        .or(Some(legacy_token));
                     accounts.push(account);
                 }
             }
@@ -1165,16 +1282,18 @@ enum ManagedSlot {
         account_id: String,
         bytes: Vec<u8>,
         object: serde_json::Map<String, serde_json::Value>,
+        legacy_token: String,
     },
     Incomplete {
         account_id: String,
+        legacy_token: String,
     },
 }
 
 impl ManagedSlot {
     fn account_id(&self) -> &str {
         match self {
-            Self::Complete { account_id, .. } | Self::Incomplete { account_id } => account_id,
+            Self::Complete { account_id, .. } | Self::Incomplete { account_id, .. } => account_id,
         }
     }
 }
@@ -1714,6 +1833,239 @@ impl ProviderAdapter for CodexCliAdapter {
 const CODEX_QUOTA_PROBE_MAX_BYTES: usize = 512 * 1024;
 const CODEX_QUOTA_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+#[cfg(windows)]
+mod windows_probe_job {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr;
+
+    type Handle = *mut c_void;
+
+    pub(super) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    pub(super) const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: Handle, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: i32,
+            information: *const c_void,
+            length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
+        fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+        fn OpenThread(desired_access: u32, inherit_handle: i32, thread_id: u32) -> Handle;
+        fn ResumeThread(thread: Handle) -> u32;
+    }
+
+    struct OwnedHandle(Handle);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is a valid owned Win32 kernel handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Private kill-on-close Windows Job Object without breakaway privileges.
+    pub(super) struct ProbeJob(OwnedHandle);
+
+    impl ProbeJob {
+        pub(super) fn create() -> io::Result<Self> {
+            // SAFETY: null security attributes and name request a private unnamed job.
+            let raw = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if raw.is_null() {
+                return Err(io::Error::other(format!(
+                    "CreateJobObjectW failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            let job = Self(OwnedHandle(raw));
+            let mut limits = JobObjectExtendedLimitInformation::default();
+            // Omitting breakaway flags forbids descendants from escaping containment.
+            limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `limits` matches `JobObjectExtendedLimitInformation` layout and size.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job.0 .0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    ptr::from_ref(&limits).cast(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if configured == 0 {
+                return Err(io::Error::other(format!(
+                    "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            Ok(job)
+        }
+
+        pub(super) fn assign_process(&self, child: &Child) -> io::Result<()> {
+            // SAFETY: both `self.0 .0` and `child.as_raw_handle()` are valid live handles.
+            let assigned = unsafe { AssignProcessToJobObject(self.0 .0, child.as_raw_handle()) };
+            if assigned == 0 {
+                return Err(io::Error::other(format!(
+                    "AssignProcessToJobObject failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            Ok(())
+        }
+
+        pub(super) fn terminate(&self) {
+            // SAFETY: `self.0 .0` is owned exclusively by this probe invocation.
+            unsafe {
+                TerminateJobObject(self.0 .0, 1);
+            }
+        }
+    }
+
+    impl Drop for ProbeJob {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    pub(super) fn resume_suspended_child(child: &Child) -> io::Result<()> {
+        // SAFETY: no borrowed pointer inputs; returns an owned snapshot handle.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return Err(io::Error::other(format!(
+                "CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let snapshot = OwnedHandle(snapshot);
+        let mut entry = ThreadEntry32 {
+            dw_size: size_of::<ThreadEntry32>() as u32,
+            ..ThreadEntry32::default()
+        };
+        // SAFETY: `entry` is initialized with `dw_size` and valid writable storage.
+        if unsafe { Thread32First(snapshot.0, &mut entry) } == 0 {
+            return Err(io::Error::other(format!(
+                "Thread32First failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let mut thread_ids = Vec::new();
+        loop {
+            if entry.th32_owner_process_id == child.id() {
+                thread_ids.push(entry.th32_thread_id);
+            }
+            entry.dw_size = size_of::<ThreadEntry32>() as u32;
+            // SAFETY: same valid snapshot and writable entry storage.
+            if unsafe { Thread32Next(snapshot.0, &mut entry) } != 0 {
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_NO_MORE_FILES) {
+                return Err(io::Error::other(format!("Thread32Next failed: {error}")));
+            }
+            break;
+        }
+        if thread_ids.len() != 1 {
+            return Err(io::Error::other(format!(
+                "expected 1 suspended primary thread for child {}, found {}",
+                child.id(),
+                thread_ids.len()
+            )));
+        }
+        // SAFETY: enumerated thread belongs to the suspended child process.
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_ids[0]) };
+        if thread.is_null() {
+            return Err(io::Error::other(format!(
+                "OpenThread failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let thread = OwnedHandle(thread);
+        // SAFETY: `thread.0` is an owned handle with `THREAD_SUSPEND_RESUME`.
+        let previous_suspend_count = unsafe { ResumeThread(thread.0) };
+        if previous_suspend_count == u32::MAX {
+            return Err(io::Error::other(format!(
+                "ResumeThread failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if previous_suspend_count != 1 {
+            return Err(io::Error::other(format!(
+                "ResumeThread returned unexpected suspend count {previous_suspend_count}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn run_codex_rate_limits_probe(
     program: &Path,
     codex_home: &Path,
@@ -1726,6 +2078,9 @@ fn run_codex_rate_limits_probe(
             "codex app-server rate-limit probe timed out",
         ));
     }
+    #[cfg(windows)]
+    let probe_job = windows_probe_job::ProbeJob::create()?;
+
     let mut command = Command::new(program);
     command
         .arg("app-server")
@@ -1741,10 +2096,26 @@ fn run_codex_rate_limits_probe(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(
+            windows_probe_job::CREATE_NO_WINDOW
+                | windows_probe_job::CREATE_NEW_PROCESS_GROUP
+                | windows_probe_job::CREATE_SUSPENDED,
+        );
     }
     let mut child = command.spawn()?;
+
+    #[cfg(windows)]
+    {
+        if let Err(error) = probe_job
+            .assign_process(&child)
+            .and_then(|()| windows_probe_job::resume_suspended_child(&child))
+        {
+            probe_job.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
 
     let stdin = child
         .stdin
@@ -1763,6 +2134,10 @@ fn run_codex_rate_limits_probe(
 
     let terminate_probe_tree_bounded =
         |mut child: std::process::Child, cleanup_deadline: std::time::Instant| {
+            #[cfg(windows)]
+            {
+                probe_job.terminate();
+            }
             #[cfg(unix)]
             {
                 if let Ok(pgid) = i32::try_from(child.id()) {
@@ -2602,6 +2977,15 @@ mod tests {
         .expect("expected json");
         expected[0]["isSelectedForLaunch"] = serde_json::Value::Bool(false);
         let got = serde_json::to_value(&accounts).expect("serialize");
+        let ambient_token = accounts[0]
+            .account_incarnation
+            .as_deref()
+            .expect("live on-disk Codex account carries opaque ambient token");
+        assert!(
+            ambient_token.starts_with("ambient:"),
+            "expected ambient: prefix, got {ambient_token}"
+        );
+        expected[0]["accountIncarnation"] = got[0]["accountIncarnation"].clone();
         assert_eq!(got, expected);
 
         assert_eq!(accounts.len(), 1);
@@ -2613,6 +2997,10 @@ mod tests {
 
         let again = adapter.list_accounts().expect("second list");
         assert_eq!(again[0].id, accounts[0].id);
+        assert_eq!(
+            again[0].account_incarnation,
+            accounts[0].account_incarnation
+        );
     }
 
     #[test]
@@ -4111,5 +4499,115 @@ mod tests {
             "refusing the slot must not remove a file we did not create"
         );
         assert_eq!(before, env.digest());
+    }
+
+    #[test]
+    fn legacy_listing_never_pairs_predecessor_identity_with_replacement_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let slot_dir = data.join("accounts/codex-cli/legacy-slot");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-old","account_id":"acct-old-0001"}}"#,
+        )
+        .expect("write old auth");
+
+        let token_before = super::super::legacy_slot_identity_token(&slot_dir, &["auth.json"])
+            .expect("token before");
+
+        // Case 1: One-shot replacement mid-listing must retry and yield the
+        // replacement's identity paired with the replacement's own token — never
+        // the predecessor's masked_identity with the replacement's token.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        let mut adapter = CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            if calls_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::remove_dir_all(slot).expect("remove predecessor slot");
+                fs::create_dir_all(slot).expect("recreate replacement slot");
+                fs::write(
+                    slot.join("auth.json"),
+                    br#"{"tokens":{"access_token":"tok-new","account_id":"acct-new-9999"}}"#,
+                )
+                .expect("write new auth");
+            }
+        })));
+
+        let accounts = adapter.list_accounts().expect("list during one-shot swap");
+        let listed = accounts
+            .iter()
+            .find(|account| account.id == "legacy-slot")
+            .expect("consistent replacement row listed after retry");
+        let token_after = super::super::legacy_slot_identity_token(&slot_dir, &["auth.json"])
+            .expect("token after");
+        assert_ne!(token_before, token_after);
+        assert_eq!(listed.masked_identity.as_deref(), Some("****9999"));
+        assert_eq!(
+            listed.account_incarnation.as_deref(),
+            Some(token_after.as_str())
+        );
+
+        // Case 2: Continuous mutation across both verification attempts must
+        // discard the unstable slot rather than returning a mismatched row.
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_for_hook = Arc::clone(&seq);
+        let mut unstable_adapter = CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        unstable_adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            let n = seq_for_hook.fetch_add(1, Ordering::SeqCst);
+            fs::write(
+                slot.join("auth.json"),
+                format!(
+                    r#"{{"tokens":{{"access_token":"tok-mut-{n}","account_id":"acct-mut-{n:04}"}}}}"#
+                ),
+            )
+            .expect("mutate auth");
+        })));
+        let unstable_accounts = unstable_adapter
+            .list_accounts()
+            .expect("list during continuous mutation");
+        assert!(
+            unstable_accounts
+                .iter()
+                .all(|account| account.id != "legacy-slot"),
+            "continuously mutating legacy slot must be discarded: {unstable_accounts:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_probe_job_object_terminates_wrapper_descendants_on_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codex_home = dir.path().join("codex-home");
+        fs::create_dir_all(&codex_home).expect("mkdir codex home");
+        let lock_file = codex_home.join("descendant.lock");
+        let wrapper = dir.path().join("stalled-codex.cmd");
+        // Spawn a descendant process holding both inherited stdout and an open
+        // write handle on `descendant.lock` so removing the file succeeds only
+        // once the entire Job Object process tree has been terminated.
+        fs::write(
+            &wrapper,
+            "@echo off\r\ncmd /c \"ping -n 30 127.0.0.1 > \"%CODEX_HOME%\\descendant.lock\"\"\r\n",
+        )
+        .expect("write wrapper cmd");
+
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(400);
+        let error = run_codex_rate_limits_probe(&wrapper, &codex_home, deadline)
+            .expect_err("stalled wrapper must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1_500),
+            "timeout cleanup took {:?}",
+            started.elapsed()
+        );
+        if lock_file.exists() {
+            fs::remove_file(&lock_file)
+                .expect("Job Object must terminate wrapper descendant holding lock_file");
+        }
     }
 }

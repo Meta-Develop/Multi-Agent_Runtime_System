@@ -186,6 +186,13 @@ impl LaunchSpec {
     }
 }
 
+/// Verified active owner `(account_id, account_incarnation)` for an ambient
+/// plan observation.
+pub type AmbientPlanOwner = (String, Option<String>);
+
+/// Ambient plan label paired with its atomically verified active owner.
+pub type AmbientPlanWithOwner = (Option<String>, Option<AmbientPlanOwner>);
+
 /// The contract every managed tool must satisfy.
 ///
 /// Implementations must be side-effect free except in [`activate_account`],
@@ -308,6 +315,17 @@ pub trait ProviderAdapter: Send + Sync {
     /// A plan name never implies that a numeric quota signal exists.
     fn plan_label(&self) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Ambient plan label paired with its atomically verified active owner
+    /// `(account_id, account_incarnation)`.
+    ///
+    /// Adapters exposing an ambient plan label must revalidate live identity
+    /// around collection and discard the plan when ownership changes or cannot
+    /// be established.
+    fn ambient_plan_with_owner(&self) -> Result<AmbientPlanWithOwner> {
+        let plan = self.plan_label()?;
+        Ok((plan, None))
     }
 
     /// Account-scoped quota read. Defaults to the legacy provider-wide hook.
@@ -890,11 +908,7 @@ fn resolve_binary_in_path_list(
     };
 
     for dir in std::env::split_paths(path_env) {
-        let direct = dir.join(binary);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if windows_mode {
+        if windows_mode && !extensions.is_empty() {
             for ext in &extensions {
                 let lower = dir.join(format!("{binary}{ext}"));
                 if lower.is_file() {
@@ -906,19 +920,48 @@ fn resolve_binary_in_path_list(
                 }
             }
         }
+        let direct = dir.join(binary);
+        if direct.is_file() {
+            return Some(direct);
+        }
     }
     None
 }
 
-/// Non-secret filesystem identity token for an unregistered legacy disk slot.
-///
-/// Captures both directory identity (`(dev, ino)` on Unix, canonical path and
-/// timestamps elsewhere) and the SHA-256 digests of its credential files without
-/// exposing or retaining secret bytes. Re-evaluated under the registry lock at
-/// deletion time so a deleted-and-recreated legacy slot fails closed with
-/// [`Error::StaleAccount`].
-pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Option<String> {
+/// Non-secret opaque observation identity for an unregistered live/ambient
+/// account on disk, shared across account listings, quota snapshots, and plan
+/// ownership so independent UI IPC loads cannot cross-attribute a live switch.
+pub(crate) fn ambient_identity_token(domain: &str, parts: &[&[u8]]) -> String {
     use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"cam-ambient-identity-v1\0");
+    hasher.update(domain.as_bytes());
+    for part in parts {
+        hasher.update(b"\0part:");
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(Sha256::digest(part));
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("ambient:{hex}")
+}
+
+/// One consistent observation of an unregistered legacy disk slot: the exact
+/// credential file bytes read alongside the non-secret filesystem identity
+/// token derived from that same observation.
+pub(crate) struct ObservedLegacySlot {
+    pub(crate) files: Vec<Option<Vec<u8>>>,
+    pub(crate) token: String,
+}
+
+fn observe_legacy_slot_once(dir: &Path, credential_files: &[&str]) -> Option<ObservedLegacySlot> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
 
     let dir_meta = std::fs::symlink_metadata(dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
@@ -947,27 +990,51 @@ pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Opti
             }
         }
     }
+
+    let mut files = Vec::with_capacity(credential_files.len());
     for rel in credential_files {
         hasher.update(b"\0file:");
         hasher.update(rel.as_bytes());
         let file_path = dir.join(rel);
         match std::fs::symlink_metadata(&file_path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            Ok(link_meta) if !link_meta.file_type().is_symlink() && link_meta.is_file() => {
+                let mut open_options = std::fs::OpenOptions::new();
+                open_options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_options.custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut file = open_options.open(&file_path).ok()?;
+                let fd_meta = file.metadata().ok()?;
+                if !fd_meta.is_file() {
+                    return None;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+                        return None;
+                    }
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).ok()?;
                 hasher.update(b":present:");
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    hasher.update(meta.dev().to_le_bytes());
-                    hasher.update(meta.ino().to_le_bytes());
+                    hasher.update(fd_meta.dev().to_le_bytes());
+                    hasher.update(fd_meta.ino().to_le_bytes());
                 }
-                hasher.update(meta.len().to_le_bytes());
-                let bytes = std::fs::read(&file_path).ok()?;
+                hasher.update((bytes.len() as u64).to_le_bytes());
                 let file_digest = Sha256::digest(&bytes);
                 hasher.update(file_digest);
+                files.push(Some(bytes));
             }
             Ok(_) => return None,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 hasher.update(b":absent");
+                files.push(None);
             }
             Err(_) => return None,
         }
@@ -978,7 +1045,49 @@ pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Opti
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    Some(format!("legacy:{hex}"))
+    Some(ObservedLegacySlot {
+        files,
+        token: format!("legacy:{hex}"),
+    })
+}
+
+/// Capture a legacy slot's credential bytes and identity token as one
+/// consistent observation, verifying stability immediately afterward so a
+/// predecessor's displayed metadata can never be paired with a replacement's
+/// deletion token. Retries once on transient replacement; discards unstable
+/// slots by returning `None`.
+pub(crate) fn read_consistent_legacy_slot(
+    dir: &Path,
+    credential_files: &[&str],
+) -> Option<ObservedLegacySlot> {
+    read_consistent_legacy_slot_with_hook(dir, credential_files, || {})
+}
+
+pub(crate) fn read_consistent_legacy_slot_with_hook<F: FnMut()>(
+    dir: &Path,
+    credential_files: &[&str],
+    mut after_first_read: F,
+) -> Option<ObservedLegacySlot> {
+    for _ in 0..2 {
+        let observed = observe_legacy_slot_once(dir, credential_files)?;
+        after_first_read();
+        let verified = observe_legacy_slot_once(dir, credential_files)?;
+        if observed.token == verified.token && observed.files == verified.files {
+            return Some(observed);
+        }
+    }
+    None
+}
+
+/// Non-secret filesystem identity token for an unregistered legacy disk slot.
+///
+/// Captures both directory identity (`(dev, ino)` on Unix, canonical path and
+/// timestamps elsewhere) and the SHA-256 digests of its credential files without
+/// exposing or retaining secret bytes. Re-evaluated under the registry lock at
+/// deletion time so a deleted-and-recreated legacy slot fails closed with
+/// [`Error::StaleAccount`].
+pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Option<String> {
+    observe_legacy_slot_once(dir, credential_files).map(|observed| observed.token)
 }
 
 /// Directory that holds one managed account's vendor-issued files.
@@ -1137,8 +1246,8 @@ mod tests {
     #[test]
     fn resolve_binary_in_path_list_honors_windows_pathext_and_unix_names() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let exe_path = dir.path().join("codex.cmd");
-        std::fs::write(&exe_path, b"@echo off\r\n").expect("write codex.cmd");
+        let cmd_path = dir.path().join("codex.cmd");
+        std::fs::write(&cmd_path, b"@echo off\r\n").expect("write codex.cmd");
         let path_env = std::env::join_paths([dir.path()]).expect("join paths");
 
         assert_eq!(
@@ -1153,9 +1262,30 @@ mod tests {
                 Some(std::ffi::OsStr::new(".EXE;.CMD")),
                 true,
             ),
-            Some(exe_path.clone()),
+            Some(cmd_path.clone()),
             "Windows discovery must find codex.cmd via PATHEXT"
         );
+
+        // Coexistence with an extensionless POSIX shell shim: Windows must still
+        // select PATHEXT executables (.cmd / .exe) before the extensionless shim.
+        let shim_path = dir.path().join("codex");
+        std::fs::write(&shim_path, b"#!/bin/sh\n").expect("write extensionless codex shim");
+        assert_eq!(
+            resolve_binary_in_path_list("codex", &path_env, None, false),
+            Some(shim_path.clone()),
+            "Unix discovery selects literal codex"
+        );
+        assert_eq!(
+            resolve_binary_in_path_list(
+                "codex",
+                &path_env,
+                Some(std::ffi::OsStr::new(".EXE;.CMD")),
+                true,
+            ),
+            Some(cmd_path),
+            "Windows discovery must select codex.cmd before extensionless codex shim"
+        );
+
         let exe_bin = dir.path().join("codex.exe");
         std::fs::write(&exe_bin, b"MZ").expect("write codex.exe");
         assert_eq!(
@@ -1166,7 +1296,12 @@ mod tests {
                 true,
             ),
             Some(exe_bin),
-            "Windows discovery must honor PATHEXT precedence (.exe before .cmd)"
+            "Windows discovery must honor PATHEXT precedence (.exe before .cmd and extensionless shim)"
+        );
+        assert_eq!(
+            resolve_binary_in_path_list("codex", &path_env, None, false),
+            Some(shim_path),
+            "Unix discovery continues to resolve literal codex when all three files coexist"
         );
     }
 }

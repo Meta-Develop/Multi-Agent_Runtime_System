@@ -1039,3 +1039,361 @@ fn account_observe_uses_single_bounded_codex_probe_and_enforces_deadline() {
         ObservationOutcome::Failed { .. }
     ));
 }
+
+#[test]
+fn codex_quota_rejects_unusable_auth_documents_without_invoking_runner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNNER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn forbidden_probe(_codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        RUNNER_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(concat!(
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",\"planType\":\"pro\",",
+            "\"primary\":{\"usedPercent\":10,\"windowDurationMins\":300}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
+
+    let cases: &[(&str, &[u8], AuthKind)] = &[
+        ("empty object", b"{}", AuthKind::OAuth),
+        ("empty tokens object", br#"{"tokens":{}}"#, AuthKind::OAuth),
+        (
+            "tokens without access or refresh token",
+            br#"{"tokens":{"account_id":"acct-only"}}"#,
+            AuthKind::OAuth,
+        ),
+        (
+            "blank access token",
+            br#"{"tokens":{"access_token":"   "}}"#,
+            AuthKind::OAuth,
+        ),
+        (
+            "blank api key",
+            br#"{"OPENAI_API_KEY":"   "}"#,
+            AuthKind::ApiKey,
+        ),
+        (
+            "ambiguous dual material",
+            br#"{"OPENAI_API_KEY":"sk-live","tokens":{"access_token":"tok-live"}}"#,
+            AuthKind::OAuth,
+        ),
+    ];
+
+    for (label, payload, registered_kind) in cases {
+        let home = tempfile::tempdir().expect("home");
+        let data = tempfile::tempdir().expect("data");
+        std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir live");
+        std::fs::write(home.path().join(".codex/auth.json"), payload).expect("write live");
+
+        let adapter = CodexCliAdapter::with_home(home.path())
+            .with_data_dir(data.path())
+            .with_quota_runner(forbidden_probe);
+
+        RUNNER_CALLS.store(0, Ordering::SeqCst);
+        let ambient_err = adapter
+            .quota_and_plan()
+            .expect_err(&format!("ambient must reject {label}"));
+        assert!(
+            matches!(
+                ambient_err,
+                coding_agent_manager_lib::error::Error::ConfigRead { .. }
+            ),
+            "expected ConfigRead for ambient {label}, got {ambient_err:?}"
+        );
+        assert_eq!(
+            RUNNER_CALLS.load(Ordering::SeqCst),
+            0,
+            "ambient quota runner must never be invoked for {label}"
+        );
+
+        let managed_dir = data.path().join("accounts/codex-cli/managed-bad");
+        std::fs::create_dir_all(&managed_dir).expect("mkdir managed");
+        std::fs::write(managed_dir.join("auth.json"), payload).expect("write managed");
+        let stored = StoredAccountMetadata {
+            id: "managed-bad".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            label: "Bad".to_owned(),
+            auth_kind: *registered_kind,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-bad".to_owned(),
+        };
+        let managed_err = adapter
+            .quota_and_plan_for_account(&stored)
+            .expect_err(&format!("managed must reject {label}"));
+        assert!(
+            matches!(
+                managed_err,
+                coding_agent_manager_lib::error::Error::ConfigRead { .. }
+            ),
+            "expected ConfigRead for managed {label}, got {managed_err:?}"
+        );
+        assert_eq!(
+            RUNNER_CALLS.load(Ordering::SeqCst),
+            0,
+            "managed quota runner must never be invoked for {label}"
+        );
+    }
+}
+
+#[test]
+fn codex_ambient_live_switch_produces_distinct_opaque_observation_identities() {
+    fn stub_probe(_codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        Ok(concat!(
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",\"planType\":\"pro\",",
+            "\"primary\":{\"usedPercent\":40,\"windowDurationMins\":300}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
+
+    let home = tempfile::tempdir().expect("home");
+    let data = tempfile::tempdir().expect("data");
+    std::fs::create_dir_all(home.path().join(".codex")).expect("mkdir live");
+    std::fs::write(
+        home.path().join(".codex/auth.json"),
+        br#"{"tokens":{"access_token":"tok-account-a","account_id":"acct-alpha-0001"}}"#,
+    )
+    .expect("write account A");
+
+    let adapter = CodexCliAdapter::with_home(home.path())
+        .with_data_dir(data.path())
+        .with_quota_runner(stub_probe);
+
+    let listed_a = adapter.list_accounts().expect("list A");
+    assert_eq!(listed_a.len(), 1);
+    assert_eq!(listed_a[0].id, "codex-cli-on-disk");
+    let token_a = listed_a[0]
+        .account_incarnation
+        .clone()
+        .expect("ambient account A carries opaque observation identity");
+    assert!(token_a.starts_with("ambient:"));
+
+    // Switch live auth.json to account B before listQuota runs.
+    std::fs::write(
+        home.path().join(".codex/auth.json"),
+        br#"{"tokens":{"access_token":"tok-account-b","account_id":"acct-bravo-0002"}}"#,
+    )
+    .expect("write account B");
+
+    let obs_b = adapter.quota_and_plan_with_owner().expect("observe B");
+    assert_eq!(obs_b.snapshots.len(), 1);
+    assert_eq!(obs_b.snapshots[0].account_id, "codex-cli-on-disk");
+    let token_b = obs_b.snapshots[0]
+        .account_incarnation
+        .clone()
+        .expect("ambient snapshot B carries opaque observation identity");
+    assert!(token_b.starts_with("ambient:"));
+    assert_ne!(
+        token_a, token_b,
+        "switching unregistered live accounts must yield distinct ambient tokens"
+    );
+    assert_eq!(
+        obs_b.owner,
+        Some(("codex-cli-on-disk".to_owned(), Some(token_b)))
+    );
+}
+
+#[tokio::test]
+async fn start_routed_shares_production_quota_source_cache_with_header_recorder() {
+    let primary_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let primary_hits_clone = Arc::clone(&primary_hits);
+    let primary_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let hits = Arc::clone(&primary_hits_clone);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("application/json"));
+                headers.insert("x-ratelimit-limit-requests", HeaderValue::from_static("100"));
+                headers.insert(
+                    "x-ratelimit-remaining-requests",
+                    HeaderValue::from_static("5"),
+                );
+                headers.insert("x-ratelimit-reset-requests", HeaderValue::from_static("60s"));
+                let body = serde_json::to_vec(&json!({
+                    "id": "chatcmpl-primary",
+                    "object": "chat.completion",
+                    "model": "upstream-primary",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-primary"}, "finish_reason": "stop"}]
+                }))
+                .expect("primary json");
+                (StatusCode::OK, headers, body).into_response()
+            }
+        }),
+    );
+
+    let secondary_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let secondary_hits_clone = Arc::clone(&secondary_hits);
+    let secondary_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let hits = Arc::clone(&secondary_hits_clone);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", HeaderValue::from_static("application/json"));
+                let body = serde_json::to_vec(&json!({
+                    "id": "chatcmpl-secondary",
+                    "object": "chat.completion",
+                    "model": "upstream-secondary",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-secondary"}, "finish_reason": "stop"}]
+                }))
+                .expect("secondary json");
+                (StatusCode::OK, headers, body).into_response()
+            }
+        }),
+    );
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind primary");
+    let primary_addr = primary_listener.local_addr().expect("primary addr");
+    let primary_task = tokio::spawn(async move {
+        let _ = axum::serve(primary_listener, primary_app).await;
+    });
+
+    let secondary_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind secondary");
+    let secondary_addr = secondary_listener.local_addr().expect("secondary addr");
+    let secondary_task = tokio::spawn(async move {
+        let _ = axum::serve(secondary_listener, secondary_app).await;
+    });
+
+    let rules = vec![
+        RouteRule {
+            match_model: "warmup".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            target_model: "upstream-primary".to_owned(),
+            max_utilization: None,
+            reasoning_budget: None,
+        },
+        RouteRule {
+            match_model: "smart".to_owned(),
+            provider_id: "codex-cli".to_owned(),
+            target_model: "upstream-primary".to_owned(),
+            max_utilization: Some(0.80),
+            reasoning_budget: None,
+        },
+        RouteRule {
+            match_model: "smart".to_owned(),
+            provider_id: "claude-code".to_owned(),
+            target_model: "upstream-secondary".to_owned(),
+            max_utilization: None,
+            reasoning_budget: None,
+        },
+    ];
+    let make_targets = || {
+        vec![
+            RoutedRelayTarget::new(
+                "codex-cli",
+                "acct-primary",
+                RelayTarget::new(
+                    &format!("http://{primary_addr}/"),
+                    WireFormat::OpenAiChatCompletions,
+                )
+                .expect("primary target"),
+            )
+            .expect("routed primary"),
+            RoutedRelayTarget::new(
+                "claude-code",
+                "acct-secondary",
+                RelayTarget::new(
+                    &format!("http://{secondary_addr}/"),
+                    WireFormat::OpenAiChatCompletions,
+                )
+                .expect("secondary target"),
+            )
+            .expect("routed secondary"),
+        ]
+    };
+
+    // Mismatched caches must be rejected at construction time.
+    let mismatch = RelayServer::start_routed_with_settings(
+        RelayConfig {
+            port: 0,
+            ..RelayConfig::default()
+        },
+        rules.clone(),
+        RelaySettings::default(),
+        make_targets(),
+        Arc::new(AdapterQuotaSource::new(Arc::new(ObservedQuotaCache::new()))),
+        Arc::new(ObservedQuotaCache::new()),
+        Arc::new(CoreTranslator),
+    )
+    .await;
+    assert!(
+        mismatch.is_err(),
+        "start_routed_with_settings must reject mismatched source and recorder caches"
+    );
+
+    // Public `RelayServer::start_routed` must share the production AdapterQuotaSource cache
+    // with response-header recording automatically.
+    let quota_source = Arc::new(AdapterQuotaSource::new(Arc::new(ObservedQuotaCache::new())));
+    let server = RelayServer::start_routed(
+        RelayConfig {
+            port: 0,
+            ..RelayConfig::default()
+        },
+        rules,
+        make_targets(),
+        quota_source,
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start_routed");
+
+    let client = reqwest::Client::new();
+    let url = format!(
+        "http://{}:{}/v1/chat/completions",
+        server.status().bind_address,
+        server.status().port
+    );
+
+    // 1. Initial ungated request hits primary and records 0.95 utilization headers.
+    let first: Value = client
+        .post(&url)
+        .json(&json!({
+            "model": "warmup",
+            "messages": [{"role": "user", "content": "warm"}]
+        }))
+        .send()
+        .await
+        .expect("warmup request")
+        .json()
+        .await
+        .expect("warmup json");
+    assert_eq!(first["choices"][0]["message"]["content"], "from-primary");
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Subsequent quota-gated request must observe the 0.95 utilization recorded
+    // by request 1 through the shared AdapterQuotaSource cache and route to secondary.
+    let second: Value = client
+        .post(&url)
+        .json(&json!({
+            "model": "smart",
+            "messages": [{"role": "user", "content": "gated"}]
+        }))
+        .send()
+        .await
+        .expect("gated request")
+        .json()
+        .await
+        .expect("gated json");
+    assert_eq!(second["choices"][0]["message"]["content"], "from-secondary");
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let _ = server.stop().await;
+    primary_task.abort();
+    secondary_task.abort();
+}

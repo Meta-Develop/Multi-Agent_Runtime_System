@@ -54,8 +54,19 @@ pub fn observe_selected_account_with_deadline(
         return Err(Error::UnknownProvider(request.binding.provider_id.clone()));
     }
 
-    let _lease = registry.acquire_selected_use(&request.binding)?;
-    let account = registry.complete(adapter.id(), &request.binding.account_id)?;
+    const RESPONSE_IO_RESERVE: std::time::Duration = std::time::Duration::from_millis(350);
+    let (_lease, account) = match deadline {
+        Some(request_deadline) => {
+            let Some(lock_deadline) = request_deadline.checked_sub(RESPONSE_IO_RESERVE) else {
+                return Err(Error::AccountAuthorityBusy {
+                    reason: "account observation deadline elapsed before lease acquisition"
+                        .to_string(),
+                });
+            };
+            registry.acquire_selected_use_snapshot_with_deadline(&request.binding, lock_deadline)?
+        }
+        None => registry.acquire_selected_use_snapshot(&request.binding)?,
+    };
 
     let payload = observe_bound_account(
         adapter,

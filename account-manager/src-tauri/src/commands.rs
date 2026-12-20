@@ -753,30 +753,47 @@ fn quota_listing_for(
     let observed =
         cache.snapshots_for_provider_incarnations(adapter.id(), &snapshot.live_incarnations);
 
-    let (primary_snapshots, plan_label) = if adapter.id() == "codex-cli" {
-        let combined = match selected {
-            Some(account) => match registry
-                .metadata_path()
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                Some(data_dir) => CodexCliAdapter::for_authority_root(data_dir)
-                    .quota_and_plan_for_account(account),
-                None => Ok((Vec::new(), None)),
+    let (primary_snapshots, plan_label, ambient_owner) = if adapter.id() == "codex-cli" {
+        match selected {
+            Some(account) => {
+                let combined = match registry
+                    .metadata_path()
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    Some(data_dir) => CodexCliAdapter::for_authority_root(data_dir)
+                        .quota_and_plan_for_account(account),
+                    None => Ok((Vec::new(), None)),
+                };
+                match combined {
+                    Ok((snapshots, plan)) => (Ok(snapshots), Ok(plan), None),
+                    Err(error) => {
+                        return failed_quota_listing(adapter.id(), quota_list_error(&error));
+                    }
+                }
+            }
+            None => match CodexCliAdapter::default().quota_and_plan_with_owner() {
+                Ok(observation) => (
+                    Ok(observation.snapshots),
+                    Ok(observation.plan_label),
+                    observation.owner,
+                ),
+                Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
             },
-            None => CodexCliAdapter::default().quota_and_plan(),
-        };
-        match combined {
-            Ok((snapshots, plan)) => (Ok(snapshots), Ok(plan)),
-            Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
         }
     } else if let Some(account) = selected {
         (
             adapter.quota_for_account(account),
             adapter.plan_label_for_account(account),
+            None,
         )
     } else {
-        (adapter.quota(), adapter.plan_label())
+        let snapshots = adapter.quota();
+        let (plan, owner) = match adapter.ambient_plan_with_owner() {
+            Ok((plan, owner)) => (Ok(plan), owner),
+            Err(error) => (Err(error), None),
+        };
+        (snapshots, plan, owner)
     };
 
     let (plan_owner_id, plan_owner_incarnation) = if let Some(account) = selected {
@@ -785,22 +802,17 @@ fn quota_listing_for(
             Some(account.account_incarnation.clone()),
         )
     } else {
-        let ambient_owner = primary_snapshots
-            .as_ref()
-            .ok()
-            .and_then(|rows| {
-                rows.first()
-                    .map(|snap| (snap.account_id.clone(), snap.account_incarnation.clone()))
+        let verified_owner = ambient_owner.or_else(|| {
+            primary_snapshots.as_ref().ok().and_then(|rows| {
+                let first = rows.first()?;
+                let same_owner = rows.iter().all(|snap| {
+                    snap.account_id == first.account_id
+                        && snap.account_incarnation == first.account_incarnation
+                });
+                same_owner.then(|| (first.account_id.clone(), first.account_incarnation.clone()))
             })
-            .or_else(|| {
-                adapter.list_accounts().ok().and_then(|accounts| {
-                    accounts
-                        .into_iter()
-                        .find(|account| account.is_active)
-                        .map(|account| (account.id, account.account_incarnation))
-                })
-            });
-        match ambient_owner {
+        });
+        match verified_owner {
             Some((id, inc)) => (Some(id), inc),
             None => (None, None),
         }
@@ -2201,5 +2213,49 @@ mod tests {
                 .as_deref(),
             Some("max")
         );
+    }
+
+    #[test]
+    fn claude_ambient_quota_listing_binds_plan_owner_atomically_without_post_hoc_listing() {
+        let temp = tempfile::tempdir().expect("isolated claude ambient");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-ambient"},"organizationUuid":"org-amb-0001"}"#,
+        )
+        .expect("write creds");
+        fs::write(
+            home.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"amb@example.com","billingType":"pro"}}"#,
+        )
+        .expect("write identity");
+
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        let adapter =
+            providers::claude_code::ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let listed = adapter.list_accounts().expect("list claude");
+        let expected_inc = listed[0].account_incarnation.clone();
+        assert!(expected_inc
+            .as_deref()
+            .is_some_and(|inc| inc.starts_with("ambient:")));
+
+        let quota = quota_listing_for(&adapter, &registry);
+        assert_eq!(quota.plan_label.as_deref(), Some("pro"));
+        assert_eq!(
+            quota.plan_account_id.as_deref(),
+            Some("claude-code-on-disk")
+        );
+        assert_eq!(quota.plan_account_incarnation, expected_inc);
+
+        // Removing live credentials while leaving stale .claude.json must discard the plan.
+        fs::remove_file(home.join(".claude/.credentials.json")).expect("remove creds");
+        let orphan = quota_listing_for(&adapter, &registry);
+        assert_eq!(orphan.plan_label, None);
+        assert_eq!(orphan.plan_account_id, None);
+        assert_eq!(orphan.plan_account_incarnation, None);
     }
 }
