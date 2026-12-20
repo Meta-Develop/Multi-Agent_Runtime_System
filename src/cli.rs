@@ -3124,7 +3124,7 @@ fn run_supervise_command(
                     supplied_runtime_bin.as_deref(),
                     &options.codex_bin,
                     additional_runtime_bins.is_empty() && args.only_runtime.is_none(),
-                );
+                )?;
                 supervise::bind_frozen_runtime_executables_for_run(
                     &options.repo,
                     &options.run_id,
@@ -4150,29 +4150,59 @@ fn effective_primary_runtime_bin_override(
     supplied_runtime_bin
 }
 
-/// Normalize a resume `--runtime-bin` override consistently with fresh
-/// qualification when no explicit mixed-runtime allowlist flags were passed,
-/// so repeating a resolvable bare override (e.g. `--runtime-bin claude`) on
-/// resume matches the archived canonical binding while identity changes still
-/// fail closed.
+/// Normalize and qualify a resume `--runtime-bin` override consistently with
+/// fresh qualification when no explicit mixed-runtime allowlist flags were
+/// passed, so repeating a resolvable bare override (e.g. `--runtime-bin claude`)
+/// on resume matches the archived canonical binding while qualification failures
+/// and identity changes fail closed.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_resume_primary_runtime_bin_with<F>(
+    runtime: supervise::SupervisorRuntime,
+    supplied_runtime_bin: Option<&Path>,
+    ordinary_resume: bool,
+    qualify: F,
+) -> Result<Option<PathBuf>>
+where
+    F: FnOnce(&Path) -> Option<PathBuf>,
+{
+    let Some(supplied) = supplied_runtime_bin else {
+        return Ok(None);
+    };
+    if ordinary_resume && runtime != supervise::SupervisorRuntime::Fake {
+        let Some(qualified) = qualify(supplied) else {
+            bail!(
+                "failed to qualify primary '{}' executable for runtime binding",
+                runtime.as_str()
+            );
+        };
+        return Ok(Some(qualified));
+    }
+    Ok(Some(supplied.to_path_buf()))
+}
+
 fn resolve_resume_primary_runtime_bin(
     repo: &Path,
     runtime: supervise::SupervisorRuntime,
     supplied_runtime_bin: Option<&Path>,
     default_codex_bin: &Path,
     ordinary_resume: bool,
-) -> Option<PathBuf> {
-    #[cfg(not(target_os = "linux"))]
-    let _ = (repo, runtime, default_codex_bin, ordinary_resume);
-    let supplied = supplied_runtime_bin?;
+) -> Result<Option<PathBuf>> {
     #[cfg(target_os = "linux")]
-    if ordinary_resume && runtime != supervise::SupervisorRuntime::Fake {
-        return Some(
-            resolve_primary_runtime_executable(repo, runtime, Some(supplied), default_codex_bin)
-                .unwrap_or_else(|| supplied.to_path_buf()),
-        );
+    {
+        resolve_resume_primary_runtime_bin_with(
+            runtime,
+            supplied_runtime_bin,
+            ordinary_resume,
+            |supplied| {
+                resolve_primary_runtime_executable(repo, runtime, Some(supplied), default_codex_bin)
+            },
+        )
     }
-    Some(supplied.to_path_buf())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (repo, runtime, default_codex_bin, ordinary_resume);
+        Ok(supplied_runtime_bin.map(Path::to_path_buf))
+    }
 }
 
 /// Freeze the resolved executable allowlist whenever secondary runtimes were
@@ -4188,7 +4218,7 @@ fn should_freeze_discovered_runtime_executables(
     normal_intake_selected || explicit_adapter_runtime_bin || discovered_secondary_count > 0
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -4196,13 +4226,13 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn canonical_executable(path: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(path).ok()?;
     (canonical.is_absolute() && is_executable_file(&canonical)).then_some(canonical)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn qualified_external_executable(path: &Path) -> Option<PathBuf> {
     let canonical = canonical_executable(path)?;
     crate::external_agent::validate_external_program_identity(&canonical, false)
@@ -4247,8 +4277,8 @@ fn standard_runtime_search_dirs(
     search_dirs
 }
 
-#[cfg(target_os = "linux")]
-fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_executable_in_dirs(program: &Path, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     if program.is_absolute() {
         return qualified_external_executable(program);
     }
@@ -4257,15 +4287,21 @@ fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
     if program.components().count() != 1 {
         return None;
     }
-    let path_env = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    for dir in standard_runtime_search_dirs(path_env.as_deref(), home.as_deref()) {
+    for dir in search_dirs {
         let candidate = dir.join(program);
         if let Some(qualified) = qualified_external_executable(&candidate) {
             return Some(qualified);
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let search_dirs = standard_runtime_search_dirs(path_env.as_deref(), home.as_deref());
+    resolve_executable_in_dirs(program, &search_dirs)
 }
 
 #[cfg(target_os = "linux")]
@@ -9170,7 +9206,7 @@ mod cli_integration_tests {
         ));
 
         // Explicit mixed-runtime / only-runtime resume keeps raw supplied path,
-        // while ordinary resume passes through consistent normalization.
+        // while ordinary resume normalizes and fails closed on qualification errors.
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
             resolve_resume_primary_runtime_bin(
@@ -9179,7 +9215,8 @@ mod cli_integration_tests {
                 Some(Path::new("claude")),
                 Path::new("codex"),
                 false,
-            ),
+            )
+            .expect("explicit resume preserves raw override"),
             Some(PathBuf::from("claude"))
         );
         assert_eq!(
@@ -9189,9 +9226,81 @@ mod cli_integration_tests {
                 None,
                 Path::new("codex"),
                 true,
-            ),
+            )
+            .expect("absent resume override returns None"),
             None
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir().expect("tempdir for resume executable qualification");
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("set safe tempdir permissions");
+            let canonical_dir = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+            let claude_bin = canonical_dir.join("claude");
+            std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").expect("write mock claude");
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("set safe executable permissions");
+            let search_dirs = vec![canonical_dir.clone()];
+
+            // Ordinary resume normalizes a resolvable bare override to its canonical path.
+            let normalized = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect("ordinary resume normalizes qualified bare executable");
+            assert_eq!(normalized, Some(claude_bin.clone()));
+
+            // Explicit mixed-runtime resume does not consult ambient search dirs.
+            let explicit = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                false,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect("explicit resume preserves raw override");
+            assert_eq!(explicit, Some(PathBuf::from("claude")));
+
+            // Qualification failure (e.g., executable becomes group-writable) must fail
+            // closed for both bare and canonical paths rather than falling back to raw path.
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o775))
+                .expect("make mock claude group-writable");
+            let bare_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("group-writable bare override must fail qualification on resume");
+            assert!(
+                bare_err.to_string().contains("failed to qualify primary"),
+                "unexpected error: {bare_err:#}"
+            );
+            let abs_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(&claude_bin),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("group-writable canonical path must fail qualification on resume");
+            assert!(
+                abs_err.to_string().contains("failed to qualify primary"),
+                "unexpected error: {abs_err:#}"
+            );
+
+            // Fake runtime skips external qualification even on ordinary resume.
+            let fake = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Fake,
+                Some(Path::new("fake-bin")),
+                true,
+                |_| None,
+            )
+            .expect("Fake runtime skips external qualification");
+            assert_eq!(fake, Some(PathBuf::from("fake-bin")));
+        }
     }
 
     #[test]

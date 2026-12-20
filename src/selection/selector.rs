@@ -1478,6 +1478,7 @@ fn evaluate_loaded_policy_candidate(
         .map_or(base_desired, |minimum| base_desired.max(minimum));
     let highest_failed_same_model =
         highest_failed_effort_for_model(&input.signals, &candidate.runtime, &candidate.model);
+    let highest_failed_any = highest_failed_effort(&input.signals);
     if role
         .minimum_effort
         .is_some_and(|minimum| candidate.effort < minimum)
@@ -1515,13 +1516,15 @@ fn evaluate_loaded_policy_candidate(
                     );
                 }
             }
-        } else if highest_failed_same_model
-            .is_some_and(|highest_failed| candidate.effort < highest_failed)
+        } else if highest_failed_any.is_some_and(|highest_failed| candidate.effort < highest_failed)
+            && (input.debug_override.is_some()
+                || environment_fallback_transition(input)
+                    .is_none_or(|transition| transition.target != candidate))
         {
             reject(
                 &mut reasons,
                 IneligibilityCode::OperatorConstraint,
-                "effort is below a previously failed retry effort for this model",
+                "effort is below a previously failed retry effort",
             );
         }
     }
@@ -1652,6 +1655,13 @@ fn evaluate_loaded_policy_candidate(
                 let next_index = supported
                     .iter()
                     .position(|effort| *effort > anchor)
+                    .unwrap_or(supported.len().saturating_sub(1));
+                supported[next_index]
+            } else if let Some(highest_failed) = highest_failed_any {
+                let anchor = highest_failed.max(floor_desired);
+                let next_index = supported
+                    .iter()
+                    .position(|effort| *effort >= anchor)
                     .unwrap_or(supported.len().saturating_sub(1));
                 supported[next_index]
             } else if input.signals.retry_count > 0 {
@@ -2396,6 +2406,18 @@ fn is_retried_failed_candidate(signals: &DynamicSignals, candidate: &CandidateKe
     signals.retry_count > 0
         && (signals.previous_choice.as_ref() == Some(candidate)
             || signals.prior_failed_choices.contains(candidate))
+}
+
+fn highest_failed_effort(signals: &DynamicSignals) -> Option<ReasoningEffort> {
+    if signals.retry_count == 0 {
+        return None;
+    }
+    signals
+        .previous_choice
+        .iter()
+        .chain(signals.prior_failed_choices.iter())
+        .map(|prior| prior.effort)
+        .max()
 }
 
 fn highest_failed_effort_for_model(

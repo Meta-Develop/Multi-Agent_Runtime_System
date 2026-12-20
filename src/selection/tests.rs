@@ -5630,6 +5630,103 @@ fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::R
 }
 
 #[test]
+fn loaded_policy_continue_retries_never_reduce_effort_across_models() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.features.complexity = 7_500;
+    let mut input = base_input();
+    input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+                true,
+            ),
+        ],
+    )];
+    input.pools = vec![pool("codex", 0)];
+    // Give gpt-6.2-sol Medium a much lower cost than gpt-6.3-astra Xhigh to prove
+    // Continue retry monotonicity hard-rejects lower effort across models rather
+    // than letting a cheaper alternate model drop from High to Medium.
+    if let Some(sol_prior) = input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.2-sol")
+    {
+        sol_prior.class_fit.push(ClassFitPrior {
+            task_class: "localized_code_change".to_string(),
+            effort: ReasoningEffort::Medium,
+            quality_basis_points: 9_500,
+            sample_size: 10,
+            execution_cost_microunits: 1_000,
+            review_cost_microunits: 1_000,
+            rework_cost_microunits: 1_000,
+            rereview_cost_microunits: 1_000,
+        });
+    }
+    input.signals.retry_count = 1;
+    input.signals.budget_signal = BudgetSignal::Continue;
+    input.signals.previous_choice = Some(CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::High,
+    });
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision
+        .choice
+        .as_ref()
+        .expect("Continue retry after High failure must select a candidate")
+        .candidate
+        .clone();
+    assert!(
+        chosen.effort >= ReasoningEffort::High,
+        "Continue retry must never reduce effort across models after High failure, got {:?}",
+        chosen
+    );
+    let sol_medium = decision
+        .candidate_set
+        .iter()
+        .find(|cand| {
+            cand.candidate.runtime == "codex"
+                && cand.candidate.model == "gpt-6.2-sol"
+                && cand.candidate.effort == ReasoningEffort::Medium
+        })
+        .expect("gpt-6.2-sol Medium candidate evaluation");
+    assert!(
+        !sol_medium.eligible,
+        "cheaper cross-model Medium candidate must be ineligible after High failure under Continue"
+    );
+    assert!(
+        sol_medium
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::OperatorConstraint),
+        "expected OperatorConstraint rejection, got {:?}",
+        sol_medium.ineligibility_reasons
+    );
+    Ok(())
+}
+
+#[test]
 fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_history(
 ) -> anyhow::Result<()> {
     let mut receipt = loaded_policy_test_receipt()?;
