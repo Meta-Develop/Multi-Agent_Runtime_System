@@ -788,16 +788,22 @@ fn quota_listing_for(
         let ambient_owner = primary_snapshots
             .as_ref()
             .ok()
-            .and_then(|rows| rows.first().map(|snap| snap.account_id.clone()))
+            .and_then(|rows| {
+                rows.first()
+                    .map(|snap| (snap.account_id.clone(), snap.account_incarnation.clone()))
+            })
             .or_else(|| {
                 adapter.list_accounts().ok().and_then(|accounts| {
                     accounts
                         .into_iter()
                         .find(|account| account.is_active)
-                        .map(|account| account.id)
+                        .map(|account| (account.id, account.account_incarnation))
                 })
             });
-        (ambient_owner, None)
+        match ambient_owner {
+            Some((id, inc)) => (Some(id), inc),
+            None => (None, None),
+        }
     };
 
     let merged = primary_snapshots.map(|mut primary| {
