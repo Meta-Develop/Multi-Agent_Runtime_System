@@ -3525,35 +3525,98 @@ fn assignment_specific_worker_role_binding(
 ) -> Option<ResolvedRoleExecutionBinding> {
     // This is a final-report projection only. Launch authorization and runtime binding have
     // already completed before the scheduler constructs this evidence aggregate.
-    let observed = assignment_selection_ledger
+    let binding_from_event =
+        |event: &SupervisorSelectionEvent| -> Option<(String, String, String)> {
+            if event.provenance.status != crate::selection::DecisionStatus::Selected {
+                return None;
+            }
+            let choice = event.provenance.choice.as_ref()?;
+            Some((
+                choice.candidate.runtime.clone(),
+                choice.candidate.model.clone(),
+                super::selection_bridge::selector_effort_as_str(choice.candidate.effort)
+                    .to_string(),
+            ))
+        };
+    let mut observed = BTreeSet::new();
+    for entry in assignment_selection_ledger
         .iter()
         .filter(|entry| entry.role == AgentRole::Worker)
-        .filter(|entry| {
-            let latest_parent_cycle_start =
-                super::selection_bridge::latest_parent_cycle_start_for_worker(
-                    selection_decisions,
+    {
+        let latest_parent_cycle_start =
+            super::selection_bridge::latest_parent_cycle_start_for_worker(
+                selection_decisions,
+                &entry.assignment_id,
+            );
+        let matching_entry_exists = selection_decisions.iter().rev().any(|event| {
+            event.role == AgentRole::Worker
+                && super::selection_bridge::selection_event_matches_assignment_for_cycle(
+                    event,
                     &entry.assignment_id,
-                );
-            selection_decisions.iter().rev().any(|event| {
-                event.role == AgentRole::Worker
-                    && super::selection_bridge::selection_event_matches_assignment_for_cycle(
-                        event,
-                        &entry.assignment_id,
-                        latest_parent_cycle_start,
-                    )
-                    && event.attempt == entry.attempt
-                    && event.provenance.status == crate::selection::DecisionStatus::Selected
-                    && event.provenance.choice.is_some()
-            })
-        })
-        .filter_map(|entry| {
-            Some((
-                entry.selected_runtime.clone()?,
-                entry.selected_model.clone()?,
-                entry.selected_reasoning_effort.clone()?,
-            ))
-        })
-        .collect::<BTreeSet<_>>();
+                    latest_parent_cycle_start,
+                )
+                && event.attempt == entry.attempt
+                && event.provenance.status == crate::selection::DecisionStatus::Selected
+                && event.provenance.choice.is_some()
+        });
+        if !matching_entry_exists {
+            continue;
+        }
+        let mut nested_worker_bindings = BTreeMap::<&str, (String, String, String)>::new();
+        for event in selection_decisions.iter().rev() {
+            if event.role == AgentRole::Worker
+                && event.parent_assignment_id.as_deref() == Some(entry.assignment_id.as_str())
+                && latest_parent_cycle_start.is_none_or(|cycle_start| event.attempt >= cycle_start)
+            {
+                if let (Some(worker_id), Some(binding)) =
+                    (event.assignment_id.as_deref(), binding_from_event(event))
+                {
+                    nested_worker_bindings.entry(worker_id).or_insert(binding);
+                }
+            }
+        }
+        if nested_worker_bindings.is_empty() {
+            if let (Some(runtime), Some(model), Some(effort)) = (
+                entry.selected_runtime.clone(),
+                entry.selected_model.clone(),
+                entry.selected_reasoning_effort.clone(),
+            ) {
+                observed.insert((runtime, model, effort));
+            }
+            continue;
+        }
+        observed.extend(nested_worker_bindings.values().cloned());
+        // If any authored sibling Worker in this delegating parent did not retry in the
+        // current cycle, it executed at the parent's baseline root Worker binding; include
+        // that baseline so mixed-effort siblings are never misreported as unanimous.
+        let has_unretried_sibling = plan
+            .assignments
+            .iter()
+            .find(|assignment| assignment.id == entry.assignment_id)
+            .is_some_and(|assignment| {
+                assignment.worker_assignments.iter().any(|worker| {
+                    worker.role == AgentRole::Worker
+                        && !nested_worker_bindings.contains_key(worker.id.as_str())
+                })
+            });
+        if has_unretried_sibling {
+            if let Some(baseline_binding) = selection_decisions
+                .iter()
+                .rev()
+                .filter(|event| {
+                    event.role == AgentRole::Worker
+                        && event.parent_assignment_id.is_none()
+                        && event
+                            .assignment_id
+                            .as_deref()
+                            .is_none_or(|id| id == entry.assignment_id)
+                })
+                .find_map(binding_from_event)
+            {
+                observed.insert(baseline_binding);
+            }
+        }
+    }
     let observed_count = observed.len();
     if observed_count == 0 {
         return None;
@@ -12810,18 +12873,27 @@ mod selection_policy_tests {
                     "id": "parent-a",
                     "role": "child_orchestrator",
                     "phase": "execution",
-                    "task": "Delegate worker-a",
-                    "assigned_paths": ["src/a.rs"],
+                    "task": "Delegate worker-a and worker-b",
+                    "assigned_paths": ["src/a.rs", "src/b.rs"],
                     "worker_assignments": [
                         {
                             "id": "worker-a",
                             "role": "worker",
                             "assigned_paths": ["src/a.rs"]
+                        },
+                        {
+                            "id": "worker-b",
+                            "role": "worker",
+                            "assigned_paths": ["src/b.rs"]
                         }
                     ]
                 }
             ]
         }))?;
+        let mut single_worker_plan = plan.clone();
+        single_worker_plan.assignments[0]
+            .worker_assignments
+            .truncate(1);
         let schedule = vec![AssignmentScheduleEntry {
             assignment_id: "parent-a".to_string(),
             parent_assignment_id: None,
@@ -12830,13 +12902,24 @@ mod selection_policy_tests {
         }];
         let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
         let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
-            "fragments": [{"id": "f1", "text": "Update module A"}],
+            "fragments": [
+                {"id": "f1", "text": "Update module A"},
+                {"id": "f2", "text": "Update module B"}
+            ],
             "assignments": [
                 {
                     "id": "worker-a",
                     "task": "Update module A",
                     "fragment_ids": ["f1"],
                     "assigned_paths": ["src/a.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "worker-b",
+                    "task": "Update module B",
+                    "fragment_ids": ["f2"],
+                    "assigned_paths": ["src/b.rs"],
                     "semantic_symbols": [],
                     "semantic_modules": []
                 }
@@ -13075,13 +13158,76 @@ mod selection_policy_tests {
             ))
         );
         let cycle2_retried_aggregate = assignment_specific_worker_role_binding(
-            &plan,
+            &single_worker_plan,
             &cycle2_retried_ledger,
             &cycle2_with_worker_retry,
         )
-        .context("Cycle 2 retried aggregate Worker binding")?;
+        .context("Cycle 2 single-worker retried aggregate Worker binding")?;
         assert_eq!(
             cycle2_retried_aggregate
+                .resolved_reasoning_effort
+                .as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+
+        // Same-cycle mixed-effort sibling contrast: when a delegating parent has two
+        // authored Workers (worker-a and worker-b) and only worker-a escalates while
+        // worker-b succeeds at baseline, the aggregate must report 2 distinct bindings
+        // rather than misreporting worker-a's escalation as unanimous.
+        let mixed_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &cycle2_with_worker_retry,
+            SupervisorRuntime::Codex,
+        );
+        let mixed_aggregate = assignment_specific_worker_role_binding(
+            &plan,
+            &mixed_ledger,
+            &cycle2_with_worker_retry,
+        )
+        .context("mixed-effort sibling aggregate Worker binding")?;
+        assert_eq!(
+            mixed_aggregate.resolved_model, None,
+            "mixed-effort siblings in the same cycle must not claim a unanimous Worker model"
+        );
+        assert_eq!(mixed_aggregate.resolved_reasoning_effort, None);
+        assert!(
+            mixed_aggregate
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2 distinct")),
+            "expected 2 distinct bindings for mixed-effort siblings: {:?}",
+            mixed_aggregate.unavailable_reason
+        );
+
+        // If worker-b ALSO escalates to the same effort in Cycle 2, all authored siblings
+        // share that effort, so the aggregate truthfully reports it as unanimous.
+        let mut worker_b_policy = parent_policy.clone();
+        let worker_b_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut worker_b_policy,
+            "parent-a",
+            "worker-b",
+            3,
+        )?;
+        let mut both_escalated_events = cycle2_with_worker_retry;
+        both_escalated_events.extend(worker_b_retry);
+        let both_escalated_ledger =
+            super::super::selection_bridge::build_assignment_selection_ledger(
+                &plan,
+                &both_escalated_events,
+                SupervisorRuntime::Codex,
+            );
+        let both_escalated_aggregate = assignment_specific_worker_role_binding(
+            &plan,
+            &both_escalated_ledger,
+            &both_escalated_events,
+        )
+        .context("unanimous sibling escalation aggregate Worker binding")?;
+        assert_eq!(
+            both_escalated_aggregate
                 .resolved_reasoning_effort
                 .as_deref(),
             Some(super::super::selection_bridge::selector_effort_as_str(

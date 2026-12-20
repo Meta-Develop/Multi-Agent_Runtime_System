@@ -1360,6 +1360,9 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
+            if role == AgentRole::Researcher {
+                enforce_researcher_launch_capable_selection(&mut input, quota_context.is_some());
+            }
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
@@ -2183,6 +2186,9 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             .cloned()
             .unwrap_or_default();
         input.catalogs = constructed;
+        if role == AgentRole::Researcher {
+            enforce_researcher_launch_capable_selection(&mut input, state.quota_context.is_some());
+        }
         let researcher_requires_source_inputs = role == AgentRole::Researcher
             && assignment_id.map_or_else(
                 || state.assignment_shapes.has_any_researcher_source_inputs(),
@@ -4310,6 +4316,38 @@ fn append_antigravity_catalog(
         catalogs.push(catalog);
     }
     Ok(())
+}
+
+/// Restrict `AgentRole::Researcher` selection to runtimes admitted by
+/// production launch (`SupervisorRuntime::supports_researcher_read_only`:
+/// Codex, Gemini CLI, DeepSeek, Antigravity, Claude Code, Vibe) so unlaunchable
+/// runtimes (such as Grok or Cursor) can never be chosen for Researcher.
+/// When an operator quota config is attached, preserve catalogs and pools for
+/// fail-closed quota parity and enforce through `forbidden_runtimes` /
+/// `allowed_runtimes`.
+fn enforce_researcher_launch_capable_selection(
+    input: &mut SelectionInput,
+    preserve_catalogs_for_quota: bool,
+) {
+    let supports = |runtime: &str| {
+        runtime_from_name(runtime).is_ok_and(SupervisorRuntime::supports_researcher_read_only)
+    };
+    for catalog in &input.catalogs {
+        if !supports(&catalog.runtime) {
+            input
+                .constraints
+                .forbidden_runtimes
+                .insert(catalog.runtime.clone());
+        }
+    }
+    input
+        .constraints
+        .allowed_runtimes
+        .retain(|runtime| supports(runtime));
+    if !preserve_catalogs_for_quota {
+        input.catalogs.retain(|catalog| supports(&catalog.runtime));
+        input.pools.retain(|pool| supports(&pool.runtime));
+    }
 }
 
 /// Researcher assignments with declared `source_inputs` require a runtime that
@@ -15275,133 +15313,171 @@ pub(super) mod tests {
         );
         let shapes =
             AssignmentSelectionShapes::default().with_researcher_source_inputs(&source_inputs);
-        let (research_assessment, _, _) = fixture_task_assessment(&mixed_research_plan)?;
-        let research_resolution = initialize_supervisor_selection_with_shapes(
-            &mut mixed_research_plan,
-            SupervisorRuntime::Codex,
-            &catalog,
-            &test_admission(),
-            &advertised,
-            Some(&default_resolved_profile()),
-            SupervisorQuotaSelectionInput::default(),
-            None,
-            &[],
-            Some(&research_assessment),
-            &shapes,
-        )?;
-        assert!(research_resolution.selection_preflight_failure.is_none());
-        let mut research_state = research_resolution
-            .automatic_state
-            .context("research automatic state")?;
-        // Tag Grok's original base pool with distinctive provenance and grant
-        // grok-4.6 a Researcher (`review_gate`) class-fit entry so we verify
-        // both pool provenance restoration AND real candidate eligibility.
-        let grok_base_pool = research_state
-            .base_pools
-            .get_mut(&AgentRole::Researcher)
-            .and_then(|pools| pools.iter_mut().find(|pool| pool.runtime == "grok"))
-            .context("researcher base pools must retain original grok pool")?;
-        grok_base_pool.admission_provenance = "secondary-grok-account-provenance".to_string();
-        grok_base_pool.observation_revision = "grok-account-rev-42".to_string();
-        let expected_grok_provenance = grok_base_pool.admission_provenance.clone();
-        let expected_grok_revision = grok_base_pool.observation_revision.clone();
-        let researcher_decision = research_state
-            .decisions
-            .get_mut(&AgentRole::Researcher)
-            .context("researcher decision")?;
-        let grok_prior = researcher_decision
-            .normalized_input
-            .priors
-            .models
-            .iter_mut()
-            .find(|prior| prior.runtime == "grok" && prior.model == "grok-4.6")
-            .context("grok-4.6 prior")?;
-        grok_prior.class_fit.push(selection::ClassFitPrior {
-            task_class: JUDGMENT_SELECTION_TASK_CLASS.to_string(),
-            effort: SelectorEffort::Xhigh,
-            quality_basis_points: 9000,
-            sample_size: 4,
-            execution_cost_microunits: 80_000,
-            review_cost_microunits: 0,
-            rework_cost_microunits: 0,
-            rereview_cost_microunits: 0,
-        });
-        let restricted = reselect_assignment_from_supplied_catalog_snapshot(
-            &mut research_state,
-            SupervisorRuntime::Codex,
-            &catalog,
-            &[AgentRole::Researcher],
-            0,
-            BudgetSignal::Continue,
-            &[],
-            Some("researcher-with-sources"),
-            None,
-        )?;
-        assert!(restricted.decisions[0]
-            .1
-            .normalized_input
-            .constraints
-            .forbidden_runtimes
-            .contains("grok"));
-        assert!(restricted.decisions[0]
-            .1
-            .candidate_set
-            .iter()
-            .filter(|candidate| candidate.candidate.runtime == "grok")
-            .all(|candidate| !candidate.eligible));
-        let unrestricted = reselect_assignment_from_supplied_catalog_snapshot(
-            &mut research_state,
-            SupervisorRuntime::Codex,
-            &catalog,
-            &[AgentRole::Researcher],
-            0,
-            BudgetSignal::Continue,
-            &[],
-            Some("researcher-no-sources"),
-            None,
-        )?;
-        assert!(
-            !unrestricted.decisions[0]
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exec_dir = tempfile::tempdir()?;
+            std::fs::set_permissions(exec_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+            let canonical_exec_dir = std::fs::canonicalize(exec_dir.path())?;
+            let make_exec = |name: &str| -> Result<PathBuf> {
+                let path = canonical_exec_dir.join(name);
+                std::fs::write(&path, b"#!/bin/sh\nexit 0\n")?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+                Ok(path)
+            };
+            let codex_bin = make_exec("codex")?;
+            let deepseek_bin = make_exec("dsh")?;
+            let grok_bin = make_exec("grok")?;
+            let run_id = RunId::new("researcher-isolation-test")?;
+            let _exec_guard = super::super::runtime_executables::bind_allowlist_for_test(
+                &canonical_exec_dir,
+                &run_id,
+                SupervisorRuntime::Codex,
+                &codex_bin,
+                &[
+                    (SupervisorRuntime::DeepSeek, deepseek_bin),
+                    (SupervisorRuntime::Grok, grok_bin),
+                ],
+            )?;
+
+            let (research_assessment, _, _) = fixture_task_assessment(&mixed_research_plan)?;
+            let research_resolution = initialize_supervisor_selection_with_shapes(
+                &mut mixed_research_plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &test_admission(),
+                &advertised,
+                Some(&default_resolved_profile()),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&research_assessment),
+                &shapes,
+            )?;
+            assert!(research_resolution.selection_preflight_failure.is_none());
+            let mut research_state = research_resolution
+                .automatic_state
+                .context("research automatic state")?;
+            // Tag DeepSeek's original base pool with distinctive provenance. DeepSeek
+            // is launchable for read-only Researchers without source_inputs, forbidden
+            // when source_inputs are declared, while Grok is never launchable for any
+            // Researcher even when executable-bound.
+            let deepseek_base_pool = research_state
+                .base_pools
+                .get_mut(&AgentRole::Researcher)
+                .and_then(|pools| pools.iter_mut().find(|pool| pool.runtime == "deepseek"))
+                .context("researcher base pools must retain original deepseek pool")?;
+            deepseek_base_pool.admission_provenance =
+                "secondary-deepseek-research-provenance".to_string();
+            deepseek_base_pool.observation_revision = "deepseek-research-rev-42".to_string();
+            let expected_deepseek_provenance = deepseek_base_pool.admission_provenance.clone();
+            let expected_deepseek_revision = deepseek_base_pool.observation_revision.clone();
+            let restricted = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut research_state,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &[AgentRole::Researcher],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("researcher-with-sources"),
+                None,
+            )?;
+            assert!(restricted.decisions[0]
                 .1
                 .normalized_input
                 .constraints
                 .forbidden_runtimes
-                .contains("grok"),
-            "sibling Researcher without source_inputs must not inherit forbidden_runtimes"
-        );
-        assert!(
-            unrestricted.decisions[0]
+                .contains("deepseek"));
+            assert!(restricted.decisions[0]
                 .1
                 .normalized_input
                 .constraints
-                .allowed_runtimes
-                .contains("grok"),
-            "sibling Researcher without source_inputs must restore Grok allowlist"
-        );
-        let restored_grok_pool = unrestricted.decisions[0]
-            .1
-            .normalized_input
-            .pools
-            .iter()
-            .find(|pool| pool.runtime == "grok")
-            .context("sibling Researcher without source_inputs must restore Grok's pool")?;
-        assert!(restored_grok_pool.admission_open);
-        assert_eq!(
-            restored_grok_pool.admission_provenance, expected_grok_provenance,
-            "restored Grok admission pool must preserve original admission provenance"
-        );
-        assert_eq!(
-            restored_grok_pool.observation_revision, expected_grok_revision,
-            "restored Grok admission pool must preserve original observation revision"
-        );
-        assert!(
-            unrestricted.decisions[0]
+                .forbidden_runtimes
+                .contains("grok"));
+            assert!(restricted.decisions[0]
                 .1
                 .candidate_set
                 .iter()
-                .any(|candidate| candidate.candidate.runtime == "grok" && candidate.eligible),
-            "sibling Researcher without source_inputs must have at least one eligible Grok candidate"
-        );
+                .filter(|candidate| matches!(
+                    candidate.candidate.runtime.as_str(),
+                    "deepseek" | "grok"
+                ))
+                .all(|candidate| !candidate.eligible));
+            let unrestricted = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut research_state,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &[AgentRole::Researcher],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("researcher-no-sources"),
+                None,
+            )?;
+            assert!(
+                !unrestricted.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("deepseek"),
+                "sibling Researcher without source_inputs must not inherit forbidden_runtimes for launchable deepseek"
+            );
+            assert!(
+                unrestricted.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .allowed_runtimes
+                    .contains("deepseek"),
+                "sibling Researcher without source_inputs must restore deepseek allowlist"
+            );
+            assert!(
+                unrestricted.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("grok"),
+                "unlaunchable Grok must remain forbidden for Researcher even without source_inputs"
+            );
+            assert!(
+                unrestricted.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .filter(|candidate| candidate.candidate.runtime == "grok")
+                    .all(|candidate| !candidate.eligible),
+                "Grok must never become an eligible Researcher candidate"
+            );
+            let restored_deepseek_pool = unrestricted.decisions[0]
+                .1
+                .normalized_input
+                .pools
+                .iter()
+                .find(|pool| pool.runtime == "deepseek")
+                .context("sibling Researcher without source_inputs must restore deepseek's pool")?;
+            assert!(restored_deepseek_pool.admission_open);
+            assert_eq!(
+                restored_deepseek_pool.admission_provenance, expected_deepseek_provenance,
+                "restored deepseek admission pool must preserve original admission provenance"
+            );
+            assert_eq!(
+                restored_deepseek_pool.observation_revision, expected_deepseek_revision,
+                "restored deepseek admission pool must preserve original observation revision"
+            );
+            assert!(
+                unrestricted.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .any(|candidate| {
+                        candidate.candidate.runtime == "deepseek" && candidate.eligible
+                    }),
+                "sibling Researcher without source_inputs must have an eligible deepseek candidate"
+            );
+        }
         Ok(())
     }
 

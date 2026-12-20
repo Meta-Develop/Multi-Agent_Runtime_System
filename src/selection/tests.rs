@@ -5723,6 +5723,78 @@ fn loaded_policy_continue_retries_never_reduce_effort_across_models() -> anyhow:
         "expected OperatorConstraint rejection, got {:?}",
         sol_medium.ineligibility_reasons
     );
+
+    // Even a data-declared one-shot environment fallback targeting High must not bypass
+    // the Continue monotonicity floor after an Xhigh failure.
+    let mut fallback_input = input.clone();
+    fallback_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            ),
+            ("gpt-5.6-sol", &[ReasoningEffort::High], true),
+        ],
+    )];
+    if let Some(astra_prior) = fallback_input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.3-astra")
+    {
+        astra_prior
+            .one_shot_environment_fallbacks
+            .push(OneShotEnvironmentFallback {
+                rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+                target_runtime: "codex".to_string(),
+                target_model: "gpt-5.6-sol".to_string(),
+                target_effort: ReasoningEffort::High,
+            });
+    }
+    let failed_xhigh = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Xhigh,
+    };
+    fallback_input.signals.retry_count = 1;
+    fallback_input.signals.budget_signal = BudgetSignal::Continue;
+    fallback_input.signals.previous_choice = Some(failed_xhigh.clone());
+    fallback_input.signals.environment_rejections = vec![EnvironmentRejectionState {
+        candidate: failed_xhigh,
+        rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+        evidence_id: "native-rejection-xhigh".to_string(),
+        fallback_transition_used: false,
+    }];
+    let fallback_decision =
+        select_with_loaded_routing_policy(&fallback_input, &[], Some(&receipt))?;
+    assert!(
+        fallback_decision.environment_fallback.is_none(),
+        "Continue retry must not let a High environment fallback reduce effort below failed Xhigh"
+    );
+    let fallback_target = fallback_decision
+        .candidate_set
+        .iter()
+        .find(|cand| {
+            cand.candidate.runtime == "codex"
+                && cand.candidate.model == "gpt-5.6-sol"
+                && cand.candidate.effort == ReasoningEffort::High
+        })
+        .expect("fallback High target candidate evaluation");
+    assert!(!fallback_target.eligible);
+    assert!(fallback_target
+        .ineligibility_reasons
+        .iter()
+        .any(|reason| reason.code == IneligibilityCode::OperatorConstraint));
     Ok(())
 }
 

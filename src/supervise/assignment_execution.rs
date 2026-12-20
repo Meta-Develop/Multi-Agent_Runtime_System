@@ -697,15 +697,7 @@ fn bind_selected_runtime_launch(
     super::deepseek_qualification::validate_assignment(assignment, launch_runtime)?;
     if assignment.role == AgentRole::Researcher {
         validate_researcher_assignment(assignment)?;
-        if !matches!(
-            launch_runtime,
-            SupervisorRuntime::Codex
-                | SupervisorRuntime::GeminiCli
-                | SupervisorRuntime::DeepSeek
-                | SupervisorRuntime::Antigravity
-                | SupervisorRuntime::ClaudeCode
-                | SupervisorRuntime::Vibe
-        ) {
+        if !launch_runtime.supports_researcher_read_only() {
             bail!("researcher requires a supported strict Linux read-only runtime");
         }
     }
