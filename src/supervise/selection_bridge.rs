@@ -682,6 +682,7 @@ pub(super) struct SupervisorAutomaticSelectionState {
     base_forbidden_runtimes: BTreeMap<AgentRole, BTreeSet<String>>,
     base_pools: BTreeMap<AgentRole, Vec<RuntimePoolState>>,
     planning_researcher_assignments: BTreeSet<String>,
+    unmanaged_child_orchestrator_assignments: BTreeSet<String>,
     assignment_shapes: AssignmentSelectionShapes,
     history: Option<FrozenOutcomeHistory>,
     advertised: AdvertisedCatalogSet,
@@ -700,6 +701,8 @@ impl PartialEq for SupervisorAutomaticSelectionState {
             && self.base_forbidden_runtimes == other.base_forbidden_runtimes
             && self.base_pools == other.base_pools
             && self.planning_researcher_assignments == other.planning_researcher_assignments
+            && self.unmanaged_child_orchestrator_assignments
+                == other.unmanaged_child_orchestrator_assignments
             && self.assignment_shapes == other.assignment_shapes
             && self.history == other.history
             && self.advertised == other.advertised
@@ -1184,6 +1187,12 @@ fn initialize_supervisor_selection_with_task_binding(
         })
         .map(|assignment| assignment.id.clone())
         .collect();
+    let unmanaged_child_orchestrator_assignments: BTreeSet<String> = plan
+        .assignments
+        .iter()
+        .filter(|assignment| is_unmanaged_child_orchestrator(assignment))
+        .map(|assignment| assignment.id.clone())
+        .collect();
     let routing_features =
         routing_features_with_task_binding(plan, assessment, frozen_policy.as_ref(), task_binding)?;
     if runtime == SupervisorRuntime::Fake {
@@ -1388,6 +1397,14 @@ fn initialize_supervisor_selection_with_task_binding(
                     );
                 }
             }
+            if role == AgentRole::ChildOrchestrator
+                && !unmanaged_child_orchestrator_assignments.is_empty()
+            {
+                enforce_unmanaged_child_orchestrator_launch_selection(
+                    &mut input,
+                    quota_context.is_some(),
+                );
+            }
             selection_preflight::apply_frozen_quota(
                 &mut input,
                 runtime,
@@ -1569,6 +1586,7 @@ fn initialize_supervisor_selection_with_task_binding(
         state.base_forbidden_runtimes = base_forbidden_runtimes;
         state.base_pools = base_pools;
         state.planning_researcher_assignments = planning_researcher_assignments;
+        state.unmanaged_child_orchestrator_assignments = unmanaged_child_orchestrator_assignments;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
     }
@@ -1627,6 +1645,7 @@ impl SupervisorAutomaticSelectionState {
             base_forbidden_runtimes: BTreeMap::new(),
             base_pools: BTreeMap::new(),
             planning_researcher_assignments: BTreeSet::new(),
+            unmanaged_child_orchestrator_assignments: BTreeSet::new(),
             assignment_shapes: AssignmentSelectionShapes::default(),
             history: None,
             advertised,
@@ -2246,6 +2265,18 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             );
             if researcher_requires_source_inputs {
                 enforce_source_input_capable_researcher_selection(
+                    &mut input,
+                    state.quota_context.is_some(),
+                );
+            }
+        }
+        if role == AgentRole::ChildOrchestrator {
+            let unmanaged_child_orchestrator = assignment_id.map_or_else(
+                || !state.unmanaged_child_orchestrator_assignments.is_empty(),
+                |id| state.unmanaged_child_orchestrator_assignments.contains(id),
+            );
+            if unmanaged_child_orchestrator {
+                enforce_unmanaged_child_orchestrator_launch_selection(
                     &mut input,
                     state.quota_context.is_some(),
                 );
@@ -4363,6 +4394,53 @@ fn append_antigravity_catalog(
         catalogs.push(catalog);
     }
     Ok(())
+}
+
+/// Non-managed `ChildOrchestrator` assignments (such as coordinated planning
+/// roots with `phase == Planning` or empty `worker_assignments`) are rejected
+/// at launch by adapter subprocesses (`Vibe`, `Antigravity`, `ClaudeCode`,
+/// `Grok`, `GeminiCli`, `DeepSeek`), which only admit managed execution
+/// coordinators with nested workers (`assignment_execution.rs:704-872`,
+/// `vibe_worker.rs:311-315`). Restrict selection for such assignments while
+/// keeping managed execution coordinator siblings eligible.
+fn is_unmanaged_child_orchestrator(assignment: &OrchestratorAssignment) -> bool {
+    assignment.role == AgentRole::ChildOrchestrator
+        && !(assignment.phase == AssignmentPhase::Execution
+            && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+            && !assignment.worker_assignments.is_empty())
+}
+
+fn enforce_unmanaged_child_orchestrator_launch_selection(
+    input: &mut SelectionInput,
+    preserve_catalogs_for_quota: bool,
+) {
+    let supports = |runtime: &str| {
+        !matches!(
+            runtime_from_name(runtime),
+            Ok(SupervisorRuntime::Vibe
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Grok
+                | SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::DeepSeek)
+        )
+    };
+    for catalog in &input.catalogs {
+        if !supports(&catalog.runtime) {
+            input
+                .constraints
+                .forbidden_runtimes
+                .insert(catalog.runtime.clone());
+        }
+    }
+    input
+        .constraints
+        .allowed_runtimes
+        .retain(|runtime| supports(runtime));
+    if !preserve_catalogs_for_quota {
+        input.catalogs.retain(|catalog| supports(&catalog.runtime));
+        input.pools.retain(|pool| supports(&pool.runtime));
+    }
 }
 
 /// Restrict `AgentRole::Researcher` selection to runtimes admitted by
@@ -15692,6 +15770,159 @@ pub(super) mod tests {
                     .iter()
                     .any(|candidate| candidate.candidate.runtime == "vibe" && candidate.eligible),
                 "execution-phase Researcher sibling must retain eligible Vibe candidates"
+            );
+            drop(_grok_exec_guard);
+
+            // Coordinated planning-root ChildOrchestrator (no nested workers) vs managed
+            // execution ChildOrchestrator sibling under Codex primary with discovered
+            // Vibe + Antigravity: planning coordinator must forbid unlaunchable adapter
+            // subprocesses and select Codex, while the managed execution coordinator
+            // sibling keeps Vibe and Antigravity eligible.
+            let coord_run = RunId::new("planning-coordinator-launch-compat-test")?;
+            let agy_bin2 = make_exec("agy-coord")?;
+            let vibe_bin2 = make_exec("vibe-coord")?;
+            let _coord_exec_guard = super::super::runtime_executables::bind_allowlist_for_test(
+                &canonical_exec_dir,
+                &coord_run,
+                SupervisorRuntime::Codex,
+                &codex_bin,
+                &[
+                    (SupervisorRuntime::Antigravity, agy_bin2),
+                    (SupervisorRuntime::Vibe, vibe_bin2),
+                ],
+            )?;
+            let mut coord_plan = test_plan();
+            coord_plan.assignments = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "planning-root",
+                    "role": "child_orchestrator",
+                    "phase": "planning",
+                    "task": "Read-only coordinated planning gate",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": []
+                }))?,
+                serde_json::from_value(serde_json::json!({
+                    "id": "execution-parent",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Delegate src/a.rs to nested worker",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": [
+                        {
+                            "id": "worker-a",
+                            "role": "worker",
+                            "assigned_paths": ["src/a.rs"]
+                        }
+                    ]
+                }))?,
+            ];
+            let (coord_assessment, _, _) = fixture_task_assessment(&coord_plan)?;
+            let coord_resolution = initialize_supervisor_selection_with_shapes(
+                &mut coord_plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &test_admission(),
+                &AdvertisedCatalogSet::empty(),
+                Some(&default_resolved_profile()),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&coord_assessment),
+                &AssignmentSelectionShapes::default(),
+            )?;
+            assert!(
+                coord_resolution.selection_preflight_failure.is_none(),
+                "coordinated planning+execution plan preflight must succeed: {:?}",
+                coord_resolution.selection_preflight_failure
+            );
+            let initial_coord = coord_resolution
+                .decisions
+                .iter()
+                .find(|event| event.role == AgentRole::ChildOrchestrator)
+                .context("initial ChildOrchestrator decision")?;
+            assert_eq!(
+                initial_coord
+                    .provenance
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex"),
+                "plan with planning-phase ChildOrchestrator must select launchable Codex in initial preflight"
+            );
+            let mut coord_state = coord_resolution
+                .automatic_state
+                .context("coordinated automatic state")?;
+
+            let planning_coord = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut coord_state,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &[AgentRole::ChildOrchestrator],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("planning-root"),
+                None,
+            )?;
+            assert!(planning_coord.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("vibe"));
+            assert!(planning_coord.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("antigravity"));
+            assert_eq!(
+                planning_coord.decisions[0]
+                    .1
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex"),
+                "planning-phase ChildOrchestrator must select Codex instead of unlaunchable Vibe"
+            );
+
+            let execution_coord = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut coord_state,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &[AgentRole::ChildOrchestrator],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("execution-parent"),
+                None,
+            )?;
+            assert!(
+                !execution_coord.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("vibe"),
+                "managed execution ChildOrchestrator sibling must keep Vibe allowed"
+            );
+            assert!(
+                execution_coord.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .any(|candidate| candidate.candidate.runtime == "vibe" && candidate.eligible),
+                "managed execution ChildOrchestrator sibling must retain eligible Vibe candidates"
+            );
+            assert!(
+                execution_coord.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .any(|candidate| {
+                        candidate.candidate.runtime == "antigravity" && candidate.eligible
+                    }),
+                "managed execution ChildOrchestrator sibling must retain eligible Antigravity candidates"
             );
         }
         Ok(())
