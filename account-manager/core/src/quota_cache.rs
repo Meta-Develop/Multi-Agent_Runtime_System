@@ -1106,11 +1106,13 @@ fn parse_optional_reset_header(
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let trimmed = first.to_str().ok()?.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn parse_unit_fraction(raw: Option<&str>) -> Option<f32> {
@@ -1638,6 +1640,47 @@ mod tests {
             parse_retry_after_deadline(&dup_retry, StatusCode::TOO_MANY_REQUESTS, fixed_time()),
             None,
             "duplicate Retry-After headers must be ignored"
+        );
+
+        // Duplicate conflicting numeric utilization, limit, or remaining headers must be rejected.
+        let mut dup_remaining = HeaderMap::new();
+        dup_remaining.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("100"),
+        );
+        dup_remaining.append(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("90"),
+        );
+        dup_remaining.append(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("0"),
+        );
+        assert!(
+            parse_rate_limit_headers(
+                &dup_remaining,
+                "codex-a",
+                Some("gpt-5"),
+                StatusCode::OK,
+                fixed_time(),
+            )
+            .is_empty(),
+            "duplicate remaining headers must reject observation"
+        );
+
+        let mut dup_util = HeaderMap::new();
+        dup_util.append(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.10"),
+        );
+        dup_util.append(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.95"),
+        );
+        assert!(
+            parse_rate_limit_headers(&dup_util, "claude-a", None, StatusCode::OK, fixed_time())
+                .is_empty(),
+            "duplicate unified utilization headers must reject observation"
         );
     }
 

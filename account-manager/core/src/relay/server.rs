@@ -41,7 +41,7 @@ use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStat
 use crate::providers;
 use crate::quota_cache::{
     global_observed_quota_cache, parse_rate_limit_headers, parse_rate_limit_reset_deadline,
-    ObservedQuotaCache,
+    parse_retry_after_deadline, ObservedQuotaCache,
 };
 use crate::router::{
     reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
@@ -1712,13 +1712,14 @@ fn response_headers(upstream: &HeaderMap) -> HeaderMap {
 
 fn upstream_error(status: StatusCode, upstream_headers: &HeaderMap) -> Response<Body> {
     let mut response = json_error(status, "relay upstream returned an error");
-    if let Some(retry_after) = upstream_headers.get("retry-after").filter(|value| {
-        let value = value.as_bytes();
-        !value.is_empty() && value.len() <= 20 && value.iter().all(u8::is_ascii_digit)
-    }) {
-        response
-            .headers_mut()
-            .insert("retry-after", retry_after.clone());
+    let mut retry_values = upstream_headers.get_all(RETRY_AFTER).iter();
+    if let (Some(retry_after), None) = (retry_values.next(), retry_values.next()) {
+        let value = retry_after.as_bytes();
+        if !value.is_empty() && value.len() <= 20 && value.iter().all(u8::is_ascii_digit) {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, retry_after.clone());
+        }
     }
     response
 }
@@ -1729,12 +1730,8 @@ fn rate_limit_deadline(
     selection: &RouteSelection,
     observed_at: OffsetDateTime,
 ) -> OffsetDateTime {
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<i64>().ok())
-        .and_then(|seconds| observed_at.checked_add(TimeDuration::seconds(seconds)));
+    let retry_after =
+        parse_retry_after_deadline(headers, StatusCode::TOO_MANY_REQUESTS, observed_at);
     let prior_quota_reset = selection
         .quota_resets_at
         .filter(|reset| *reset > observed_at);
@@ -2454,5 +2451,17 @@ mod tests {
             reset_only_deadline,
             observed_at + TimeDuration::seconds(300)
         );
+
+        // Duplicate Retry-After headers (e.g. 86400 and 10) must be ignored rather than
+        // taking the first value, falling back to the 60s default cooldown.
+        let mut dup_retry = HeaderMap::new();
+        dup_retry.append(RETRY_AFTER, HeaderValue::from_static("86400"));
+        dup_retry.append(RETRY_AFTER, HeaderValue::from_static("10"));
+        let dup_deadline = rate_limit_deadline(&dup_retry, &[], &selection, observed_at);
+        assert_eq!(dup_deadline, observed_at + ROUTE_FALLBACK_THROTTLE);
+        assert!(upstream_error(StatusCode::TOO_MANY_REQUESTS, &dup_retry)
+            .headers()
+            .get(RETRY_AFTER)
+            .is_none());
     }
 }
