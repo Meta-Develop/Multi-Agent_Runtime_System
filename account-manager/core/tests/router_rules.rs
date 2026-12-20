@@ -1130,6 +1130,45 @@ fn duplicate_numeric_quota_headers_cannot_admit_quota_gated_route() {
         router.select_next(&rules, &accounts, &quotas, "gpt-5", 0, observed_at),
         Err(RouteError::NoEligibleRoute)
     );
+
+    // Conflicting cross-family headers (Anthropic 100% + OpenAI 10%) on the same
+    // response must also be rejected rather than admitting an 80% gated route.
+    let mut cross_family = HeaderMap::new();
+    cross_family.insert(
+        "anthropic-ratelimit-requests-limit",
+        HeaderValue::from_static("100"),
+    );
+    cross_family.insert(
+        "anthropic-ratelimit-requests-remaining",
+        HeaderValue::from_static("0"),
+    );
+    cross_family.insert(
+        "x-ratelimit-limit-requests",
+        HeaderValue::from_static("100"),
+    );
+    cross_family.insert(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("90"),
+    );
+    let parsed_cross = parse_rate_limit_headers(
+        &cross_family,
+        "acct-1",
+        Some("gpt-5"),
+        StatusCode::OK,
+        observed_at,
+    );
+    assert!(parsed_cross.is_empty());
+    assert_eq!(
+        router.select_next(
+            &rules,
+            &accounts,
+            &[available("codex-cli", parsed_cross)],
+            "gpt-5",
+            0,
+            observed_at,
+        ),
+        Err(RouteError::NoEligibleRoute)
+    );
 }
 
 #[tokio::test]

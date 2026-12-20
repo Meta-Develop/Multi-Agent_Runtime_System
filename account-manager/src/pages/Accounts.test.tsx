@@ -1128,6 +1128,42 @@ describe('Accounts page', () => {
     )
   })
 
+  it('forwards expectedIncarnation on launch so a stale row cannot launch a switched account', async () => {
+    const user = userEvent.setup()
+    const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
+      providerId: 'claude-code',
+      accountId: 'work',
+      processId: 7777,
+    }))
+    stubInvoke({
+      providers: [launchProviderDescriptor('claude-code', 'Claude Code')],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'claude-code',
+              label: 'Work',
+              authKind: 'oauth',
+              isSelectedForLaunch: true,
+              accountIncarnation: 'inc-work-0001',
+            }),
+          ],
+        }),
+      ],
+      launch,
+    })
+    renderApp()
+
+    await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
+
+    expect(callsOf('launch_provider')).toHaveLength(1)
+    expect(callsOf('launch_provider')[0]?.[1]).toEqual({
+      providerId: 'claude-code',
+      expectedIncarnation: 'inc-work-0001',
+    })
+  })
+
   it('reports launch refusal without claiming an external session changed', async () => {
     const user = userEvent.setup()
     stubInvoke({

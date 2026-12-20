@@ -146,10 +146,19 @@ export function observeAccount(
 /**
  * Launches only the account already selected in Rust-owned metadata. Account
  * ids, programs, arguments, environment names, paths, and secret values are
- * deliberately absent from this IPC boundary.
+ * deliberately absent from this IPC boundary. When `expectedIncarnation` is
+ * supplied, Rust refuses to launch if selection moved to a different binding.
  */
-export function launchProvider(providerId: string): Promise<LaunchedProcess> {
-  return invoke<LaunchedProcess>('launch_provider', { providerId })
+export function launchProvider(
+  providerId: string,
+  expectedIncarnation?: string,
+): Promise<LaunchedProcess> {
+  return invoke<LaunchedProcess>(
+    'launch_provider',
+    expectedIncarnation === undefined
+      ? { providerId }
+      : { providerId, expectedIncarnation },
+  )
 }
 
 /** Queries only a handle retained by this desktop process. */

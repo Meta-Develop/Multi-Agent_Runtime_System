@@ -137,3 +137,52 @@ fn launch_reaper_retains_exact_selected_use_lease() {
     }
     registry.finish_delete(PROVIDER, "work").unwrap();
 }
+
+#[test]
+fn launch_fenced_refuses_stale_incarnation_when_selection_switched() {
+    let directory = tempfile::tempdir().unwrap();
+    let adapter = ProbeAdapter {
+        directory: directory.path().to_path_buf(),
+    };
+    let registry = crate::account_authority::StoredAccountRegistry::new(
+        directory.path().join("accounts.json"),
+    );
+    for id in ["work", "other"] {
+        registry
+            .begin_add(
+                PROVIDER,
+                id,
+                id,
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .unwrap();
+        registry.complete_add(PROVIDER, id).unwrap();
+    }
+    registry.select_complete(PROVIDER, "work").unwrap();
+    let work_incarnation = registry
+        .selected_binding(PROVIDER)
+        .unwrap()
+        .unwrap()
+        .account_incarnation;
+    // Another client switches selection from `work` to `other`.
+    registry.select_complete(PROVIDER, "other").unwrap();
+
+    let service = ManagedLaunchService::new(AccountAuthority::InProcess(registry));
+    let err = service
+        .start_fenced(&adapter, Some(&work_incarnation))
+        .expect_err("stale incarnation must refuse to launch switched account");
+    assert!(
+        matches!(err, Error::StaleSelection { ref provider } if provider == PROVIDER),
+        "expected StaleSelection, got {err:?}"
+    );
+    assert!(
+        !directory.path().join("ready").exists(),
+        "stale launch refusal must not spawn the switched account"
+    );
+
+    let blank_err = service
+        .start_fenced(&adapter, Some("   "))
+        .expect_err("blank expected incarnation must fail closed");
+    assert!(matches!(blank_err, Error::StaleSelection { .. }));
+}

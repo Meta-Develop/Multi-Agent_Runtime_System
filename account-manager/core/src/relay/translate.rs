@@ -1653,6 +1653,12 @@ pub fn translate_image_request(
             "Anthropic Messages has no image-generation endpoint",
         ));
     }
+    if resolve_reasoning(None, context).is_some() {
+        return Err(reject(
+            "reasoning",
+            "image generation has no reasoning-budget field",
+        ));
+    }
     if from == to {
         let mut root = parse_object(body)?;
         let output = if let Some(target_model) = context.target_model {
