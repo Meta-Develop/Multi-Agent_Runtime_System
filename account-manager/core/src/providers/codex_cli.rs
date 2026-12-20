@@ -57,6 +57,19 @@ impl std::fmt::Debug for TestPathHook {
     }
 }
 
+/// Outcome of a verified managed Codex quota probe, carrying the backing
+/// `auth.json` SHA-256 fingerprint so callers can invalidate cached predecessor
+/// observations whenever credentials disappear or change.
+#[derive(Debug)]
+pub enum ManagedQuotaObservation {
+    Verified {
+        snapshots: Vec<crate::model::QuotaSnapshot>,
+        plan_label: Option<String>,
+        auth_fingerprint: [u8; 32],
+    },
+    Unverified,
+}
+
 /// Ambient Codex quota observation paired with its atomically verified active
 /// owner `(account_id, account_incarnation)`.
 #[derive(Debug, Default)]
@@ -446,37 +459,61 @@ impl CodexCliAdapter {
     }
 
     /// Collect rate-limit snapshots and plan label in one bounded probe for a
+    /// complete managed Codex account, returning [`ManagedQuotaObservation::Unverified`]
+    /// whenever the backing `auth.json` is absent or changes during the probe so
+    /// callers can invalidate any cached predecessor quota.
+    pub fn quota_and_plan_for_account_verified(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<ManagedQuotaObservation> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Ok(ManagedQuotaObservation::Unverified);
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(ManagedQuotaObservation::Unverified);
+        };
+        let home = managed_account_dir(&data_dir, self.id(), &account.id);
+        let Some(before_fp) = self.validate_managed_quota_home(account, &home)? else {
+            return Ok(ManagedQuotaObservation::Unverified);
+        };
+        let (mut snapshots, plan_label) =
+            self.probe_rate_limits_at(&account.id, &home, deadline)?;
+        let Some(after_fp) = self.validate_managed_quota_home(account, &home)? else {
+            return Ok(ManagedQuotaObservation::Unverified);
+        };
+        if before_fp != after_fp {
+            return Ok(ManagedQuotaObservation::Unverified);
+        }
+        for snapshot in &mut snapshots {
+            snapshot.account_incarnation = Some(account.account_incarnation.clone());
+        }
+        Ok(ManagedQuotaObservation::Verified {
+            snapshots,
+            plan_label,
+            auth_fingerprint: before_fp,
+        })
+    }
+
+    /// Collect rate-limit snapshots and plan label in one bounded probe for a
     /// complete managed Codex account, enforcing an optional absolute `deadline`.
     pub fn quota_and_plan_for_account_bounded(
         &self,
         account: &StoredAccountMetadata,
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
-        if account.provider_id != self.id()
-            || !account_id_is_safe(&account.id)
-            || account.state != StoredAccountState::Complete
-            || account.material != StoredAccountMaterial::VendorHome
-        {
-            return Ok((Vec::new(), None));
+        match self.quota_and_plan_for_account_verified(account, deadline)? {
+            ManagedQuotaObservation::Verified {
+                snapshots,
+                plan_label,
+                ..
+            } => Ok((snapshots, plan_label)),
+            ManagedQuotaObservation::Unverified => Ok((Vec::new(), None)),
         }
-        let Some(data_dir) = self.resolved_data_dir() else {
-            return Ok((Vec::new(), None));
-        };
-        let home = managed_account_dir(&data_dir, self.id(), &account.id);
-        let Some(before_fp) = self.validate_managed_quota_home(account, &home)? else {
-            return Ok((Vec::new(), None));
-        };
-        let (mut snapshots, plan) = self.probe_rate_limits_at(&account.id, &home, deadline)?;
-        let Some(after_fp) = self.validate_managed_quota_home(account, &home)? else {
-            return Ok((Vec::new(), None));
-        };
-        if before_fp != after_fp {
-            return Ok((Vec::new(), None));
-        }
-        for snapshot in &mut snapshots {
-            snapshot.account_incarnation = Some(account.account_incarnation.clone());
-        }
-        Ok((snapshots, plan))
     }
 
     fn probe_rate_limits_at(
@@ -1098,167 +1135,187 @@ impl CodexCliAdapter {
         // never silently falls back to unregistered legacy tokens.
         let _initial_rows = registry.provider_accounts_snapshot(self.id())?;
 
-        let root = data_dir.join("accounts").join(self.id());
-        let mut slots = Vec::new();
-        let mut seen_disk_ids = std::collections::HashSet::new();
-        match fs::read_dir(&root) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|error| {
-                        self.config_read(format!("{} ({})", root.display(), error.kind()))
-                    })?;
-                    let name = entry.file_name();
-                    let Some(account_id) = name.to_str() else {
-                        continue;
-                    };
-                    if !account_id_is_safe(account_id) {
-                        continue;
-                    }
-                    // `DirEntry::file_type` does not follow symlinks. A file or
-                    // a planted symlink in this tree is not a stored account;
-                    // following the link would let it impersonate another slot
-                    // or the live home.
-                    let file_type = entry.file_type().map_err(|error| {
-                        self.config_read(format!("{} ({})", root.display(), error.kind()))
-                    })?;
-                    if !file_type.is_dir() {
-                        continue;
-                    }
-                    seen_disk_ids.insert(account_id.to_string());
-                    let dir = managed_account_dir(&data_dir, self.id(), account_id);
-                    let Some((observed, registered)) =
-                        self.observe_consistent_managed_slot(&dir, &registry, account_id)?
-                    else {
-                        continue;
-                    };
-                    if let Some(binding) = &registered {
-                        if binding.state != StoredAccountState::Complete {
+        for attempt in 0..2 {
+            let root = data_dir.join("accounts").join(self.id());
+            let mut slots = Vec::new();
+            let mut seen_disk_ids = std::collections::HashSet::new();
+            match fs::read_dir(&root) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(|error| {
+                            self.config_read(format!("{} ({})", root.display(), error.kind()))
+                        })?;
+                        let name = entry.file_name();
+                        let Some(account_id) = name.to_str() else {
+                            continue;
+                        };
+                        if !account_id_is_safe(account_id) {
+                            continue;
+                        }
+                        // `DirEntry::file_type` does not follow symlinks. A file or
+                        // a planted symlink in this tree is not a stored account;
+                        // following the link would let it impersonate another slot
+                        // or the live home.
+                        let file_type = entry.file_type().map_err(|error| {
+                            self.config_read(format!("{} ({})", root.display(), error.kind()))
+                        })?;
+                        if !file_type.is_dir() {
+                            continue;
+                        }
+                        seen_disk_ids.insert(account_id.to_string());
+                        let dir = managed_account_dir(&data_dir, self.id(), account_id);
+                        let Some((observed, registered)) =
+                            self.observe_consistent_managed_slot(&dir, &registry, account_id)?
+                        else {
+                            continue;
+                        };
+                        if let Some(binding) = &registered {
+                            if binding.state != StoredAccountState::Complete {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: observed.token,
+                                    registered,
+                                });
+                                continue;
+                            }
+                        }
+                        let Some(bytes) = observed.files.into_iter().next().flatten() else {
                             slots.push(ManagedSlot::Incomplete {
                                 account_id: account_id.to_string(),
                                 legacy_token: observed.token,
                                 registered,
                             });
                             continue;
-                        }
-                    }
-                    let Some(bytes) = observed.files.into_iter().next().flatten() else {
-                        slots.push(ManagedSlot::Incomplete {
+                        };
+                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                            continue;
+                        };
+                        let Some(object) = value.as_object() else {
+                            continue;
+                        };
+                        slots.push(ManagedSlot::Complete {
                             account_id: account_id.to_string(),
+                            bytes,
+                            object: object.clone(),
                             legacy_token: observed.token,
                             registered,
                         });
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                        continue;
-                    };
-                    let Some(object) = value.as_object() else {
-                        continue;
-                    };
-                    slots.push(ManagedSlot::Complete {
-                        account_id: account_id.to_string(),
-                        bytes,
-                        object: object.clone(),
-                        legacy_token: observed.token,
-                        registered,
-                    });
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(self.config_read(format!("{} ({})", root.display(), error.kind())));
                 }
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(self.config_read(format!("{} ({})", root.display(), error.kind())));
-            }
-        }
-        slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
+            slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
 
-        let mut claimed_active = false;
-        let mut accounts = Vec::with_capacity(slots.len());
-        for slot in slots {
-            match slot {
-                ManagedSlot::Incomplete {
-                    account_id,
-                    legacy_token,
-                    registered,
-                } => {
-                    let mut account = incomplete_account(self.id(), &account_id);
-                    if let Some(binding) = registered {
-                        account.label = binding.label;
-                        account.auth_kind = binding.auth_kind;
-                        account.account_incarnation = Some(binding.incarnation);
-                    } else {
-                        account.account_incarnation = Some(legacy_token);
-                    }
-                    accounts.push(account);
-                }
-                ManagedSlot::Complete {
-                    account_id,
-                    bytes,
-                    object,
-                    legacy_token,
-                    registered,
-                } => {
-                    let is_active = live_bytes == Some(bytes.as_slice()) && !claimed_active;
-                    if is_active {
-                        claimed_active = true;
-                    }
-                    let mut account = account_from_auth(
-                        self.id(),
-                        &account_id,
-                        &account_id,
-                        &object,
-                        is_active,
-                        true,
-                    );
-                    if let Some(binding) = registered {
-                        account.is_selected_for_launch = binding.is_selected;
-                        account.account_incarnation = Some(binding.incarnation);
-                    } else {
-                        account.account_incarnation = Some(legacy_token);
-                    }
-                    accounts.push(account);
-                }
-            }
-        }
-
-        // Surface metadata-only registry rows (including interrupted `Deleting`
-        // tombstones whose backing directories were already removed) so the UI
-        // retains their registered incarnations for idempotent recovery.
-        let registered_after = registry.provider_accounts_snapshot(self.id())?;
-        for row in registered_after {
-            if seen_disk_ids.contains(&row.id) {
+            // Reconcile EVERY observed row against one single final provider
+            // snapshot so concurrent selection switches between slot reads can
+            // never surface two launch-selected accounts or stale bindings.
+            let final_rows = registry.provider_accounts_snapshot(self.id())?;
+            let any_changed = slots.iter().any(|slot| {
+                let final_binding = registered_binding_for(&final_rows, slot.account_id());
+                slot.registered() != final_binding.as_ref()
+            });
+            if any_changed && attempt == 0 {
                 continue;
             }
-            let dir = managed_account_dir(&data_dir, self.id(), &row.id);
-            let dir_absent = matches!(
-                fs::symlink_metadata(&dir),
-                Err(error) if error.kind() == ErrorKind::NotFound
-            );
-            if row.material == StoredAccountMaterial::CredentialStore
-                && row.state == StoredAccountState::Complete
-            {
-                accounts.push(Account {
-                    id: row.id,
-                    provider_id: self.id().to_string(),
-                    label: row.label,
-                    masked_identity: None,
-                    auth_kind: row.auth_kind,
-                    is_active: false,
-                    is_selected_for_launch: row.is_selected,
-                    is_stored: true,
-                    is_incomplete: false,
-                    expires_at: None,
-                    account_incarnation: Some(row.account_incarnation),
-                });
-            } else if dir_absent || row.material == StoredAccountMaterial::CredentialStore {
-                let mut account = incomplete_account(self.id(), &row.id);
-                account.label = row.label;
-                account.auth_kind = row.auth_kind;
-                account.account_incarnation = Some(row.account_incarnation);
-                accounts.push(account);
+
+            let mut claimed_active = false;
+            let mut accounts = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let final_binding = registered_binding_for(&final_rows, slot.account_id());
+                if slot.registered() != final_binding.as_ref() {
+                    // Still mutating on retry: discard inconsistent row rather than
+                    // returning mixed selection or incarnation state.
+                    continue;
+                }
+                match slot {
+                    ManagedSlot::Incomplete {
+                        account_id,
+                        legacy_token,
+                        registered,
+                    } => {
+                        let mut account = incomplete_account(self.id(), &account_id);
+                        if let Some(binding) = registered {
+                            account.label = binding.label;
+                            account.auth_kind = binding.auth_kind;
+                            account.account_incarnation = Some(binding.incarnation);
+                        } else {
+                            account.account_incarnation = Some(legacy_token);
+                        }
+                        accounts.push(account);
+                    }
+                    ManagedSlot::Complete {
+                        account_id,
+                        bytes,
+                        object,
+                        legacy_token,
+                        registered,
+                    } => {
+                        let is_active = live_bytes == Some(bytes.as_slice()) && !claimed_active;
+                        if is_active {
+                            claimed_active = true;
+                        }
+                        let mut account = account_from_auth(
+                            self.id(),
+                            &account_id,
+                            &account_id,
+                            &object,
+                            is_active,
+                            true,
+                        );
+                        if let Some(binding) = registered {
+                            account.is_selected_for_launch = binding.is_selected;
+                            account.account_incarnation = Some(binding.incarnation);
+                        } else {
+                            account.account_incarnation = Some(legacy_token);
+                        }
+                        accounts.push(account);
+                    }
+                }
             }
+
+            // Surface metadata-only registry rows (including interrupted `Deleting`
+            // tombstones whose backing directories were already removed) so the UI
+            // retains their registered incarnations for idempotent recovery.
+            for row in final_rows {
+                if seen_disk_ids.contains(&row.id) {
+                    continue;
+                }
+                let dir = managed_account_dir(&data_dir, self.id(), &row.id);
+                let dir_absent = matches!(
+                    fs::symlink_metadata(&dir),
+                    Err(error) if error.kind() == ErrorKind::NotFound
+                );
+                if row.material == StoredAccountMaterial::CredentialStore
+                    && row.state == StoredAccountState::Complete
+                {
+                    accounts.push(Account {
+                        id: row.id,
+                        provider_id: self.id().to_string(),
+                        label: row.label,
+                        masked_identity: None,
+                        auth_kind: row.auth_kind,
+                        is_active: false,
+                        is_selected_for_launch: row.is_selected,
+                        is_stored: true,
+                        is_incomplete: false,
+                        expires_at: None,
+                        account_incarnation: Some(row.account_incarnation),
+                    });
+                } else if dir_absent || row.material == StoredAccountMaterial::CredentialStore {
+                    let mut account = incomplete_account(self.id(), &row.id);
+                    account.label = row.label;
+                    account.auth_kind = row.auth_kind;
+                    account.account_incarnation = Some(row.account_incarnation);
+                    accounts.push(account);
+                }
+            }
+            accounts.sort_by(|left, right| left.id.cmp(&right.id));
+            return Ok(accounts);
         }
-        accounts.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(accounts)
+        Ok(Vec::new())
     }
 
     /// Prepare the per-account directory at `dir`.
@@ -1407,6 +1464,14 @@ impl ManagedSlot {
     fn account_id(&self) -> &str {
         match self {
             Self::Complete { account_id, .. } | Self::Incomplete { account_id, .. } => account_id,
+        }
+    }
+
+    fn registered(&self) -> Option<&RegisteredSlotBinding> {
+        match self {
+            Self::Complete { registered, .. } | Self::Incomplete { registered, .. } => {
+                registered.as_ref()
+            }
         }
     }
 }
@@ -1910,6 +1975,48 @@ impl ProviderAdapter for CodexCliAdapter {
         deadline: Option<std::time::Instant>,
     ) -> Result<(Vec<crate::model::QuotaSnapshot>, Option<String>)> {
         self.quota_and_plan_for_account_bounded(account, deadline)
+    }
+
+    fn validate_legacy_oauth_enrollment(&self, account_id: &str) -> Result<()> {
+        if !account_id_is_safe(account_id) {
+            return Err(self.config_read("legacy Codex account id is not a safe path component"));
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_read("managed Codex data directory is unavailable"));
+        };
+        let home = managed_account_dir(&data_dir, self.id(), account_id);
+        let dir_meta = fs::symlink_metadata(&home).map_err(|error| {
+            self.config_read(format!(
+                "managed codex home could not be inspected ({})",
+                error.kind()
+            ))
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(self.config_read("managed codex home is not a regular directory"));
+        }
+        let auth_path = home.join("auth.json");
+        let auth_meta = fs::symlink_metadata(&auth_path).map_err(|error| {
+            self.config_read(format!(
+                "managed codex auth.json could not be inspected ({})",
+                error.kind()
+            ))
+        })?;
+        if auth_meta.file_type().is_symlink() || !auth_meta.is_file() {
+            return Err(self.config_read("managed codex auth.json is not a regular file"));
+        }
+        let bytes = fs::read(&auth_path).map_err(|error| {
+            self.config_read(format!(
+                "managed codex auth.json could not be read ({})",
+                error.kind()
+            ))
+        })?;
+        let auth_kind = self.validate_codex_auth_document(&bytes, "managed codex auth.json")?;
+        if auth_kind != AuthKind::OAuth {
+            return Err(self.config_read(
+                "legacy Codex slot does not contain usable OAuth credential material",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
@@ -4814,6 +4921,70 @@ mod tests {
         assert!(
             plain_adapter.list_accounts().is_err(),
             "corrupted registry must fail closed instead of falling back to legacy tokens"
+        );
+    }
+
+    #[test]
+    fn two_slot_selection_switch_during_listing_never_returns_two_selected_accounts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry_path = paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(registry_path.clone());
+
+        for (id, suffix) in [("acct-a", "0001"), ("acct-b", "0002")] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            let slot_dir = data.join("accounts/codex-cli").join(id);
+            fs::create_dir_all(&slot_dir).expect("mkdir");
+            fs::write(
+                slot_dir.join("auth.json"),
+                format!(
+                    r#"{{"tokens":{{"access_token":"tok-{id}","account_id":"acct-{suffix}"}}}}"#
+                ),
+            )
+            .expect("write auth");
+            registry.complete_add("codex-cli", id).expect("complete");
+        }
+        registry
+            .select_complete("codex-cli", "acct-a")
+            .expect("select a");
+
+        // Switch selection from acct-a -> acct-b right after observing the first slot
+        // so without final-snapshot reconciliation both rows could appear selected.
+        let switched = Arc::new(AtomicBool::new(false));
+        let switched_for_hook = Arc::clone(&switched);
+        let reg_path_for_hook = registry_path.clone();
+        let mut adapter = CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |_slot| {
+            if !switched_for_hook.swap(true, Ordering::SeqCst) {
+                let reg =
+                    crate::account_authority::StoredAccountRegistry::new(reg_path_for_hook.clone());
+                reg.select_complete("codex-cli", "acct-b")
+                    .expect("switch to b");
+            }
+        })));
+
+        let accounts = adapter.list_accounts().expect("list during switch");
+        let selected: Vec<&str> = accounts
+            .iter()
+            .filter(|account| account.is_selected_for_launch)
+            .map(|account| account.id.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            vec!["acct-b"],
+            "listing must reconcile against one final snapshot and never expose two selected accounts"
         );
     }
 

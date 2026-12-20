@@ -325,10 +325,7 @@ fn applicable_quota(
         .snapshots
         .iter()
         .filter(|snapshot| {
-            let not_expired = snapshot.resets_at.as_deref().is_none_or(|value| {
-                OffsetDateTime::parse(value, &Rfc3339).is_ok_and(|reset| reset > now)
-            });
-            not_expired
+            !crate::quota_cache::snapshot_is_expired_at(snapshot, now)
                 && snapshot.account_id == account_id
                 && snapshot
                     .model

@@ -23,7 +23,7 @@ use crate::login::{
     LoginAccountBinding, LoginAuthorization, LoginBrowserMode, LoginHandle, LoginStartRequest,
     LoginStatus,
 };
-use crate::model::{AuthKind, StoredAccountState};
+use crate::model::AuthKind;
 use crate::providers::{observe_selected_account_with_deadline, ProviderAdapter};
 use crate::storage::CredentialStore;
 
@@ -1155,28 +1155,12 @@ fn selection_set(
             "selection.set requires providerId, accountId, and accountIncarnation",
         );
     }
-    let account = match ctx.registry.account(provider_id, account_id) {
-        Ok(account) => account,
-        Err(error) => return map_core_error(request_id, &error),
-    };
-    if account.account_incarnation != account_incarnation {
-        return AuthorityResponse::error(
-            request_id,
-            ErrorCode::StaleAccount,
-            "account incarnation does not match",
-        );
-    }
-    if account.state != StoredAccountState::Complete {
-        return AuthorityResponse::error(
-            request_id,
-            ErrorCode::UnknownAccount,
-            "account is not a complete selectable account",
-        );
-    }
-    match ctx
-        .registry
-        .select_complete_revision(provider_id, account_id, Some(selection_revision))
-    {
+    match ctx.registry.select_complete_fenced(
+        provider_id,
+        account_id,
+        Some(account_incarnation),
+        Some(selection_revision),
+    ) {
         Ok(binding) => AuthorityResponse::result(
             request_id,
             serde_json::json!({
