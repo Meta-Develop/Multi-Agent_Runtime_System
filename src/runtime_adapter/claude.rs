@@ -210,14 +210,7 @@ impl ClaudeManagedLaunchContract {
     }
 
     pub(crate) const fn capabilities(self) -> RuntimeCapabilities {
-        RuntimeCapabilities {
-            blocking_pre_action_callback: BlockingPreActionCallback::None,
-            writable_workspace: WorkspaceWritability::Partial,
-            side_effect_confinement: SideEffectConfinement::Verified,
-            model_catalog: ModelCatalogSource::OperatorDeclared,
-            usage_reporting: UsageReporting::PerTurn,
-            session_resume: SessionResume::Unsupported,
-        }
+        RuntimeCapabilities::CLAUDE_CODE_MANAGED
     }
 }
 
