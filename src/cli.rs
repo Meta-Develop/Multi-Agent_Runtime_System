@@ -3130,10 +3130,10 @@ fn run_supervise_command(
                     guard
                 })
             } else if additional_runtime_bins.is_empty() && args.only_runtime.is_none() {
-                let explicit_adapter_runtime_bin =
-                    options.runtime.is_adapter_subprocess() && supplied_runtime_bin.is_some();
                 #[cfg(target_os = "linux")]
                 {
+                    let explicit_adapter_runtime_bin =
+                        options.runtime.is_adapter_subprocess() && supplied_runtime_bin.is_some();
                     if options.runtime != supervise::SupervisorRuntime::Fake {
                         let discovered = discover_installed_secondary_runtimes(
                             &options.repo,
@@ -3179,20 +3179,7 @@ fn run_supervise_command(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    if explicit_adapter_runtime_bin {
-                        let primary = supplied_runtime_bin
-                            .as_deref()
-                            .context("explicit adapter runtime override requires --runtime-bin")?;
-                        Some(supervise::bind_explicit_runtime_executables(
-                            &options.repo,
-                            &options.run_id,
-                            options.runtime,
-                            primary,
-                            &[],
-                        )?)
-                    } else {
-                        None
-                    }
+                    None
                 }
             } else {
                 let primary = supplied_runtime_bin
@@ -4338,7 +4325,7 @@ fn parse_strict_rfc3339_unix_seconds(raw: &str) -> Option<i64> {
     let rest = &raw[19..];
     let tz = if let Some(after_dot) = rest.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if frac_len == 0 || frac_len > 9 {
+        if frac_len == 0 {
             return None;
         }
         &after_dot[frac_len..]
@@ -9191,6 +9178,8 @@ mod cli_integration_tests {
             br#"{"access_token":"bad-expiry","expires_at":"not-a-timestamp"}"#,
             br#"{"access_token":"malformed-frac","expires_at":"2099-01-01T00:00:00.invalidZ"}"#,
             br#"{"access_token":"empty-frac","expires_at":"2099-01-01T00:00:00.Z"}"#,
+            br#"{"access_token":"invalid-leap-second","expires_at":"2099-01-01T12:34:60Z"}"#,
+            br#"{"access_token":"non-month-end-leap","expires_at":"2099-01-01T23:59:60Z"}"#,
             br#"{"access_token":"missing-tz","expires_at":"2099-01-01T00:00:00"}"#,
             br#"{"access_token":"date-only","expires_at":"2099-01-01"}"#,
             br#"{"access_token":"quoted","expires_at":"\"2099-01-01T00:00:00Z\""}"#,
@@ -9234,16 +9223,25 @@ mod cli_integration_tests {
             now
         ));
 
-        let with_rfc3339_frac = tempfile::tempdir()?;
-        std::fs::create_dir_all(with_rfc3339_frac.path().join(".gemini"))?;
-        std::fs::write(
-            with_rfc3339_frac.path().join(".gemini/oauth_creds.json"),
-            br#"{"access_token":"valid-frac","expires_at":"2099-01-01T00:00:00.123456Z"}"#,
-        )?;
-        assert!(antigravity_local_auth_present_at(
-            with_rfc3339_frac.path(),
-            now
-        ));
+        for valid_rfc3339 in [
+            br#"{"access_token":"valid-frac","expires_at":"2099-01-01T00:00:00.123456Z"}"#
+                .as_slice(),
+            br#"{"access_token":"long-frac","expires_at":"2099-01-01T00:00:00.1234567890Z"}"#,
+            br#"{"access_token":"valid-leap-utc","expires_at":"2099-06-30T23:59:60Z"}"#,
+            br#"{"access_token":"valid-leap-offset","expires_at":"2099-07-01T08:59:60+09:00"}"#,
+        ] {
+            let with_rfc3339 = tempfile::tempdir()?;
+            std::fs::create_dir_all(with_rfc3339.path().join(".gemini"))?;
+            std::fs::write(
+                with_rfc3339.path().join(".gemini/oauth_creds.json"),
+                valid_rfc3339,
+            )?;
+            assert!(
+                antigravity_local_auth_present_at(with_rfc3339.path(), now),
+                "valid RFC 3339 oauth fixture must be accepted: {}",
+                String::from_utf8_lossy(valid_rfc3339)
+            );
+        }
 
         let with_oauth = tempfile::tempdir()?;
         std::fs::create_dir_all(with_oauth.path().join(".gemini"))?;

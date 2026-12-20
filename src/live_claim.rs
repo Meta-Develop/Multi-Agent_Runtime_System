@@ -3263,11 +3263,15 @@ pub(crate) fn parse_timestamp_seconds(value: &str) -> Result<i64> {
         .and_then(|value| value.checked_add(i64::from(minute) * 60))
         .and_then(|value| value.checked_add(i64::from(second)))
         .context("timestamp overflow")?;
-    days_from_civil(year, month, day)
+    let seconds = days_from_civil(year, month, day)
         .checked_mul(86_400)
         .and_then(|value| value.checked_add(day_seconds))
         .and_then(|value| value.checked_sub(i64::from(offset_seconds)))
-        .context("timestamp overflow")
+        .context("timestamp overflow")?;
+    if second == 60 && !format_epoch_seconds(seconds).ends_with("-01T00:00:00Z") {
+        bail!("leap second is only valid at month-end 23:59:60 UTC");
+    }
+    Ok(seconds)
 }
 
 fn parse_canonical_timestamp_seconds(value: &str) -> Result<i64> {
