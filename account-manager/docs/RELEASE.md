@@ -66,8 +66,7 @@ in the tree.
 ## Security releases
 
 A fix for a credential-exposure issue ships as a patch release on its own, ahead
-of any queued feature work, with the advisory published at the same time. See
-[`../SECURITY.md`](../SECURITY.md).
+of any queued feature work, with the advisory published at the same time.
 
 ## Pre-1.0 caveat
 
