@@ -307,6 +307,7 @@ pub(super) fn execute_nested_worker_attempt(
             context,
             outcome,
             &mut policy,
+            &preflight.assignment.id,
             worker_id,
             parent_attempt.saturating_add(1),
         )?;

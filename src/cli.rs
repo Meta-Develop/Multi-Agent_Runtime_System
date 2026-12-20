@@ -4327,6 +4327,7 @@ fn is_usable_antigravity_oauth_creds_file_at(path: &Path, now_unix_seconds: i64)
     if !has_access_token {
         return false;
     }
+    let mut saw_expiry = false;
     for expiry_key in ["expiry_date", "expires_at"] {
         if let Some(expiry_val) = object.get(expiry_key).filter(|val| !val.is_null()) {
             let Some(expiry_secs) = oauth_expiry_unix_seconds(expiry_val) else {
@@ -4335,9 +4336,10 @@ fn is_usable_antigravity_oauth_creds_file_at(path: &Path, now_unix_seconds: i64)
             if expiry_secs <= now_unix_seconds {
                 return false;
             }
+            saw_expiry = true;
         }
     }
-    true
+    saw_expiry
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -9112,6 +9114,8 @@ mod cli_integration_tests {
             br#"{"signed_in":false,"access_token":"present"}"#,
             br#"{"unrelated":"nonempty"}"#,
             br#"{"id_token":"eyJhbGciOiJSUzI1NiJ9.payload.sig"}"#,
+            br#"{"access_token":"missing-expiry"}"#,
+            br#"{"access_token":"null-expiry","expiry_date":null,"expires_at":null}"#,
             br#"{"access_token":"expired-s","expires_at":1749999999}"#,
             br#"{"access_token":"expired-ms","expiry_date":1749999999000}"#,
             br#"{"access_token":"expired-rfc3339","expires_at":"2020-01-01T00:00:00Z"}"#,

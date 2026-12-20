@@ -680,6 +680,7 @@ pub(super) struct SupervisorSelectionPreflightFailure {
 pub(super) struct SupervisorAutomaticSelectionState {
     decisions: BTreeMap<AgentRole, SelectionProvenance>,
     base_forbidden_runtimes: BTreeMap<AgentRole, BTreeSet<String>>,
+    base_pools: BTreeMap<AgentRole, Vec<RuntimePoolState>>,
     assignment_shapes: AssignmentSelectionShapes,
     history: Option<FrozenOutcomeHistory>,
     advertised: AdvertisedCatalogSet,
@@ -696,6 +697,7 @@ impl PartialEq for SupervisorAutomaticSelectionState {
     fn eq(&self, other: &Self) -> bool {
         self.decisions == other.decisions
             && self.base_forbidden_runtimes == other.base_forbidden_runtimes
+            && self.base_pools == other.base_pools
             && self.assignment_shapes == other.assignment_shapes
             && self.history == other.history
             && self.advertised == other.advertised
@@ -1257,8 +1259,10 @@ fn initialize_supervisor_selection_with_task_binding(
         None => super::account_quota::capture()?,
     };
     let mut base_forbidden_runtimes = BTreeMap::new();
+    let mut base_pools = BTreeMap::new();
     for role in roles.iter().copied() {
         let mut role_base_forbidden = None;
+        let mut role_base_pools = None;
         let result = (|| -> Result<_> {
             let (debug_override, _) = authored_role_selection(plan, role, runtime)?;
             let mut input = selection_input_for_role_with_assessment_and_accounts(
@@ -1357,6 +1361,7 @@ fn initialize_supervisor_selection_with_task_binding(
                 }
             }
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
+            role_base_pools = Some(input.pools.clone());
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
                 enforce_source_input_capable_researcher_selection(
@@ -1383,6 +1388,16 @@ fn initialize_supervisor_selection_with_task_binding(
                     .unwrap_or(requested_runtime)
                     .to_owned();
                 shared.constrain_weekly_selection(&mut input, &source_runtime, now);
+                if quota_ledger.is_none() {
+                    if let Some(pools) = role_base_pools.as_mut() {
+                        shared.constrain_weekly_pools(
+                            pools,
+                            input.quota_source.as_ref(),
+                            &source_runtime,
+                            now,
+                        );
+                    }
+                }
             }
             let routing_policy = frozen_policy.as_ref().map(|frozen| {
                 crate::selection::routing_policy::RoutingPolicyReceipt {
@@ -1398,6 +1413,9 @@ fn initialize_supervisor_selection_with_task_binding(
         })();
         if let Some(forbidden) = role_base_forbidden {
             base_forbidden_runtimes.insert(role, forbidden);
+        }
+        if let Some(pools) = role_base_pools {
+            base_pools.insert(role, pools);
         }
         match result {
             Ok(input) => {
@@ -1529,6 +1547,7 @@ fn initialize_supervisor_selection_with_task_binding(
         .transpose()?;
     if let Some(state) = automatic_state.as_mut() {
         state.base_forbidden_runtimes = base_forbidden_runtimes;
+        state.base_pools = base_pools;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
     }
@@ -1585,6 +1604,7 @@ impl SupervisorAutomaticSelectionState {
         Ok(Self {
             decisions: by_role,
             base_forbidden_runtimes: BTreeMap::new(),
+            base_pools: BTreeMap::new(),
             assignment_shapes: AssignmentSelectionShapes::default(),
             history: None,
             advertised,
@@ -1675,6 +1695,10 @@ impl SupervisorAutomaticSelectionState {
         Ok(bindings)
     }
 
+    pub(super) fn expected_top_level_assignment_id(&self, index: usize) -> Option<&str> {
+        self.assignment_shapes.top_level_assignment_id_at(index)
+    }
+
     /// Commit one completed assignment's automatic-selection events atomically.
     ///
     /// Concurrent assignments intentionally start from independent clones of the
@@ -1682,20 +1706,49 @@ impl SupervisorAutomaticSelectionState {
     /// scheduler in stable schedule-index order, so the first event for a role can
     /// branch from a choice other than the manager's state at commit time. Events
     /// within one assignment must still form an exact previous-choice chain.
+    #[cfg(test)]
     pub(super) fn commit_completed_selection_events(
         &mut self,
         runtime: SupervisorRuntime,
+        events: &[SupervisorSelectionEvent],
+    ) -> Result<SupervisorExecutableSelectionBindings> {
+        self.commit_completed_selection_events_for_assignment(runtime, None, events)
+    }
+
+    pub(super) fn commit_completed_selection_events_for_assignment(
+        &mut self,
+        runtime: SupervisorRuntime,
+        expected_root_assignment_id: Option<&str>,
         events: &[SupervisorSelectionEvent],
     ) -> Result<SupervisorExecutableSelectionBindings> {
         if events.is_empty() {
             return Ok(SupervisorExecutableSelectionBindings::default());
         }
 
-        let root_assignment_id = events[0]
+        let first_event_id = events[0]
             .assignment_id
             .as_deref()
             .filter(|assignment_id| !assignment_id.is_empty())
             .context("completed automatic-selection event has no assignment identity")?;
+        let root_assignment_id = match expected_root_assignment_id {
+            Some(expected) if !expected.is_empty() => expected,
+            Some(_) => {
+                bail!("completed automatic-selection expected root assignment identity is empty")
+            }
+            None => first_event_id,
+        };
+        if self
+            .assignment_shapes
+            .has_registered_top_level_assignments()
+            && !self
+                .assignment_shapes
+                .has_top_level_assignment(root_assignment_id)
+        {
+            bail!(
+                "completed selection root assignment '{}' is not a registered top-level assignment",
+                root_assignment_id
+            );
+        }
         let mut root_events = Vec::new();
         let mut child_chains = BTreeMap::<&str, Vec<&SupervisorSelectionEvent>>::new();
         for event in events {
@@ -1707,8 +1760,10 @@ impl SupervisorAutomaticSelectionState {
             if event_id == root_assignment_id {
                 root_events.push(event);
             } else if event.role == AgentRole::Worker
-                && self.assignment_shapes.parent_of_nested_worker(event_id)
-                    == Some(root_assignment_id)
+                && event.primary_cause == SupervisorSelectionEventCause::Retry
+                && self
+                    .assignment_shapes
+                    .is_nested_worker_of(root_assignment_id, event_id)
             {
                 child_chains.entry(event_id).or_default().push(event);
             } else {
@@ -1723,6 +1778,7 @@ impl SupervisorAutomaticSelectionState {
 
         let mut next_decisions = self.decisions.clone();
         let mut root_previous = BTreeMap::<AgentRole, CandidateKey>::new();
+        let mut root_worker_by_attempt = Vec::<(usize, CandidateKey)>::new();
         let mut bindings = SupervisorExecutableSelectionBindings::default();
         let mut previous_key = None;
         for event in root_events {
@@ -1782,6 +1838,9 @@ impl SupervisorAutomaticSelectionState {
                     )
                 }
             };
+            if event.role == AgentRole::Worker {
+                root_worker_by_attempt.push((event.attempt, choice.candidate.clone()));
+            }
             root_previous.insert(event.role, choice.candidate.clone());
             bindings
                 .model_overrides
@@ -1798,9 +1857,10 @@ impl SupervisorAutomaticSelectionState {
             next_decisions.insert(event.role, event.provenance.clone());
         }
 
+        let mut predispatch_child_base: Option<CandidateKey> = None;
         for (child_assignment_id, mut child_events) in child_chains {
             child_events.sort_by_key(|event| (event.attempt, event.role));
-            let mut child_previous = root_previous.get(&AgentRole::Worker).cloned();
+            let mut child_previous: Option<CandidateKey> = None;
             let mut child_previous_key = None;
             for event in child_events {
                 let key = (event.attempt, event.role);
@@ -1813,8 +1873,11 @@ impl SupervisorAutomaticSelectionState {
                 }
                 child_previous_key = Some(key);
 
-                self.assignment_shapes
-                    .validate_event(child_assignment_id, event)?;
+                self.assignment_shapes.validate_nested_worker_event(
+                    root_assignment_id,
+                    child_assignment_id,
+                    event,
+                )?;
 
                 let normalized_role = role_for_task_profile(&event.provenance.normalized_task)?;
                 if normalized_role != event.role {
@@ -1836,19 +1899,43 @@ impl SupervisorAutomaticSelectionState {
                             child_assignment_id
                         )
                     })?;
-                if let Some(expected_previous) = child_previous.as_ref() {
-                    if supplied_previous != expected_previous {
+                let enclosing_parent_worker = root_worker_by_attempt
+                    .iter()
+                    .rev()
+                    .find(|(attempt, _)| *attempt <= event.attempt)
+                    .map(|(_, candidate)| candidate);
+                let expected_fresh_base =
+                    enclosing_parent_worker.or(predispatch_child_base.as_ref());
+                if let Some(last_child_choice) = child_previous.as_ref() {
+                    let matches_prior_child = supplied_previous == last_child_choice;
+                    let matches_enclosing_parent = expected_fresh_base == Some(supplied_previous);
+                    if !matches_prior_child && !matches_enclosing_parent {
                         bail!(
-                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' but recorded '{}:{}:{:?}'",
+                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' (or enclosing parent worker choice) but recorded '{}:{}:{:?}'",
                             child_assignment_id,
-                            expected_previous.runtime,
-                            expected_previous.model,
-                            expected_previous.effort,
+                            last_child_choice.runtime,
+                            last_child_choice.model,
+                            last_child_choice.effort,
                             supplied_previous.runtime,
                             supplied_previous.model,
                             supplied_previous.effort,
                         );
                     }
+                } else if let Some(expected_base) = expected_fresh_base {
+                    if supplied_previous != expected_base {
+                        bail!(
+                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' but recorded '{}:{}:{:?}'",
+                            child_assignment_id,
+                            expected_base.runtime,
+                            expected_base.model,
+                            expected_base.effort,
+                            supplied_previous.runtime,
+                            supplied_previous.model,
+                            supplied_previous.effort,
+                        );
+                    }
+                } else {
+                    predispatch_child_base = Some(supplied_previous.clone());
                 }
                 let choice = match executable_choice(&event.provenance, runtime, event.role)? {
                     ExecutableChoiceResolution::Executable(choice) => choice,
@@ -1904,6 +1991,7 @@ pub(super) fn reselect_roles_from_supplied_catalog_snapshot(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
     state: &mut SupervisorAutomaticSelectionState,
@@ -1914,6 +2002,33 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
     budget_signal: BudgetSignal,
     environment_rejections: &[TypedSelectorEnvironmentRejection],
     assignment_id: Option<&str>,
+    weekly_continuation_source: Option<SupervisorRuntime>,
+) -> Result<SupervisorReselection> {
+    reselect_assignment_from_supplied_catalog_snapshot_with_parent(
+        state,
+        runtime,
+        catalog,
+        roles,
+        retry_count,
+        budget_signal,
+        environment_rejections,
+        assignment_id,
+        None,
+        weekly_continuation_source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
+    state: &mut SupervisorAutomaticSelectionState,
+    runtime: SupervisorRuntime,
+    catalog: &RuntimeModelCatalog,
+    roles: &[AgentRole],
+    retry_count: u32,
+    budget_signal: BudgetSignal,
+    environment_rejections: &[TypedSelectorEnvironmentRejection],
+    assignment_id: Option<&str>,
+    nested_parent_id: Option<&str>,
     weekly_continuation_source: Option<SupervisorRuntime>,
 ) -> Result<SupervisorReselection> {
     let advertised = state.advertised.clone();
@@ -1933,9 +2048,12 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         })?;
         let mut input = previous.normalized_input.clone();
         if let Some(assignment_id) = assignment_id {
-            state
-                .assignment_shapes
-                .bind_input(assignment_id, role, &mut input)?;
+            state.assignment_shapes.bind_input_with_parent(
+                assignment_id,
+                nested_parent_id,
+                role,
+                &mut input,
+            )?;
             input.outcomes = state
                 .history
                 .as_ref()
@@ -1958,6 +2076,20 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         let constructed_count = constructed.len();
         append_vibe_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
         append_antigravity_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        if let Some(base_pools) = state.base_pools.get(&role) {
+            for pool in base_pools {
+                if constructed
+                    .iter()
+                    .any(|runtime_catalog| runtime_catalog.runtime == pool.runtime)
+                    && !input
+                        .pools
+                        .iter()
+                        .any(|existing| existing.runtime == pool.runtime)
+                {
+                    input.pools.push(pool.clone());
+                }
+            }
+        }
         if constructed.len() != constructed_count {
             let primary_pool = input
                 .pools
@@ -15027,6 +15159,39 @@ pub(super) mod tests {
         let mut research_state = research_resolution
             .automatic_state
             .context("research automatic state")?;
+        // Tag Grok's original base pool with distinctive provenance and grant
+        // grok-4.6 a Researcher (`review_gate`) class-fit entry so we verify
+        // both pool provenance restoration AND real candidate eligibility.
+        let grok_base_pool = research_state
+            .base_pools
+            .get_mut(&AgentRole::Researcher)
+            .and_then(|pools| pools.iter_mut().find(|pool| pool.runtime == "grok"))
+            .context("researcher base pools must retain original grok pool")?;
+        grok_base_pool.admission_provenance = "secondary-grok-account-provenance".to_string();
+        grok_base_pool.observation_revision = "grok-account-rev-42".to_string();
+        let expected_grok_provenance = grok_base_pool.admission_provenance.clone();
+        let expected_grok_revision = grok_base_pool.observation_revision.clone();
+        let researcher_decision = research_state
+            .decisions
+            .get_mut(&AgentRole::Researcher)
+            .context("researcher decision")?;
+        let grok_prior = researcher_decision
+            .normalized_input
+            .priors
+            .models
+            .iter_mut()
+            .find(|prior| prior.runtime == "grok" && prior.model == "grok-4.6")
+            .context("grok-4.6 prior")?;
+        grok_prior.class_fit.push(selection::ClassFitPrior {
+            task_class: JUDGMENT_SELECTION_TASK_CLASS.to_string(),
+            effort: SelectorEffort::Xhigh,
+            quality_basis_points: 9000,
+            sample_size: 4,
+            execution_cost_microunits: 80_000,
+            review_cost_microunits: 0,
+            rework_cost_microunits: 0,
+            rereview_cost_microunits: 0,
+        });
         let restricted = reselect_assignment_from_supplied_catalog_snapshot(
             &mut research_state,
             SupervisorRuntime::Codex,
@@ -15044,6 +15209,12 @@ pub(super) mod tests {
             .constraints
             .forbidden_runtimes
             .contains("grok"));
+        assert!(restricted.decisions[0]
+            .1
+            .candidate_set
+            .iter()
+            .filter(|candidate| candidate.candidate.runtime == "grok")
+            .all(|candidate| !candidate.eligible));
         let unrestricted = reselect_assignment_from_supplied_catalog_snapshot(
             &mut research_state,
             SupervisorRuntime::Codex,
@@ -15071,7 +15242,31 @@ pub(super) mod tests {
                 .constraints
                 .allowed_runtimes
                 .contains("grok"),
-            "sibling Researcher without source_inputs must restore Grok eligibility"
+            "sibling Researcher without source_inputs must restore Grok allowlist"
+        );
+        let restored_grok_pool = unrestricted.decisions[0]
+            .1
+            .normalized_input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "grok")
+            .context("sibling Researcher without source_inputs must restore Grok's pool")?;
+        assert!(restored_grok_pool.admission_open);
+        assert_eq!(
+            restored_grok_pool.admission_provenance, expected_grok_provenance,
+            "restored Grok admission pool must preserve original admission provenance"
+        );
+        assert_eq!(
+            restored_grok_pool.observation_revision, expected_grok_revision,
+            "restored Grok admission pool must preserve original observation revision"
+        );
+        assert!(
+            unrestricted.decisions[0]
+                .1
+                .candidate_set
+                .iter()
+                .any(|candidate| candidate.candidate.runtime == "grok" && candidate.eligible),
+            "sibling Researcher without source_inputs must have at least one eligible Grok candidate"
         );
         Ok(())
     }
