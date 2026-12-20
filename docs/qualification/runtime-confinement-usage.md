@@ -40,11 +40,14 @@ existing downstream checks.
 
 `UsageReporting` describes a protocol available to an admitted invocation; it
 is not a completeness, identity, billing, account-access or host-qualification
-receipt. Claude's exact managed contract already declares `PerTurn`. Cursor's
-managed row and Gemini's selected writable descriptor retain `None`: their
-parent-held observations are consumed through their existing private routes,
-and do not justify a new general usage claim. Missing values remain unknown;
-known floors and explicitly observed zeros remain distinguishable.
+receipt. Static `CURSOR`, `CLAUDE_CODE` and `GEMINI_CLI` rows remain
+`UsageReporting::None` and `SideEffectConfinement::Unverified`. Once per-launch
+selection, account binding and managed-bridge custody are proved, their
+per-launch descriptors (`CLAUDE_CODE_MANAGED`, `CURSOR_MANAGED`,
+`GEMINI_MANAGED`) declare `UsageReporting::PerTurn` and
+`SessionResume::Unsupported` to reflect their parent-held telemetry bridges
+without granting static admission or live qualification. Missing values remain
+unknown; known floors and explicitly observed zeros remain distinguishable.
 
 ## Cursor: pinned managed ACP lane
 

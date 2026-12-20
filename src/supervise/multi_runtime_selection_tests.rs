@@ -716,7 +716,34 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         &[SupervisorRuntime::Vibe, SupervisorRuntime::Antigravity],
     )?;
 
-    // 1. Built-in priors (sample_size=1) select candidate A (antigravity/gemini-4-carbon-medium).
+    // 1. Lower one Codex candidate's initial cost (with sample_size=1) so Codex wins
+    //    initially as candidate A with fully attested parent evidence, while Vibe and
+    //    Antigravity remain eligible alternatives to shift to after failures and rework.
+    let mut prior_models = selection::built_in_prior_dataset()?.models;
+    let codex_prior = prior_models
+        .iter_mut()
+        .find(|m| {
+            m.runtime == "codex"
+                && crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&m.model)
+                && m.class_fit.iter().any(|fit| {
+                    fit.task_class == "localized_code_change"
+                        && fit.effort == selection::ReasoningEffort::High
+                })
+        })
+        .context("built-in codex prior offered by codex cli")?;
+    let codex_prior_model = codex_prior.model.clone();
+    for fit in &mut codex_prior.class_fit {
+        if fit.task_class == "localized_code_change"
+            && fit.effort == selection::ReasoningEffort::High
+        {
+            fit.sample_size = 1;
+            fit.execution_cost_microunits = 5_000;
+            fit.review_cost_microunits = 2_000;
+            fit.rework_cost_microunits = 1_000;
+            fit.rereview_cost_microunits = 1_000;
+        }
+    }
+    let _priors = bind_custom_prior_models(&repo, prior_models)?;
     let mut plan = bounded_worker_plan()?;
     let resolution = resolve_for_plan(&mut plan)?;
     assert!(
@@ -731,8 +758,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         .context("initial Worker choice")?
         .candidate
         .clone();
-    assert_eq!(candidate_a.runtime, "antigravity");
-    assert_eq!(candidate_a.model, "gemini-4-carbon-medium");
+    assert_eq!(candidate_a.runtime, "codex");
+    assert_eq!(candidate_a.model, codex_prior_model);
     let baseline_posterior = initial_worker
         .candidate_set
         .iter()
@@ -761,41 +788,18 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
                                  failure_class: Option<selection::FailureClass>,
                                  rework_cost_microunits: u64|
      -> Result<()> {
-        // Drive the real production parent_attempt_observation() on an Antigravity stream-json capture.
-        let stream_bytes = [
-            serde_json::json!({
-                "event": "init",
-                "conversation_id": format!("conv-{assignment_id}-{attempt}"),
-                "init": {
-                    "model": candidate_a.model,
-                    "cwd": repo.display().to_string(),
-                    "tools": ["replace_file_content"]
-                }
-            })
-            .to_string(),
-            serde_json::json!({
-                "event": "result",
-                "result": {
-                    "conversation_id": format!("conv-{assignment_id}-{attempt}"),
-                    "status": "SUCCESS",
-                    "response": "{\"status\":\"succeeded\"}",
-                    "usage": {
-                        "input_tokens": 50_000,
-                        "output_tokens": 10_000,
-                        "total_tokens": 60_000
-                    }
-                }
-            })
-            .to_string(),
-        ]
-        .join("\n")
-        .into_bytes();
+        // Drive the real production parent_attempt_observation() on attested Codex parent evidence.
+        let effort_label = selector_effort_as_str(candidate_a.effort);
+        let usage_line =
+            r#"{"type":"turn.completed","usage":{"input_tokens":50000,"output_tokens":10000}}"#;
         let mut stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
-            &crate::process_runner::CapturedBytes::from_bytes_for_test(stream_bytes),
+            &crate::process_runner::CapturedBytes::from_bytes_for_test(
+                usage_line.as_bytes().to_vec(),
+            ),
         );
         stdout.target_launch_attempted = true;
-        let run = crate::external_agent::ExternalAgentRun {
-            command: vec!["/usr/local/bin/agy".to_string()],
+        let mut run = crate::external_agent::ExternalAgentRun {
+            command: vec!["/usr/local/bin/codex".to_string()],
             cwd: repo.clone(),
             timeout_seconds: 30,
             exit_code: Some(0),
@@ -819,8 +823,37 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
             grok_stream_usage_evidence: None,
             grok_acp_parent_evidence: None,
             cursor_managed_parent_evidence: None,
-            codex_parent_evidence: None,
+            codex_parent_evidence: Some(crate::external_agent::CodexParentEvidence {
+                codex_version: Some("0.144.4".to_string()),
+                thread_id: Some(format!("parent-codex-{assignment_id}-{attempt}")),
+                requested_model: Some(candidate_a.model.clone()),
+                requested_effort: Some(effort_label.to_string()),
+                rollout_model: crate::external_agent::CodexParentResolvedField::Known(
+                    candidate_a.model.clone(),
+                ),
+                rollout_effort: crate::external_agent::CodexParentResolvedField::Known(
+                    effort_label.to_string(),
+                ),
+                observed_model: crate::external_agent::CodexParentResolvedField::Known(
+                    candidate_a.model.clone(),
+                ),
+                observed_effort: crate::external_agent::CodexParentResolvedField::Known(
+                    effort_label.to_string(),
+                ),
+                server_rerouted_model: None,
+                model_mismatch: false,
+                turn_usage: crate::external_agent::CodexParentTurnUsage::Known {
+                    input_tokens: 50_000,
+                    output_tokens: 10_000,
+                    cached_input_tokens: 0,
+                    reasoning_output_tokens: 0,
+                },
+                resolution_status: crate::external_agent::CodexParentResolutionStatus::Complete
+                    .label()
+                    .to_string(),
+            }),
         };
+        run.retain_cli_parent_evidence_for_test(usage_line.as_bytes());
         let frozen_catalogs = frozen_catalogs.as_slice();
         // Without dated operator pricing, observed candidate is derived and cost stays honestly None.
         let (unpriced_obs, unpriced_cost) =
@@ -829,7 +862,7 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
                 AgentRole::Worker,
                 &candidate_a.runtime,
                 Some(&candidate_a.model),
-                Some(selector_effort_as_str(candidate_a.effort)),
+                Some(effort_label),
                 Some(frozen_catalogs),
                 &BTreeMap::new(),
             );
@@ -851,12 +884,12 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
                 AgentRole::Worker,
                 &candidate_a.runtime,
                 Some(&candidate_a.model),
-                Some(selector_effort_as_str(candidate_a.effort)),
+                Some(effort_label),
                 Some(frozen_catalogs),
                 &dated_pricing,
             );
         assert_eq!(observed_candidate.as_ref(), Some(&candidate_a));
-        let execution_cost_microunits = observed_exec_cost.context("derived antigravity cost")?;
+        let execution_cost_microunits = observed_exec_cost.context("derived codex cost")?;
 
         let evidence = super::super::outcome_history::AttemptOutcomeEvidence {
             pricing: Vec::new(),
@@ -1013,11 +1046,8 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         "reselection must shift away from degraded candidate A"
     );
     assert!(
-        matches!(
-            candidate_b.runtime.as_str(),
-            "vibe" | "antigravity" | "codex"
-        ),
-        "unexpected shifted Worker runtime: {}",
+        matches!(candidate_b.runtime.as_str(), "vibe" | "antigravity"),
+        "reselection must shift across runtimes away from codex: {}",
         candidate_b.runtime
     );
 

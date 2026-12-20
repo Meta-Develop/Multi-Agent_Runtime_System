@@ -5679,7 +5679,6 @@ fn observe_returned_attached_parent_run<'a>(
         Ok(usage_settlement) => match usage_settlement.role_sample(assignment.role, None) {
             Some(sample) => {
                 let usage = sample.usage;
-                let observed_model = sample.model.clone();
                 outcome.usage_samples.push(sample);
                 if let Err(error) = record_and_persist_live_invocation(
                     context.artifacts,
@@ -5689,7 +5688,7 @@ fn observe_returned_attached_parent_run<'a>(
                         attempt,
                         role: assignment.role,
                         runtime: prepared.launch_runtime,
-                        model: observed_model.as_deref(),
+                        model: prepared.command.model.as_deref(),
                         effort: prepared.command.reasoning_effort.as_deref(),
                         worktree_id: &preflight.worktree.name,
                         usage: Some(&usage),
