@@ -416,6 +416,68 @@ fn lost_start_reply_retries_frozen_binding_and_key() {
 }
 
 #[test]
+fn lost_start_reply_reconciles_and_unblocks_replacement_account_launch() {
+    let fixture = Fixture::new(false);
+    // Drop the reply for `work`'s launch while the remote child actually starts.
+    fixture.drop_reply.store(true, Ordering::SeqCst);
+    assert!(fixture.service.start(&fixture.adapter).is_err());
+    until(|| fixture.root.join("ready").exists());
+
+    // Switch selection to a replacement account `other` and call start_fenced with `other`'s incarnation.
+    fixture
+        .registry
+        .begin_add(
+            PROVIDER,
+            "other",
+            "Other",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    fixture.registry.complete_add(PROVIDER, "other").unwrap();
+    fixture.registry.select_complete(PROVIDER, "other").unwrap();
+    let other_inc = fixture
+        .registry
+        .selected_binding(PROVIDER)
+        .unwrap()
+        .unwrap()
+        .account_incarnation;
+
+    // First fenced click reconciles the pending lost start instead of deadlocking with StaleSelection.
+    let DesktopLaunch::Remote(recovered) = fixture
+        .service
+        .start_fenced(&fixture.adapter, Some(&other_inc))
+        .expect("fenced launch must reconcile pending lost reply rather than deadlocking")
+    else {
+        panic!("expected remote launch");
+    };
+    assert_eq!(recovered.state, LaunchOperationState::Running);
+
+    // Cancel the recovered original child and confirm the next fenced click launches `other`.
+    until(|| {
+        matches!(
+            fixture.status(&recovered.handle, true).state,
+            LaunchOperationState::Cancelled | LaunchOperationState::Exited
+        )
+    });
+    let DesktopLaunch::Remote(replacement) = fixture
+        .service
+        .start_fenced(&fixture.adapter, Some(&other_inc))
+        .expect("replacement account must launch after pending recovery")
+    else {
+        panic!("expected remote launch for replacement");
+    };
+    assert_ne!(replacement.handle, recovered.handle);
+    assert_eq!(replacement.state, LaunchOperationState::Running);
+    until(|| {
+        matches!(
+            fixture.status(&replacement.handle, true).state,
+            LaunchOperationState::Cancelled | LaunchOperationState::Exited
+        )
+    });
+}
+
+#[test]
 fn confirmed_start_refusals_refresh_service_and_retry_key() {
     for (failure, refresh) in [
         ("access-denied", true),

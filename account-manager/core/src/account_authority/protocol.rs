@@ -1155,6 +1155,57 @@ fn selection_set(
             "selection.set requires providerId, accountId, and accountIncarnation",
         );
     }
+    if let Ok(adapter) = ctx.adapter(provider_id) {
+        if adapter.activation_mechanism()
+            == crate::providers::ActivationMechanism::LaunchEnvironment
+        {
+            let target = match ctx.registry.complete(provider_id, account_id) {
+                Ok(account) => account,
+                Err(Error::UnknownAccount(_)) => {
+                    return map_core_error(
+                        request_id,
+                        &Error::StaleAccount {
+                            account_id: account_id.to_owned(),
+                        },
+                    );
+                }
+                Err(error) => return map_core_error(request_id, &error),
+            };
+            if target.account_incarnation != account_incarnation {
+                return map_core_error(
+                    request_id,
+                    &Error::StaleAccount {
+                        account_id: account_id.to_owned(),
+                    },
+                );
+            }
+            let (current, current_revision) = match ctx.registry.selected_with_revision(provider_id)
+            {
+                Ok(state) => state,
+                Err(error) => return map_core_error(request_id, &error),
+            };
+            if current_revision != selection_revision {
+                return map_core_error(
+                    request_id,
+                    &Error::StaleSelection {
+                        provider: provider_id.to_owned(),
+                    },
+                );
+            }
+            if let Some(current) = current {
+                if current.id != target.id {
+                    if let Err(error) =
+                        crate::providers::launch_spec_for(adapter.as_ref(), &current)
+                    {
+                        return map_core_error(request_id, &error);
+                    }
+                }
+            }
+            if let Err(error) = crate::providers::launch_spec_for(adapter.as_ref(), &target) {
+                return map_core_error(request_id, &error);
+            }
+        }
+    }
     match ctx.registry.select_complete_fenced(
         provider_id,
         account_id,

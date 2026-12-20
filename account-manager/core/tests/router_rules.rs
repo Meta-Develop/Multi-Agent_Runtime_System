@@ -1132,7 +1132,9 @@ fn duplicate_numeric_quota_headers_cannot_admit_quota_gated_route() {
     );
 
     // Conflicting cross-family headers (Anthropic 100% + OpenAI 10%) on the same
-    // response must also be rejected rather than admitting an 80% gated route.
+    // response must reject the entire response's rate-limit header set even when a
+    // sibling `tokens` window is otherwise valid at 10%, preventing an 80% gated route
+    // from being admitted on contradictory evidence (ARCHITECTURE.md).
     let mut cross_family = HeaderMap::new();
     cross_family.insert(
         "anthropic-ratelimit-requests-limit",
@@ -1149,6 +1151,11 @@ fn duplicate_numeric_quota_headers_cannot_admit_quota_gated_route() {
     cross_family.insert(
         "x-ratelimit-remaining-requests",
         HeaderValue::from_static("90"),
+    );
+    cross_family.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("1000"));
+    cross_family.insert(
+        "x-ratelimit-remaining-tokens",
+        HeaderValue::from_static("900"),
     );
     let parsed_cross = parse_rate_limit_headers(
         &cross_family,

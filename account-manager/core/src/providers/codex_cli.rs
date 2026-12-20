@@ -1199,6 +1199,16 @@ impl CodexCliAdapter {
                         let Some((observed, registered)) =
                             self.observe_consistent_managed_slot(&dir, &registry, account_id)?
                         else {
+                            if let Some(binding) = registered_binding_for(
+                                &registry.provider_accounts_snapshot(self.id())?,
+                                account_id,
+                            ) {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: String::new(),
+                                    registered: Some(binding),
+                                });
+                            }
                             continue;
                         };
                         if let Some(binding) = &registered {
@@ -1219,10 +1229,17 @@ impl CodexCliAdapter {
                             });
                             continue;
                         };
-                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                            continue;
-                        };
-                        let Some(object) = value.as_object() else {
+                        let parsed_object = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .ok()
+                            .and_then(|value| value.as_object().cloned());
+                        let Some(object) = parsed_object else {
+                            if registered.is_some() {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: observed.token,
+                                    registered,
+                                });
+                            }
                             continue;
                         };
                         if let Some(binding) = registered.as_ref() {
@@ -1239,11 +1256,29 @@ impl CodexCliAdapter {
                                     continue;
                                 }
                             }
+                        } else {
+                            // Unregistered disk-only Codex slots can only be enrolled for
+                            // launch selection when they hold structurally usable OAuth
+                            // credentials (`managed_account_plan_for(ApiKey)` is None).
+                            // Surface API-key or structurally unusable legacy slots as
+                            // incomplete so the UI never advertises a dead Select action
+                            // while still preserving deletion recovery (NFR-8).
+                            let selectable_legacy_oauth = self
+                                .validate_codex_auth_document(&bytes, "managed codex auth.json")
+                                .is_ok_and(|kind| kind == AuthKind::OAuth);
+                            if !selectable_legacy_oauth {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: observed.token,
+                                    registered: None,
+                                });
+                                continue;
+                            }
                         }
                         slots.push(ManagedSlot::Complete {
                             account_id: account_id.to_string(),
                             bytes,
-                            object: object.clone(),
+                            object,
                             legacy_token: observed.token,
                             registered,
                         });
@@ -5220,5 +5255,75 @@ mod tests {
             .expect_err("add_account must reject empty tokens object");
         assert!(matches!(add_err, Error::ConfigWrite { .. }));
         assert_no_managed_leaf(&env, ADDED_ACCOUNT);
+    }
+
+    #[test]
+    fn malformed_registered_and_legacy_api_key_codex_slots_surface_as_incomplete() {
+        use crate::account_authority::StoredAccountRegistry;
+        use crate::paths::stored_accounts_path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry = StoredAccountRegistry::new(stored_accounts_path(&data));
+
+        // 1. Registered selected OAuth account whose auth.json becomes invalid JSON or
+        // non-object must stay visible as incomplete (never disappear and hide deletion).
+        let work = registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+        let work_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&work_dir).expect("mkdir work");
+        let adapter = CodexCliAdapter::with_home(&home).with_data_dir(&data);
+
+        for malformed in [b"{not-valid-json".as_slice(), b"[]".as_slice()] {
+            fs::write(work_dir.join("auth.json"), malformed).expect("write malformed");
+            let listed = adapter.list_accounts().expect("list malformed registered");
+            let row = listed
+                .iter()
+                .find(|account| account.id == "work")
+                .expect("malformed registered slot must stay visible for deletion recovery");
+            assert!(row.is_stored);
+            assert!(row.is_incomplete);
+            assert!(!row.is_selected_for_launch);
+            assert_eq!(
+                row.account_incarnation.as_deref(),
+                Some(work.account_incarnation.as_str())
+            );
+        }
+
+        // 2. Unregistered legacy disk-only API-key slot must be marked incomplete so the UI
+        // does not advertise a dead Select-for-launch action while still allowing deletion.
+        let legacy_api_dir = data.join("accounts/codex-cli/legacy-api");
+        fs::create_dir_all(&legacy_api_dir).expect("mkdir legacy api");
+        fs::write(
+            legacy_api_dir.join("auth.json"),
+            br#"{"OPENAI_API_KEY":"FAKE-legacy-api-key"}"#,
+        )
+        .expect("write legacy api");
+        let listed = adapter.list_accounts().expect("list legacy api");
+        let legacy_row = listed
+            .iter()
+            .find(|account| account.id == "legacy-api")
+            .expect("legacy api row present");
+        assert!(legacy_row.is_stored);
+        assert!(legacy_row.is_incomplete);
+        assert!(!legacy_row.is_selected_for_launch);
+        assert!(legacy_row
+            .account_incarnation
+            .as_deref()
+            .is_some_and(|inc| inc.starts_with("legacy:")));
     }
 }

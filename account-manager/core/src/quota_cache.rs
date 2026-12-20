@@ -916,46 +916,10 @@ pub fn parse_rate_limit_headers(
         .map(str::to_owned);
     let mut snapshots = Vec::new();
 
-    // 1. Anthropic unified subscription windows (direct utilization fraction 0..=1).
-    for (util_header, reset_header, window_label) in [
-        (
-            "anthropic-ratelimit-unified-5h-utilization",
-            "anthropic-ratelimit-unified-5h-reset",
-            "5h",
-        ),
-        (
-            "anthropic-ratelimit-unified-7d-utilization",
-            "anthropic-ratelimit-unified-7d-reset",
-            "7d",
-        ),
-        (
-            "anthropic-ratelimit-unified-spend-limit-utilization",
-            "anthropic-ratelimit-unified-spend-limit-reset",
-            "spend-limit",
-        ),
-    ] {
-        if let Some(utilization) = parse_unit_fraction(header_str(headers, util_header)) {
-            let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at)
-            else {
-                continue;
-            };
-            snapshots.push(QuotaSnapshot {
-                account_id: account_id.to_owned(),
-                model: None,
-                utilization,
-                window_label: Some(window_label.to_owned()),
-                resets_at,
-                captured_at: captured_at.clone(),
-                source: QuotaSource::Header,
-                account_incarnation: None,
-            });
-        }
-    }
-
-    // Reject conflicting cross-family rate-limit headers for the same window
-    // (for example both Anthropic and OpenAI `requests` or `tokens` headers on
-    // a single response) so contradictory signals cannot overwrite a high-water
-    // utilization observation (ARCHITECTURE.md).
+    // 0. Reject the entire response's quota header set when conflicting cross-family
+    // headers appear together (for example both Anthropic and OpenAI `requests` or
+    // `tokens` headers) so a low-utilization sibling window cannot survive and admit
+    // a quota-gated route (ARCHITECTURE.md).
     let has_anthropic_requests = has_any_header(
         headers,
         &[
@@ -988,63 +952,95 @@ pub fn parse_rate_limit_headers(
             "x-ratelimit-reset-tokens",
         ],
     );
+    if (has_anthropic_requests && has_openai_requests)
+        || (has_anthropic_tokens && has_openai_tokens)
+    {
+        return Vec::new();
+    }
 
-    if !(has_anthropic_requests && has_openai_requests) {
-        // 2a. Anthropic standard API requests rate-limit headers.
-        push_ratio_snapshot(
-            &mut snapshots,
-            headers,
+    // 1. Anthropic unified subscription windows (direct utilization fraction 0..=1).
+    // Any malformed, duplicated, or out-of-range header invalidates the entire
+    // response's rate-limit header set so partial sibling windows cannot under-report
+    // utilization (ARCHITECTURE.md).
+    for (util_header, reset_header, window_label) in [
+        (
+            "anthropic-ratelimit-unified-5h-utilization",
+            "anthropic-ratelimit-unified-5h-reset",
+            "5h",
+        ),
+        (
+            "anthropic-ratelimit-unified-7d-utilization",
+            "anthropic-ratelimit-unified-7d-reset",
+            "7d",
+        ),
+        (
+            "anthropic-ratelimit-unified-spend-limit-utilization",
+            "anthropic-ratelimit-unified-spend-limit-reset",
+            "spend-limit",
+        ),
+    ] {
+        let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at) else {
+            return Vec::new();
+        };
+        if headers.contains_key(util_header) {
+            let Some(utilization) = parse_unit_fraction(header_str(headers, util_header)) else {
+                return Vec::new();
+            };
+            snapshots.push(QuotaSnapshot {
+                account_id: account_id.to_owned(),
+                model: None,
+                utilization,
+                window_label: Some(window_label.to_owned()),
+                resets_at,
+                captured_at: captured_at.clone(),
+                source: QuotaSource::Header,
+                account_incarnation: None,
+            });
+        }
+    }
+
+    // 2. Anthropic and OpenAI/Grok/Codex standard API ratio rate-limit headers.
+    for (limit_header, remaining_header, reset_header, window_label) in [
+        (
             "anthropic-ratelimit-requests-limit",
             "anthropic-ratelimit-requests-remaining",
             "anthropic-ratelimit-requests-reset",
             "requests",
-            account_id,
-            model.as_deref(),
-            &captured_at,
-            observed_at,
-        );
-        // 3a. OpenAI / Grok / Codex standard API requests rate-limit headers.
-        push_ratio_snapshot(
-            &mut snapshots,
-            headers,
+        ),
+        (
             "x-ratelimit-limit-requests",
             "x-ratelimit-remaining-requests",
             "x-ratelimit-reset-requests",
             "requests",
-            account_id,
-            model.as_deref(),
-            &captured_at,
-            observed_at,
-        );
-    }
-
-    if !(has_anthropic_tokens && has_openai_tokens) {
-        // 2b. Anthropic standard API tokens rate-limit headers.
-        push_ratio_snapshot(
-            &mut snapshots,
-            headers,
+        ),
+        (
             "anthropic-ratelimit-tokens-limit",
             "anthropic-ratelimit-tokens-remaining",
             "anthropic-ratelimit-tokens-reset",
             "tokens",
-            account_id,
-            model.as_deref(),
-            &captured_at,
-            observed_at,
-        );
-        // 3b. OpenAI / Grok / Codex standard API tokens rate-limit headers.
-        push_ratio_snapshot(
-            &mut snapshots,
-            headers,
+        ),
+        (
             "x-ratelimit-limit-tokens",
             "x-ratelimit-remaining-tokens",
             "x-ratelimit-reset-tokens",
             "tokens",
+        ),
+    ] {
+        match parse_ratio_snapshot(
+            headers,
+            limit_header,
+            remaining_header,
+            reset_header,
+            window_label,
             account_id,
             model.as_deref(),
             &captured_at,
             observed_at,
-        );
+        ) {
+            ParsedWindow::Absent => {}
+            ParsedWindow::Valid(snapshot) => snapshots.push(snapshot),
+            ParsedWindow::Malformed => return Vec::new(),
+        }
     }
 
     let _ = status;
@@ -1080,9 +1076,14 @@ pub fn parse_rate_limit_reset_deadline(
         .max()
 }
 
+enum ParsedWindow {
+    Absent,
+    Valid(QuotaSnapshot),
+    Malformed,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn push_ratio_snapshot(
-    snapshots: &mut Vec<QuotaSnapshot>,
+fn parse_ratio_snapshot(
     headers: &HeaderMap,
     limit_header: &str,
     remaining_header: &str,
@@ -1092,25 +1093,33 @@ fn push_ratio_snapshot(
     model: Option<&str>,
     captured_at: &str,
     observed_at: OffsetDateTime,
-) {
+) -> ParsedWindow {
+    let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at) else {
+        return ParsedWindow::Malformed;
+    };
+    let has_limit = headers.contains_key(limit_header);
+    let has_remaining = headers.contains_key(remaining_header);
+    if !has_limit && !has_remaining {
+        return ParsedWindow::Absent;
+    }
+    if !has_limit || !has_remaining {
+        return ParsedWindow::Malformed;
+    }
     let Some(limit) = parse_positive_u64(header_str(headers, limit_header)) else {
-        return;
+        return ParsedWindow::Malformed;
     };
     let Some(remaining) = parse_u64(header_str(headers, remaining_header)) else {
-        return;
+        return ParsedWindow::Malformed;
     };
     if remaining > limit {
-        return;
+        return ParsedWindow::Malformed;
     }
     let used = limit - remaining;
     let utilization = (used as f64 / limit as f64) as f32;
     if !utilization.is_finite() || !(0.0..=1.0).contains(&utilization) {
-        return;
+        return ParsedWindow::Malformed;
     }
-    let Ok(resets_at) = parse_optional_reset_header(headers, reset_header, observed_at) else {
-        return;
-    };
-    snapshots.push(QuotaSnapshot {
+    ParsedWindow::Valid(QuotaSnapshot {
         account_id: account_id.to_owned(),
         model: model.map(str::to_owned),
         utilization,
@@ -1119,7 +1128,7 @@ fn push_ratio_snapshot(
         captured_at: captured_at.to_owned(),
         source: QuotaSource::Header,
         account_incarnation: None,
-    });
+    })
 }
 
 /// Distinguish an absent reset header (`Ok(None)`) from an explicitly supplied
@@ -1614,11 +1623,12 @@ mod tests {
 
     #[test]
     fn malformed_reset_header_rejects_observation_instead_of_becoming_resetless() {
-        // 1. Anthropic unified header with malformed reset must be rejected while sibling valid window stays.
+        // 1. Anthropic unified header with malformed reset invalidates the whole response
+        // so a low-utilization sibling window (7d) cannot survive and admit a gated route.
         let mut unified = HeaderMap::new();
         unified.insert(
             "anthropic-ratelimit-unified-5h-utilization",
-            HeaderValue::from_static("0.35"),
+            HeaderValue::from_static("0.95"),
         );
         unified.insert(
             "anthropic-ratelimit-unified-5h-reset",
@@ -1628,11 +1638,27 @@ mod tests {
             "anthropic-ratelimit-unified-7d-utilization",
             HeaderValue::from_static("0.20"),
         );
-        let parsed_unified =
-            parse_rate_limit_headers(&unified, "claude-a", None, StatusCode::OK, fixed_time());
-        assert_eq!(parsed_unified.len(), 1);
-        assert_eq!(parsed_unified[0].window_label.as_deref(), Some("7d"));
-        assert_eq!(parsed_unified[0].resets_at, None);
+        assert!(
+            parse_rate_limit_headers(&unified, "claude-a", None, StatusCode::OK, fixed_time())
+                .is_empty()
+        );
+
+        // Absent reset header (no malformed sibling) still produces a valid reset-less window.
+        let mut clean_resetless = HeaderMap::new();
+        clean_resetless.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.20"),
+        );
+        let parsed_clean = parse_rate_limit_headers(
+            &clean_resetless,
+            "claude-a",
+            None,
+            StatusCode::OK,
+            fixed_time(),
+        );
+        assert_eq!(parsed_clean.len(), 1);
+        assert_eq!(parsed_clean[0].window_label.as_deref(), Some("7d"));
+        assert_eq!(parsed_clean[0].resets_at, None);
 
         // 2. OpenAI/Anthropic ratio header with malformed, blank, or duplicate reset must be rejected.
         for bad_reset in ["garbage-reset", "   ", "-5s"] {

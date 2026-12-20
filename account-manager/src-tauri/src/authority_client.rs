@@ -2055,6 +2055,13 @@ mod tests {
             let (_guard, root) = private_tempdir();
             let socket = root.join("account.sock");
             let path = resolve_socket_path(&socket).unwrap();
+            let server_slot = root.join("data/accounts/codex-cli/work");
+            std::fs::create_dir_all(&server_slot).unwrap();
+            std::fs::write(
+                server_slot.join("auth.json"),
+                br#"{"tokens":{"access_token":"FAKE-server-oauth","account_id":"acct-work"}}"#,
+            )
+            .unwrap();
             let adapter = CodexCliAdapter::with_home(root.join("vendor-home"))
                 .with_data_dir(root.join("data"));
             let ctx = AuthorityContext::new(registry)
