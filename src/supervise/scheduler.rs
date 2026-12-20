@@ -777,7 +777,17 @@ impl AssignmentBudgetPolicy {
         catalog: &RuntimeModelCatalog,
         request: SelectorReselectionRequest<'_>,
     ) -> Result<Vec<SupervisorSelectionEvent>> {
-        self.reselect_with_weekly_source(runtime, catalog, request, None)
+        self.reselect_with_context(runtime, catalog, request, None, None)
+    }
+
+    pub(super) fn reselect_nested_worker(
+        &mut self,
+        runtime: SupervisorRuntime,
+        catalog: &RuntimeModelCatalog,
+        parent_id: &str,
+        request: SelectorReselectionRequest<'_>,
+    ) -> Result<Vec<SupervisorSelectionEvent>> {
+        self.reselect_with_context(runtime, catalog, request, Some(parent_id), None)
     }
 
     pub(super) fn reselect_with_weekly_source(
@@ -785,6 +795,17 @@ impl AssignmentBudgetPolicy {
         runtime: SupervisorRuntime,
         catalog: &RuntimeModelCatalog,
         request: SelectorReselectionRequest<'_>,
+        weekly_continuation_source: Option<SupervisorRuntime>,
+    ) -> Result<Vec<SupervisorSelectionEvent>> {
+        self.reselect_with_context(runtime, catalog, request, None, weekly_continuation_source)
+    }
+
+    fn reselect_with_context(
+        &mut self,
+        runtime: SupervisorRuntime,
+        catalog: &RuntimeModelCatalog,
+        request: SelectorReselectionRequest<'_>,
+        nested_parent_id: Option<&str>,
         weekly_continuation_source: Option<SupervisorRuntime>,
     ) -> Result<Vec<SupervisorSelectionEvent>> {
         let SelectorReselectionRequest {
@@ -803,7 +824,7 @@ impl AssignmentBudgetPolicy {
             let load = load_this_run_outcome_records(run_dir)?;
             state.set_this_run_outcomes(load.records, load.exclusions);
         }
-        let reselection = reselect_assignment_from_supplied_catalog_snapshot(
+        let reselection = reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             state,
             runtime,
             catalog,
@@ -812,6 +833,7 @@ impl AssignmentBudgetPolicy {
             budget_signal,
             environment_rejections,
             assignment_id,
+            nested_parent_id,
             weekly_continuation_source,
         )?;
         self.selector_overrides.extend(reselection.overrides);
@@ -830,9 +852,16 @@ impl AssignmentBudgetPolicy {
             .collect())
     }
 
-    fn commit_completed_selection_events(
+    fn expected_top_level_assignment_id(&self, index: usize) -> Option<&str> {
+        self.selector_state
+            .as_ref()
+            .and_then(|state| state.expected_top_level_assignment_id(index))
+    }
+
+    fn commit_completed_selection_events_for_assignment(
         &mut self,
         runtime: SupervisorRuntime,
+        expected_root_assignment_id: Option<&str>,
         events: &[SupervisorSelectionEvent],
     ) -> Result<()> {
         let Some(state) = self.selector_state.as_mut() else {
@@ -841,7 +870,11 @@ impl AssignmentBudgetPolicy {
             }
             bail!("completed automatic-selection events have no manager replay state");
         };
-        let bindings = state.commit_completed_selection_events(runtime, events)?;
+        let bindings = state.commit_completed_selection_events_for_assignment(
+            runtime,
+            expected_root_assignment_id,
+            events,
+        )?;
         self.selector_overrides.extend(bindings.model_overrides);
         self.selector_runtime_overrides
             .extend(bindings.runtime_overrides);
@@ -994,8 +1027,16 @@ impl BudgetDegradationController {
         run_dir: &Path,
     ) -> Result<()> {
         while let Some(Some(outcome)) = indexed_outcomes.get(self.next_selection_commit_index) {
+            let expected_assignment_id = self
+                .policy
+                .expected_top_level_assignment_id(self.next_selection_commit_index)
+                .map(str::to_string);
             self.policy
-                .commit_completed_selection_events(runtime, &outcome.selection_decisions)
+                .commit_completed_selection_events_for_assignment(
+                    runtime,
+                    expected_assignment_id.as_deref(),
+                    &outcome.selection_decisions,
+                )
                 .with_context(|| {
                     format!(
                         "failed to commit automatic-selection events for schedule index {}",
@@ -8211,7 +8252,14 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                                 unavailable_model_fallback: UnavailableModelFallback::FailClosed,
                             },
                         );
-                        auditor.assignment_id = Some("synthetic-resolved-auditor".to_string());
+                        auditor.assignment_id = Some(
+                            plan.assignments
+                                .iter()
+                                .find(|assignment| assignment.role != AgentRole::Auditor)
+                                .or_else(|| plan.assignments.first())
+                                .map(|assignment| assignment.id.clone())
+                                .unwrap_or_else(|| "synthetic-resolved-auditor".to_string()),
+                        );
                         auditor.provenance.normalized_input.signals.previous_choice = resolution
                             .decisions
                             .iter()

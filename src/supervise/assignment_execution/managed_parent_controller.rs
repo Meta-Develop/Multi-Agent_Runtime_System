@@ -37,7 +37,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
     journal_parent_id: &str,
     source_attempt: usize,
     prepared: Box<PreparedChildAttempt<'budget>>,
-    budget_policy: &AssignmentBudgetPolicy,
+    budget_policy: &mut AssignmentBudgetPolicy,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -215,7 +215,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
     source_runtime: super::SupervisorRuntime,
     bound: BoundParentTurnYield<'inbox, 'parent>,
     turn: &WorkerInboxTurn<'_>,
-    budget_policy: &AssignmentBudgetPolicy,
+    budget_policy: &mut AssignmentBudgetPolicy,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -230,6 +230,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
         budget_policy,
     )?;
     let release_state = std::sync::atomic::AtomicU8::new(0);
+    let mut continuation_policy = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let continuation = ParentContinuationLaunch::from_bound_completed_workers(
             context,
@@ -246,7 +247,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
         let mut final_prepared = match prepare_child_attempt(
             context,
             outcome,
-            budget_policy,
+            &*budget_policy,
             preflight,
             journal_parent_id,
             next_attempt,
@@ -262,6 +263,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
                 bail!("managed parent continuation stopped before final parent dispatch")
             }
         };
+        continuation_policy = final_prepared.updated_budget_policy.take();
         require_read_only_native_off(&final_prepared, "managed parent continuation")?;
         final_prepared.command_admission = Some(admit_read_only(
             context,
@@ -307,6 +309,9 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             Err(anyhow::anyhow!("serial final parent continuation panicked"))
         }
     };
+    if let Some(updated) = continuation_policy {
+        *budget_policy = updated;
+    }
     if release_state.load(std::sync::atomic::Ordering::Acquire) == 2 {
         outcome.nested_quiescence_unknown = true;
     }
@@ -330,7 +335,7 @@ fn collect_isolated_parent_cycle<'budget>(
     source_runtime: super::SupervisorRuntime,
     bound: BoundParentTurnYield<'_, '_>,
     turn: &WorkerInboxTurn<'_>,
-    budget_policy: &AssignmentBudgetPolicy,
+    budget_policy: &mut AssignmentBudgetPolicy,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -352,6 +357,7 @@ fn collect_isolated_parent_cycle<'budget>(
     let release_state = std::sync::atomic::AtomicU8::new(0);
     let mut verified_final_capture = false;
     let mut final_panicked = false;
+    let mut continuation_policy = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         completed.materialize_review_candidate(context, preflight, source_attempt, turn)?;
         let continuation = ParentContinuationLaunch::from_bound_isolated_workers(
@@ -373,7 +379,7 @@ fn collect_isolated_parent_cycle<'budget>(
         let mut prepared = match super::prepare_child_attempt_with_purpose(
             context,
             outcome,
-            budget_policy,
+            &*budget_policy,
             preflight,
             journal_parent_id,
             next_attempt,
@@ -389,6 +395,7 @@ fn collect_isolated_parent_cycle<'budget>(
                 bail!("isolated continuation stopped before dispatch")
             }
         };
+        continuation_policy = prepared.updated_budget_policy.take();
         #[cfg(all(test, target_os = "linux"))]
         super::managed_parent_controller_tests::configure_weekly_pre_entry_fixture(
             context.budget_ledger,
@@ -515,6 +522,9 @@ fn collect_isolated_parent_cycle<'budget>(
             "isolated final continuation panicked; held resources require supervisor recovery"
         ))
     });
+    if let Some(updated) = continuation_policy {
+        *budget_policy = updated;
+    }
     if result
         .as_ref()
         .is_ok_and(|collected| !super::report_failed(&collected.attempt_report))
