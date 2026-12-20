@@ -424,6 +424,7 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
                     review_author_runtime: None,

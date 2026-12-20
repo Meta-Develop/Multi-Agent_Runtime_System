@@ -1,7 +1,10 @@
-//! Run-scoped explicit executable bindings for ordinary supervise.
+//! Run-scoped executable bindings for ordinary supervise.
 //! A binding is frozen before reservation, archived as private authenticated
-//! evidence, and copied into assignment threads. Without an opt-in binding,
-//! single-runtime dispatch retains its existing behavior.
+//! evidence, and copied into assignment threads. On Linux, `mars run`
+//! automatically discovers and binds installed, authenticated secondary
+//! runtimes unless restricted with `--only-runtime` or an explicit
+//! `--additional-runtime-bin` allowlist; direct library callers without a
+//! binding retain single-runtime dispatch.
 
 use super::{plan_api, SupervisorRunOptions, SupervisorRuntime};
 use crate::{

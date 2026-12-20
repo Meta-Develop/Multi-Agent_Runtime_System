@@ -541,6 +541,8 @@ fn normalize_input(input: &mut SelectionInput) {
     input
         .outcomes
         .sort_by(|left, right| left.attempt_id.cmp(&right.attempt_id));
+    input.signals.prior_failed_choices.sort();
+    input.signals.prior_failed_choices.dedup();
     input.signals.environment_rejections.sort_by(|left, right| {
         (&left.candidate, &left.rejection_code, &left.evidence_id).cmp(&(
             &right.candidate,
@@ -955,6 +957,9 @@ fn validate_input(input: &SelectionInput) -> Result<(), SelectionError> {
     }
     if let Some(previous_choice) = &input.signals.previous_choice {
         validate_candidate_key("signals.previous_choice", previous_choice)?;
+    }
+    for prior_failed in &input.signals.prior_failed_choices {
+        validate_candidate_key("signals.prior_failed_choices", prior_failed)?;
     }
     if let Some(previous_digest) = &input.signals.previous_catalog_digest {
         validate_sha256_digest("signals.previous_catalog_digest", previous_digest)?;
@@ -1582,12 +1587,32 @@ fn evaluate_loaded_policy_candidate(
                 .unwrap_or(10_000)
                 .min(10_000),
             );
-        let desired = role.preferred_effort.unwrap_or_else(|| {
-            let mut supported = model.supported_efforts.clone();
-            supported.sort();
+        let mut supported = model.supported_efforts.clone();
+        supported.sort();
+        let base_desired = role.preferred_effort.unwrap_or_else(|| {
             let index = usize::from(intensity) * supported.len().saturating_sub(1) / 10_000;
             supported[index]
         });
+        let floor_desired = role
+            .minimum_effort
+            .map_or(base_desired, |minimum| base_desired.max(minimum));
+        let retry_step = if input.signals.budget_signal == BudgetSignal::Degrade {
+            0
+        } else {
+            usize::try_from(input.signals.retry_count).unwrap_or(usize::MAX)
+        };
+        let desired = if retry_step > 0 && !supported.is_empty() {
+            let base_index = supported
+                .iter()
+                .position(|effort| *effort >= floor_desired)
+                .unwrap_or(supported.len().saturating_sub(1));
+            let index = base_index
+                .saturating_add(retry_step)
+                .min(supported.len().saturating_sub(1));
+            supported[index]
+        } else {
+            floor_desired
+        };
         let distance = candidate.effort.rank().abs_diff(desired.rank());
         let weighted = |value: u64, weight: u64| {
             value.checked_mul(weight).ok_or_else(|| {
@@ -1612,7 +1637,7 @@ fn evaluate_loaded_policy_candidate(
         )?;
         let effort_penalty = weighted(distance, policy.objective.effort_distance_weight)?;
         let known_quality = quality.filter(|value| *value > 0);
-        let retry_cost_microunits = if input.signals.previous_choice.as_ref() == Some(&candidate) {
+        let retry_cost_microunits = if is_retried_failed_candidate(&input.signals, &candidate) {
             if let Some(known_quality) = known_quality {
                 normalize_cost_per_accepted(
                     u128_to_u64(
@@ -2139,7 +2164,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         posterior_quality_basis_points,
         "marginal cost per accepted task",
     )?;
-    let retry_cost_microunits = if signals.previous_choice.as_ref() == Some(candidate) {
+    let retry_cost_microunits = if is_retried_failed_candidate(signals, candidate) {
         normalize_cost_per_accepted(
             u128_to_u64(
                 u128::from(signals.retry_count) * u128::from(profile.retry_penalty_microunits),
@@ -2272,6 +2297,12 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         total_adjustment_microunits,
         total_score_microunits,
     })
+}
+
+fn is_retried_failed_candidate(signals: &DynamicSignals, candidate: &CandidateKey) -> bool {
+    signals.retry_count > 0
+        && (signals.previous_choice.as_ref() == Some(candidate)
+            || signals.prior_failed_choices.contains(candidate))
 }
 
 fn canonical_switch_transition(

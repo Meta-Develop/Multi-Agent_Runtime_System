@@ -468,6 +468,7 @@ fn dynamic_signals() -> Value {
         "previous_catalog_digest" => nullable(json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})),
         "environment_rejections" => array(environment_rejection_state()),
     );
+    schema["properties"]["prior_failed_choices"] = array(candidate_key());
     schema["properties"]["review_author_runtime"] = nullable(json!({
         "type": "string",
         "minLength": 1,
@@ -1043,7 +1044,7 @@ mod tests {
                     } else if path == "$/properties/provenance/properties/candidate_set/items/properties/score/oneOf/0" {
                         &["trait_risk_cost_microunits", "cross_family_audit_discount_microunits"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
-                        &["review_author_runtime"][..]
+                        &["prior_failed_choices", "review_author_runtime"][..]
                     } else if path == priors_path {
                         &["public_benchmarks", "public_benchmarks_evaluated_on"][..]
                     } else if path == format!("{priors_path}/properties/objective_profiles/items") {

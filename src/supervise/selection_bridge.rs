@@ -845,6 +845,7 @@ pub(crate) fn select_executable_review_auditor_from_catalogs(
             retry_count: 0,
             budget_signal: BudgetSignal::Continue,
             previous_choice: None,
+            prior_failed_choices: Vec::new(),
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
             review_author_runtime: None,
@@ -1271,6 +1272,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         retry_count: 0,
                         budget_signal: BudgetSignal::Continue,
                         previous_choice: None,
+                        prior_failed_choices: Vec::new(),
                         previous_catalog_digest: None,
                         environment_rejections: Vec::new(),
                         review_author_runtime: None,
@@ -1280,7 +1282,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     debug_override,
                     history,
                 },
-                account_observations,
+                &account_observations,
                 assessment,
                 Some(&routing_features),
                 frozen_policy.as_ref(),
@@ -1290,24 +1292,16 @@ fn initialize_supervisor_selection_with_task_binding(
                 input.outcomes = history
                     .map(|snapshot| snapshot.outcomes_for(&input.task))
                     .unwrap_or_default();
-                input.catalogs = if account_observations.is_empty() {
-                    constructed_selection_catalogs(
-                        role,
-                        runtime,
-                        catalog,
-                        advertised,
-                        &input.task,
-                        &input.priors,
-                        account_observation,
-                    )?
-                } else {
-                    account_selection_catalogs(
-                        role,
-                        account_observations,
-                        &input.task,
-                        &input.priors,
-                    )?
-                };
+                input.catalogs = rebuild_selection_catalogs(SelectionCatalogRebuild {
+                    role,
+                    runtime,
+                    catalog,
+                    advertised,
+                    account_observation,
+                    account_observations: &account_observations,
+                    task: &input.task,
+                    priors: &input.priors,
+                })?;
                 let rebuilt_count = input.catalogs.len();
                 append_vibe_catalog(
                     &mut input.catalogs,
@@ -1845,24 +1839,16 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
                 })
                 .unwrap_or_default();
         }
-        let mut constructed = if state.account_observations.is_empty() {
-            constructed_selection_catalogs(
-                role,
-                runtime,
-                catalog,
-                &advertised,
-                &input.task,
-                &input.priors,
-                state.account_observation.as_ref(),
-            )?
-        } else {
-            account_selection_catalogs(
-                role,
-                &state.account_observations,
-                &input.task,
-                &input.priors,
-            )?
-        };
+        let mut constructed = rebuild_selection_catalogs(SelectionCatalogRebuild {
+            role,
+            runtime,
+            catalog,
+            advertised: &advertised,
+            account_observation: state.account_observation.as_ref(),
+            account_observations: &state.account_observations,
+            task: &input.task,
+            priors: &input.priors,
+        })?;
         let constructed_count = constructed.len();
         append_vibe_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
         append_antigravity_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
@@ -1912,6 +1898,23 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .choice
             .as_ref()
             .map(|choice| choice.candidate.clone());
+        input.signals.prior_failed_choices = if retry_count > 1 {
+            let mut prior_failed = previous
+                .normalized_input
+                .signals
+                .prior_failed_choices
+                .clone();
+            if previous.normalized_input.signals.retry_count > 0 {
+                if let Some(earlier) = previous.normalized_input.signals.previous_choice.as_ref() {
+                    if !prior_failed.contains(earlier) {
+                        prior_failed.push(earlier.clone());
+                    }
+                }
+            }
+            prior_failed
+        } else {
+            Vec::new()
+        };
         input.signals.previous_catalog_digest = Some(previous.input_digests.catalogs.value.clone());
         input.signals.environment_rejections = environment_rejections
             .iter()
@@ -3087,6 +3090,7 @@ fn select_account_intake_for_role_with_assessment(
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: vec![],
                     review_author_runtime: None,
@@ -3346,24 +3350,37 @@ fn selection_input_for_role_with_assessment(
 
 /// Local-auth Codex has no CAM identity to put in an AccountObserveResult.
 /// Other providers' selected accounts must not displace its acquired catalog,
-/// including in the snapshot retained for retries. A configured authority with
-/// no primary selection remains a refusal rather than unmanaged admission.
+/// including in the snapshot retained for retries. When the run explicitly or
+/// automatically binds secondary runtimes, retain their CAM account observations
+/// so they compete alongside LocalAuth Codex instead of being dropped. A
+/// configured authority with no primary selection remains a refusal rather than
+/// unmanaged admission.
 fn account_catalog_set_for_primary(
     runtime: SupervisorRuntime,
     accounts: &[(SupervisorRuntime, AccountObserveResult)],
-) -> Result<&[(SupervisorRuntime, AccountObserveResult)]> {
+) -> Result<Vec<(SupervisorRuntime, AccountObserveResult)>> {
     if accounts.iter().any(|(observed, _)| *observed == runtime) {
-        return Ok(accounts);
+        return Ok(accounts.to_vec());
     }
     #[cfg(target_os = "linux")]
     if runtime == SupervisorRuntime::Codex {
         if crate::account_authority::configured_cam_authority_socket().is_none() {
-            return Ok(&[]);
+            if super::runtime_executables::captured_binding().is_some() {
+                return Ok(accounts
+                    .iter()
+                    .filter(|(observed, _)| {
+                        *observed != runtime
+                            && super::runtime_executables::runtime_allowed(*observed)
+                    })
+                    .cloned()
+                    .collect());
+            }
+            return Ok(Vec::new());
         }
         bail!("configured CAM account catalog set is missing the selected primary runtime binding");
     }
     if accounts.is_empty() {
-        return Ok(accounts);
+        return Ok(Vec::new());
     }
     bail!("account catalog set is missing the selected primary runtime binding");
 }
@@ -3379,9 +3396,26 @@ fn selection_input_for_role_with_assessment_and_accounts(
     if accounts.is_empty() {
         return selection_input_for_role_with_assessment(args, assessment, final_features, frozen);
     }
+    let has_primary_account = accounts
+        .iter()
+        .any(|(observed, _)| *observed == args.runtime);
     let mut runtimes = BTreeSet::new();
-    let mut combined: Option<SelectionInput> = None;
-    for (runtime, observation) in accounts {
+    let mut combined: Option<SelectionInput> = if has_primary_account {
+        None
+    } else {
+        Some(selection_input_for_role_with_assessment(
+            SelectionInputForRoleArgs {
+                account_observation: None,
+                quota_context: None,
+                quota_ledger: None,
+                ..args.clone()
+            },
+            assessment,
+            final_features,
+            frozen,
+        )?)
+    };
+    for (runtime, observation) in &accounts {
         if !runtimes.insert(runtime.as_str()) {
             bail!("account catalog set repeats a runtime selection");
         }
@@ -3400,8 +3434,28 @@ fn selection_input_for_role_with_assessment_and_accounts(
             frozen,
         )?;
         if let Some(combined) = &mut combined {
-            combined.catalogs.extend(input.catalogs);
-            combined.pools.extend(input.pools);
+            for catalog in input.catalogs {
+                if let Some(existing) = combined
+                    .catalogs
+                    .iter_mut()
+                    .find(|existing| existing.runtime == catalog.runtime)
+                {
+                    *existing = catalog;
+                } else {
+                    combined.catalogs.push(catalog);
+                }
+            }
+            for pool in input.pools {
+                if let Some(existing) = combined
+                    .pools
+                    .iter_mut()
+                    .find(|existing| existing.runtime == pool.runtime)
+                {
+                    *existing = pool;
+                } else {
+                    combined.pools.push(pool);
+                }
+            }
             combined
                 .constraints
                 .allowed_runtimes
@@ -3462,6 +3516,64 @@ fn selection_input_for_role_with_assessment_and_accounts(
     }
     input.operational_observations = Some(live_operational_observations(&input));
     Ok(input)
+}
+
+struct SelectionCatalogRebuild<'a> {
+    role: AgentRole,
+    runtime: SupervisorRuntime,
+    catalog: &'a RuntimeModelCatalog,
+    advertised: &'a AdvertisedCatalogSet,
+    account_observation: Option<&'a AccountObserveResult>,
+    account_observations: &'a [(SupervisorRuntime, AccountObserveResult)],
+    task: &'a TaskProfile,
+    priors: &'a selection::PriorDataset,
+}
+
+fn rebuild_selection_catalogs(rebuild: SelectionCatalogRebuild<'_>) -> Result<Vec<RuntimeCatalog>> {
+    if rebuild.account_observations.is_empty() {
+        return constructed_selection_catalogs(
+            rebuild.role,
+            rebuild.runtime,
+            rebuild.catalog,
+            rebuild.advertised,
+            rebuild.task,
+            rebuild.priors,
+            rebuild.account_observation,
+        );
+    }
+    if rebuild.account_observation.is_some() {
+        return account_selection_catalogs(
+            rebuild.role,
+            rebuild.account_observations,
+            rebuild.task,
+            rebuild.priors,
+        );
+    }
+    let mut catalogs = constructed_selection_catalogs(
+        rebuild.role,
+        rebuild.runtime,
+        rebuild.catalog,
+        rebuild.advertised,
+        rebuild.task,
+        rebuild.priors,
+        None,
+    )?;
+    for secondary in account_selection_catalogs(
+        rebuild.role,
+        rebuild.account_observations,
+        rebuild.task,
+        rebuild.priors,
+    )? {
+        if let Some(existing) = catalogs
+            .iter_mut()
+            .find(|existing| existing.runtime == secondary.runtime)
+        {
+            *existing = secondary;
+        } else {
+            catalogs.push(secondary);
+        }
+    }
+    Ok(catalogs)
 }
 
 fn account_selection_catalogs(
@@ -6411,6 +6523,7 @@ pub(super) mod tests {
                         retry_count: 0,
                         budget_signal: BudgetSignal::Continue,
                         previous_choice: None,
+                        prior_failed_choices: Vec::new(),
                         previous_catalog_digest: None,
                         environment_rejections: Vec::new(),
                         review_author_runtime: None,
@@ -6937,6 +7050,7 @@ pub(super) mod tests {
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
                     review_author_runtime: None,
@@ -7033,6 +7147,7 @@ pub(super) mod tests {
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
                     review_author_runtime: None,
@@ -7839,6 +7954,7 @@ pub(super) mod tests {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
                 review_author_runtime: None,
@@ -10405,6 +10521,7 @@ pub(super) mod tests {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
                 review_author_runtime: None,
@@ -10471,6 +10588,7 @@ pub(super) mod tests {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
                 review_author_runtime: None,
@@ -12372,6 +12490,7 @@ pub(super) mod tests {
         use crate::selection::routing_policy::*;
         let temp = tempfile::tempdir()?;
         let mut frozen = load_routing_policy(temp.path())?;
+        frozen.policy.role_preferences.clear();
         frozen.policy.default_role.preferred_effort = Some(SelectorEffort::Medium);
         let mut worker = frozen.policy.default_role.clone();
         worker.preferred_effort = Some(SelectorEffort::None);
@@ -12509,6 +12628,7 @@ pub(super) mod tests {
         use crate::selection::routing_policy::*;
         let temp = tempfile::tempdir()?;
         let mut frozen = load_routing_policy(temp.path())?;
+        frozen.policy.role_preferences.clear();
         let mut unsupported = frozen.policy.default_role.clone();
         unsupported.preferred_effort = Some(SelectorEffort::Xhigh);
         unsupported.minimum_effort = Some(SelectorEffort::Xhigh);
@@ -12693,6 +12813,7 @@ pub(super) mod tests {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
                 review_author_runtime: None,
@@ -13574,6 +13695,7 @@ pub(super) mod tests {
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
                     review_author_runtime: None,
@@ -14051,6 +14173,7 @@ pub(super) mod tests {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
                 review_author_runtime: None,
@@ -14111,6 +14234,7 @@ pub(super) mod tests {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
                 review_author_runtime: None,
@@ -14391,6 +14515,212 @@ pub(super) mod tests {
         // 80% used with ~90% of 7d left (~72% effective) must beat 90% used with ~10% of 5h left (~9% effective).
         assert_eq!(raw_bp, 8_000);
         assert!(reset_bp.is_some_and(|bp| bp >= 8_500 && bp <= 9_500));
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_worker_retries_accumulate_prior_failed_choices_and_escalate() -> Result<()> {
+        let _policy = bind_fixture_routing_policy()?;
+        let mut codex_models = CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra"])?;
+        codex_models.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex_models);
+        let mut plan = test_plan();
+        let resolution = initialize_supervisor_selection_with_accounts(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &AdvertisedCatalogSet::empty(),
+            Some(&default_resolved_profile()),
+            SupervisorQuotaSelectionInput::default(),
+            None,
+            &[],
+        )?;
+        assert!(
+            resolution.selection_preflight_failure.is_none(),
+            "{:?}",
+            resolution.selection_preflight_failure
+        );
+        // Auditor must enforce minimum high effort even when gpt-6.3-astra offers low.
+        let auditor_choice = resolution
+            .decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Auditor)
+            .and_then(|event| event.provenance.choice.as_ref())
+            .context("auditor choice")?;
+        assert!(
+            auditor_choice.candidate.effort >= selection::ReasoningEffort::High,
+            "auditor must not drop below high: {:?}",
+            auditor_choice.candidate
+        );
+
+        let mut state = resolution.automatic_state.context("automatic state")?;
+        let attempt1 = state
+            .decisions
+            .get(&AgentRole::Worker)
+            .and_then(|decision| decision.choice.as_ref())
+            .context("attempt 1 worker choice")?
+            .candidate
+            .clone();
+        assert_eq!(attempt1.effort, selection::ReasoningEffort::Low);
+
+        let retry1 = reselect_roles_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Worker],
+            1,
+            BudgetSignal::Continue,
+            &[],
+        )?;
+        let attempt2 = retry1.decisions[0]
+            .1
+            .choice
+            .as_ref()
+            .context("attempt 2 worker choice")?
+            .candidate
+            .clone();
+        assert_eq!(attempt2.effort, selection::ReasoningEffort::Medium);
+        assert!(retry1.decisions[0]
+            .1
+            .normalized_input
+            .signals
+            .prior_failed_choices
+            .is_empty());
+
+        let retry2 = reselect_roles_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Worker],
+            2,
+            BudgetSignal::Continue,
+            &[],
+        )?;
+        let attempt3 = retry2.decisions[0]
+            .1
+            .choice
+            .as_ref()
+            .context("attempt 3 worker choice")?
+            .candidate
+            .clone();
+        assert_eq!(attempt3.effort, selection::ReasoningEffort::High);
+        assert_eq!(
+            retry2.decisions[0]
+                .1
+                .normalized_input
+                .signals
+                .prior_failed_choices,
+            vec![attempt1.clone()]
+        );
+
+        let retry3 = reselect_roles_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Worker],
+            3,
+            BudgetSignal::Continue,
+            &[],
+        )?;
+        let attempt4 = retry3.decisions[0]
+            .1
+            .choice
+            .as_ref()
+            .context("attempt 4 worker choice")?
+            .candidate
+            .clone();
+        assert_eq!(attempt4.effort, selection::ReasoningEffort::Xhigh);
+        assert_eq!(
+            retry3.decisions[0]
+                .1
+                .normalized_input
+                .signals
+                .prior_failed_choices,
+            vec![attempt1, attempt2]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_auth_codex_with_bound_secondary_cam_account_merges_both_catalogs() -> Result<()> {
+        use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _socket = CamAuthoritySocketTestGuard::install(None);
+        let _policy = bind_fixture_routing_policy()?;
+        let (_temp, repo) = super::super::tests::injected_repository();
+        let codex_bin = repo.join("codex-bin");
+        let claude_bin = repo.join("claude-bin");
+        for path in [&codex_bin, &claude_bin] {
+            std::fs::write(path, b"#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let run_id = RunId::new("local-auth-codex-plus-bound-claude")?;
+        let _binding = super::super::runtime_executables::bind_new(
+            &repo,
+            &run_id,
+            SupervisorRuntime::Codex,
+            &codex_bin,
+            &[(SupervisorRuntime::ClaudeCode, claude_bin)],
+        )?;
+        let accounts = vec![(
+            SupervisorRuntime::ClaudeCode,
+            qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high"),
+        )];
+        let catalog = codex_catalog()?;
+        let mut plan = test_plan();
+        let resolution = initialize_supervisor_selection_with_accounts(
+            &mut plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &AdvertisedCatalogSet::empty(),
+            Some(&default_resolved_profile()),
+            SupervisorQuotaSelectionInput::default(),
+            None,
+            &accounts,
+        )?;
+        assert!(
+            resolution.selection_preflight_failure.is_none(),
+            "{:?}",
+            resolution.selection_preflight_failure
+        );
+        for event in &resolution.decisions {
+            let runtimes: BTreeSet<&str> = event
+                .provenance
+                .normalized_input
+                .catalogs
+                .iter()
+                .map(|c| c.runtime.as_str())
+                .collect();
+            assert!(
+                runtimes.contains("codex") && runtimes.contains("claude-code"),
+                "expected both LocalAuth codex and bound CAM claude-code catalogs, got {runtimes:?}"
+            );
+        }
+        let mut state = resolution.automatic_state.context("automatic state")?;
+        let replay = reselect_roles_from_supplied_catalog_snapshot(
+            &mut state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Worker],
+            1,
+            BudgetSignal::Continue,
+            &[],
+        )?;
+        let replay_runtimes: BTreeSet<&str> = replay.decisions[0]
+            .1
+            .normalized_input
+            .catalogs
+            .iter()
+            .map(|c| c.runtime.as_str())
+            .collect();
+        assert!(
+            replay_runtimes.contains("codex") && replay_runtimes.contains("claude-code"),
+            "retry replay must retain both LocalAuth codex and bound CAM claude-code catalogs, got {replay_runtimes:?}"
+        );
         Ok(())
     }
 }
