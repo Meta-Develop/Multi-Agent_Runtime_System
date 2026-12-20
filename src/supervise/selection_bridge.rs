@@ -17596,7 +17596,7 @@ pub(super) mod tests {
                 "assigned_paths": ["README.md"]
             }))?,
         ];
-        let (mixed_assessment, _, _) = fixture_task_assessment(&mixed_plan)?;
+        let (mixed_assessment, _) = fixture_task_assessment_for_policy(&mixed_plan, &frozen)?;
         let observations_both_high = [
             (
                 SupervisorRuntime::Codex,
@@ -17650,7 +17650,7 @@ pub(super) mod tests {
             "task": "Implement bounded helper",
             "assigned_paths": ["README.md"]
         }))?];
-        let (worker_assessment, _, _) = fixture_task_assessment(&worker_plan)?;
+        let (worker_assessment, _) = fixture_task_assessment_for_policy(&worker_plan, &frozen)?;
         let observations_judgment_gap = [
             (
                 SupervisorRuntime::Codex,
@@ -17751,6 +17751,63 @@ pub(super) mod tests {
             "codex"
         );
         assert!(quota_worker_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
+        drop(_quota_guard);
+
+        // Case 4 (P2-1 operator priors bound before intake): when an operator
+        // `--prior-data` snapshot prohibits `claude-code` from `review_auditor`,
+        // whole-plan feasibility evaluates those operator priors and excludes
+        // Claude Code even when Claude Code has strictly cheaper Worker economics.
+        let mut no_auditor_claude = codex_prior_for(|_| true)?;
+        no_auditor_claude.runtime = "claude-code".into();
+        no_auditor_claude.model = "claude-sonnet-4-6".into();
+        no_auditor_claude.observed_on = "2026-12-19".into();
+        no_auditor_claude.source_id = "synthetic-claude-prohibited-auditor".into();
+        no_auditor_claude
+            .prohibited_authority_roles
+            .insert(AuthorityRole::ReviewAuditor);
+        for fit in &mut no_auditor_claude.class_fit {
+            fit.execution_cost_microunits = 1_000;
+            fit.review_cost_microunits = 1_000;
+            fit.rework_cost_microunits = 1_000;
+            fit.rereview_cost_microunits = 1_000;
+        }
+        std::fs::write(
+            repo.join("claude-no-auditor-priors.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "dataset_id": "whole-plan-operator-prior-fixture",
+                "revision": "synthetic-v2",
+                "published_on": "2026-12-19",
+                "models": [no_auditor_claude],
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _prohibited_auditor_priors = super::super::prior_input::bind_operator_prior_data(
+            &repo,
+            "claude-no-auditor-priors.json",
+        )?;
+        let (selected_prior_worker, prior_worker_decision) =
+            select_normal_account_intake_with_assessment(
+                &worker_plan,
+                &frozen,
+                &observations_both_high,
+                &test_admission(),
+                &default_resolved_profile(),
+                None,
+                Some(&worker_assessment),
+            )?;
+        assert_eq!(
+            selected_prior_worker
+                .context("Codex must win intake when bound operator priors prohibit Claude Code from ReviewAuditor")?
+                .candidate()
+                .runtime,
+            "codex"
+        );
+        assert!(prior_worker_decision
             .normalized_input
             .constraints
             .forbidden_runtimes

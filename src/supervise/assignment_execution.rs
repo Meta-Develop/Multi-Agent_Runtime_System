@@ -4255,6 +4255,7 @@ fn prepare_child_attempt_with_purpose<'a>(
 // Preserve scratch and reservation ownership until ordinary collection consumes it.
 // Containment observations may be negative; callers must not infer quiescence.
 struct CapturedChildAttempt<'a> {
+    attempt: usize,
     attempt_artifacts: ChildAttemptArtifacts,
     corrective_retry_used: bool,
     model_provenance: CompletedLaunchModelProvenance,
@@ -4284,6 +4285,7 @@ impl CapturedChildAttempt<'_> {
 }
 
 struct CollectedChildAttempt<'a> {
+    attempt: usize,
     attempt_report: OrchestratorReviewReport,
     report_shape_problems: Vec<String>,
     primary_changes: PrimaryIntegrityChanges,
@@ -4305,6 +4307,65 @@ struct CollectedChildAttempt<'a> {
     _primary_before: PrimaryWorktreeSnapshot,
     _primary_scope_before: Option<PrimaryScopeSnapshot>,
     _command: ExternalAgentCommand,
+}
+
+struct CollectedAttemptOutcomeIdentity<'budget> {
+    outcome_attempt: usize,
+    model_provenance: CompletedLaunchModelProvenance,
+    requested_effort: Option<String>,
+    settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    account_observe: Option<(
+        super::environment_observation::AccountObserveOutcomeKind,
+        Option<u64>,
+    )>,
+}
+
+fn resolve_collected_attempt_outcome_identity_fields<'budget>(
+    outer_attempt: usize,
+    continuation_adopted_this_attempt: bool,
+    collected_attempt: usize,
+    model_provenance: CompletedLaunchModelProvenance,
+    requested_effort: Option<String>,
+    settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> CollectedAttemptOutcomeIdentity<'budget> {
+    CollectedAttemptOutcomeIdentity {
+        outcome_attempt: if continuation_adopted_this_attempt {
+            collected_attempt
+        } else {
+            outer_attempt
+        },
+        model_provenance,
+        requested_effort,
+        settlement,
+        account_observe: active_budget_policy.account_observe_environment_decision(),
+    }
+}
+
+fn resolve_collected_attempt_outcome_identity<'budget>(
+    outer_attempt: usize,
+    continuation_adopted_this_attempt: bool,
+    collected: &CollectedChildAttempt<'budget>,
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> CollectedAttemptOutcomeIdentity<'budget> {
+    resolve_collected_attempt_outcome_identity_fields(
+        outer_attempt,
+        continuation_adopted_this_attempt,
+        collected.attempt,
+        collected.model_provenance.clone(),
+        collected._command.reasoning_effort.clone(),
+        (
+            collected._budget_reservation.ledger,
+            collected._budget_reservation.reservation.id,
+        ),
+        active_budget_policy,
+    )
 }
 
 /// Borrowed parent-turn facts the yield and serial Worker path already trust.
@@ -5323,6 +5384,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         let attempt_containment_verified =
             external_containment_verified(&external_run, launch_runtime);
         let mut captured = Box::new(CapturedChildAttempt {
+            attempt,
             attempt_artifacts,
             corrective_retry_used,
             model_provenance,
@@ -6845,6 +6907,7 @@ fn collect_captured_child_attempt<'a>(
         ),
         None => (None, None, None, None, false),
     };
+    let captured_attempt = captured.attempt;
     let attempt_artifacts = captured.attempt_artifacts;
     let corrective_retry_used = captured.corrective_retry_used;
     let model_provenance = captured.model_provenance;
@@ -7112,6 +7175,7 @@ fn collect_captured_child_attempt<'a>(
         });
     }
     Ok(CollectedChildAttempt {
+        attempt: captured_attempt,
         attempt_report,
         report_shape_problems,
         primary_changes,
@@ -7382,6 +7446,7 @@ fn decide_child_attempt(
     let assignment = &preflight.assignment;
     let assignment_journal_role = direct_assignment_orchestration_role(assignment.role)?;
     let CollectedChildAttempt {
+        attempt: _,
         mut attempt_report,
         report_shape_problems,
         primary_changes,
@@ -10181,6 +10246,7 @@ fn execute_supervisor_assignment_inner(
                 );
                 let requested_effort = prepared.command.reasoning_effort.clone();
                 let account_observe = active_budget_policy.account_observe_environment_decision();
+                let mut this_attempt_adopted_continuation = false;
                 let collected = match if managed_parent_cycle {
                     let pre_dispatch_retry_count =
                         active_budget_policy.current_retry_count_for_role(assignment.role);
@@ -10202,6 +10268,7 @@ fn execute_supervisor_assignment_inner(
                         > pre_dispatch_retry_count
                     {
                         continuation_adopted = true;
+                        this_attempt_adopted_continuation = true;
                     }
                     dispatched
                 } else {
@@ -10271,7 +10338,12 @@ fn execute_supervisor_assignment_inner(
                         return Ok(());
                     }
                 };
-                let attempted_launch_model_provenance = collected.model_provenance.clone();
+                let outcome_identity = resolve_collected_attempt_outcome_identity(
+                    attempt,
+                    this_attempt_adopted_continuation,
+                    &collected,
+                    &active_budget_policy,
+                );
                 let attempt_external_run = collected.external_run.clone();
                 review_worker_journals.clone_from(&collected._worker_journal_evidence);
                 let disposition = match decide_child_attempt(
@@ -10293,13 +10365,13 @@ fn execute_supervisor_assignment_inner(
                             artifacts,
                             &options.run_id,
                             &assignment.id,
-                            attempt,
+                            outcome_identity.outcome_attempt,
                             assignment.role,
                             &outcome.selection_decisions,
                             &active_budget_policy.initial_selector_decisions,
-                            runtime_name(attempted_launch_model_provenance.launch_runtime),
-                            attempted_launch_model_provenance.launched_model.as_deref(),
-                            requested_effort.as_deref(),
+                            runtime_name(outcome_identity.model_provenance.launch_runtime),
+                            outcome_identity.model_provenance.launched_model.as_deref(),
+                            outcome_identity.requested_effort.as_deref(),
                             context.execution_runtime == SupervisorExecutionRuntime::Verified,
                             false,
                             context.execution_runtime,
@@ -10308,8 +10380,8 @@ fn execute_supervisor_assignment_inner(
                             Some(attempt_parent_phase_continuation_from_count(
                                 completed_parent_review_cycles,
                             )),
-                            account_observe,
-                            Some(attempt_settlement),
+                            outcome_identity.account_observe,
+                            Some(outcome_identity.settlement),
                         )?;
                         return Err(error);
                     }
@@ -10318,13 +10390,13 @@ fn execute_supervisor_assignment_inner(
                     artifacts,
                     &options.run_id,
                     &assignment.id,
-                    attempt,
+                    outcome_identity.outcome_attempt,
                     assignment.role,
                     &outcome.selection_decisions,
                     &active_budget_policy.initial_selector_decisions,
-                    runtime_name(attempted_launch_model_provenance.launch_runtime),
-                    attempted_launch_model_provenance.launched_model.as_deref(),
-                    requested_effort.as_deref(),
+                    runtime_name(outcome_identity.model_provenance.launch_runtime),
+                    outcome_identity.model_provenance.launched_model.as_deref(),
+                    outcome_identity.requested_effort.as_deref(),
                     context.execution_runtime == SupervisorExecutionRuntime::Verified,
                     matches!(&disposition, ChildAttemptDisposition::Retry),
                     context.execution_runtime,
@@ -10333,8 +10405,8 @@ fn execute_supervisor_assignment_inner(
                     Some(attempt_parent_phase_continuation_from_count(
                         completed_parent_review_cycles,
                     )),
-                    account_observe,
-                    Some(attempt_settlement),
+                    outcome_identity.account_observe,
+                    Some(outcome_identity.settlement),
                 )?;
                 match disposition {
                     ChildAttemptDisposition::Retry => {
@@ -10353,7 +10425,7 @@ fn execute_supervisor_assignment_inner(
                             .observed_weekly_allowance_exhaustion()
                             .is_some();
                         child_result =
-                            Some((report, attempted_launch_model_provenance, recorded_attempt));
+                            Some((report, outcome_identity.model_provenance, recorded_attempt));
                         child_containment_verified = containment_verified;
                         child_gate_terminal = gate_terminal;
                         break;
@@ -23249,6 +23321,202 @@ done
             super::assignment_launch_runtime(&plan.assignments[0], &options, &pre_policy),
             SupervisorRuntime::Grok,
             "adopted active_budget_policy must target the continuation runtime"
+        );
+
+        // P2-2 outcome-evidence consistency: when managed-parent continuation
+        // switches Codex Medium (attempt 1) -> Grok Low (attempt 2), outcome
+        // recording must carry attempt 2, requested effort `"low"`, Grok's
+        // provenance, and Grok's budget reservation together so numeric history
+        // projection accepts the continuation row (and rejects mismatched
+        // attempt-1/medium identity).
+        let BudgetAdmission::Admitted {
+            reservation: codex_attempt1_reservation,
+            ..
+        } = ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::ChildOrchestrator,
+            tokens: 100,
+            cost_usd: None,
+        })?
+        else {
+            bail!("attempt 1 Codex reservation refused");
+        };
+        let BudgetAdmission::Admitted {
+            reservation: grok_attempt2_reservation,
+            ..
+        } = ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::ChildOrchestrator,
+            tokens: 100,
+            cost_usd: None,
+        })?
+        else {
+            bail!("attempt 2 Grok reservation refused");
+        };
+        assert_ne!(
+            codex_attempt1_reservation.id, grok_attempt2_reservation.id,
+            "continuation dispatch must hold its own budget reservation"
+        );
+        let grok_provenance = CompletedLaunchModelProvenance {
+            launch_runtime: SupervisorRuntime::Grok,
+            configured_model: Some(grok_model.to_string()),
+            launched_model: Some(grok_model.to_string()),
+            resolution_observation: ModelResolutionObservation::RuntimeDefault,
+        };
+        let continuation_outcome_identity =
+            super::resolve_collected_attempt_outcome_identity_fields(
+                1,
+                true,
+                2,
+                grok_provenance.clone(),
+                Some(continuation_choice.effort.as_str().to_string()),
+                (&ledger, grok_attempt2_reservation.id),
+                &pre_policy,
+            );
+        assert_eq!(continuation_outcome_identity.outcome_attempt, 2);
+        assert_eq!(
+            continuation_outcome_identity.requested_effort.as_deref(),
+            Some(continuation_choice.effort.as_str())
+        );
+        assert_eq!(
+            continuation_outcome_identity.settlement.1,
+            grok_attempt2_reservation.id
+        );
+        let non_continuation_identity = super::resolve_collected_attempt_outcome_identity_fields(
+            3,
+            false,
+            4,
+            grok_provenance.clone(),
+            Some(continuation_choice.effort.as_str().to_string()),
+            (&ledger, grok_attempt2_reservation.id),
+            &pre_policy,
+        );
+        assert_eq!(
+            non_continuation_identity.outcome_attempt, 3,
+            "ordinary non-continuation managed parent turn must preserve outer attempt number"
+        );
+        let grok_command = ExternalAgentCommand::for_supervised_launch(
+            options.codex_bin.clone(),
+            options.repo.clone(),
+            options.repo.join("grok-prompt.txt"),
+            options.repo.join("grok-events.jsonl"),
+            options.repo.join("grok-last-msg.json"),
+            Duration::from_secs(60),
+        );
+        let mut grok_external_run = super::super::tests::injected_verified_run(&grok_command);
+        grok_external_run.grok_acp_parent_evidence =
+            Some(crate::runtime_adapter::grok::GrokAcpParentEvidence {
+                protocol: "grok_acp_stdio".to_string(),
+                session_id: "weekly-continuation-session".to_string(),
+                requested_model: None,
+                requested_effort: None,
+                client_resolved_model:
+                    crate::runtime_adapter::grok::GrokAcpParentResolvedField::Known(
+                        grok_model.to_string(),
+                    ),
+                client_resolved_effort:
+                    crate::runtime_adapter::grok::GrokAcpParentResolvedField::Known(
+                        continuation_choice.effort.as_str().to_string(),
+                    ),
+                resolution_status: "complete".to_string(),
+                terminal_usage: None,
+                native_cost_equivalent_microunits:
+                    crate::runtime_adapter::grok::GrokAcpNativeCostEquivalent::Known {
+                        cost_usd_ticks: 15_000_000,
+                        microunits: 150,
+                    },
+                permission_escalation_refused: false,
+                structured_output: None,
+                structured_output_error: None,
+                final_text: None,
+                stop_reason: None,
+            });
+        let mut consistent_evidence =
+            super::super::outcome_history::build_child_attempt_outcome_evidence(
+                &options.run_id,
+                "parent-a",
+                continuation_outcome_identity.outcome_attempt,
+                AgentRole::ChildOrchestrator,
+                &continuation_events,
+                &initial_events,
+                runtime_name(
+                    continuation_outcome_identity
+                        .model_provenance
+                        .launch_runtime,
+                ),
+                continuation_outcome_identity
+                    .model_provenance
+                    .launched_model
+                    .as_deref(),
+                continuation_outcome_identity.requested_effort.as_deref(),
+                true,
+                false,
+                Some(&grok_external_run),
+                &plan.model_pricing,
+                Some(
+                    super::super::outcome_history::attempt_parent_phase_continuation_from_count(
+                        Some(0),
+                    ),
+                ),
+                continuation_outcome_identity.account_observe,
+                Some(continuation_outcome_identity.settlement),
+            )?;
+        consistent_evidence.parent_result = Some(crate::selection::OutcomeResult::Accepted);
+        consistent_evidence.costs.review_cost_microunits = Some(0);
+        consistent_evidence.costs.rereview_cost_microunits = Some(0);
+        consistent_evidence.costs.environment_cost_microunits = Some(0);
+        assert_eq!(consistent_evidence.attempt, 2);
+        assert_eq!(
+            consistent_evidence
+                .pricing
+                .first()
+                .map(|entry| entry.reservation_id),
+            Some(grok_attempt2_reservation.id.get())
+        );
+        let projected = super::super::outcome_history::outcome_record_from_this_run_attempt(
+            &consistent_evidence,
+        )
+        .context("consistent continuation outcome evidence must project into numeric history")?;
+        assert_eq!(
+            projected.attempt_id,
+            format!("{}:parent-a:2", options.run_id.as_str())
+        );
+        assert_eq!(projected.candidate, continuation_choice);
+
+        // Negative control: recording the replacement Grok run against attempt 1
+        // and attempt 1's Codex Medium effort/settlement produces mismatched
+        // candidate identity that numeric history projection rejects.
+        let mut mismatched_evidence =
+            super::super::outcome_history::build_child_attempt_outcome_evidence(
+                &options.run_id,
+                "parent-a",
+                1,
+                AgentRole::ChildOrchestrator,
+                &continuation_events,
+                &initial_events,
+                runtime_name(grok_provenance.launch_runtime),
+                grok_provenance.launched_model.as_deref(),
+                Some(choice_a.effort.as_str()),
+                true,
+                false,
+                Some(&grok_external_run),
+                &plan.model_pricing,
+                Some(
+                    super::super::outcome_history::attempt_parent_phase_continuation_from_count(
+                        Some(0),
+                    ),
+                ),
+                None,
+                Some((&ledger, codex_attempt1_reservation.id)),
+            )?;
+        mismatched_evidence.parent_result = Some(crate::selection::OutcomeResult::Accepted);
+        mismatched_evidence.costs.review_cost_microunits = Some(0);
+        mismatched_evidence.costs.rereview_cost_microunits = Some(0);
+        mismatched_evidence.costs.environment_cost_microunits = Some(0);
+        assert!(
+            super::super::outcome_history::outcome_record_from_this_run_attempt(
+                &mismatched_evidence
+            )
+            .is_none(),
+            "mismatched attempt-1 effort/selection with replacement Grok run must fail numeric history projection"
         );
 
         // Subsequent corrective cycle (attempt 3) on adopted active_budget_policy chains from B.
