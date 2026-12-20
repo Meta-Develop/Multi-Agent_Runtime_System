@@ -29,6 +29,15 @@ use crate::supervise::messaging_bridge::worker_requests::frozen::{
 use crate::supervise::messaging_bridge::worker_requests::WorkerRequestInbox;
 use crate::supervise::FindingSeverity;
 
+pub(super) fn adopt_prepared_continuation_policy(
+    budget_policy: &mut AssignmentBudgetPolicy,
+    updated: Option<AssignmentBudgetPolicy>,
+) {
+    if let Some(updated) = updated {
+        *budget_policy = updated;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
     context: &AssignmentExecutionContext<'budget, '_>,
@@ -309,9 +318,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             Err(anyhow::anyhow!("serial final parent continuation panicked"))
         }
     };
-    if let Some(updated) = continuation_policy {
-        *budget_policy = updated;
-    }
+    adopt_prepared_continuation_policy(budget_policy, continuation_policy);
     if release_state.load(std::sync::atomic::Ordering::Acquire) == 2 {
         outcome.nested_quiescence_unknown = true;
     }
@@ -395,12 +402,12 @@ fn collect_isolated_parent_cycle<'budget>(
                 bail!("isolated continuation stopped before dispatch")
             }
         };
-        continuation_policy = prepared.updated_budget_policy.take();
         #[cfg(all(test, target_os = "linux"))]
         super::managed_parent_controller_tests::configure_weekly_pre_entry_fixture(
             context.budget_ledger,
             &mut prepared,
         );
+        continuation_policy = prepared.updated_budget_policy.take();
         let weekly_fallback = prepared.weekly_continuation_fallback;
         let admission = require_read_only_native_off(&prepared, "isolated parent continuation")
             .and_then(|()| admit_read_only(context, preflight, next_attempt, &prepared.command));
@@ -522,9 +529,7 @@ fn collect_isolated_parent_cycle<'budget>(
             "isolated final continuation panicked; held resources require supervisor recovery"
         ))
     });
-    if let Some(updated) = continuation_policy {
-        *budget_policy = updated;
-    }
+    adopt_prepared_continuation_policy(budget_policy, continuation_policy);
     if result
         .as_ref()
         .is_ok_and(|collected| !super::report_failed(&collected.attempt_report))

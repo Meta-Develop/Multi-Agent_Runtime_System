@@ -1707,6 +1707,42 @@ impl SupervisorAutomaticSelectionState {
             .map(|choice| choice.candidate.clone())
     }
 
+    #[cfg(test)]
+    pub(super) fn attach_quota_ledger_for_test(&mut self, ledger: RunBudgetLedger) {
+        self.quota_ledger = Some(ledger);
+    }
+
+    #[cfg(test)]
+    pub(super) fn configure_cross_runtime_weekly_parent_for_test(
+        &mut self,
+        grok_model: &str,
+        quota_source: crate::optimizer::quota_pools::PoolReference,
+        pools: Vec<RuntimePoolState>,
+        grok_fit: selection::ClassFitPrior,
+    ) -> Result<()> {
+        let decision = self
+            .decisions
+            .get_mut(&AgentRole::ChildOrchestrator)
+            .context("initial ChildOrchestrator decision")?;
+        let input = &mut decision.normalized_input;
+        input.quota_source = Some(quota_source);
+        input.pools = pools;
+        let mut alternate = input
+            .priors
+            .models
+            .iter()
+            .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.3-astra")
+            .cloned()
+            .context("codex gpt-6.3-astra prior")?;
+        alternate.runtime = "grok".into();
+        alternate.model = grok_model.into();
+        alternate.source_id = "synthetic-cross-runtime-weekly-handoff".into();
+        alternate.class_fit = vec![grok_fit];
+        alternate.one_shot_environment_fallbacks.clear();
+        input.priors.models.push(alternate);
+        Ok(())
+    }
+
     /// Commit one completed assignment's automatic-selection events atomically.
     ///
     /// Concurrent assignments intentionally start from independent clones of the
