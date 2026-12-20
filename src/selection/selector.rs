@@ -1495,7 +1495,14 @@ fn evaluate_loaded_policy_candidate(
                 .previous_choice
                 .as_ref()
                 .map(|prior| prior.effort)
-                .or(highest_failed_same_model);
+                .or_else(|| {
+                    input
+                        .signals
+                        .prior_failed_choices
+                        .iter()
+                        .map(|prior| prior.effort)
+                        .min()
+                });
             if let Some(anchor) = degraded_anchor {
                 let degraded_cap = role
                     .minimum_effort

@@ -844,6 +844,7 @@ impl AssignmentBudgetPolicy {
             .into_iter()
             .map(|(role, provenance)| SupervisorSelectionEvent {
                 assignment_id: assignment_id.map(str::to_string),
+                parent_assignment_id: nested_parent_id.map(str::to_string),
                 attempt,
                 role,
                 primary_cause,
@@ -862,6 +863,7 @@ impl AssignmentBudgetPolicy {
         &mut self,
         runtime: SupervisorRuntime,
         expected_root_assignment_id: Option<&str>,
+        dispatched_worker_choice: Option<&crate::selection::CandidateKey>,
         events: &[SupervisorSelectionEvent],
     ) -> Result<()> {
         let Some(state) = self.selector_state.as_mut() else {
@@ -873,6 +875,7 @@ impl AssignmentBudgetPolicy {
         let bindings = state.commit_completed_selection_events_for_assignment(
             runtime,
             expected_root_assignment_id,
+            dispatched_worker_choice,
             events,
         )?;
         self.selector_overrides.extend(bindings.model_overrides);
@@ -973,6 +976,7 @@ struct BudgetDegradationController {
     assignment_effort_bindings: Vec<AssignmentEffortBinding>,
     last_new_dispatch_allowed: bool,
     next_selection_commit_index: usize,
+    dispatched_worker_choices: BTreeMap<String, crate::selection::CandidateKey>,
 }
 
 pub(super) struct AssignmentBudgetPolicyRequest<'a> {
@@ -1017,6 +1021,7 @@ impl BudgetDegradationController {
             assignment_effort_bindings: Vec::new(),
             last_new_dispatch_allowed: true,
             next_selection_commit_index: 0,
+            dispatched_worker_choices: BTreeMap::new(),
         })
     }
 
@@ -1031,10 +1036,15 @@ impl BudgetDegradationController {
                 .policy
                 .expected_top_level_assignment_id(self.next_selection_commit_index)
                 .map(str::to_string);
+            let dispatched_worker = expected_assignment_id
+                .as_deref()
+                .and_then(|id| self.dispatched_worker_choices.get(id))
+                .cloned();
             self.policy
                 .commit_completed_selection_events_for_assignment(
                     runtime,
                     expected_assignment_id.as_deref(),
+                    dispatched_worker.as_ref(),
                     &outcome.selection_decisions,
                 )
                 .with_context(|| {
@@ -1043,6 +1053,9 @@ impl BudgetDegradationController {
                         self.next_selection_commit_index
                     )
                 })?;
+            if let Some(id) = expected_assignment_id.as_deref() {
+                self.dispatched_worker_choices.remove(id);
+            }
             self.next_selection_commit_index = self
                 .next_selection_commit_index
                 .checked_add(1)
@@ -1152,6 +1165,14 @@ impl BudgetDegradationController {
         )?;
         self.last_new_dispatch_allowed = report.new_dispatch_allowed;
         let mut policy = self.policy.clone();
+        if let Some(worker_choice) = policy
+            .selector_state
+            .as_ref()
+            .and_then(|state| state.selected_candidate_for(AgentRole::Worker))
+        {
+            self.dispatched_worker_choices
+                .insert(assignment.id.clone(), worker_choice);
+        }
         policy.worker_dispatch_limit = self.effective_fan_out;
         if mechanical_duties.is_none() {
             policy.model_overrides.remove(&AgentRole::Worker);
@@ -11074,6 +11095,7 @@ mod selection_policy_tests {
         choice.candidate.effort = effort;
         SupervisorSelectionEvent {
             assignment_id: Some(assignment_id.to_string()),
+            parent_assignment_id: None,
             attempt: 1,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -12351,6 +12373,7 @@ mod selection_policy_tests {
             selection_decisions: vec![
                 SupervisorSelectionEvent {
                     assignment_id: Some("schedule-0".to_string()),
+                    parent_assignment_id: None,
                     attempt: 2,
                     role: AgentRole::Worker,
                     primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12358,6 +12381,7 @@ mod selection_policy_tests {
                 },
                 SupervisorSelectionEvent {
                     assignment_id: Some("schedule-0".to_string()),
+                    parent_assignment_id: None,
                     attempt: 1,
                     role: AgentRole::Worker,
                     primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12365,6 +12389,7 @@ mod selection_policy_tests {
                 },
                 SupervisorSelectionEvent {
                     assignment_id: Some("schedule-0".to_string()),
+                    parent_assignment_id: None,
                     attempt: 1,
                     role: AgentRole::ChildOrchestrator,
                     primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12376,6 +12401,7 @@ mod selection_policy_tests {
         let schedule_one = AssignmentExecutionOutcome {
             selection_decisions: vec![SupervisorSelectionEvent {
                 assignment_id: Some("schedule-1".to_string()),
+                parent_assignment_id: None,
                 attempt: 1,
                 role: AgentRole::Auditor,
                 primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12412,6 +12438,7 @@ mod selection_policy_tests {
     fn selection_event_serialization_is_strict_and_retains_execution_context() -> Result<()> {
         let event = SupervisorSelectionEvent {
             assignment_id: Some("assignment-a".to_string()),
+            parent_assignment_id: None,
             attempt: 2,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Retry,

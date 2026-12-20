@@ -1444,6 +1444,7 @@ fn initialize_supervisor_selection_with_task_binding(
         decision.operator_prior_data = super::prior_input::current_provenance();
         decisions.push(SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: diagnostic.role,
             primary_cause: if plan.role_models.contains_key(&diagnostic.role) {
@@ -1699,6 +1700,13 @@ impl SupervisorAutomaticSelectionState {
         self.assignment_shapes.top_level_assignment_id_at(index)
     }
 
+    pub(super) fn selected_candidate_for(&self, role: AgentRole) -> Option<CandidateKey> {
+        self.decisions
+            .get(&role)
+            .and_then(|decision| decision.choice.as_ref())
+            .map(|choice| choice.candidate.clone())
+    }
+
     /// Commit one completed assignment's automatic-selection events atomically.
     ///
     /// Concurrent assignments intentionally start from independent clones of the
@@ -1712,13 +1720,14 @@ impl SupervisorAutomaticSelectionState {
         runtime: SupervisorRuntime,
         events: &[SupervisorSelectionEvent],
     ) -> Result<SupervisorExecutableSelectionBindings> {
-        self.commit_completed_selection_events_for_assignment(runtime, None, events)
+        self.commit_completed_selection_events_for_assignment(runtime, None, None, events)
     }
 
     pub(super) fn commit_completed_selection_events_for_assignment(
         &mut self,
         runtime: SupervisorRuntime,
         expected_root_assignment_id: Option<&str>,
+        dispatched_worker_choice: Option<&CandidateKey>,
         events: &[SupervisorSelectionEvent],
     ) -> Result<SupervisorExecutableSelectionBindings> {
         if events.is_empty() {
@@ -1757,10 +1766,11 @@ impl SupervisorAutomaticSelectionState {
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .context("completed automatic-selection event has no assignment identity")?;
-            if event_id == root_assignment_id {
+            if event_id == root_assignment_id && event.parent_assignment_id.is_none() {
                 root_events.push(event);
             } else if event.role == AgentRole::Worker
                 && event.primary_cause == SupervisorSelectionEventCause::Retry
+                && event.parent_assignment_id.as_deref() == Some(root_assignment_id)
                 && self
                     .assignment_shapes
                     .is_nested_worker_of(root_assignment_id, event_id)
@@ -1857,7 +1867,11 @@ impl SupervisorAutomaticSelectionState {
             next_decisions.insert(event.role, event.provenance.clone());
         }
 
-        let mut predispatch_child_base: Option<CandidateKey> = None;
+        let fallback_manager_worker = self
+            .decisions
+            .get(&AgentRole::Worker)
+            .and_then(|decision| decision.choice.as_ref())
+            .map(|choice| &choice.candidate);
         for (child_assignment_id, mut child_events) in child_chains {
             child_events.sort_by_key(|event| (event.attempt, event.role));
             let mut child_previous: Option<CandidateKey> = None;
@@ -1904,38 +1918,44 @@ impl SupervisorAutomaticSelectionState {
                     .rev()
                     .find(|(attempt, _)| *attempt <= event.attempt)
                     .map(|(_, candidate)| candidate);
-                let expected_fresh_base =
-                    enclosing_parent_worker.or(predispatch_child_base.as_ref());
+                let expected_fresh_base = enclosing_parent_worker
+                    .or(dispatched_worker_choice)
+                    .or(fallback_manager_worker)
+                    .with_context(|| {
+                        format!(
+                            "completed automatic-selection event for child worker '{}' has no enclosing or dispatched Worker baseline",
+                            child_assignment_id
+                        )
+                    })?;
                 if let Some(last_child_choice) = child_previous.as_ref() {
                     let matches_prior_child = supplied_previous == last_child_choice;
-                    let matches_enclosing_parent = expected_fresh_base == Some(supplied_previous);
+                    let matches_enclosing_parent = supplied_previous == expected_fresh_base;
                     if !matches_prior_child && !matches_enclosing_parent {
                         bail!(
-                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' (or enclosing parent worker choice) but recorded '{}:{}:{:?}'",
+                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' (or enclosing parent worker choice '{}:{}:{:?}') but recorded '{}:{}:{:?}'",
                             child_assignment_id,
                             last_child_choice.runtime,
                             last_child_choice.model,
                             last_child_choice.effort,
+                            expected_fresh_base.runtime,
+                            expected_fresh_base.model,
+                            expected_fresh_base.effort,
                             supplied_previous.runtime,
                             supplied_previous.model,
                             supplied_previous.effort,
                         );
                     }
-                } else if let Some(expected_base) = expected_fresh_base {
-                    if supplied_previous != expected_base {
-                        bail!(
-                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' but recorded '{}:{}:{:?}'",
-                            child_assignment_id,
-                            expected_base.runtime,
-                            expected_base.model,
-                            expected_base.effort,
-                            supplied_previous.runtime,
-                            supplied_previous.model,
-                            supplied_previous.effort,
-                        );
-                    }
-                } else {
-                    predispatch_child_base = Some(supplied_previous.clone());
+                } else if supplied_previous != expected_fresh_base {
+                    bail!(
+                        "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' but recorded '{}:{}:{:?}'",
+                        child_assignment_id,
+                        expected_fresh_base.runtime,
+                        expected_fresh_base.model,
+                        expected_fresh_base.effort,
+                        supplied_previous.runtime,
+                        supplied_previous.model,
+                        supplied_previous.effort,
+                    );
                 }
                 let choice = match executable_choice(&event.provenance, runtime, event.role)? {
                     ExecutableChoiceResolution::Executable(choice) => choice,
@@ -7772,6 +7792,7 @@ pub(super) mod tests {
         let mut events = vec![
             SupervisorSelectionEvent {
                 assignment_id: Some("assignment-a".to_string()),
+                parent_assignment_id: None,
                 attempt: 1,
                 role: AgentRole::Worker,
                 primary_cause: SupervisorSelectionEventCause::Retry,
@@ -7779,6 +7800,7 @@ pub(super) mod tests {
             },
             SupervisorSelectionEvent {
                 assignment_id: Some("assignment-a".to_string()),
+                parent_assignment_id: None,
                 attempt: 2,
                 role: AgentRole::Worker,
                 primary_cause: SupervisorSelectionEventCause::Retry,
@@ -8265,6 +8287,7 @@ pub(super) mod tests {
         );
         let event = SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,

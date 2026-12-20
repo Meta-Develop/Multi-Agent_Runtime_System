@@ -3337,7 +3337,15 @@ fn parse_time(value: &str) -> Result<(u32, u32, u32)> {
     }
     let hour = parts[0].parse::<u32>().context("invalid hour")?;
     let minute = parts[1].parse::<u32>().context("invalid minute")?;
-    let second_part = parts[2].split('.').next().unwrap_or(parts[2]);
+    let (second_part, frac_part) = match parts[2].split_once('.') {
+        Some((sec, frac)) => (sec, Some(frac)),
+        None => (parts[2], None),
+    };
+    if let Some(frac) = frac_part {
+        if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!("invalid fractional second");
+        }
+    }
     let second = second_part.parse::<u32>().context("invalid second")?;
     if hour > 23 || minute > 59 || second > 60 {
         bail!("time out of range");

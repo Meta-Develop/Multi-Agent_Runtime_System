@@ -18773,6 +18773,17 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "parent_assignment_id": {
+                    "oneOf": [
+                      {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "primary_cause": {
                     "enum": [
                       "initial",

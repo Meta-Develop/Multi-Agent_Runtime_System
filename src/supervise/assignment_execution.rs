@@ -8085,6 +8085,7 @@ fn prepare_parent_auditor<'a>(
             let (guard, provenance) = selected.bind()?;
             let decision = SupervisorSelectionEvent {
                 assignment_id: Some(auditor_id.clone()),
+                parent_assignment_id: None,
                 attempt: *auditor_attempt,
                 role: AgentRole::Auditor,
                 primary_cause: SupervisorSelectionEventCause::DebugOverride,
@@ -13344,6 +13345,7 @@ mod decomposition_tests {
             };
             let decisions = vec![SupervisorSelectionEvent {
                 assignment_id: None,
+                parent_assignment_id: None,
                 attempt: 0,
                 role: AgentRole::Auditor,
                 primary_cause: SupervisorSelectionEventCause::Initial,

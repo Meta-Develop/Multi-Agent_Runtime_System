@@ -3130,6 +3130,8 @@ fn run_supervise_command(
                     guard
                 })
             } else if additional_runtime_bins.is_empty() && args.only_runtime.is_none() {
+                let explicit_adapter_runtime_bin =
+                    options.runtime.is_adapter_subprocess() && supplied_runtime_bin.is_some();
                 #[cfg(target_os = "linux")]
                 {
                     if options.runtime != supervise::SupervisorRuntime::Fake {
@@ -3140,6 +3142,7 @@ fn run_supervise_command(
                         );
                         if should_freeze_discovered_runtime_executables(
                             normal_document.is_some(),
+                            explicit_adapter_runtime_bin,
                             discovered.len(),
                         ) {
                             match resolve_primary_runtime_executable(
@@ -3148,17 +3151,23 @@ fn run_supervise_command(
                                 supplied_runtime_bin.as_deref(),
                                 &options.codex_bin,
                             ) {
-                                Some(primary) => Some(supervise::bind_explicit_runtime_executables(
-                                    &options.repo,
-                                    &options.run_id,
-                                    options.runtime,
-                                    &primary,
-                                    &discovered,
-                                )?),
-                                None if normal_document.is_some() => bail!(
-                                    "failed to qualify primary '{}' executable for automatic intake runtime binding",
-                                    options.runtime.as_str()
-                                ),
+                                Some(primary) => {
+                                    Some(supervise::bind_explicit_runtime_executables(
+                                        &options.repo,
+                                        &options.run_id,
+                                        options.runtime,
+                                        &primary,
+                                        &discovered,
+                                    )?)
+                                }
+                                None if normal_document.is_some()
+                                    || supplied_runtime_bin.is_some() =>
+                                {
+                                    bail!(
+                                        "failed to qualify primary '{}' executable for runtime binding",
+                                        options.runtime.as_str()
+                                    )
+                                }
                                 None => None,
                             }
                         } else {
@@ -3170,7 +3179,20 @@ fn run_supervise_command(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    None
+                    if explicit_adapter_runtime_bin {
+                        let primary = supplied_runtime_bin
+                            .as_deref()
+                            .context("explicit adapter runtime override requires --runtime-bin")?;
+                        Some(supervise::bind_explicit_runtime_executables(
+                            &options.repo,
+                            &options.run_id,
+                            options.runtime,
+                            primary,
+                            &[],
+                        )?)
+                    } else {
+                        None
+                    }
                 }
             } else {
                 let primary = supplied_runtime_bin
@@ -4135,15 +4157,16 @@ fn effective_primary_runtime_bin_override(
 }
 
 /// Freeze the resolved executable allowlist whenever secondary runtimes were
-/// discovered OR automatic normal intake already selected the primary runtime
-/// (so a second-pass discovery cannot re-admit a rejected Codex override via
-/// ambient PATH even when no secondary runtime was discovered).
+/// discovered, automatic normal intake selected the primary runtime, OR an
+/// explicit adapter `--runtime-bin` override was supplied (so adapter launch
+/// binding never discards the supplied path in favor of ambient env/defaults).
 #[cfg(any(target_os = "linux", test))]
 fn should_freeze_discovered_runtime_executables(
     normal_intake_selected: bool,
+    explicit_adapter_runtime_bin: bool,
     discovered_secondary_count: usize,
 ) -> bool {
-    normal_intake_selected || discovered_secondary_count > 0
+    normal_intake_selected || explicit_adapter_runtime_bin || discovered_secondary_count > 0
 }
 
 #[cfg(target_os = "linux")]
@@ -4288,9 +4311,51 @@ fn oauth_expiry_unix_seconds(value: &serde_json::Value) -> Option<i64> {
         };
         return Some(secs);
     }
-    value
-        .as_str()
-        .and_then(|raw| crate::live_claim::parse_timestamp_seconds(raw).ok())
+    value.as_str().and_then(parse_strict_rfc3339_unix_seconds)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_strict_rfc3339_unix_seconds(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let digits = |slice: &[u8]| !slice.is_empty() && slice.iter().all(u8::is_ascii_digit);
+    if !digits(&bytes[0..4])
+        || bytes[4] != b'-'
+        || !digits(&bytes[5..7])
+        || bytes[7] != b'-'
+        || !digits(&bytes[8..10])
+        || !matches!(bytes[10], b'T' | b't')
+        || !digits(&bytes[11..13])
+        || bytes[13] != b':'
+        || !digits(&bytes[14..16])
+        || bytes[16] != b':'
+        || !digits(&bytes[17..19])
+    {
+        return None;
+    }
+    let rest = &raw[19..];
+    let tz = if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+        &after_dot[frac_len..]
+    } else {
+        rest
+    };
+    let tz_valid = matches!(tz, "Z" | "z")
+        || (tz.len() == 6
+            && matches!(tz.as_bytes()[0], b'+' | b'-')
+            && digits(&tz.as_bytes()[1..3])
+            && tz.as_bytes()[3] == b':'
+            && digits(&tz.as_bytes()[4..6]));
+    if !tz_valid {
+        return None;
+    }
+    let normalized = raw.to_ascii_uppercase();
+    crate::live_claim::parse_timestamp_seconds(&normalized).ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -9074,12 +9139,16 @@ mod cli_integration_tests {
             ),
             Some(grok_override)
         );
-        // Normal intake must freeze a primary-only executable allowlist even
-        // when no secondary runtimes were discovered, preventing a second-pass
-        // fallback to ambient Codex.
-        assert!(should_freeze_discovered_runtime_executables(true, 0));
-        assert!(should_freeze_discovered_runtime_executables(false, 1));
-        assert!(!should_freeze_discovered_runtime_executables(false, 0));
+        // Normal intake or explicit adapter --runtime-bin must freeze the
+        // primary executable even when no secondary runtimes were discovered.
+        assert!(should_freeze_discovered_runtime_executables(true, false, 0));
+        assert!(should_freeze_discovered_runtime_executables(false, true, 0));
+        assert!(should_freeze_discovered_runtime_executables(
+            false, false, 1
+        ));
+        assert!(!should_freeze_discovered_runtime_executables(
+            false, false, 0
+        ));
     }
 
     #[test]
@@ -9120,6 +9189,11 @@ mod cli_integration_tests {
             br#"{"access_token":"expired-ms","expiry_date":1749999999000}"#,
             br#"{"access_token":"expired-rfc3339","expires_at":"2020-01-01T00:00:00Z"}"#,
             br#"{"access_token":"bad-expiry","expires_at":"not-a-timestamp"}"#,
+            br#"{"access_token":"malformed-frac","expires_at":"2099-01-01T00:00:00.invalidZ"}"#,
+            br#"{"access_token":"empty-frac","expires_at":"2099-01-01T00:00:00.Z"}"#,
+            br#"{"access_token":"missing-tz","expires_at":"2099-01-01T00:00:00"}"#,
+            br#"{"access_token":"date-only","expires_at":"2099-01-01"}"#,
+            br#"{"access_token":"quoted","expires_at":"\"2099-01-01T00:00:00Z\""}"#,
             b"not json",
         ] {
             let dir = tempfile::tempdir()?;
@@ -9157,6 +9231,17 @@ mod cli_integration_tests {
         )?;
         assert!(antigravity_local_auth_present_at(
             with_cli_oauth.path(),
+            now
+        ));
+
+        let with_rfc3339_frac = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_rfc3339_frac.path().join(".gemini"))?;
+        std::fs::write(
+            with_rfc3339_frac.path().join(".gemini/oauth_creds.json"),
+            br#"{"access_token":"valid-frac","expires_at":"2099-01-01T00:00:00.123456Z"}"#,
+        )?;
+        assert!(antigravity_local_auth_present_at(
+            with_rfc3339_frac.path(),
             now
         ));
 

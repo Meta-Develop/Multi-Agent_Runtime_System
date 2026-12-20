@@ -2239,6 +2239,7 @@ mod tests {
         let provenance = crate::selection::select(&input)?;
         let event = SupervisorSelectionEvent {
             assignment_id: Some("assignment-1".into()),
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -2354,6 +2355,7 @@ mod tests {
         let initial_event = SupervisorSelectionEvent {
             assignment_id: (mode == AuthenticatedFixtureMode::AssignmentDegrade)
                 .then(|| "assignment-1".to_string()),
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: match mode {
@@ -3560,6 +3562,7 @@ mod tests {
         }
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -3581,6 +3584,7 @@ mod tests {
         }
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,

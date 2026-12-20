@@ -1895,6 +1895,8 @@ pub enum SupervisorSelectionEventCause {
 #[serde(deny_unknown_fields)]
 pub struct SupervisorSelectionEvent {
     pub assignment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_assignment_id: Option<String>,
     pub attempt: usize,
     pub role: AgentRole,
     pub primary_cause: SupervisorSelectionEventCause,
