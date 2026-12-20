@@ -3142,21 +3142,24 @@ fn run_supervise_command(
                             normal_document.is_some(),
                             discovered.len(),
                         ) {
-                            if let Some(primary) = resolve_primary_runtime_executable(
+                            match resolve_primary_runtime_executable(
                                 &options.repo,
                                 options.runtime,
                                 supplied_runtime_bin.as_deref(),
                                 &options.codex_bin,
                             ) {
-                                Some(supervise::bind_explicit_runtime_executables(
+                                Some(primary) => Some(supervise::bind_explicit_runtime_executables(
                                     &options.repo,
                                     &options.run_id,
                                     options.runtime,
                                     &primary,
                                     &discovered,
-                                )?)
-                            } else {
-                                None
+                                )?),
+                                None if normal_document.is_some() => bail!(
+                                    "failed to qualify primary '{}' executable for automatic intake runtime binding",
+                                    options.runtime.as_str()
+                                ),
+                                None => None,
                             }
                         } else {
                             None
@@ -4261,7 +4264,37 @@ fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_usable_antigravity_oauth_creds_file(path: &Path) -> bool {
+fn oauth_expiry_unix_seconds(value: &serde_json::Value) -> Option<i64> {
+    if let Some(raw) = value.as_i64() {
+        return Some(if raw >= 10_000_000_000 {
+            raw / 1_000
+        } else {
+            raw
+        });
+    }
+    if let Some(raw) = value.as_u64() {
+        let secs = if raw >= 10_000_000_000 {
+            raw / 1_000
+        } else {
+            raw
+        };
+        return i64::try_from(secs).ok();
+    }
+    if let Some(raw) = value.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
+        let secs = if raw >= 10_000_000_000.0 {
+            (raw / 1_000.0) as i64
+        } else {
+            raw as i64
+        };
+        return Some(secs);
+    }
+    value
+        .as_str()
+        .and_then(|raw| crate::live_claim::parse_timestamp_seconds(raw).ok())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_usable_antigravity_oauth_creds_file_at(path: &Path, now_unix_seconds: i64) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -4280,23 +4313,53 @@ fn is_usable_antigravity_oauth_creds_file(path: &Path) -> bool {
     if object.get("signed_in").and_then(serde_json::Value::as_bool) == Some(false) {
         return false;
     }
-    ["access_token", "refresh_token", "id_token"]
-        .iter()
-        .any(|field| {
-            object
-                .get(*field)
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|token| !token.trim().is_empty())
-        })
+    let has_refresh_token = object
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    if has_refresh_token {
+        return true;
+    }
+    let has_access_token = object
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    if !has_access_token {
+        return false;
+    }
+    for expiry_key in ["expiry_date", "expires_at"] {
+        if let Some(expiry_val) = object.get(expiry_key).filter(|val| !val.is_null()) {
+            let Some(expiry_secs) = oauth_expiry_unix_seconds(expiry_val) else {
+                return false;
+            };
+            if expiry_secs <= now_unix_seconds {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn antigravity_local_auth_present_at(home: &Path, now_unix_seconds: i64) -> bool {
+    let gemini_dir = home.join(".gemini");
+    is_usable_antigravity_oauth_creds_file_at(
+        &gemini_dir.join("oauth_creds.json"),
+        now_unix_seconds,
+    ) || is_usable_antigravity_oauth_creds_file_at(
+        &gemini_dir.join("antigravity-cli").join("oauth_creds.json"),
+        now_unix_seconds,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn antigravity_local_auth_present(home: &Path) -> bool {
-    let gemini_dir = home.join(".gemini");
-    is_usable_antigravity_oauth_creds_file(&gemini_dir.join("oauth_creds.json"))
-        || is_usable_antigravity_oauth_creds_file(
-            &gemini_dir.join("antigravity-cli").join("oauth_creds.json"),
-        )
+    let now_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_secs()).ok())
+        .unwrap_or(i64::MAX);
+    antigravity_local_auth_present_at(home, now_unix_seconds)
 }
 
 #[cfg(target_os = "linux")]
@@ -9041,19 +9104,25 @@ mod cli_integration_tests {
             with_zero_byte_unified.path()
         ));
 
+        let now = 1_750_000_000_i64;
         for invalid_oauth in [
             b"{}".as_slice(),
             br#"{"access_token":""}"#,
             br#"{"access_token":"   "}"#,
             br#"{"signed_in":false,"access_token":"present"}"#,
             br#"{"unrelated":"nonempty"}"#,
+            br#"{"id_token":"eyJhbGciOiJSUzI1NiJ9.payload.sig"}"#,
+            br#"{"access_token":"expired-s","expires_at":1749999999}"#,
+            br#"{"access_token":"expired-ms","expiry_date":1749999999000}"#,
+            br#"{"access_token":"expired-rfc3339","expires_at":"2020-01-01T00:00:00Z"}"#,
+            br#"{"access_token":"bad-expiry","expires_at":"not-a-timestamp"}"#,
             b"not json",
         ] {
             let dir = tempfile::tempdir()?;
             std::fs::create_dir_all(dir.path().join(".gemini"))?;
             std::fs::write(dir.path().join(".gemini/oauth_creds.json"), invalid_oauth)?;
             assert!(
-                !antigravity_local_auth_present(dir.path()),
+                !antigravity_local_auth_present_at(dir.path(), now),
                 "invalid oauth fixture must be rejected: {}",
                 String::from_utf8_lossy(invalid_oauth)
             );
@@ -9067,26 +9136,33 @@ mod cli_integration_tests {
                 .join(".gemini/antigravity/antigravity_state.pbtxt"),
             b"signed_in: false\n",
         )?;
-        assert!(!antigravity_local_auth_present(with_state_only.path()));
+        assert!(!antigravity_local_auth_present_at(
+            with_state_only.path(),
+            now
+        ));
 
-        // Positive cases: recognized non-empty OAuth credential fields.
+        // Positive cases: non-expired access_token or refresh_token (even if
+        // access_token is expired).
         let with_cli_oauth = tempfile::tempdir()?;
         std::fs::create_dir_all(with_cli_oauth.path().join(".gemini/antigravity-cli"))?;
         std::fs::write(
             with_cli_oauth
                 .path()
                 .join(".gemini/antigravity-cli/oauth_creds.json"),
-            br#"{"access_token":"present"}"#,
+            br#"{"access_token":"present","expiry_date":1750003600000}"#,
         )?;
-        assert!(antigravity_local_auth_present(with_cli_oauth.path()));
+        assert!(antigravity_local_auth_present_at(
+            with_cli_oauth.path(),
+            now
+        ));
 
         let with_oauth = tempfile::tempdir()?;
         std::fs::create_dir_all(with_oauth.path().join(".gemini"))?;
         std::fs::write(
             with_oauth.path().join(".gemini/oauth_creds.json"),
-            br#"{"refresh_token":"present"}"#,
+            br#"{"access_token":"expired","expiry_date":1000,"refresh_token":"present"}"#,
         )?;
-        assert!(antigravity_local_auth_present(with_oauth.path()));
+        assert!(antigravity_local_auth_present_at(with_oauth.path(), now));
         Ok(())
     }
 }

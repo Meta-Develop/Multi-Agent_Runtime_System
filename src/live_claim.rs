@@ -3242,7 +3242,7 @@ fn clean_scalar(value: &str) -> String {
         .to_string()
 }
 
-fn parse_timestamp_seconds(value: &str) -> Result<i64> {
+pub(crate) fn parse_timestamp_seconds(value: &str) -> Result<i64> {
     let value = clean_scalar(value);
     if value.len() == 10 && value.as_bytes().get(4) == Some(&b'-') {
         let (year, month, day) = parse_date(&value)?;

@@ -679,6 +679,7 @@ pub(super) struct SupervisorSelectionPreflightFailure {
 #[derive(Debug, Clone)]
 pub(super) struct SupervisorAutomaticSelectionState {
     decisions: BTreeMap<AgentRole, SelectionProvenance>,
+    base_forbidden_runtimes: BTreeMap<AgentRole, BTreeSet<String>>,
     assignment_shapes: AssignmentSelectionShapes,
     history: Option<FrozenOutcomeHistory>,
     advertised: AdvertisedCatalogSet,
@@ -694,6 +695,7 @@ pub(super) struct SupervisorAutomaticSelectionState {
 impl PartialEq for SupervisorAutomaticSelectionState {
     fn eq(&self, other: &Self) -> bool {
         self.decisions == other.decisions
+            && self.base_forbidden_runtimes == other.base_forbidden_runtimes
             && self.assignment_shapes == other.assignment_shapes
             && self.history == other.history
             && self.advertised == other.advertised
@@ -1254,7 +1256,9 @@ fn initialize_supervisor_selection_with_task_binding(
         Some(ledger) => Some(ledger.shared_account.clone()),
         None => super::account_quota::capture()?,
     };
+    let mut base_forbidden_runtimes = BTreeMap::new();
     for role in roles.iter().copied() {
+        let mut role_base_forbidden = None;
         let result = (|| -> Result<_> {
             let (debug_override, _) = authored_role_selection(plan, role, runtime)?;
             let mut input = selection_input_for_role_with_assessment_and_accounts(
@@ -1352,6 +1356,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
+            role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
             {
                 enforce_source_input_capable_researcher_selection(
@@ -1391,6 +1396,9 @@ fn initialize_supervisor_selection_with_task_binding(
                 routing_policy,
             ))
         })();
+        if let Some(forbidden) = role_base_forbidden {
+            base_forbidden_runtimes.insert(role, forbidden);
+        }
         match result {
             Ok(input) => {
                 frozen_inputs.roles.insert(role, input);
@@ -1520,6 +1528,7 @@ fn initialize_supervisor_selection_with_task_binding(
         })
         .transpose()?;
     if let Some(state) = automatic_state.as_mut() {
+        state.base_forbidden_runtimes = base_forbidden_runtimes;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
     }
@@ -1575,6 +1584,7 @@ impl SupervisorAutomaticSelectionState {
         }
         Ok(Self {
             decisions: by_role,
+            base_forbidden_runtimes: BTreeMap::new(),
             assignment_shapes: AssignmentSelectionShapes::default(),
             history: None,
             advertised,
@@ -1681,26 +1691,41 @@ impl SupervisorAutomaticSelectionState {
             return Ok(SupervisorExecutableSelectionBindings::default());
         }
 
-        let assignment_id = events[0]
+        let root_assignment_id = events[0]
             .assignment_id
             .as_deref()
             .filter(|assignment_id| !assignment_id.is_empty())
             .context("completed automatic-selection event has no assignment identity")?;
-        let mut ordered = events.iter().collect::<Vec<_>>();
-        ordered.sort_by_key(|event| (event.attempt, event.role));
-
-        let mut next_decisions = self.decisions.clone();
-        let mut assignment_previous = BTreeMap::<AgentRole, CandidateKey>::new();
-        let mut bindings = SupervisorExecutableSelectionBindings::default();
-        let mut previous_key = None;
-        for event in ordered {
-            if event.assignment_id.as_deref() != Some(assignment_id) {
+        let mut root_events = Vec::new();
+        let mut child_chains = BTreeMap::<&str, Vec<&SupervisorSelectionEvent>>::new();
+        for event in events {
+            let event_id = event
+                .assignment_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .context("completed automatic-selection event has no assignment identity")?;
+            if event_id == root_assignment_id {
+                root_events.push(event);
+            } else if event.role == AgentRole::Worker
+                && self.assignment_shapes.parent_of_nested_worker(event_id)
+                    == Some(root_assignment_id)
+            {
+                child_chains.entry(event_id).or_default().push(event);
+            } else {
                 bail!(
                     "completed automatic-selection events mix assignment identities '{}' and '{}'",
-                    assignment_id,
-                    event.assignment_id.as_deref().unwrap_or("<missing>")
+                    root_assignment_id,
+                    event_id
                 );
             }
+        }
+        root_events.sort_by_key(|event| (event.attempt, event.role));
+
+        let mut next_decisions = self.decisions.clone();
+        let mut root_previous = BTreeMap::<AgentRole, CandidateKey>::new();
+        let mut bindings = SupervisorExecutableSelectionBindings::default();
+        let mut previous_key = None;
+        for event in root_events {
             let key = (event.attempt, event.role);
             if previous_key == Some(key) {
                 bail!(
@@ -1712,7 +1737,7 @@ impl SupervisorAutomaticSelectionState {
             previous_key = Some(key);
 
             self.assignment_shapes
-                .validate_event(assignment_id, event)?;
+                .validate_event(root_assignment_id, event)?;
 
             let normalized_role = role_for_task_profile(&event.provenance.normalized_task)?;
             if normalized_role != event.role {
@@ -1734,7 +1759,7 @@ impl SupervisorAutomaticSelectionState {
                         event.role.as_str()
                     )
                 })?;
-            if let Some(expected_previous) = assignment_previous.get(&event.role) {
+            if let Some(expected_previous) = root_previous.get(&event.role) {
                 if supplied_previous != expected_previous {
                     bail!(
                         "completed automatic-selection event chain for role '{}' expected previous choice '{}:{}:{:?}' but recorded '{}:{}:{:?}'",
@@ -1757,7 +1782,7 @@ impl SupervisorAutomaticSelectionState {
                     )
                 }
             };
-            assignment_previous.insert(event.role, choice.candidate.clone());
+            root_previous.insert(event.role, choice.candidate.clone());
             bindings
                 .model_overrides
                 .insert(event.role, role_selection_from_choice(choice));
@@ -1771,6 +1796,84 @@ impl SupervisorAutomaticSelectionState {
                 })?,
             );
             next_decisions.insert(event.role, event.provenance.clone());
+        }
+
+        for (child_assignment_id, mut child_events) in child_chains {
+            child_events.sort_by_key(|event| (event.attempt, event.role));
+            let mut child_previous = root_previous.get(&AgentRole::Worker).cloned();
+            let mut child_previous_key = None;
+            for event in child_events {
+                let key = (event.attempt, event.role);
+                if child_previous_key == Some(key) {
+                    bail!(
+                        "completed automatic-selection events duplicate attempt {} for child worker '{}'",
+                        event.attempt,
+                        child_assignment_id
+                    );
+                }
+                child_previous_key = Some(key);
+
+                self.assignment_shapes
+                    .validate_event(child_assignment_id, event)?;
+
+                let normalized_role = role_for_task_profile(&event.provenance.normalized_task)?;
+                if normalized_role != event.role {
+                    bail!(
+                        "completed automatic-selection event role '{}' disagrees with normalized task role '{}'",
+                        event.role.as_str(),
+                        normalized_role.as_str()
+                    );
+                }
+                let supplied_previous = event
+                    .provenance
+                    .normalized_input
+                    .signals
+                    .previous_choice
+                    .as_ref()
+                    .with_context(|| {
+                        format!(
+                            "completed automatic-selection event for child worker '{}' has no same-run previous choice",
+                            child_assignment_id
+                        )
+                    })?;
+                if let Some(expected_previous) = child_previous.as_ref() {
+                    if supplied_previous != expected_previous {
+                        bail!(
+                            "completed automatic-selection event chain for child worker '{}' expected previous choice '{}:{}:{:?}' but recorded '{}:{}:{:?}'",
+                            child_assignment_id,
+                            expected_previous.runtime,
+                            expected_previous.model,
+                            expected_previous.effort,
+                            supplied_previous.runtime,
+                            supplied_previous.model,
+                            supplied_previous.effort,
+                        );
+                    }
+                }
+                let choice = match executable_choice(&event.provenance, runtime, event.role)? {
+                    ExecutableChoiceResolution::Executable(choice) => choice,
+                    ExecutableChoiceResolution::PreflightFailure(failure) => {
+                        bail!(
+                            "completed automatic-selection event failed executable preflight: {}",
+                            failure.message
+                        )
+                    }
+                };
+                child_previous = Some(choice.candidate.clone());
+                bindings
+                    .model_overrides
+                    .insert(event.role, role_selection_from_choice(choice));
+                bindings.runtime_overrides.insert(
+                    event.role,
+                    runtime_from_name(&choice.candidate.runtime).with_context(|| {
+                        format!(
+                            "completed automatic-selection event chose an invalid runtime for role '{}'",
+                            event.role.as_str()
+                        )
+                    })?,
+                );
+                next_decisions.insert(event.role, event.provenance.clone());
+            }
         }
 
         self.decisions = next_decisions;
@@ -1880,6 +1983,11 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             .iter()
             .map(|runtime_catalog| runtime_catalog.runtime.clone())
             .collect();
+        input.constraints.forbidden_runtimes = state
+            .base_forbidden_runtimes
+            .get(&role)
+            .cloned()
+            .unwrap_or_default();
         input.catalogs = constructed;
         let researcher_requires_source_inputs = role == AgentRole::Researcher
             && assignment_id.map_or_else(
@@ -14868,6 +14976,103 @@ pub(super) mod tests {
             .iter()
             .filter(|eval| eval.candidate.runtime == "grok")
             .all(|eval| !eval.eligible));
+
+        // Cross-assignment Researcher isolation: a Researcher assignment WITHOUT
+        // source_inputs must not inherit forbidden_runtimes from a sibling
+        // Researcher assignment that required source_inputs.
+        let mut mixed_research_plan = test_plan();
+        mixed_research_plan.assignments = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "researcher-with-sources",
+                "role": "researcher",
+                "phase": "planning",
+                "task": "Inspect bounded source snapshot",
+                "assigned_paths": ["README.md"]
+            }))?,
+            serde_json::from_value(serde_json::json!({
+                "id": "researcher-no-sources",
+                "role": "researcher",
+                "phase": "planning",
+                "task": "Summarize repository architecture",
+                "assigned_paths": ["README.md"]
+            }))?,
+        ];
+        let mut source_inputs = BTreeMap::new();
+        source_inputs.insert(
+            "researcher-with-sources".to_string(),
+            vec![
+                crate::external_agent::researcher_inputs::ResearcherSourceInput {
+                    path: "README.md".to_string(),
+                    sha256: "a".repeat(64),
+                },
+            ],
+        );
+        let shapes =
+            AssignmentSelectionShapes::default().with_researcher_source_inputs(&source_inputs);
+        let (research_assessment, _, _) = fixture_task_assessment(&mixed_research_plan)?;
+        let research_resolution = initialize_supervisor_selection_with_shapes(
+            &mut mixed_research_plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &advertised,
+            Some(&default_resolved_profile()),
+            SupervisorQuotaSelectionInput::default(),
+            None,
+            &[],
+            Some(&research_assessment),
+            &shapes,
+        )?;
+        assert!(research_resolution.selection_preflight_failure.is_none());
+        let mut research_state = research_resolution
+            .automatic_state
+            .context("research automatic state")?;
+        let restricted = reselect_assignment_from_supplied_catalog_snapshot(
+            &mut research_state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Researcher],
+            0,
+            BudgetSignal::Continue,
+            &[],
+            Some("researcher-with-sources"),
+            None,
+        )?;
+        assert!(restricted.decisions[0]
+            .1
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("grok"));
+        let unrestricted = reselect_assignment_from_supplied_catalog_snapshot(
+            &mut research_state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Researcher],
+            0,
+            BudgetSignal::Continue,
+            &[],
+            Some("researcher-no-sources"),
+            None,
+        )?;
+        assert!(
+            !unrestricted.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("grok"),
+            "sibling Researcher without source_inputs must not inherit forbidden_runtimes"
+        );
+        assert!(
+            unrestricted.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .allowed_runtimes
+                .contains("grok"),
+            "sibling Researcher without source_inputs must restore Grok eligibility"
+        );
         Ok(())
     }
 
