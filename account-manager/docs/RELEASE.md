@@ -56,7 +56,26 @@ Preview workflow artifacts do not satisfy these release gates.
 | Windows   | Signed NSIS `.exe` installer; open (portable executable preview is separate)                          |
 | macOS     | Signed and notarized `.dmg` for `aarch64` and `x86_64`; open (CI job produces unsigned previews only) |
 | Linux     | `.deb`, `.rpm`, AppImage; open                                                                        |
-| Container | Multi-architecture image running the relay headlessly; open                                           |
+| Container | Multi-architecture image running `cam-relay` headlessly; `Dockerfile` exists, publishing is open      |
+
+### Headless relay container
+
+`account-manager/Dockerfile` builds the `cam-relay` binary (`cargo build --locked
+--release --bin cam-relay`) into a non-root `debian:bookworm-slim` image with
+`ca-certificates`. It must be built from the repository root, because the core
+crate uses the workspace `Cargo.lock`:
+
+```sh
+docker build -f account-manager/Dockerfile -t cam-relay .
+```
+
+The image bakes in no credentials, tokens, rules, or settings; supply them at
+run time. See the README for the variables. A listener that is reachable from
+outside the container needs `--bind 0.0.0.0 --allow-non-loopback` and a
+non-empty `CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN`; otherwise the relay refuses
+to start. The Dockerfile has not been built in CI, no image is published, and
+there is no multi-architecture build. All three remain open release gates, as
+do signed and notarized desktop installers and real-Mac acceptance.
 
 Every release artifact must ship with a SHA-256 checksum. Release automation,
 signing, notarization, and real-Mac Keychain/account-authority verification

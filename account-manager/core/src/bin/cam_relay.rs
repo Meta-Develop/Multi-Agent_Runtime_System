@@ -1,0 +1,510 @@
+//! `cam-relay`: standalone headless relay for the MARS Workbench core.
+//!
+//! The listener, translation, routing and FR-9 behavior are exactly the
+//! library relay's. This binary only resolves configuration from flags and
+//! environment variables (flags win), enforces the exposure policy, and owns
+//! process lifecycle. It never reads `CredentialStore` or any managed vendor
+//! account home: upstream credentials come only from explicit environment
+//! groups, and the relay's own bearer token is read from an environment
+//! variable so it never appears on a command line.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use coding_agent_manager_lib::model::RelaySettings;
+use coding_agent_manager_lib::paths;
+use coding_agent_manager_lib::quota_cache::global_observed_quota_cache;
+use coding_agent_manager_lib::relay::{
+    load_relay_settings, load_route_rules, require_relay_settings, require_route_rules,
+    routed_targets_from_environment, AdapterQuotaSource, CoreTranslator, RelayConfig, RelayServer,
+    RelayTarget, RELAY_SETTINGS_FILE, ROUTE_RULES_FILE,
+};
+
+const ENV_BIND: &str = "CODING_AGENT_MANAGER_RELAY_BIND";
+const ENV_PORT: &str = "CODING_AGENT_MANAGER_RELAY_PORT";
+const ENV_ALLOW_NON_LOOPBACK: &str = "CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK";
+const ENV_MODE: &str = "CODING_AGENT_MANAGER_RELAY_MODE";
+const ENV_ROUTE_RULES: &str = "CODING_AGENT_MANAGER_RELAY_ROUTE_RULES";
+const ENV_SETTINGS: &str = "CODING_AGENT_MANAGER_RELAY_SETTINGS";
+const DEFAULT_AUTH_TOKEN_ENV: &str = "CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN";
+
+const HELP: &str = "\
+cam-relay - headless MARS Workbench relay
+
+USAGE:
+    cam-relay [OPTIONS]
+
+OPTIONS:
+    --bind <ip>                 Listen address (env CODING_AGENT_MANAGER_RELAY_BIND, default 127.0.0.1)
+    --port <u16>                Listen port (env CODING_AGENT_MANAGER_RELAY_PORT, default 8787)
+    --allow-non-loopback        Explicit opt-in for a non-loopback bind
+                                (env CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK=1|true).
+                                Also requires a non-empty auth token.
+    --auth-token-env <VAR>      Name of the environment variable holding the relay bearer token
+                                (default CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN). The token is
+                                never accepted on the command line.
+    --mode <routed|fixed>       Request mode (env CODING_AGENT_MANAGER_RELAY_MODE, default routed).
+                                fixed uses only CODING_AGENT_MANAGER_RELAY_UPSTREAM_*; routed
+                                uses only route rules and CODING_AGENT_MANAGER_RELAY_TARGET_*.
+                                There is never an implicit fallback between them.
+    --route-rules <path>        route-rules.json (env CODING_AGENT_MANAGER_RELAY_ROUTE_RULES).
+                                Default: the data-directory file; a missing default means no
+                                rules, a missing explicit path is an error.
+    --relay-settings <path>     relay-settings.json (env CODING_AGENT_MANAGER_RELAY_SETTINGS),
+                                same missing-file rules.
+    --check-config              Validate everything without binding a socket, then exit
+    --help                      Print this help
+    --version                   Print the version
+";
+
+enum Outcome {
+    Exit(ExitCode),
+    Run(Settings),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Routed,
+    Fixed,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Routed => "routed",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
+struct Settings {
+    config: RelayConfig,
+    mode: Mode,
+    explicit_rules: Option<PathBuf>,
+    explicit_settings: Option<PathBuf>,
+    check_only: bool,
+}
+
+#[derive(Default)]
+struct Flags {
+    bind: Option<String>,
+    port: Option<String>,
+    allow_non_loopback: bool,
+    auth_token_env: Option<String>,
+    mode: Option<String>,
+    route_rules: Option<String>,
+    relay_settings: Option<String>,
+    check_config: bool,
+    help: bool,
+    version: bool,
+}
+
+/// A secret-free, static-or-derived failure message.
+struct CliError {
+    usage: bool,
+    message: String,
+}
+
+fn fail(message: impl Into<String>) -> CliError {
+    CliError {
+        usage: false,
+        message: message.into(),
+    }
+}
+
+fn usage(message: impl Into<String>) -> CliError {
+    CliError {
+        usage: true,
+        message: message.into(),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match prepare(args) {
+        Ok(Outcome::Exit(code)) => code,
+        Ok(Outcome::Run(settings)) => run(settings),
+        Err(error) => {
+            eprintln!("cam-relay: {}", error.message);
+            if error.usage {
+                eprintln!("Try `cam-relay --help`.");
+                ExitCode::from(2)
+            } else {
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+fn parse_flags(args: Vec<OsString>) -> Result<Flags, CliError> {
+    let mut flags = Flags::default();
+    let mut seen: HashSet<&'static str> = HashSet::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let arg = arg
+            .into_string()
+            .map_err(|_| usage("arguments must be valid UTF-8"))?;
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => {
+                (name.to_owned(), Some(value.to_owned()))
+            }
+            _ => (arg, None),
+        };
+        let canonical: &'static str = match name.as_str() {
+            "--bind" => "--bind",
+            "--port" => "--port",
+            "--allow-non-loopback" => "--allow-non-loopback",
+            "--auth-token-env" => "--auth-token-env",
+            "--mode" => "--mode",
+            "--route-rules" => "--route-rules",
+            "--relay-settings" => "--relay-settings",
+            "--check-config" => "--check-config",
+            "--help" | "-h" => "--help",
+            "--version" | "-V" => "--version",
+            _ => return Err(usage("unknown argument")),
+        };
+        if !seen.insert(canonical) {
+            return Err(usage(format!("duplicate flag {canonical}")));
+        }
+        let takes_value = !matches!(
+            canonical,
+            "--allow-non-loopback" | "--check-config" | "--help" | "--version"
+        );
+        if !takes_value {
+            if inline.is_some() {
+                return Err(usage(format!("{canonical} does not take a value")));
+            }
+            match canonical {
+                "--allow-non-loopback" => flags.allow_non_loopback = true,
+                "--check-config" => flags.check_config = true,
+                "--help" => flags.help = true,
+                _ => flags.version = true,
+            }
+            continue;
+        }
+        let value = match inline {
+            Some(value) => value,
+            None => iter
+                .next()
+                .ok_or_else(|| usage(format!("{canonical} requires a value")))?
+                .into_string()
+                .map_err(|_| usage("arguments must be valid UTF-8"))?,
+        };
+        let slot = match canonical {
+            "--bind" => &mut flags.bind,
+            "--port" => &mut flags.port,
+            "--auth-token-env" => &mut flags.auth_token_env,
+            "--mode" => &mut flags.mode,
+            "--route-rules" => &mut flags.route_rules,
+            _ => &mut flags.relay_settings,
+        };
+        *slot = Some(value);
+    }
+    Ok(flags)
+}
+
+/// Read an optional environment variable; non-Unicode is an error and an
+/// empty value counts as unset.
+fn env_value(name: &str) -> Result<Option<String>, CliError> {
+    match std::env::var(name) {
+        Ok(value) if value.is_empty() => Ok(None),
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(fail(format!(
+            "environment variable {name} is not valid UTF-8"
+        ))),
+    }
+}
+
+fn env_flag(name: &str) -> Result<bool, CliError> {
+    match env_value(name)?.as_deref() {
+        None => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some("0" | "false") => Ok(false),
+        Some(_) => Err(fail(format!("{name} must be one of 1, true, 0, false"))),
+    }
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn prepare(args: Vec<OsString>) -> Result<Outcome, CliError> {
+    let flags = parse_flags(args)?;
+    if flags.help {
+        print!("{HELP}");
+        return Ok(Outcome::Exit(ExitCode::SUCCESS));
+    }
+    if flags.version {
+        println!("cam-relay {}", env!("CARGO_PKG_VERSION"));
+        return Ok(Outcome::Exit(ExitCode::SUCCESS));
+    }
+
+    let bind = match flags.bind {
+        Some(value) => value,
+        None => env_value(ENV_BIND)?.unwrap_or_else(|| "127.0.0.1".to_owned()),
+    };
+    let address: IpAddr = bind
+        .parse()
+        .map_err(|_| fail("the bind address must be an IP address"))?;
+    let port = match flags.port {
+        Some(value) => value,
+        None => env_value(ENV_PORT)?.unwrap_or_else(|| "8787".to_owned()),
+    };
+    let port: u16 = port
+        .parse()
+        .map_err(|_| fail("the port must be an integer from 0 to 65535"))?;
+
+    let allow_non_loopback = flags.allow_non_loopback || env_flag(ENV_ALLOW_NON_LOOPBACK)?;
+    if !address.is_loopback() && !allow_non_loopback {
+        return Err(fail(
+            "a non-loopback bind requires explicit --allow-non-loopback (or \
+             CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK=1)",
+        ));
+    }
+
+    let auth_token = read_auth_token(flags.auth_token_env)?;
+    if !address.is_loopback() && auth_token.is_none() {
+        return Err(fail("a non-loopback bind requires a non-empty auth token"));
+    }
+    let config = RelayConfig {
+        bind_address: address.to_string(),
+        port,
+        auth_token,
+    };
+    config.validate().map_err(|error| fail(error.to_string()))?;
+
+    let mode = match flags.mode {
+        Some(value) => value,
+        None => env_value(ENV_MODE)?.unwrap_or_else(|| "routed".to_owned()),
+    };
+    let mode = match mode.as_str() {
+        "routed" => Mode::Routed,
+        "fixed" => Mode::Fixed,
+        _ => return Err(fail("the mode must be `routed` or `fixed`")),
+    };
+
+    let explicit_rules = match flags.route_rules {
+        Some(value) => Some(value),
+        None => env_value(ENV_ROUTE_RULES)?,
+    }
+    .map(PathBuf::from);
+    let explicit_settings = match flags.relay_settings {
+        Some(value) => Some(value),
+        None => env_value(ENV_SETTINGS)?,
+    }
+    .map(PathBuf::from);
+    if mode == Mode::Fixed && (explicit_rules.is_some() || explicit_settings.is_some()) {
+        return Err(fail(
+            "route rules and relay settings apply only to routed mode",
+        ));
+    }
+
+    Ok(Outcome::Run(Settings {
+        config,
+        mode,
+        explicit_rules,
+        explicit_settings,
+        check_only: flags.check_config,
+    }))
+}
+
+/// Resolve the relay's own bearer token from the named environment variable.
+/// The default variable may be unset; an explicitly named one must exist.
+fn read_auth_token(custom_name: Option<String>) -> Result<Option<String>, CliError> {
+    let explicit = custom_name.is_some();
+    let name = custom_name.unwrap_or_else(|| DEFAULT_AUTH_TOKEN_ENV.to_owned());
+    if !valid_env_name(&name) {
+        return Err(usage("--auth-token-env must be a valid variable name"));
+    }
+    match std::env::var(&name) {
+        Ok(token) if token.trim().is_empty() => Err(fail(format!(
+            "the auth token variable {name} is set but empty"
+        ))),
+        Ok(token) => Ok(Some(token)),
+        Err(std::env::VarError::NotPresent) if explicit => {
+            Err(fail(format!("the auth token variable {name} is not set")))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(fail(format!(
+            "the auth token variable {name} is not valid UTF-8"
+        ))),
+    }
+}
+
+enum Plan {
+    Routed {
+        rules: Vec<coding_agent_manager_lib::model::RouteRule>,
+        settings: RelaySettings,
+        targets: Vec<coding_agent_manager_lib::relay::RoutedRelayTarget>,
+    },
+    Fixed(Box<RelayTarget>),
+}
+
+fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
+    match settings.mode {
+        Mode::Fixed => match RelayTarget::from_environment().map_err(|e| fail(e.to_string()))? {
+            Some(target) => Ok(Plan::Fixed(Box::new(target))),
+            None => Err(fail(
+                "fixed mode requires CODING_AGENT_MANAGER_RELAY_UPSTREAM_URL",
+            )),
+        },
+        Mode::Routed => {
+            let rules = match &settings.explicit_rules {
+                Some(path) => require_route_rules(path),
+                None => load_route_rules(&default_data_file(ROUTE_RULES_FILE)?),
+            }
+            .map_err(|e| fail(e.to_string()))?;
+            let relay_settings = match &settings.explicit_settings {
+                Some(path) => require_relay_settings(path),
+                None => load_relay_settings(&default_data_file(RELAY_SETTINGS_FILE)?),
+            }
+            .map_err(|e| fail(e.to_string()))?;
+            let targets =
+                routed_targets_from_environment(&rules).map_err(|e| fail(e.to_string()))?;
+            let configured: HashSet<&str> = targets.iter().map(|t| t.provider_id()).collect();
+            if rules
+                .iter()
+                .any(|rule| !configured.contains(rule.provider_id.as_str()))
+            {
+                return Err(fail(
+                    "a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration",
+                ));
+            }
+            Ok(Plan::Routed {
+                rules,
+                settings: relay_settings,
+                targets,
+            })
+        }
+    }
+}
+
+fn default_data_file(name: &str) -> Result<PathBuf, CliError> {
+    paths::project_dirs()
+        .map(|dirs| dirs.data_dir().join(name))
+        .ok_or_else(|| fail("the application data directory could not be resolved"))
+}
+
+fn run(settings: Settings) -> ExitCode {
+    let plan = match build_plan(&settings) {
+        Ok(plan) => plan,
+        Err(error) => {
+            eprintln!("cam-relay: {}", error.message);
+            return ExitCode::from(1);
+        }
+    };
+    let summary = match &plan {
+        Plan::Routed { rules, targets, .. } => {
+            format!("rules={} targets={}", rules.len(), targets.len())
+        }
+        Plan::Fixed(_) => "target=1".to_owned(),
+    };
+    let auth = if settings.config.auth_token.is_some() {
+        "required"
+    } else {
+        "none"
+    };
+    if settings.check_only {
+        eprintln!(
+            "cam-relay: configuration valid: mode={} bind={} port={} auth={auth} {summary}",
+            settings.mode.label(),
+            settings.config.bind_address,
+            settings.config.port,
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("cam-relay: the async runtime could not be started");
+            return ExitCode::from(1);
+        }
+    };
+    runtime.block_on(serve(settings, plan, auth, summary))
+}
+
+async fn serve(settings: Settings, plan: Plan, auth: &str, summary: String) -> ExitCode {
+    let started = match plan {
+        Plan::Fixed(target) => {
+            RelayServer::start(settings.config, Some(*target), Arc::new(CoreTranslator)).await
+        }
+        Plan::Routed {
+            rules,
+            settings: relay_settings,
+            targets,
+        } => {
+            let cache = global_observed_quota_cache();
+            RelayServer::start_routed_with_settings(
+                settings.config,
+                rules,
+                relay_settings,
+                targets,
+                Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+                cache,
+                Arc::new(CoreTranslator),
+            )
+            .await
+        }
+    };
+    let server = match started {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("cam-relay: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let status = server.status();
+    let listen_addr = status
+        .bind_address
+        .parse::<IpAddr>()
+        .map(|ip| std::net::SocketAddr::new(ip, status.port).to_string())
+        .unwrap_or_else(|_| format!("{}:{}", status.bind_address, status.port));
+    eprintln!(
+        "cam-relay: listening on {listen_addr} mode={} auth={auth} {summary} prefixes={}",
+        settings.mode.label(),
+        status.prefixes.join(","),
+    );
+    wait_for_shutdown().await;
+    eprintln!("cam-relay: shutting down");
+    match server.stop().await {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("cam-relay: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown() {
+    use tokio::signal::unix::{signal, SignalKind};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}

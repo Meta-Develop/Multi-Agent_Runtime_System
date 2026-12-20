@@ -55,8 +55,10 @@ Shipped today:
   accounts are vendor-written files — see
   [`docs/adr/0008-vendor-written-auth-json-for-stored-codex-accounts.md`](docs/adr/0008-vendor-written-auth-json-for-stored-codex-accounts.md).
 - **Quota visibility.** The Dashboard has list and grid views and distinguishes
-  available, no-signal, and failed collection states. Every current provider
-  reports no numeric signal because none has a verified research basis.
+  available, no-signal, and failed collection states. Numeric signals come only
+  from the Codex CLI rate-limit probe and from rate-limit headers on live relay
+  responses, held in a disposable in-memory cache. Other providers report no
+  signal rather than a guess.
 - **Relay.** A loopback listener exposes six OpenAI, Anthropic, and Gemini
   paths. It implements all 12 ordered non-streaming text pairs, bounded
   streaming on the routes listed in
@@ -65,6 +67,11 @@ Shipped today:
 - **Routing.** Ordered, persisted model rules select one configured account
   target per provider. Fallback occurs only after HTTP 429, and rule changes
   apply on the next relay start.
+- **Reasoning budget (FR-9).** A persisted default and an optional per-route
+  override are applied to relayed requests. An explicit field in the request
+  wins over the route override, which wins over the default.
+- **Headless relay.** The `cam-relay` binary and `Dockerfile` run the relay
+  without the desktop app; see [Headless relay](#headless-relay).
 
 Still open for v1:
 
@@ -73,11 +80,10 @@ Still open for v1:
   remaining safety bars.
 - Cursor mutation. Claude and Codex copied-credential switches remain unproven
   against their vendors.
-- `FR-9` defaults, per-route overrides, and precedence.
 - Relay integration with provider-selected managed accounts and the deferred
   real-agent end-to-end check.
-- Installable and signed release artifacts, including the headless Docker
-  image.
+- Installable, signed and notarized release artifacts, a published
+  multi-architecture container image, and real-Mac acceptance.
 
 The full requirement list, numbered and referenceable, is in
 [`docs/SPEC.md`](docs/SPEC.md).
@@ -133,6 +139,50 @@ with the provider id uppercased and with hyphens changed to underscores:
 A partial group fails relay startup. `_AUTH_HEADER` without `_AUTH_TOKEN` also
 fails. These variables are runtime target configuration; they are not provider
 adapter account-selection integration.
+
+### Headless relay
+
+`cam-relay` runs the same relay without the desktop app. Build it with
+`cargo build --manifest-path core/Cargo.toml --locked --release --bin cam-relay`,
+or build the container from the repository root with
+`docker build -f account-manager/Dockerfile -t cam-relay .`. The image contains
+no credentials or configuration.
+
+Routed mode is the default and uses `route-rules.json`, optional
+`relay-settings.json`, and the `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*`
+groups above. `--mode fixed` instead uses only the legacy
+`CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` variables. There is never an implicit
+fallback between the two. Command-line flags take precedence over variables.
+
+| Flag                      | Variable (`CODING_AGENT_MANAGER_RELAY_` prefix) | Default       |
+| ------------------------- | ----------------------------------------------- | ------------- |
+| `--bind <ip>`             | `BIND`                                          | `127.0.0.1`   |
+| `--port <u16>`            | `PORT`                                          | `8787`        |
+| `--allow-non-loopback`    | `ALLOW_NON_LOOPBACK` (`1`/`true`)               | off           |
+| `--auth-token-env <VAR>`  | `AUTH_TOKEN` is the default variable name       | `AUTH_TOKEN`  |
+| `--mode routed\|fixed`    | `MODE`                                          | `routed`      |
+| `--route-rules <path>`    | `ROUTE_RULES`                                   | data dir file |
+| `--relay-settings <path>` | `SETTINGS`                                      | data dir file |
+| `--check-config`          |                                                 | validate only |
+
+A non-loopback bind requires both `--allow-non-loopback` and a non-empty bearer
+token in the named environment variable; either alone is refused. The token is
+never accepted as an argument. A missing default rules or settings file means
+no rules or default settings, while an explicitly named file that is missing or
+invalid is an error. `--check-config` validates everything without opening a
+socket and prints a secret-free summary. The process stops gracefully on
+`SIGINT` and `SIGTERM`. In a container, mount the rules and settings read-only
+and bind `0.0.0.0` only together with the token:
+
+```sh
+docker run --rm -p 127.0.0.1:8787:8787 -e CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN \
+  -v "$PWD/relay-config:/config:ro" cam-relay \
+  --bind 0.0.0.0 --allow-non-loopback \
+  --route-rules /config/route-rules.json
+```
+
+The container image is not published yet; see
+[`docs/RELEASE.md`](docs/RELEASE.md).
 
 ## Documentation
 
