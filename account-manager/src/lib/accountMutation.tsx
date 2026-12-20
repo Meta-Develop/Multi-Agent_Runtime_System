@@ -468,7 +468,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           if (kind === 'add') {
             await addAccount(provider.id, accountId, authKind)
           } else if (kind === 'switch') {
-            await activateAccount(provider.id, accountId)
+            await activateAccount(provider.id, accountId, expectedIncarnation)
           } else {
             await deleteAccount(provider.id, accountId, expectedIncarnation)
           }

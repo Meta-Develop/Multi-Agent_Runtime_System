@@ -594,7 +594,41 @@ pub fn select_launch_account(
     adapter: &dyn ProviderAdapter,
     account_id: &str,
 ) -> Result<()> {
-    let target = registry.complete(adapter.id(), account_id)?;
+    select_launch_account_fenced(registry, adapter, account_id, None)
+}
+
+/// Validate an environment-driven selection and commit it atomically while
+/// fencing on an optional confirmed `expected_incarnation` so a replacement
+/// occupying the same `account_id` cannot be selected under a stale confirmation.
+pub fn select_launch_account_fenced(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = expected_incarnation {
+        if expected.trim().is_empty() {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+    }
+    let target = match registry.complete(adapter.id(), account_id) {
+        Ok(account) => account,
+        Err(Error::UnknownAccount(_)) if expected_incarnation.is_some() => {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(expected) = expected_incarnation {
+        if target.account_incarnation != expected {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+    }
     if let Some(current) = registry.selected(adapter.id())? {
         if current.id != target.id {
             let _validated_current = launch_spec_for(adapter, &current)?;
@@ -602,7 +636,12 @@ pub fn select_launch_account(
     }
     let _validated_target = launch_spec_for(adapter, &target)?;
     let current_revision = registry.selection_revision(adapter.id())?;
-    registry.select_complete_revision(adapter.id(), account_id, Some(current_revision))?;
+    registry.select_complete_fenced(
+        adapter.id(),
+        account_id,
+        expected_incarnation,
+        Some(current_revision),
+    )?;
     Ok(())
 }
 
@@ -959,7 +998,10 @@ pub(crate) struct ObservedLegacySlot {
     pub(crate) token: String,
 }
 
-fn observe_legacy_slot_once(dir: &Path, credential_files: &[&str]) -> Option<ObservedLegacySlot> {
+pub(crate) fn observe_legacy_slot_once(
+    dir: &Path,
+    credential_files: &[&str],
+) -> Option<ObservedLegacySlot> {
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
 
@@ -1049,34 +1091,6 @@ fn observe_legacy_slot_once(dir: &Path, credential_files: &[&str]) -> Option<Obs
         files,
         token: format!("legacy:{hex}"),
     })
-}
-
-/// Capture a legacy slot's credential bytes and identity token as one
-/// consistent observation, verifying stability immediately afterward so a
-/// predecessor's displayed metadata can never be paired with a replacement's
-/// deletion token. Retries once on transient replacement; discards unstable
-/// slots by returning `None`.
-pub(crate) fn read_consistent_legacy_slot(
-    dir: &Path,
-    credential_files: &[&str],
-) -> Option<ObservedLegacySlot> {
-    read_consistent_legacy_slot_with_hook(dir, credential_files, || {})
-}
-
-pub(crate) fn read_consistent_legacy_slot_with_hook<F: FnMut()>(
-    dir: &Path,
-    credential_files: &[&str],
-    mut after_first_read: F,
-) -> Option<ObservedLegacySlot> {
-    for _ in 0..2 {
-        let observed = observe_legacy_slot_once(dir, credential_files)?;
-        after_first_read();
-        let verified = observe_legacy_slot_once(dir, credential_files)?;
-        if observed.token == verified.token && observed.files == verified.files {
-            return Some(observed);
-        }
-    }
-    None
 }
 
 /// Non-secret filesystem identity token for an unregistered legacy disk slot.

@@ -21,11 +21,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[cfg(test)]
-use super::read_consistent_legacy_slot_with_hook;
 use super::{
     account_id_is_safe, ambient_identity_token, binary_on_path, home_dir, managed_account_dir,
-    process_named_is_running, read_consistent_legacy_slot, resolve_binary_on_path,
+    observe_legacy_slot_once, process_named_is_running, resolve_binary_on_path,
     ActivationMechanism, LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan,
     PreparedPendingOAuthHome, ProviderAdapter,
 };
@@ -318,18 +316,21 @@ impl CodexCliAdapter {
 
     /// Validate that a managed Codex account's backing vendor home and `auth.json`
     /// exist, are non-symlink regular entries, contain usable auth material, and
-    /// match the leased account's `auth_kind` before launching a quota probe.
+    /// match the leased account's `auth_kind`, returning a non-secret SHA-256
+    /// fingerprint of `auth.json` so post-probe stability can be verified.
     fn validate_managed_quota_home(
         &self,
         account: &StoredAccountMetadata,
         home: &Path,
-    ) -> Result<bool> {
+    ) -> Result<Option<[u8; 32]>> {
+        use sha2::{Digest, Sha256};
+
         if account.material != StoredAccountMaterial::VendorHome {
-            return Ok(false);
+            return Ok(None);
         }
         let dir_meta = match fs::symlink_metadata(home) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(self.config_read(format!(
                     "managed codex home could not be inspected ({})",
@@ -343,7 +344,7 @@ impl CodexCliAdapter {
         let auth_path = home.join("auth.json");
         let auth_meta = match fs::symlink_metadata(&auth_path) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(self.config_read(format!(
                     "managed codex auth.json could not be inspected ({})",
@@ -366,7 +367,7 @@ impl CodexCliAdapter {
                 "managed codex auth.json does not match the registered account auth kind",
             ));
         }
-        Ok(true)
+        Ok(Some(Sha256::digest(&bytes).into()))
     }
 
     /// Collect rate-limit snapshots, plan label, and verified owner in one
@@ -462,10 +463,16 @@ impl CodexCliAdapter {
             return Ok((Vec::new(), None));
         };
         let home = managed_account_dir(&data_dir, self.id(), &account.id);
-        if !self.validate_managed_quota_home(account, &home)? {
+        let Some(before_fp) = self.validate_managed_quota_home(account, &home)? else {
+            return Ok((Vec::new(), None));
+        };
+        let (mut snapshots, plan) = self.probe_rate_limits_at(&account.id, &home, deadline)?;
+        let Some(after_fp) = self.validate_managed_quota_home(account, &home)? else {
+            return Ok((Vec::new(), None));
+        };
+        if before_fp != after_fp {
             return Ok((Vec::new(), None));
         }
-        let (mut snapshots, plan) = self.probe_rate_limits_at(&account.id, &home, deadline)?;
         for snapshot in &mut snapshots {
             snapshot.account_incarnation = Some(account.account_incarnation.clone());
         }
@@ -1009,13 +1016,40 @@ impl CodexCliAdapter {
         LiveSlot::Present { bytes, account }
     }
 
-    fn observe_legacy_slot(&self, dir: &Path) -> Option<super::ObservedLegacySlot> {
+    fn observe_consistent_managed_slot(
+        &self,
+        dir: &Path,
+        registry: &crate::account_authority::StoredAccountRegistry,
+        account_id: &str,
+    ) -> Result<Option<(super::ObservedLegacySlot, Option<RegisteredSlotBinding>)>> {
         let files = &["auth.json"];
-        #[cfg(test)]
-        if let Some(hook) = &self.legacy_slot_read_hook {
-            return read_consistent_legacy_slot_with_hook(dir, files, || (hook.0)(dir));
+        for _ in 0..2 {
+            let reg_before = registered_binding_for(
+                &registry.provider_accounts_snapshot(self.id())?,
+                account_id,
+            );
+            let Some(observed) = observe_legacy_slot_once(dir, files) else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            if let Some(hook) = &self.legacy_slot_read_hook {
+                (hook.0)(dir);
+            }
+            let Some(verified) = observe_legacy_slot_once(dir, files) else {
+                return Ok(None);
+            };
+            let reg_after = registered_binding_for(
+                &registry.provider_accounts_snapshot(self.id())?,
+                account_id,
+            );
+            if observed.token == verified.token
+                && observed.files == verified.files
+                && reg_before == reg_after
+            {
+                return Ok(Some((observed, reg_before)));
+            }
         }
-        read_consistent_legacy_slot(dir, files)
+        Ok(None)
     }
 
     /// Enumerate live and stored accounts. A damaged live document is
@@ -1057,74 +1091,83 @@ impl CodexCliAdapter {
         let Some(data_dir) = self.resolved_data_dir() else {
             return Ok(Vec::new());
         };
-        // Diagnostic read-only snapshot: never locks, creates files, or migrates v1.
-        let registered_rows = crate::account_authority::StoredAccountRegistry::new(
+        let registry = crate::account_authority::StoredAccountRegistry::new(
             paths::stored_accounts_path(&data_dir),
-        )
-        .provider_accounts_snapshot(self.id())
-        .unwrap_or_default();
-        let selected_id = registered_rows
-            .iter()
-            .find(|account| account.state == StoredAccountState::Complete && account.is_selected)
-            .map(|account| account.id.clone());
-        let incarnations_by_id: std::collections::HashMap<&str, &str> = registered_rows
-            .iter()
-            .map(|account| (account.id.as_str(), account.account_incarnation.as_str()))
-            .collect();
+        );
+        // Propagate registry read failures so a damaged or unmigrated registry
+        // never silently falls back to unregistered legacy tokens.
+        let _initial_rows = registry.provider_accounts_snapshot(self.id())?;
+
         let root = data_dir.join("accounts").join(self.id());
-        let entries = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        let mut slots = Vec::new();
+        let mut seen_disk_ids = std::collections::HashSet::new();
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| {
+                        self.config_read(format!("{} ({})", root.display(), error.kind()))
+                    })?;
+                    let name = entry.file_name();
+                    let Some(account_id) = name.to_str() else {
+                        continue;
+                    };
+                    if !account_id_is_safe(account_id) {
+                        continue;
+                    }
+                    // `DirEntry::file_type` does not follow symlinks. A file or
+                    // a planted symlink in this tree is not a stored account;
+                    // following the link would let it impersonate another slot
+                    // or the live home.
+                    let file_type = entry.file_type().map_err(|error| {
+                        self.config_read(format!("{} ({})", root.display(), error.kind()))
+                    })?;
+                    if !file_type.is_dir() {
+                        continue;
+                    }
+                    seen_disk_ids.insert(account_id.to_string());
+                    let dir = managed_account_dir(&data_dir, self.id(), account_id);
+                    let Some((observed, registered)) =
+                        self.observe_consistent_managed_slot(&dir, &registry, account_id)?
+                    else {
+                        continue;
+                    };
+                    if let Some(binding) = &registered {
+                        if binding.state != StoredAccountState::Complete {
+                            slots.push(ManagedSlot::Incomplete {
+                                account_id: account_id.to_string(),
+                                legacy_token: observed.token,
+                                registered,
+                            });
+                            continue;
+                        }
+                    }
+                    let Some(bytes) = observed.files.into_iter().next().flatten() else {
+                        slots.push(ManagedSlot::Incomplete {
+                            account_id: account_id.to_string(),
+                            legacy_token: observed.token,
+                            registered,
+                        });
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                        continue;
+                    };
+                    let Some(object) = value.as_object() else {
+                        continue;
+                    };
+                    slots.push(ManagedSlot::Complete {
+                        account_id: account_id.to_string(),
+                        bytes,
+                        object: object.clone(),
+                        legacy_token: observed.token,
+                        registered,
+                    });
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(self.config_read(format!("{} ({})", root.display(), error.kind())));
             }
-        };
-
-        let mut slots = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                self.config_read(format!("{} ({})", root.display(), error.kind()))
-            })?;
-            let name = entry.file_name();
-            let Some(account_id) = name.to_str() else {
-                continue;
-            };
-            if !account_id_is_safe(account_id) {
-                continue;
-            }
-            // `DirEntry::file_type` does not follow symlinks. A file or
-            // a planted symlink in this tree is not a stored account;
-            // following the link would let it impersonate another slot
-            // or the live home.
-            let file_type = entry.file_type().map_err(|error| {
-                self.config_read(format!("{} ({})", root.display(), error.kind()))
-            })?;
-            if !file_type.is_dir() {
-                continue;
-            }
-            let dir = managed_account_dir(&data_dir, self.id(), account_id);
-            let Some(observed) = self.observe_legacy_slot(&dir) else {
-                continue;
-            };
-            let Some(bytes) = observed.files.into_iter().next().flatten() else {
-                slots.push(ManagedSlot::Incomplete {
-                    account_id: account_id.to_string(),
-                    legacy_token: observed.token,
-                });
-                continue;
-            };
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                continue;
-            };
-            let Some(object) = value.as_object() else {
-                continue;
-            };
-            slots.push(ManagedSlot::Complete {
-                account_id: account_id.to_string(),
-                bytes,
-                object: object.clone(),
-                legacy_token: observed.token,
-            });
         }
         slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
 
@@ -1135,12 +1178,16 @@ impl CodexCliAdapter {
                 ManagedSlot::Incomplete {
                     account_id,
                     legacy_token,
+                    registered,
                 } => {
                     let mut account = incomplete_account(self.id(), &account_id);
-                    account.account_incarnation = incarnations_by_id
-                        .get(account_id.as_str())
-                        .map(|inc| (*inc).to_string())
-                        .or(Some(legacy_token));
+                    if let Some(binding) = registered {
+                        account.label = binding.label;
+                        account.auth_kind = binding.auth_kind;
+                        account.account_incarnation = Some(binding.incarnation);
+                    } else {
+                        account.account_incarnation = Some(legacy_token);
+                    }
                     accounts.push(account);
                 }
                 ManagedSlot::Complete {
@@ -1148,6 +1195,7 @@ impl CodexCliAdapter {
                     bytes,
                     object,
                     legacy_token,
+                    registered,
                 } => {
                     let is_active = live_bytes == Some(bytes.as_slice()) && !claimed_active;
                     if is_active {
@@ -1161,16 +1209,55 @@ impl CodexCliAdapter {
                         is_active,
                         true,
                     );
-                    account.is_selected_for_launch =
-                        selected_id.as_deref() == Some(account_id.as_str());
-                    account.account_incarnation = incarnations_by_id
-                        .get(account_id.as_str())
-                        .map(|inc| (*inc).to_string())
-                        .or(Some(legacy_token));
+                    if let Some(binding) = registered {
+                        account.is_selected_for_launch = binding.is_selected;
+                        account.account_incarnation = Some(binding.incarnation);
+                    } else {
+                        account.account_incarnation = Some(legacy_token);
+                    }
                     accounts.push(account);
                 }
             }
         }
+
+        // Surface metadata-only registry rows (including interrupted `Deleting`
+        // tombstones whose backing directories were already removed) so the UI
+        // retains their registered incarnations for idempotent recovery.
+        let registered_after = registry.provider_accounts_snapshot(self.id())?;
+        for row in registered_after {
+            if seen_disk_ids.contains(&row.id) {
+                continue;
+            }
+            let dir = managed_account_dir(&data_dir, self.id(), &row.id);
+            let dir_absent = matches!(
+                fs::symlink_metadata(&dir),
+                Err(error) if error.kind() == ErrorKind::NotFound
+            );
+            if row.material == StoredAccountMaterial::CredentialStore
+                && row.state == StoredAccountState::Complete
+            {
+                accounts.push(Account {
+                    id: row.id,
+                    provider_id: self.id().to_string(),
+                    label: row.label,
+                    masked_identity: None,
+                    auth_kind: row.auth_kind,
+                    is_active: false,
+                    is_selected_for_launch: row.is_selected,
+                    is_stored: true,
+                    is_incomplete: false,
+                    expires_at: None,
+                    account_incarnation: Some(row.account_incarnation),
+                });
+            } else if dir_absent || row.material == StoredAccountMaterial::CredentialStore {
+                let mut account = incomplete_account(self.id(), &row.id);
+                account.label = row.label;
+                account.auth_kind = row.auth_kind;
+                account.account_incarnation = Some(row.account_incarnation);
+                accounts.push(account);
+            }
+        }
+        accounts.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(accounts)
     }
 
@@ -1276,6 +1363,30 @@ impl CodexCliAdapter {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RegisteredSlotBinding {
+    incarnation: String,
+    state: StoredAccountState,
+    is_selected: bool,
+    auth_kind: AuthKind,
+    label: String,
+}
+
+fn registered_binding_for(
+    rows: &[StoredAccountMetadata],
+    account_id: &str,
+) -> Option<RegisteredSlotBinding> {
+    rows.iter()
+        .find(|row| row.id == account_id)
+        .map(|row| RegisteredSlotBinding {
+            incarnation: row.account_incarnation.clone(),
+            state: row.state,
+            is_selected: row.state == StoredAccountState::Complete && row.is_selected,
+            auth_kind: row.auth_kind,
+            label: row.label.clone(),
+        })
+}
+
 /// A stored per-account directory, complete or abandoned.
 enum ManagedSlot {
     Complete {
@@ -1283,10 +1394,12 @@ enum ManagedSlot {
         bytes: Vec<u8>,
         object: serde_json::Map<String, serde_json::Value>,
         legacy_token: String,
+        registered: Option<RegisteredSlotBinding>,
     },
     Incomplete {
         account_id: String,
         legacy_token: String,
+        registered: Option<RegisteredSlotBinding>,
     },
 }
 
@@ -4578,36 +4691,212 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registered_listing_revalidates_registry_binding_and_surfaces_tombstones_and_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry_path = paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(registry_path.clone());
+
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work A",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin A");
+        let slot_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-a","account_id":"acct-reg-0001"}}"#,
+        )
+        .expect("write auth A");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete A");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select A");
+        let inc_a = registry
+            .account("codex-cli", "work")
+            .expect("account A")
+            .account_incarnation;
+
+        // Replace registered account A (selected) with registered account B (unselected)
+        // during listing: must retry and pair B's identity ONLY with B's incarnation & selection.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        let reg_path_for_hook = registry_path.clone();
+        let mut adapter = CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            if calls_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                let reg =
+                    crate::account_authority::StoredAccountRegistry::new(reg_path_for_hook.clone());
+                let _ = reg
+                    .delete_hybrid_under_lock(
+                        "codex-cli",
+                        "work",
+                        None,
+                        |_| Ok(()),
+                        |_| {
+                            fs::remove_dir_all(slot)?;
+                            Ok(())
+                        },
+                    )
+                    .expect("delete A");
+                reg.begin_add(
+                    "codex-cli",
+                    "work",
+                    "Work B",
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin B");
+                fs::create_dir_all(slot).expect("mkdir B");
+                fs::write(
+                    slot.join("auth.json"),
+                    br#"{"tokens":{"access_token":"tok-b","account_id":"acct-reg-9999"}}"#,
+                )
+                .expect("write auth B");
+                reg.complete_add("codex-cli", "work").expect("complete B");
+            }
+        })));
+
+        let accounts = adapter
+            .list_accounts()
+            .expect("list across registered replacement");
+        let work = accounts
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("work listed after retry");
+        let inc_b = registry
+            .account("codex-cli", "work")
+            .expect("account B")
+            .account_incarnation;
+        assert_ne!(inc_a, inc_b);
+        assert_eq!(work.masked_identity.as_deref(), Some("****9999"));
+        assert_eq!(work.account_incarnation.as_deref(), Some(inc_b.as_str()));
+        assert!(
+            !work.is_selected_for_launch,
+            "replacement B must not inherit predecessor A's selection state"
+        );
+
+        // Interrupted deletion tombstone (metadata present as Deleting, backing directory removed)
+        // must still surface as an incomplete row carrying its exact registered incarnation.
+        registry
+            .begin_delete("codex-cli", "work")
+            .expect("mark deleting");
+        fs::remove_dir_all(&slot_dir).expect("remove dir simulating crash before final commit");
+        let plain_adapter = CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let with_tombstone = plain_adapter
+            .list_accounts()
+            .expect("list surfaces tombstone");
+        let tombstone = with_tombstone
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("missing-material Deleting tombstone must remain visible for recovery");
+        assert!(tombstone.is_incomplete);
+        assert!(!tombstone.is_selected_for_launch);
+        assert_eq!(
+            tombstone.account_incarnation.as_deref(),
+            Some(inc_b.as_str())
+        );
+
+        // Corrupted stored-accounts.json must propagate an error instead of falling back to empty.
+        fs::write(&registry_path, b"{not valid json").expect("corrupt registry");
+        assert!(
+            plain_adapter.list_accounts().is_err(),
+            "corrupted registry must fail closed instead of falling back to legacy tokens"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_probe_job_object_terminates_wrapper_descendants_on_timeout() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let codex_home = dir.path().join("codex-home");
         fs::create_dir_all(&codex_home).expect("mkdir codex home");
         let lock_file = codex_home.join("descendant.lock");
         let wrapper = dir.path().join("stalled-codex.cmd");
-        // Spawn a descendant process holding both inherited stdout and an open
-        // write handle on `descendant.lock` so removing the file succeeds only
-        // once the entire Job Object process tree has been terminated.
+        // Spawn a descendant process that immediately writes a startup marker and holds
+        // an open handle on `descendant.lock` plus inherited stdout across a 30s stall.
         fs::write(
             &wrapper,
-            "@echo off\r\ncmd /c \"ping -n 30 127.0.0.1 > \"%CODEX_HOME%\\descendant.lock\"\"\r\n",
+            "@echo off\r\ncmd /c \"(echo started & ping -n 30 127.0.0.1 >nul) > \"%CODEX_HOME%\\descendant.lock\"\"\r\n",
         )
         .expect("write wrapper cmd");
 
+        let probe_done = Arc::new(AtomicBool::new(false));
+        let descendant_observed = Arc::new(AtomicBool::new(false));
+        let done_for_monitor = Arc::clone(&probe_done);
+        let observed_for_monitor = Arc::clone(&descendant_observed);
+        let lock_for_monitor = lock_file.clone();
+        let monitor = std::thread::spawn(move || {
+            while !done_for_monitor.load(Ordering::SeqCst) {
+                if let Ok(meta) = fs::metadata(&lock_for_monitor) {
+                    if meta.len() > 0 {
+                        // Opening with share_mode(0) fails with ERROR_SHARING_VIOLATION
+                        // only while the descendant still holds its open file handle.
+                        let open = fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .share_mode(0)
+                            .open(&lock_for_monitor);
+                        if let Err(err) = open {
+                            if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                                observed_for_monitor.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        });
+
         let started = std::time::Instant::now();
-        let deadline = started + std::time::Duration::from_millis(400);
+        let deadline = started + std::time::Duration::from_millis(2_500);
         let error = run_codex_rate_limits_probe(&wrapper, &codex_home, deadline)
             .expect_err("stalled wrapper must time out");
+        probe_done.store(true, Ordering::SeqCst);
+        monitor.join().expect("monitor thread");
+
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(1_500),
+            started.elapsed() < std::time::Duration::from_millis(4_000),
             "timeout cleanup took {:?}",
             started.elapsed()
         );
-        if lock_file.exists() {
-            fs::remove_file(&lock_file)
-                .expect("Job Object must terminate wrapper descendant holding lock_file");
-        }
+        assert!(
+            descendant_observed.load(Ordering::SeqCst),
+            "wrapper descendant must have started and held an active lock handle before timeout"
+        );
+        assert!(
+            lock_file.exists(),
+            "descendant startup marker file must exist"
+        );
+        // Exclusive open and removal succeed only after the Job Object terminates the descendant.
+        let _exclusive = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock_file)
+            .expect("Job Object must terminate wrapper descendant holding exclusive lock");
+        drop(_exclusive);
+        fs::remove_file(&lock_file)
+            .expect("Job Object must terminate wrapper descendant so lock_file can be deleted");
     }
 }

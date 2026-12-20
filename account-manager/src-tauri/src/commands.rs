@@ -343,28 +343,58 @@ fn add_account_with_authority(
 
 /// Make `account_id` the account `provider_id`'s tool will use on its next start.
 ///
-/// Account ids are per-provider. The caller must name the adapter; scanning
-/// every adapter for an id is both wasteful and ambiguous.
+/// Account ids are per-provider. `expected_incarnation` carries the exact
+/// incarnation or `legacy:<sha256>` identity token shown in the UI confirmation
+/// so a replacement occupying the same slot cannot be enrolled or selected under
+/// a stale confirmation.
 #[tauri::command]
-pub async fn activate_account(provider_id: String, account_id: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || activate_account_blocking(provider_id, account_id))
-        .await
-        .expect("activate_account worker")
+pub async fn activate_account(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        activate_account_blocking(provider_id, account_id, expected_incarnation)
+    })
+    .await
+    .expect("activate_account worker")
 }
 
-fn activate_account_blocking(provider_id: String, account_id: String) -> Result<()> {
+fn activate_account_blocking(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
     let adapter = adapter_for(&provider_id)?;
     let authority = account_authority()?;
-    activate_account_with_authority(adapter.as_ref(), &authority, &account_id)
+    activate_account_with_authority(
+        adapter.as_ref(),
+        &authority,
+        &account_id,
+        expected_incarnation.as_deref(),
+    )
 }
 
 fn activate_account_with_authority(
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
     account_id: &str,
+    expected_incarnation: Option<&str>,
 ) -> Result<()> {
+    let expected = match expected_incarnation {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     if matches!(authority, AccountAuthority::Remote(_)) {
-        return select_launch_account(authority, adapter, account_id);
+        return select_launch_account(authority, adapter, account_id, expected);
     }
     match adapter.activation_mechanism() {
         ActivationMechanism::ToolConfiguration => adapter.activate_account(account_id),
@@ -372,36 +402,77 @@ fn activate_account_with_authority(
             if adapter.managed_account_plan().is_none()
                 && adapter.managed_account_plan_for(AuthKind::OAuth).is_some()
             {
-                let registry = authority.in_process_registry()?;
-                enroll_legacy_oauth_slot_if_absent(registry, adapter, account_id)?;
+                let Some(confirmed) = expected else {
+                    return Err(Error::StaleAccount {
+                        account_id: account_id.to_owned(),
+                    });
+                };
+                if confirmed.starts_with("legacy:") {
+                    let registry = authority.in_process_registry()?;
+                    let enrolled_incarnation =
+                        enroll_legacy_oauth_slot_fenced(registry, adapter, account_id, confirmed)?;
+                    return select_launch_account(
+                        authority,
+                        adapter,
+                        account_id,
+                        Some(&enrolled_incarnation),
+                    );
+                }
+                return select_launch_account(authority, adapter, account_id, Some(confirmed));
             }
-            select_launch_account(authority, adapter, account_id)
+            select_launch_account(authority, adapter, account_id, expected)
         }
     }
 }
 
 /// Explicitly enroll a pre-existing complete disk-only OAuth slot (for hybrid
-/// adapters such as Claude Code) into `StoredAccountRegistry` atomically under
-/// the registry write lock so concurrent deletion cannot race disk validation.
-fn enroll_legacy_oauth_slot_if_absent(
+/// adapters such as Claude Code or Codex CLI) into `StoredAccountRegistry`
+/// atomically under the registry write lock, verifying the confirmed
+/// `legacy:<sha256>` identity token before enrollment and returning the newly
+/// created registered incarnation so selection commits against that exact row.
+fn enroll_legacy_oauth_slot_fenced(
     registry: &crate::account_authority::StoredAccountRegistry,
     adapter: &dyn ProviderAdapter,
     account_id: &str,
-) -> Result<()> {
-    let _ = registry.enroll_complete_under_lock(
+    expected_legacy_token: &str,
+) -> Result<String> {
+    let data_dir = registry
+        .metadata_path()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| Error::ConfigWrite {
+            provider: adapter.id().to_owned(),
+            reason: "account authority directory is unavailable".to_owned(),
+        })?;
+    let credential_files: &[&str] = match adapter.id() {
+        "codex-cli" => &["auth.json"],
+        "claude-code" => &[".credentials.json", ".claude.json"],
+        _ => &[],
+    };
+    let enrolled = registry.enroll_complete_under_lock(
         adapter.id(),
         account_id,
         AuthKind::OAuth,
         crate::model::StoredAccountMaterial::VendorHome,
         |registered| {
             ensure_no_registered_path_alias(registry, registered, adapter.id(), account_id)?;
+            let slot_dir = providers::managed_account_dir(data_dir, adapter.id(), account_id);
+            let current_token = providers::legacy_slot_identity_token(&slot_dir, credential_files);
+            if current_token.as_deref() != Some(expected_legacy_token) {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
             let Some(legacy) = adapter.list_accounts()?.into_iter().find(|account| {
                 account.id == account_id
                     && account.is_stored
                     && !account.is_incomplete
                     && account.auth_kind == AuthKind::OAuth
+                    && account.account_incarnation.as_deref() == Some(expected_legacy_token)
             }) else {
-                return Ok(None);
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
             };
             let candidate = crate::model::StoredAccountMetadata {
                 id: account_id.to_owned(),
@@ -418,7 +489,9 @@ fn enroll_legacy_oauth_slot_if_absent(
             Ok(Some(legacy.label))
         },
     )?;
-    Ok(())
+    enrolled.ok_or_else(|| Error::StaleAccount {
+        account_id: account_id.to_owned(),
+    })
 }
 
 /// Refuse legacy fallback when `account_id` aliases a registered account under
@@ -1165,23 +1238,17 @@ fn save_relay_settings_at(path: &Path, settings: RelaySettings) -> Result<()> {
 /// IPC, and the legacy singleton target can never become an implicit fallback.
 #[tauri::command]
 pub async fn start_relay() -> Result<RelayStatus> {
-    let (rules, settings, local_registry) = tauri::async_runtime::spawn_blocking(|| {
+    let (rules, settings) = tauri::async_runtime::spawn_blocking(|| {
         let rules = load_route_rules(&route_rules_path()?)?;
         let settings = load_relay_settings(&relay_settings_path()?)?;
-        let local_registry = match account_authority()? {
-            AccountAuthority::InProcess(registry) => Some(registry),
-            // Under remote authority, never read local account files or keychain.
-            // Only explicit environment targets are permitted; missing targets fail closed.
-            AccountAuthority::Remote(_) => None,
-        };
-        Ok::<_, Error>((rules, settings, local_registry))
+        Ok::<_, Error>((rules, settings))
     })
     .await
     .map_err(|_| Error::ConfigRead {
         provider: "relay".to_owned(),
         reason: "relay setup worker failed".to_owned(),
     })??;
-    relay::start_routed_relay_with_authority(rules, settings, local_registry).await
+    relay::start_routed_relay_with_settings(rules, settings).await
 }
 
 /// Stop the relay listener and return its resulting state.
@@ -1826,6 +1893,7 @@ mod tests {
         let error = tauri::async_runtime::block_on(activate_account(
             "not-a-provider".into(),
             "acct-work".into(),
+            None,
         ))
         .expect_err("unknown provider");
         assert!(matches!(
@@ -1859,7 +1927,7 @@ mod tests {
         );
         let add = add_account_with_authority(&adapter, &authority, "acct-work", None)
             .expect_err("unimplemented add");
-        let activate = activate_account_with_authority(&adapter, &authority, "acct-work")
+        let activate = activate_account_with_authority(&adapter, &authority, "acct-work", None)
             .expect_err("unimplemented activate");
         let delete =
             delete_account_with_authority(adapter.id(), "acct-work", None, &adapter, &authority)
@@ -2197,8 +2265,35 @@ mod tests {
             registry.account("claude-code", "legacy-work"),
             Err(Error::UnknownAccount(_))
         ));
+        let listed = adapter.list_accounts().expect("list legacy");
+        let legacy_token = listed
+            .iter()
+            .find(|account| account.id == "legacy-work")
+            .and_then(|account| account.account_incarnation.clone())
+            .expect("legacy token");
+        assert!(legacy_token.starts_with("legacy:"));
 
-        activate_account_with_authority(&adapter, &authority, "legacy-work")
+        // Missing or mismatched incarnation must fail closed without enrolling.
+        assert!(matches!(
+            activate_account_with_authority(&adapter, &authority, "legacy-work", None),
+            Err(Error::StaleAccount { .. })
+        ));
+        assert!(matches!(
+            activate_account_with_authority(
+                &adapter,
+                &authority,
+                "legacy-work",
+                Some("legacy:0000000000000000000000000000000000000000000000000000000000000000"),
+            ),
+            Err(Error::StaleAccount { .. })
+        ));
+        assert!(matches!(
+            registry.account("claude-code", "legacy-work"),
+            Err(Error::UnknownAccount(_))
+        ));
+
+        // Confirmed legacy token enrolls and selects the exact slot.
+        activate_account_with_authority(&adapter, &authority, "legacy-work", Some(&legacy_token))
             .expect("explicit launch selection enrolls legacy slot");
 
         let selected = registry
@@ -2213,6 +2308,132 @@ mod tests {
                 .as_deref(),
             Some("max")
         );
+
+        // Replacing the enrolled account before selection commit must fail with StaleAccount.
+        let enrolled_inc = selected.account_incarnation.clone();
+        delete_account_with_authority(
+            "claude-code",
+            "legacy-work",
+            Some(&enrolled_inc),
+            &adapter,
+            &authority,
+        )
+        .expect("delete enrolled");
+        fs::create_dir_all(&slot_dir).expect("recreate slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-replacement","subscriptionType":"pro"}}"#,
+        )
+        .expect("write replacement creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"replacement@example.com","billingType":"pro"}}"#,
+        )
+        .expect("write replacement id");
+        // Stale legacy token from predecessor fails closed against replacement slot.
+        assert!(matches!(
+            activate_account_with_authority(
+                &adapter,
+                &authority,
+                "legacy-work",
+                Some(&legacy_token),
+            ),
+            Err(Error::StaleAccount { .. })
+        ));
+        // Re-enroll replacement and verify committing selection with predecessor registered
+        // incarnation fails closed atomically.
+        let replacement_token = adapter
+            .list_accounts()
+            .expect("list replacement")
+            .into_iter()
+            .find(|account| account.id == "legacy-work")
+            .and_then(|account| account.account_incarnation)
+            .expect("replacement legacy token");
+        let replacement_inc =
+            enroll_legacy_oauth_slot_fenced(&registry, &adapter, "legacy-work", &replacement_token)
+                .expect("enroll replacement");
+        assert_ne!(replacement_inc, enrolled_inc);
+        assert!(matches!(
+            select_launch_account(&authority, &adapter, "legacy-work", Some(&enrolled_inc)),
+            Err(Error::StaleAccount { .. })
+        ));
+        assert!(registry
+            .selected("claude-code")
+            .expect("selected")
+            .is_none());
+        select_launch_account(&authority, &adapter, "legacy-work", Some(&replacement_inc))
+            .expect("exact enrolled incarnation commits selection");
+    }
+
+    #[test]
+    fn interrupted_hybrid_deletion_tombstone_is_visible_and_recovers_idempotently() {
+        let temp = tempfile::tempdir().expect("isolated interrupted delete");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin add");
+        let slot_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-work","account_id":"acct-work-0001"}}"#,
+        )
+        .expect("write auth");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        let inc = registry
+            .account("codex-cli", "work")
+            .expect("registered")
+            .account_incarnation;
+
+        // Simulate crash after persisting `Deleting` and removing disk directory, before final commit.
+        registry
+            .begin_delete("codex-cli", "work")
+            .expect("begin delete");
+        fs::remove_dir_all(&slot_dir).expect("remove dir");
+
+        // Listing surfaces the metadata-only tombstone with its registered incarnation.
+        let listed = adapter.list_accounts().expect("list tombstone");
+        let row = listed
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("tombstone must remain visible");
+        assert!(row.is_incomplete);
+        assert_eq!(row.account_incarnation.as_deref(), Some(inc.as_str()));
+
+        // Retrying deletion with the surfaced incarnation succeeds idempotently and clears metadata.
+        delete_account_with_authority("codex-cli", "work", Some(&inc), &adapter, &authority)
+            .expect("idempotent tombstone recovery succeeds");
+        assert!(matches!(
+            registry.account("codex-cli", "work"),
+            Err(Error::UnknownAccount(_))
+        ));
+
+        // The account ID can now be reused cleanly.
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work Reborn",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("id reuse succeeds after tombstone cleanup");
     }
 
     #[test]

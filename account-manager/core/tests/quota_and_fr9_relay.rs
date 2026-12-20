@@ -587,33 +587,7 @@ async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_o
 }
 
 #[tokio::test]
-async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selection_change() {
-    use coding_agent_manager_lib::account_authority::StoredAccountRegistry;
-    use coding_agent_manager_lib::relay::targets::resolve_routed_targets_from_authority;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let registry = Arc::new(StoredAccountRegistry::new(
-        dir.path().join("stored-accounts.json"),
-    ));
-    for id in ["acct-a", "acct-b"] {
-        registry
-            .begin_add(
-                "codex-cli",
-                id,
-                id,
-                AuthKind::ApiKey,
-                StoredAccountMaterial::VendorHome,
-            )
-            .expect("begin");
-        let home = dir.path().join("accounts/codex-cli").join(id);
-        std::fs::create_dir_all(&home).expect("mkdir");
-        std::fs::write(home.join("auth.json"), br#"{"OPENAI_API_KEY":"sk-test"}"#).expect("auth");
-        registry.complete_add("codex-cli", id).expect("complete");
-    }
-    registry
-        .select_complete("codex-cli", "acct-a")
-        .expect("select a");
-
+async fn routed_relay_fails_closed_when_explicit_runtime_target_is_missing() {
     let rules = vec![RouteRule {
         match_model: "work-*".to_owned(),
         provider_id: "codex-cli".to_owned(),
@@ -621,77 +595,106 @@ async fn routed_relay_revalidates_authority_binding_and_fails_closed_on_selectio
         max_utilization: None,
         reasoning_budget: None,
     }];
-    let resolved = resolve_routed_targets_from_authority(
-        &rules,
-        Vec::new(),
-        Some(registry.as_ref()),
-        Some(dir.path()),
-        None,
-    )
-    .expect("resolve");
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved.leased_binding_count(), 1);
-    assert_eq!(resolved.target_identities(), vec![("codex-cli", "acct-a")]);
-
-    // While the opaque resolved bundle is held, the authority lease blocks deletion.
-    let busy = registry
-        .begin_delete("codex-cli", "acct-a")
-        .expect_err("active lease in ResolvedRoutedTargets must block deletion");
-    assert!(matches!(
-        busy,
-        coding_agent_manager_lib::error::Error::AccountAuthorityBusy { .. }
-    ));
-
-    // Handing the opaque bundle directly to start_routed_with_authority retains
-    // the lease for the server's lifetime and rejects requests after selection change.
-    let cache = Arc::new(ObservedQuotaCache::new());
-    let server = RelayServer::start_routed_with_authority(
+    let error = RelayServer::start_routed(
         RelayConfig {
             bind_address: "127.0.0.1".to_owned(),
             port: 0,
             auth_token: None,
         },
         rules,
-        RelaySettings::default(),
-        resolved,
-        Some(Arc::clone(&registry)),
-        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
-        Arc::clone(&cache),
+        Vec::new(),
+        Arc::new(AdapterQuotaSource::new(Arc::new(ObservedQuotaCache::new()))),
         Arc::new(CoreTranslator),
     )
     .await
-    .expect("start relay");
-
-    // Lease stays held inside the running relay server.
-    assert!(matches!(
-        registry.begin_delete("codex-cli", "acct-a"),
-        Err(coding_agent_manager_lib::error::Error::AccountAuthorityBusy { .. })
-    ));
-
-    let client = reqwest::Client::new();
-    let url = format!(
-        "http://127.0.0.1:{}/v1/chat/completions",
-        server.status().port
+    .err()
+    .expect("missing explicit runtime target must fail closed");
+    assert!(
+        error.to_string().contains("no configured account target"),
+        "unexpected error: {error}"
     );
-    let payload = json!({
-        "model": "work-1",
-        "messages": [{"role": "user", "content": "hi"}]
-    });
+}
 
-    // Switching selection in the authority immediately invalidates the running relay's binding
-    // before any upstream network attempt is issued.
-    registry
-        .select_complete("codex-cli", "acct-b")
-        .expect("select b");
-    let refused = client
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .expect("refused req");
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+#[test]
+fn managed_codex_quota_discards_results_when_credentials_change_or_disappear_during_probe() {
+    fn mutating_probe(codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        std::fs::write(
+            codex_home.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-replaced","account_id":"acct-replaced"}}"#,
+        )?;
+        Ok(concat!(
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",\"planType\":\"pro\",",
+            "\"primary\":{\"usedPercent\":25,\"windowDurationMins\":300}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
 
-    let _ = server.stop().await;
+    fn deleting_probe(codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        std::fs::remove_file(codex_home.join("auth.json"))?;
+        Ok(concat!(
+            "{\"id\":2,\"result\":{\"rateLimits\":{",
+            "\"limitId\":\"codex\",\"planType\":\"pro\",",
+            "\"primary\":{\"usedPercent\":25,\"windowDurationMins\":300}",
+            "}}}\n"
+        )
+        .as_bytes()
+        .to_vec())
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let managed_dir = data.join("accounts/codex-cli/work");
+    std::fs::create_dir_all(&managed_dir).expect("mkdir managed");
+    let account = StoredAccountMetadata {
+        id: "work".to_owned(),
+        provider_id: "codex-cli".to_owned(),
+        label: "Work".to_owned(),
+        auth_kind: AuthKind::OAuth,
+        material: StoredAccountMaterial::VendorHome,
+        state: StoredAccountState::Complete,
+        is_selected: true,
+        account_incarnation: "inc-work-1".to_owned(),
+    };
+
+    // Case 1: credentials replaced mid-probe -> discard snapshots and plan.
+    std::fs::write(
+        managed_dir.join("auth.json"),
+        br#"{"tokens":{"access_token":"tok-initial","account_id":"acct-initial"}}"#,
+    )
+    .expect("write initial auth");
+    let mutating_adapter = CodexCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_quota_runner(mutating_probe);
+    let (snaps, plan) = mutating_adapter
+        .quota_and_plan_for_account(&account)
+        .expect("mid-probe replacement discards cleanly");
+    assert!(
+        snaps.is_empty(),
+        "replaced credential probe must discard snapshots"
+    );
+    assert_eq!(plan, None, "replaced credential probe must discard plan");
+
+    // Case 2: credentials removed mid-probe -> discard snapshots and plan.
+    std::fs::write(
+        managed_dir.join("auth.json"),
+        br#"{"tokens":{"access_token":"tok-initial","account_id":"acct-initial"}}"#,
+    )
+    .expect("write initial auth");
+    let deleting_adapter = CodexCliAdapter::with_home(&home)
+        .with_data_dir(&data)
+        .with_quota_runner(deleting_probe);
+    let (snaps, plan) = deleting_adapter
+        .quota_and_plan_for_account(&account)
+        .expect("mid-probe deletion discards cleanly");
+    assert!(
+        snaps.is_empty(),
+        "removed credential probe must discard snapshots"
+    );
+    assert_eq!(plan, None, "removed credential probe must discard plan");
 }
 
 #[test]
@@ -1209,17 +1212,22 @@ async fn start_routed_shares_production_quota_source_cache_with_header_recorder(
         post(move || {
             let hits = Arc::clone(&primary_hits_clone);
             async move {
-                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let hit = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut headers = HeaderMap::new();
                 headers.insert("content-type", HeaderValue::from_static("application/json"));
                 headers.insert("x-ratelimit-limit-requests", HeaderValue::from_static("100"));
+                // Hit 0 (warmup): advertise low utilization (0.10 <= 0.80) so the next
+                // quota-gated request can select primary ONLY if the cache is genuinely shared.
+                // Hit 1 (first gated request): advertise high utilization (0.95 > 0.80) so
+                // the subsequent gated request fails over to secondary.
+                let remaining = if hit == 0 { "90" } else { "5" };
                 headers.insert(
                     "x-ratelimit-remaining-requests",
-                    HeaderValue::from_static("5"),
+                    HeaderValue::from_static(remaining),
                 );
                 headers.insert("x-ratelimit-reset-requests", HeaderValue::from_static("60s"));
                 let body = serde_json::to_vec(&json!({
-                    "id": "chatcmpl-primary",
+                    "id": format!("chatcmpl-primary-{hit}"),
                     "object": "chat.completion",
                     "model": "upstream-primary",
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-primary"}, "finish_reason": "stop"}]
@@ -1358,8 +1366,8 @@ async fn start_routed_shares_production_quota_source_cache_with_header_recorder(
         server.status().port
     );
 
-    // 1. Initial ungated request hits primary and records 0.95 utilization headers.
-    let first: Value = client
+    // 1. Initial ungated request hits primary and records LOW utilization (0.10 <= 0.80).
+    let warmup: Value = client
         .post(&url)
         .json(&json!({
             "model": "warmup",
@@ -1371,26 +1379,51 @@ async fn start_routed_shares_production_quota_source_cache_with_header_recorder(
         .json()
         .await
         .expect("warmup json");
-    assert_eq!(first["choices"][0]["message"]["content"], "from-primary");
+    assert_eq!(warmup["choices"][0]["message"]["content"], "from-primary");
     assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // 2. Subsequent quota-gated request must observe the 0.95 utilization recorded
-    // by request 1 through the shared AdapterQuotaSource cache and route to secondary.
-    let second: Value = client
+    // 2. First quota-gated request MUST select primary (proving the router consumed the
+    // 0.10 observation from the shared cache — an empty/disconnected cache would fall back
+    // to secondary) and primary's response now records HIGH utilization (0.95 > 0.80).
+    let gated_primary: Value = client
         .post(&url)
         .json(&json!({
             "model": "smart",
-            "messages": [{"role": "user", "content": "gated"}]
+            "messages": [{"role": "user", "content": "gated-low"}]
         }))
         .send()
         .await
-        .expect("gated request")
+        .expect("first gated request")
         .json()
         .await
-        .expect("gated json");
-    assert_eq!(second["choices"][0]["message"]["content"], "from-secondary");
-    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        .expect("first gated json");
+    assert_eq!(
+        gated_primary["choices"][0]["message"]["content"],
+        "from-primary"
+    );
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. Subsequent quota-gated request observes the 0.95 utilization recorded on hit 2
+    // and fails over to secondary.
+    let gated_fallback: Value = client
+        .post(&url)
+        .json(&json!({
+            "model": "smart",
+            "messages": [{"role": "user", "content": "gated-high"}]
+        }))
+        .send()
+        .await
+        .expect("second gated request")
+        .json()
+        .await
+        .expect("second gated json");
+    assert_eq!(
+        gated_fallback["choices"][0]["message"]["content"],
+        "from-secondary"
+    );
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(secondary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     let _ = server.stop().await;
