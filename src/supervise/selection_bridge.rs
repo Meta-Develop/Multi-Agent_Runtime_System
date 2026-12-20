@@ -6089,12 +6089,40 @@ fn assignment_ledger_roles(assignment: &OrchestratorAssignment) -> Vec<AgentRole
     roles
 }
 
-pub(super) fn selection_event_matches_assignment(
+pub(super) fn latest_parent_cycle_start_for_worker(
+    decisions: &[SupervisorSelectionEvent],
+    assignment_id: &str,
+) -> Option<usize> {
+    decisions
+        .iter()
+        .filter(|event| {
+            event.role == AgentRole::ChildOrchestrator
+                && event.parent_assignment_id.is_none()
+                && event.assignment_id.as_deref() == Some(assignment_id)
+        })
+        .map(|event| {
+            // Managed parent cycles use odd attempt numbers for initial/corrective
+            // starts (1, 3, 5, ...) and the following even attempt (2, 4, 6, ...)
+            // for same-cycle weekly continuation; initial attempt 0 starts cycle 1.
+            if event.attempt > 0 && event.attempt % 2 == 0 {
+                event.attempt - 1
+            } else {
+                event.attempt
+            }
+        })
+        .max()
+}
+
+pub(super) fn selection_event_matches_assignment_for_cycle(
     event: &SupervisorSelectionEvent,
     assignment_id: &str,
+    latest_parent_cycle_start: Option<usize>,
 ) -> bool {
     match event.parent_assignment_id.as_deref() {
-        Some(parent_id) => parent_id == assignment_id,
+        Some(parent_id) => {
+            parent_id == assignment_id
+                && latest_parent_cycle_start.is_none_or(|cycle_start| event.attempt >= cycle_start)
+        }
         None => event
             .assignment_id
             .as_deref()
@@ -6107,8 +6135,16 @@ fn decision_for_assignment_role<'a>(
     assignment_id: &str,
     role: AgentRole,
 ) -> Option<&'a SupervisorSelectionEvent> {
+    let latest_parent_cycle_start = (role == AgentRole::Worker)
+        .then(|| latest_parent_cycle_start_for_worker(decisions, assignment_id))
+        .flatten();
     decisions.iter().rev().find(|event| {
-        event.role == role && selection_event_matches_assignment(event, assignment_id)
+        event.role == role
+            && selection_event_matches_assignment_for_cycle(
+                event,
+                assignment_id,
+                latest_parent_cycle_start,
+            )
     })
 }
 

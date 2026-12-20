@@ -3529,11 +3529,17 @@ fn assignment_specific_worker_role_binding(
         .iter()
         .filter(|entry| entry.role == AgentRole::Worker)
         .filter(|entry| {
+            let latest_parent_cycle_start =
+                super::selection_bridge::latest_parent_cycle_start_for_worker(
+                    selection_decisions,
+                    &entry.assignment_id,
+                );
             selection_decisions.iter().rev().any(|event| {
                 event.role == AgentRole::Worker
-                    && super::selection_bridge::selection_event_matches_assignment(
+                    && super::selection_bridge::selection_event_matches_assignment_for_cycle(
                         event,
                         &entry.assignment_id,
+                        latest_parent_cycle_start,
                     )
                     && event.attempt == entry.attempt
                     && event.provenance.status == crate::selection::DecisionStatus::Selected
@@ -12782,6 +12788,304 @@ mod selection_policy_tests {
             parent_a_aggregate.resolved_reasoning_effort.as_deref(),
             Some(super::super::selection_bridge::selector_effort_as_str(
                 retried_worker_a.effort
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrective_cycle_without_worker_retry_projects_current_cycle_worker_binding() -> Result<()> {
+        let mut codex =
+            CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+        codex.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex);
+        let frozen = crate::selection::routing_policy::load_routing_policy(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Update module A across corrective cycles",
+            "assignments": [
+                {
+                    "id": "parent-a",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Delegate worker-a",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": [
+                        {
+                            "id": "worker-a",
+                            "role": "worker",
+                            "assigned_paths": ["src/a.rs"]
+                        }
+                    ]
+                }
+            ]
+        }))?;
+        let schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "parent-a".to_string(),
+            parent_assignment_id: None,
+            depth: MIN_SUPERVISOR_DEPTH,
+            flattened_index: 0,
+        }];
+        let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
+            "fragments": [{"id": "f1", "text": "Update module A"}],
+            "assignments": [
+                {
+                    "id": "worker-a",
+                    "task": "Update module A",
+                    "fragment_ids": ["f1"],
+                    "assigned_paths": ["src/a.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                }
+            ],
+            "diagnostics": {"degraded": false, "notes": []},
+            "disjointness": {"disjoint": true, "conflicts": []}
+        }))?;
+        let assessment =
+            super::super::task_routing::assess_task_routing(&plan.task, &proposal, &frozen)?;
+        let admission = SupervisorAdmissionPolicyInput {
+            entrypoint_bound: 1,
+            plan: SupervisorAdmissionConfig::default(),
+            cli: SupervisorAdmissionConfig::default(),
+            effective: SupervisorAdmissionConfig::default(),
+            provider_inflight_bound: 1,
+            provider_inflight_source: AdmissionInputSource::ConservativeDefault,
+            quota_inflight_bound: None,
+            quota_inflight_source: None,
+            quota_config_path: None,
+            host: SupervisorHostResourcePolicyInput {
+                memory_available_mib: None,
+                memory_available_source: AdmissionInputSource::ConservativeDefault,
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                memory_bound: None,
+                fd_available: None,
+                fd_available_source: AdmissionInputSource::ConservativeDefault,
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                fd_bound: None,
+                disk_available_mib: None,
+                disk_available_source: AdmissionInputSource::ConservativeDefault,
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                disk_bound: None,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                resolved_bound: 1,
+            },
+            resolved_bound: 1,
+        };
+        let resolved_objective_profile = default_resolved_objective_profile()?;
+        let resolution =
+            super::super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &admission,
+                &AdvertisedCatalogSet::empty(),
+                Some(&resolved_objective_profile),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&assessment),
+                &shapes,
+            )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        let state = resolution
+            .automatic_state
+            .context("automatic selection state")?;
+        let mut controller = BudgetDegradationController::new_with_selection_state(
+            1,
+            Some(state),
+            SupervisorRuntime::Codex,
+        )?;
+        let budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+        let requested_plan = plan.clone();
+        let assignment_metadata = AssignmentMetadata::default();
+
+        // Cycle 1 (attempt 0 initial dispatch): Parent A records baseline Worker (Low).
+        let mut parent_policy = controller
+            .assignment_policy(AssignmentBudgetPolicyRequest {
+                assignment: &plan.assignments[0],
+                requested_reasoning_effort: None,
+                report: &budget_report,
+                plan: &plan,
+                requested_plan: &requested_plan,
+                assignment_metadata: &assignment_metadata,
+                catalog: &catalog,
+                runtime: SupervisorRuntime::Codex,
+            })?
+            .context("parent A dispatch policy")?;
+        let baseline_worker = parent_policy
+            .selector_decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Worker)
+            .and_then(|event| event.provenance.choice.as_ref())
+            .context("baseline Worker choice")?
+            .candidate
+            .clone();
+
+        // Cycle 1 isolated nested Worker capacity retry (attempt 1) escalates Low -> Medium.
+        let mut cycle1_worker_policy = parent_policy.clone();
+        let cycle1_worker_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut cycle1_worker_policy,
+            "parent-a",
+            "worker-a",
+            1,
+        )?;
+        let escalated_worker = cycle1_worker_retry[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("escalated Cycle 1 Worker choice")?
+            .candidate
+            .clone();
+        assert_ne!(
+            escalated_worker, baseline_worker,
+            "Cycle 1 Worker capacity retry must genuinely change effort"
+        );
+
+        // Same-cycle weekly continuation (attempt 2, even) stays inside Cycle 1, so Cycle 1's
+        // isolated Worker retry (attempt 1) remains the active Worker binding.
+        let mut cycle1_continuation_policy = parent_policy.clone();
+        let cycle1_continuation = cycle1_continuation_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 2,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: 1,
+                budget_signal: crate::selection::BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let mut cycle1_with_cont = resolution.decisions.clone();
+        cycle1_with_cont.extend(parent_policy.selector_decisions.clone());
+        cycle1_with_cont.extend(cycle1_worker_retry.clone());
+        cycle1_with_cont.extend(cycle1_continuation);
+        let cycle1_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &cycle1_with_cont,
+            SupervisorRuntime::Codex,
+        );
+        let cycle1_worker_row = cycle1_ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "parent-a" && entry.role == AgentRole::Worker)
+            .context("Cycle 1 ledger Worker row")?;
+        assert_eq!(
+            cycle1_worker_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                escalated_worker.effort
+            )),
+            "same-cycle continuation (attempt 2) must keep Cycle 1's isolated Worker retry (attempt 1)"
+        );
+
+        // Cycle 2 corrective retry (attempt 3, odd): Parent reselects ChildOrchestrator,
+        // and Cycle 2's nested Worker succeeds at baseline effort without a capacity retry.
+        let cycle2_parent_retry = parent_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 3,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: 1,
+                budget_signal: crate::selection::BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let mut cycle2_no_worker_retry = resolution.decisions.clone();
+        cycle2_no_worker_retry.extend(parent_policy.selector_decisions.clone());
+        cycle2_no_worker_retry.extend(cycle1_worker_retry.clone());
+        cycle2_no_worker_retry.extend(cycle2_parent_retry.clone());
+
+        let cycle2_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &cycle2_no_worker_retry,
+            SupervisorRuntime::Codex,
+        );
+        let cycle2_worker_row = cycle2_ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "parent-a" && entry.role == AgentRole::Worker)
+            .context("Cycle 2 ledger Worker row")?;
+        assert_eq!(
+            cycle2_worker_row.selected_model.as_deref(),
+            Some(baseline_worker.model.as_str()),
+            "Cycle 2 without a Worker retry must report baseline model, not stale Cycle 1 escalation"
+        );
+        assert_eq!(
+            cycle2_worker_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            )),
+            "Cycle 2 without a Worker retry must report baseline effort, not stale Cycle 1 escalation"
+        );
+        let cycle2_aggregate =
+            assignment_specific_worker_role_binding(&plan, &cycle2_ledger, &cycle2_no_worker_retry)
+                .context("Cycle 2 aggregate Worker binding")?;
+        assert_eq!(
+            cycle2_aggregate.resolved_model.as_deref(),
+            Some(baseline_worker.model.as_str())
+        );
+        assert_eq!(
+            cycle2_aggregate.resolved_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            ))
+        );
+
+        // Contrast: if Cycle 2 itself performs a nested Worker retry (attempt 3), both ledger
+        // and aggregate must project Cycle 2's escalated Worker binding.
+        let mut cycle2_worker_policy = parent_policy.clone();
+        let cycle2_worker_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut cycle2_worker_policy,
+            "parent-a",
+            "worker-a",
+            3,
+        )?;
+        let cycle2_escalated = cycle2_worker_retry[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("Cycle 2 escalated Worker choice")?
+            .candidate
+            .clone();
+        let mut cycle2_with_worker_retry = cycle2_no_worker_retry;
+        cycle2_with_worker_retry.extend(cycle2_worker_retry);
+        let cycle2_retried_ledger =
+            super::super::selection_bridge::build_assignment_selection_ledger(
+                &plan,
+                &cycle2_with_worker_retry,
+                SupervisorRuntime::Codex,
+            );
+        let cycle2_retried_row = cycle2_retried_ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "parent-a" && entry.role == AgentRole::Worker)
+            .context("Cycle 2 retried ledger Worker row")?;
+        assert_eq!(
+            cycle2_retried_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+        let cycle2_retried_aggregate = assignment_specific_worker_role_binding(
+            &plan,
+            &cycle2_retried_ledger,
+            &cycle2_with_worker_retry,
+        )
+        .context("Cycle 2 retried aggregate Worker binding")?;
+        assert_eq!(
+            cycle2_retried_aggregate
+                .resolved_reasoning_effort
+                .as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
             ))
         );
         Ok(())
