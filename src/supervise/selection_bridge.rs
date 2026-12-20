@@ -682,6 +682,7 @@ pub(super) struct SupervisorAutomaticSelectionState {
     base_forbidden_runtimes: BTreeMap<AgentRole, BTreeSet<String>>,
     base_pools: BTreeMap<AgentRole, Vec<RuntimePoolState>>,
     planning_researcher_assignments: BTreeSet<String>,
+    planning_worker_assignments: BTreeSet<String>,
     unmanaged_child_orchestrator_assignments: BTreeSet<String>,
     assignment_shapes: AssignmentSelectionShapes,
     history: Option<FrozenOutcomeHistory>,
@@ -701,6 +702,7 @@ impl PartialEq for SupervisorAutomaticSelectionState {
             && self.base_forbidden_runtimes == other.base_forbidden_runtimes
             && self.base_pools == other.base_pools
             && self.planning_researcher_assignments == other.planning_researcher_assignments
+            && self.planning_worker_assignments == other.planning_worker_assignments
             && self.unmanaged_child_orchestrator_assignments
                 == other.unmanaged_child_orchestrator_assignments
             && self.assignment_shapes == other.assignment_shapes
@@ -1187,6 +1189,12 @@ fn initialize_supervisor_selection_with_task_binding(
         })
         .map(|assignment| assignment.id.clone())
         .collect();
+    let planning_worker_assignments: BTreeSet<String> = plan
+        .assignments
+        .iter()
+        .filter(|assignment| is_planning_worker(assignment))
+        .map(|assignment| assignment.id.clone())
+        .collect();
     let unmanaged_child_orchestrator_assignments: BTreeSet<String> = plan
         .assignments
         .iter()
@@ -1576,6 +1584,7 @@ fn initialize_supervisor_selection_with_task_binding(
         state.base_forbidden_runtimes = base_forbidden_runtimes;
         state.base_pools = base_pools;
         state.planning_researcher_assignments = planning_researcher_assignments;
+        state.planning_worker_assignments = planning_worker_assignments;
         state.unmanaged_child_orchestrator_assignments = unmanaged_child_orchestrator_assignments;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
@@ -1635,6 +1644,7 @@ impl SupervisorAutomaticSelectionState {
             base_forbidden_runtimes: BTreeMap::new(),
             base_pools: BTreeMap::new(),
             planning_researcher_assignments: BTreeSet::new(),
+            planning_worker_assignments: BTreeSet::new(),
             unmanaged_child_orchestrator_assignments: BTreeSet::new(),
             assignment_shapes: AssignmentSelectionShapes::default(),
             history: None,
@@ -2270,6 +2280,15 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
                     &mut input,
                     state.quota_context.is_some(),
                 );
+            }
+        }
+        if role == AgentRole::Worker && nested_parent_id.is_none() {
+            let planning_worker = assignment_id.map_or_else(
+                || !state.planning_worker_assignments.is_empty(),
+                |id| state.planning_worker_assignments.contains(id),
+            );
+            if planning_worker {
+                enforce_planning_worker_launch_selection(&mut input, state.quota_context.is_some());
             }
         }
         input.constraints.allow_debug_override = false;
@@ -4406,6 +4425,53 @@ fn apply_plan_launch_compatibility_for_role(
         && plan.assignments.iter().any(is_unmanaged_child_orchestrator)
     {
         enforce_unmanaged_child_orchestrator_launch_selection(input, preserve_catalogs_for_quota);
+    }
+    if role == AgentRole::Worker && plan.assignments.iter().any(is_planning_worker) {
+        enforce_planning_worker_launch_selection(input, preserve_catalogs_for_quota);
+    }
+}
+
+fn is_planning_worker(assignment: &OrchestratorAssignment) -> bool {
+    assignment.role == AgentRole::Worker && assignment.phase == AssignmentPhase::Planning
+}
+
+/// Direct planning-phase Workers (`phase == Planning`, valid under
+/// `plan_validation.rs:416-429,463`) are rejected at launch by adapter
+/// subprocesses (`Vibe`, `Antigravity`, `ClaudeCode`, `Grok`, `GeminiCli`,
+/// `DeepSeek`), which require `phase == Execution` for terminal Workers
+/// (`vibe_worker.rs:298`, `assignment_execution.rs:716-872`). Restrict
+/// selection for planning Workers while keeping execution-phase Worker
+/// siblings eligible.
+fn enforce_planning_worker_launch_selection(
+    input: &mut SelectionInput,
+    preserve_catalogs_for_quota: bool,
+) {
+    let supports = |runtime: &str| {
+        !matches!(
+            runtime_from_name(runtime),
+            Ok(SupervisorRuntime::Vibe
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Grok
+                | SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::DeepSeek)
+        )
+    };
+    for catalog in &input.catalogs {
+        if !supports(&catalog.runtime) {
+            input
+                .constraints
+                .forbidden_runtimes
+                .insert(catalog.runtime.clone());
+        }
+    }
+    input
+        .constraints
+        .allowed_runtimes
+        .retain(|runtime| supports(runtime));
+    if !preserve_catalogs_for_quota {
+        input.catalogs.retain(|catalog| supports(&catalog.runtime));
+        input.pools.retain(|pool| supports(&pool.runtime));
     }
 }
 
@@ -16147,6 +16213,171 @@ pub(super) mod tests {
                 Some("codex"),
                 "normal intake must select launchable Codex rather than cheaper unlaunchable Claude Code"
             );
+
+            // Direct planning-phase Worker vs execution-phase Worker sibling under Codex
+            // primary with discovered Vibe + Antigravity: planning Worker must forbid
+            // execution-only adapters and select Codex (in both preflight/intake and replay),
+            // while execution-phase Worker sibling keeps Vibe and Antigravity eligible.
+            let mut worker_phase_plan = test_plan();
+            worker_phase_plan.assignments = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "planning-worker",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "phase": "planning",
+                    "task": "Draft implementation plan for src/a.rs",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": []
+                }))?,
+                serde_json::from_value(serde_json::json!({
+                    "id": "execution-worker",
+                    "role": "worker",
+                    "role_category": "non_delegating_terminal_worker",
+                    "phase": "execution",
+                    "task": "Implement src/a.rs",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": []
+                }))?,
+            ];
+            let (worker_phase_assessment, _, _) = fixture_task_assessment(&worker_phase_plan)?;
+            let worker_phase_resolution = initialize_supervisor_selection_with_shapes(
+                &mut worker_phase_plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &test_admission(),
+                &AdvertisedCatalogSet::empty(),
+                Some(&default_resolved_profile()),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&worker_phase_assessment),
+                &AssignmentSelectionShapes::default(),
+            )?;
+            assert!(
+                worker_phase_resolution
+                    .selection_preflight_failure
+                    .is_none(),
+                "planning+execution Worker preflight must succeed: {:?}",
+                worker_phase_resolution.selection_preflight_failure
+            );
+            let initial_worker = worker_phase_resolution
+                .decisions
+                .iter()
+                .find(|event| event.role == AgentRole::Worker)
+                .context("initial Worker decision")?;
+            assert_eq!(
+                initial_worker
+                    .provenance
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex"),
+                "plan with planning-phase Worker must select launchable Codex in preflight"
+            );
+            let mut worker_phase_state = worker_phase_resolution
+                .automatic_state
+                .context("worker phase automatic state")?;
+
+            let planning_worker_reselect = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut worker_phase_state,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &[AgentRole::Worker],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("planning-worker"),
+                None,
+            )?;
+            assert!(planning_worker_reselect.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("vibe"));
+            assert!(planning_worker_reselect.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("antigravity"));
+            assert_eq!(
+                planning_worker_reselect.decisions[0]
+                    .1
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex"),
+                "planning-phase Worker must select launchable Codex instead of Vibe"
+            );
+
+            let execution_worker_reselect = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut worker_phase_state,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &[AgentRole::Worker],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("execution-worker"),
+                None,
+            )?;
+            assert!(
+                !execution_worker_reselect.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("vibe"),
+                "execution-phase Worker sibling must keep Vibe allowed"
+            );
+            assert!(
+                execution_worker_reselect.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .any(|candidate| candidate.candidate.runtime == "vibe" && candidate.eligible),
+                "execution-phase Worker sibling must retain eligible Vibe candidates"
+            );
+            assert!(
+                execution_worker_reselect.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .any(|candidate| {
+                        candidate.candidate.runtime == "antigravity" && candidate.eligible
+                    }),
+                "execution-phase Worker sibling must retain eligible Antigravity candidates"
+            );
+
+            // Intake compatibility for planning Worker: Claude Code must be excluded
+            // before primary ranking so Codex wins.
+            let mut worker_intake_input = initial_worker.provenance.normalized_input.clone();
+            let claude_worker_catalog = runtime_catalog_from_priors(
+                "claude-code",
+                &RuntimeModelCatalog::OperatorDeclared,
+                &worker_intake_input.task,
+                &worker_intake_input.priors,
+            )?;
+            worker_intake_input.catalogs.push(claude_worker_catalog);
+            worker_intake_input
+                .constraints
+                .allowed_runtimes
+                .insert("claude-code".to_string());
+            worker_intake_input.constraints.forbidden_runtimes.clear();
+            let mut claude_worker_pool = worker_intake_input.pools[0].clone();
+            claude_worker_pool.runtime = "claude-code".to_string();
+            worker_intake_input.pools.push(claude_worker_pool);
+            apply_plan_launch_compatibility_for_role(
+                &worker_phase_plan,
+                AgentRole::Worker,
+                &mut worker_intake_input,
+                false,
+            );
+            assert!(worker_intake_input
+                .constraints
+                .forbidden_runtimes
+                .contains("claude-code"));
         }
         Ok(())
     }
