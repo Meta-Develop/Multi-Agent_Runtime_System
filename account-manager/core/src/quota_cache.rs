@@ -29,6 +29,15 @@ struct CacheKey {
 type ThrottleKey = (String, String, Option<String>);
 type CredentialFingerprintKey = (String, String, String);
 
+/// Selected-account credential commit request executed atomically alongside
+/// unselected revalidation and IPC snapshot reads under the cache lock.
+pub struct SelectedCredentialCommit<'a> {
+    pub account_id: &'a str,
+    pub account_incarnation: &'a str,
+    pub expected_fingerprint: [u8; 32],
+    pub snapshots: Vec<QuotaSnapshot>,
+}
+
 /// Outcome of an atomic credential-bound observation commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifiedCredentialCommit {
@@ -86,6 +95,37 @@ fn evict_incarnation_locked(
             ));
         }
     }
+}
+
+fn snapshots_for_provider_incarnations_for_ipc_locked(
+    entries: &BTreeMap<CacheKey, QuotaSnapshot>,
+    provider_id: &str,
+    live_incarnations: &[(String, String)],
+    now: OffsetDateTime,
+) -> Vec<QuotaSnapshot> {
+    entries
+        .iter()
+        .filter(|(key, snapshot)| {
+            if key.provider_id != provider_id || snapshot_is_expired_at(snapshot, now) {
+                return false;
+            }
+            match key.account_incarnation.as_deref() {
+                Some(incarnation) => live_incarnations
+                    .iter()
+                    .any(|(id, live_inc)| id == &key.account_id && live_inc == incarnation),
+                None => !live_incarnations
+                    .iter()
+                    .any(|(id, _)| id == &key.account_id),
+            }
+        })
+        .map(|(_, snapshot)| {
+            let mut cloned = snapshot.clone();
+            if cloned.account_incarnation.is_none() {
+                cloned.account_id = opaque_ipc_relay_account_id(provider_id, &cloned.account_id);
+            }
+            cloned
+        })
+        .collect()
 }
 
 fn insert_snapshots_locked(
@@ -310,6 +350,143 @@ impl ObservedQuotaCache {
             );
         }
         true
+    }
+
+    /// Atomically commit (or invalidate) a selected managed account's verified
+    /// observation, revalidate every unselected managed account, and read the
+    /// resulting IPC-safe provider snapshot list in one single cache lock
+    /// acquisition so concurrent refreshes can never return mixed observations
+    /// from two different backing credentials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_verified_and_read_provider_ipc<F, G>(
+        &self,
+        provider_id: &str,
+        selected_commit: Option<SelectedCredentialCommit<'_>>,
+        invalidate_selected: Option<(&str, &str)>,
+        unselected_accounts: &[(String, String)],
+        live_incarnations: &mut Vec<(String, String)>,
+        reverify_selected: F,
+        mut reverify_unselected: G,
+    ) -> (Option<VerifiedCredentialCommit>, Vec<QuotaSnapshot>)
+    where
+        F: FnOnce() -> Option<[u8; 32]>,
+        G: FnMut(&str, &str) -> Option<[u8; 32]>,
+    {
+        if provider_id.trim().is_empty() {
+            return (None, Vec::new());
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return (Some(VerifiedCredentialCommit::Invalidated), Vec::new());
+        };
+
+        let commit_outcome = if let Some(sel) = selected_commit {
+            if sel.account_id.trim().is_empty() || sel.account_incarnation.trim().is_empty() {
+                Some(VerifiedCredentialCommit::Invalidated)
+            } else {
+                let key = (
+                    provider_id.to_owned(),
+                    sel.account_id.to_owned(),
+                    sel.account_incarnation.to_owned(),
+                );
+                match reverify_selected() {
+                    None => {
+                        evict_incarnation_locked(
+                            &mut state,
+                            provider_id,
+                            sel.account_id,
+                            Some(sel.account_incarnation),
+                            true,
+                        );
+                        live_incarnations.retain(|(id, inc)| {
+                            !(id == sel.account_id && inc == sel.account_incarnation)
+                        });
+                        Some(VerifiedCredentialCommit::Invalidated)
+                    }
+                    Some(live_fp) => {
+                        let previous = state.credential_fingerprints.insert(key, live_fp);
+                        if previous != Some(live_fp) {
+                            evict_incarnation_locked(
+                                &mut state,
+                                provider_id,
+                                sel.account_id,
+                                Some(sel.account_incarnation),
+                                false,
+                            );
+                        }
+                        if live_fp != sel.expected_fingerprint {
+                            Some(VerifiedCredentialCommit::StaleCredential)
+                        } else {
+                            let matching = sel
+                                .snapshots
+                                .into_iter()
+                                .filter(|snapshot| snapshot.account_id == sel.account_id);
+                            insert_snapshots_locked(
+                                &mut state.entries,
+                                provider_id,
+                                Some(sel.account_incarnation.to_owned()),
+                                matching,
+                            );
+                            Some(VerifiedCredentialCommit::Recorded)
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some((account_id, incarnation)) = invalidate_selected {
+                evict_incarnation_locked(
+                    &mut state,
+                    provider_id,
+                    account_id,
+                    Some(incarnation),
+                    true,
+                );
+                live_incarnations.retain(|(id, inc)| !(id == account_id && inc == incarnation));
+            }
+            None
+        };
+
+        for (account_id, incarnation) in unselected_accounts {
+            if account_id.trim().is_empty() || incarnation.trim().is_empty() {
+                continue;
+            }
+            match reverify_unselected(account_id, incarnation) {
+                None => {
+                    evict_incarnation_locked(
+                        &mut state,
+                        provider_id,
+                        account_id,
+                        Some(incarnation),
+                        true,
+                    );
+                    live_incarnations.retain(|(id, inc)| !(id == account_id && inc == incarnation));
+                }
+                Some(live_fp) => {
+                    let key = (
+                        provider_id.to_owned(),
+                        account_id.to_owned(),
+                        incarnation.to_owned(),
+                    );
+                    let previous = state.credential_fingerprints.insert(key, live_fp);
+                    if previous != Some(live_fp) {
+                        evict_incarnation_locked(
+                            &mut state,
+                            provider_id,
+                            account_id,
+                            Some(incarnation),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        let observed = snapshots_for_provider_incarnations_for_ipc_locked(
+            &state.entries,
+            provider_id,
+            live_incarnations,
+            OffsetDateTime::now_utc(),
+        );
+        (commit_outcome, observed)
     }
 
     /// Record an explicit upstream HTTP 429 `Retry-After` cooldown without
@@ -656,8 +833,16 @@ pub fn parse_retry_after_deadline(
     if status != StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
-    let raw = header_str(headers, "retry-after")?;
+    let mut values = headers.get_all("retry-after").iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?;
     let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
     let seconds: u64 = trimmed.parse().ok()?;
     if seconds == 0 || seconds > 7 * 24 * 3600 {
         return None;
@@ -842,8 +1027,11 @@ pub fn parse_rate_limit_reset_deadline(
     ];
     RESET_HEADERS
         .into_iter()
-        .filter_map(|name| header_str(headers, name))
-        .filter_map(|raw| parse_reset_timestamp(raw, observed_at))
+        .filter_map(|name| {
+            parse_optional_reset_header(headers, name, observed_at)
+                .ok()
+                .flatten()
+        })
         .filter_map(|rfc3339| OffsetDateTime::parse(&rfc3339, &Rfc3339).ok())
         .filter(|reset| *reset > observed_at)
         .max()
@@ -1437,5 +1625,95 @@ mod tests {
                 .is_empty(),
             "duplicate reset headers must reject observation"
         );
+        assert_eq!(
+            parse_rate_limit_reset_deadline(&dup, fixed_time()),
+            None,
+            "duplicate reset headers must not supply a 429 cooldown deadline"
+        );
+
+        let mut dup_retry = HeaderMap::new();
+        dup_retry.append("retry-after", HeaderValue::from_static("10"));
+        dup_retry.append("retry-after", HeaderValue::from_static("20"));
+        assert_eq!(
+            parse_retry_after_deadline(&dup_retry, StatusCode::TOO_MANY_REQUESTS, fixed_time()),
+            None,
+            "duplicate Retry-After headers must be ignored"
+        );
+    }
+
+    #[test]
+    fn commit_verified_and_read_provider_ipc_never_mixes_rotated_credentials() {
+        let cache = ObservedQuotaCache::new();
+        let fp_a = [0xAA_u8; 32];
+        let fp_b = [0xBB_u8; 32];
+        let now = OffsetDateTime::now_utc();
+        let captured = now.format(&Rfc3339).expect("captured");
+        let reset = (now + TimeDuration::hours(2))
+            .format(&Rfc3339)
+            .expect("reset");
+
+        let snap_a = QuotaSnapshot {
+            account_id: "work".to_owned(),
+            model: None,
+            utilization: 0.85,
+            window_label: Some("5h".to_owned()),
+            resets_at: Some(reset.clone()),
+            captured_at: captured.clone(),
+            source: QuotaSource::Api,
+            account_incarnation: Some("inc-1".to_owned()),
+        };
+        let snap_b = QuotaSnapshot {
+            account_id: "work".to_owned(),
+            model: None,
+            utilization: 0.15,
+            window_label: Some("7d".to_owned()),
+            resets_at: Some(reset),
+            captured_at: captured,
+            source: QuotaSource::Api,
+            account_incarnation: Some("inc-1".to_owned()),
+        };
+
+        // Refresh B commits replacement credential B ("7d", 15%).
+        let mut live_b = vec![("work".to_owned(), "inc-1".to_owned())];
+        let (outcome_b, read_b) = cache.commit_verified_and_read_provider_ipc(
+            "codex-cli",
+            Some(SelectedCredentialCommit {
+                account_id: "work",
+                account_incarnation: "inc-1",
+                expected_fingerprint: fp_b,
+                snapshots: vec![snap_b],
+            }),
+            None,
+            &[],
+            &mut live_b,
+            || Some(fp_b),
+            |_, _| None,
+        );
+        assert_eq!(outcome_b, Some(VerifiedCredentialCommit::Recorded));
+        assert_eq!(read_b.len(), 1);
+        assert_eq!(read_b[0].window_label.as_deref(), Some("7d"));
+
+        // Delayed Refresh A tries to commit predecessor credential A ("5h", 85%).
+        // Atomic commit+read must report StaleCredential and return ONLY B's "7d" snapshot
+        // without mixing A's "5h" window into the IPC payload.
+        let mut live_a = vec![("work".to_owned(), "inc-1".to_owned())];
+        let (outcome_a, read_a) = cache.commit_verified_and_read_provider_ipc(
+            "codex-cli",
+            Some(SelectedCredentialCommit {
+                account_id: "work",
+                account_incarnation: "inc-1",
+                expected_fingerprint: fp_a,
+                snapshots: vec![snap_a],
+            }),
+            None,
+            &[],
+            &mut live_a,
+            || Some(fp_b),
+            |_, _| None,
+        );
+        assert_eq!(outcome_a, Some(VerifiedCredentialCommit::StaleCredential));
+        assert_eq!(read_a.len(), 1);
+        assert_eq!(read_a[0].window_label.as_deref(), Some("7d"));
+        assert!((read_a[0].utilization - 0.15).abs() < 1e-6);
     }
 }

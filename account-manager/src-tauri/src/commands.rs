@@ -702,11 +702,9 @@ fn delete_account_with_authority(
             }
             adapter.delete_account(account_id)
         })?;
-        quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
-            provider_id,
-            account_id,
-            None,
-        );
+        // Unregistered legacy disk slots never persist observations under
+        // `account_incarnation: None` in `ObservedQuotaCache`; that namespace is
+        // reserved for explicit runtime relay targets and must not be evicted here.
         return Ok(());
     }
     let deleted_incarnation = registry.delete_hybrid_under_lock(
@@ -839,6 +837,7 @@ fn quota_listing_for_with_cache(
     let selected_incarnation = selected.map(|account| account.account_incarnation.as_str());
     let mut live_incarnations_for_cache = snapshot.live_incarnations.clone();
 
+    let mut observed_override: Option<Vec<QuotaSnapshot>> = None;
     let (primary_snapshots, plan_label, ambient_owner) = if adapter.id() == "codex-cli" {
         let owned_codex_adapter = if codex_override.is_none() {
             registry
@@ -850,8 +849,21 @@ fn quota_listing_for_with_cache(
             None
         };
         let codex_adapter = codex_override.or(owned_codex_adapter.as_ref());
+        let unselected_accounts: Vec<&crate::model::StoredAccountMetadata> = snapshot
+            .complete_accounts
+            .iter()
+            .filter(|account| {
+                !selected.is_some_and(|sel| {
+                    sel.id == account.id && sel.account_incarnation == account.account_incarnation
+                })
+            })
+            .collect();
+        let unselected_pairs: Vec<(String, String)> = unselected_accounts
+            .iter()
+            .map(|account| (account.id.clone(), account.account_incarnation.clone()))
+            .collect();
 
-        let selected_result = match selected {
+        match selected {
             Some(account) => {
                 let probe_result = match codex_adapter {
                     Some(codex) => codex.quota_and_plan_for_account_verified(account, None),
@@ -863,41 +875,61 @@ fn quota_listing_for_with_cache(
                         plan_label,
                         auth_fingerprint,
                     }) => {
-                        match cache.commit_verified_credential_observation(
+                        // Commit the verified observation, revalidate every unselected
+                        // complete Codex account, and read the IPC snapshot set inside
+                        // one cache lock so concurrent rotations can never mix windows
+                        // or pair a predecessor plan label with replacement snapshots.
+                        let (outcome, observed_ipc) = cache.commit_verified_and_read_provider_ipc(
                             adapter.id(),
-                            &account.id,
-                            &account.account_incarnation,
-                            auth_fingerprint,
-                            snapshots.clone(),
+                            Some(quota_cache::SelectedCredentialCommit {
+                                account_id: &account.id,
+                                account_incarnation: &account.account_incarnation,
+                                expected_fingerprint: auth_fingerprint,
+                                snapshots,
+                            }),
+                            None,
+                            &unselected_pairs,
+                            &mut live_incarnations_for_cache,
                             || {
                                 codex_adapter.and_then(|codex| {
                                     codex.managed_auth_fingerprint(account).ok().flatten()
                                 })
                             },
-                        ) {
-                            quota_cache::VerifiedCredentialCommit::Recorded => {
-                                (Ok(snapshots), Ok(plan_label), None)
+                            |id, inc| {
+                                let meta = unselected_accounts.iter().find(|acct| {
+                                    acct.id == id && acct.account_incarnation == inc
+                                })?;
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(meta).ok().flatten()
+                                })
+                            },
+                        );
+                        observed_override = Some(observed_ipc);
+                        match outcome {
+                            Some(quota_cache::VerifiedCredentialCommit::Recorded) => {
+                                (Ok(Vec::new()), Ok(plan_label), None)
                             }
-                            quota_cache::VerifiedCredentialCommit::StaleCredential => {
-                                (Ok(Vec::new()), Ok(None), None)
-                            }
-                            quota_cache::VerifiedCredentialCommit::Invalidated => {
-                                live_incarnations_for_cache.retain(|(id, inc)| {
-                                    !(id == &account.id && inc == &account.account_incarnation)
-                                });
-                                (Ok(Vec::new()), Ok(None), None)
-                            }
+                            _ => (Ok(Vec::new()), Ok(None), None),
                         }
                     }
                     Ok(providers::codex_cli::ManagedQuotaObservation::Unverified) => {
-                        cache.invalidate_account_incarnation(
+                        let (_, observed_ipc) = cache.commit_verified_and_read_provider_ipc(
                             adapter.id(),
-                            &account.id,
-                            Some(&account.account_incarnation),
+                            None,
+                            Some((&account.id, &account.account_incarnation)),
+                            &unselected_pairs,
+                            &mut live_incarnations_for_cache,
+                            || None,
+                            |id, inc| {
+                                let meta = unselected_accounts.iter().find(|acct| {
+                                    acct.id == id && acct.account_incarnation == inc
+                                })?;
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(meta).ok().flatten()
+                                })
+                            },
                         );
-                        live_incarnations_for_cache.retain(|(id, inc)| {
-                            !(id == &account.id && inc == &account.account_incarnation)
-                        });
+                        observed_override = Some(observed_ipc);
                         (Ok(Vec::new()), Ok(None), None)
                     }
                     Err(error) => {
@@ -916,44 +948,36 @@ fn quota_listing_for_with_cache(
                     None => CodexCliAdapter::default().quota_and_plan_with_owner(),
                 };
                 match obs {
-                    Ok(observation) => (
-                        Ok(observation.snapshots),
-                        Ok(observation.plan_label),
-                        observation.owner,
-                    ),
+                    Ok(observation) => {
+                        let (_, observed_ipc) = cache.commit_verified_and_read_provider_ipc(
+                            adapter.id(),
+                            None,
+                            None,
+                            &unselected_pairs,
+                            &mut live_incarnations_for_cache,
+                            || None,
+                            |id, inc| {
+                                let meta = unselected_accounts.iter().find(|acct| {
+                                    acct.id == id && acct.account_incarnation == inc
+                                })?;
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(meta).ok().flatten()
+                                })
+                            },
+                        );
+                        observed_override = Some(observed_ipc);
+                        (
+                            Ok(observation.snapshots),
+                            Ok(observation.plan_label),
+                            observation.owner,
+                        )
+                    }
                     Err(error) => {
                         return failed_quota_listing(adapter.id(), quota_list_error(&error));
                     }
                 }
             }
-        };
-
-        // Revalidate every non-selected complete managed Codex account against its
-        // current on-disk `auth.json` fingerprint before exposing any cached
-        // observations, evicting predecessor quota if credentials rotated or vanished.
-        for account in &snapshot.complete_accounts {
-            if selected.is_some_and(|sel| {
-                sel.id == account.id && sel.account_incarnation == account.account_incarnation
-            }) {
-                continue;
-            }
-            let still_valid = cache.reconcile_live_credential_fingerprint(
-                adapter.id(),
-                &account.id,
-                &account.account_incarnation,
-                || {
-                    codex_adapter
-                        .and_then(|codex| codex.managed_auth_fingerprint(account).ok().flatten())
-                },
-            );
-            if !still_valid {
-                live_incarnations_for_cache.retain(|(id, inc)| {
-                    !(id == &account.id && inc == &account.account_incarnation)
-                });
-            }
         }
-
-        selected_result
     } else if let Some(account) = selected {
         (
             adapter.quota_for_account(account),
@@ -971,9 +995,12 @@ fn quota_listing_for_with_cache(
 
     // Load cached observations AFTER probe verification / fingerprint
     // reconciliation, sanitizing unbound explicit relay target IDs to opaque
-    // identifiers before they cross webview IPC (NFR-1).
-    let observed = cache
-        .snapshots_for_provider_incarnations_for_ipc(adapter.id(), &live_incarnations_for_cache);
+    // identifiers before they cross webview IPC (NFR-1). Managed Codex reads
+    // its consistent snapshot set atomically inside the lock above.
+    let observed = observed_override.unwrap_or_else(|| {
+        cache
+            .snapshots_for_provider_incarnations_for_ipc(adapter.id(), &live_incarnations_for_cache)
+    });
 
     let (plan_owner_id, plan_owner_incarnation) = if let Some(account) = selected {
         (
@@ -3012,5 +3039,80 @@ mod tests {
         );
         assert_eq!(live.len(), 1);
         assert!((live[0].utilization - 0.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deleting_unregistered_legacy_slot_preserves_unrelated_relay_target_quota_and_cooldown() {
+        let temp = tempfile::tempdir().expect("isolated legacy delete vs relay test");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let shared_id = "shared-relay-legacy-acct";
+        let slot_dir = data.join("accounts/codex-cli").join(shared_id);
+        fs::create_dir_all(&slot_dir).expect("mkdir legacy slot");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-legacy-delete","account_id":"legacy-1"}}"#,
+        )
+        .expect("write legacy auth");
+
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let legacy_token = adapter
+            .list_accounts()
+            .expect("list legacy")
+            .into_iter()
+            .find(|account| account.id == shared_id)
+            .and_then(|account| account.account_incarnation)
+            .expect("legacy token");
+        assert!(legacy_token.starts_with("legacy:"));
+
+        // Seed an independent explicit relay target using the same (provider, account_id)
+        // under incarnation `None` in the global observed quota cache.
+        let now = time::OffsetDateTime::now_utc();
+        let captured_at = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("captured");
+        let reset_at = now + time::Duration::minutes(5);
+        let global = quota_cache::global_observed_quota_cache();
+        global.record_all(
+            "codex-cli",
+            [QuotaSnapshot {
+                account_id: shared_id.to_owned(),
+                model: Some("gpt-5".to_owned()),
+                utilization: 0.30,
+                window_label: Some("requests".to_owned()),
+                resets_at: Some(
+                    reset_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .expect("reset"),
+                ),
+                captured_at,
+                source: crate::model::QuotaSource::Header,
+                account_incarnation: None,
+            }],
+        );
+        global.record_throttle_until("codex-cli", shared_id, reset_at);
+
+        // Deleting the unregistered legacy disk slot must NOT evict the independent relay target.
+        delete_account_with_authority(
+            "codex-cli",
+            shared_id,
+            Some(&legacy_token),
+            &adapter,
+            &authority,
+        )
+        .expect("delete legacy slot");
+        assert!(!slot_dir.exists());
+        let remaining_snaps =
+            global.snapshots_for_account_incarnation_at("codex-cli", shared_id, None, now);
+        assert_eq!(remaining_snaps.len(), 1);
+        assert!((remaining_snaps[0].utilization - 0.30).abs() < 1e-6);
+        assert!(global.is_throttled_at("codex-cli", shared_id, now));
+
+        // Clean up the test-specific synthetic entry from the process-wide cache.
+        global.invalidate_account_incarnation("codex-cli", shared_id, None);
     }
 }

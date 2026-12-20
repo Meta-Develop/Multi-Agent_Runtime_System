@@ -2464,9 +2464,15 @@ pub(super) fn select_authored_review_lens(
             .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
             .and_then(|category| category.content.as_ref())
         {
-            let (pressure_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(content);
-            pool.pool_pressure_basis_points = pressure_bp;
-            pool.reset_remaining_basis_points = reset_bp;
+            if let Some((pressure_bp, reset_bp)) =
+                observed_quota_pressure_and_reset_basis_points(content)
+            {
+                pool.pool_pressure_basis_points = pressure_bp;
+                pool.reset_remaining_basis_points = reset_bp;
+            } else {
+                pool.pool_pressure_basis_points = 0;
+                pool.reset_remaining_basis_points = None;
+            }
         }
         pool.observation_revision = format!(
             "account-observe-sha256:{}",
@@ -4285,16 +4291,11 @@ fn account_observation_primary_pool(
         .context("failed to normalize account observation for selection")?;
     let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            let now_unix_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|dur| dur.as_secs() as i64)
-                .unwrap_or(0);
             match category
                 .content
                 .as_ref()
-                .and_then(|content| {
-                    observed_quota_pressure_and_reset_basis_points_at(content, now_unix_secs)
-                }) {
+                .and_then(observed_quota_pressure_and_reset_basis_points)
+            {
                 Some((pressure, reset_remaining)) => (
                     pressure,
                     reset_remaining,
@@ -4355,6 +4356,17 @@ fn quota_snapshot_is_fresh_at(
         return false;
     };
     now_unix_secs.saturating_sub(captured_secs) <= MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS
+}
+
+#[cfg(target_os = "linux")]
+fn observed_quota_pressure_and_reset_basis_points(
+    quota: &QuotaObservation,
+) -> Option<(u16, Option<u16>)> {
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0);
+    observed_quota_pressure_and_reset_basis_points_at(quota, now_unix_secs)
 }
 
 #[cfg(target_os = "linux")]
@@ -13887,6 +13899,8 @@ pub(super) mod tests {
     #[test]
     fn account_observe_observed_quota_projects_utilization_without_price() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
+        let captured_at =
+            crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
         let observation = account_observe_result(
             "codex-cli",
             observed_sol_high_xhigh(),
@@ -13897,7 +13911,7 @@ pub(super) mod tests {
                     utilization: 0.25,
                     window_label: Some("5h".to_string()),
                     resets_at: None,
-                    captured_at: "2026-09-19T00:00:00Z".to_string(),
+                    captured_at,
                     source: coding_agent_manager_lib::model::QuotaSource::LocalFile,
                     account_incarnation: None,
                 }],
@@ -13924,6 +13938,8 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn account_observe_quota_does_not_become_environment_microunits() -> Result<()> {
+        let captured_at =
+            crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
         let observed_zero = account_observe_result(
             "codex-cli",
             observed_sol_high_xhigh(),
@@ -13934,7 +13950,7 @@ pub(super) mod tests {
                     utilization: 0.0,
                     window_label: Some("5h".to_string()),
                     resets_at: None,
-                    captured_at: "2026-09-19T00:00:00Z".to_string(),
+                    captured_at,
                     source: coding_agent_manager_lib::model::QuotaSource::LocalFile,
                     account_incarnation: None,
                 }],
@@ -14377,7 +14393,8 @@ pub(super) mod tests {
             snapshots,
             plan_label,
         };
-        let (raw_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(&observation);
+        let (raw_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(&observation)
+            .context("fresh observed quota snapshots")?;
         // 80% used with ~90% of 7d left (~72% effective) must beat 90% used with ~10% of 5h left (~9% effective).
         assert_eq!(raw_bp, 8_000);
         assert!(reset_bp.is_some_and(|bp| bp >= 8_500 && bp <= 9_500));
