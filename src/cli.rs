@@ -2932,6 +2932,17 @@ fn run_supervise_command(
                 .as_deref()
                 .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
                 .transpose()?;
+            // Bind fresh-run operator priors before automatic normal intake so
+            // whole-plan feasibility evaluates the same prior dataset that
+            // preflight will enforce.
+            let _fresh_prior_data_guard = if !resume_existing {
+                prior_data
+                    .as_deref()
+                    .map(|path| supervise::bind_operator_prior_data(&resolved_repo, path))
+                    .transpose()?
+            } else {
+                None
+            };
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
@@ -3040,10 +3051,7 @@ fn run_supervise_command(
                     prior_data.as_deref(),
                 )?
             } else {
-                prior_data
-                    .as_deref()
-                    .map(|path| supervise::bind_operator_prior_data(&resolved_repo, path))
-                    .transpose()?
+                None
             };
             let supplied_runtime_bin = effective_primary_runtime_bin_override(
                 args.runtime,
