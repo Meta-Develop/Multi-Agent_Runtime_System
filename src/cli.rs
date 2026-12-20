@@ -3142,41 +3142,42 @@ fn run_supervise_command(
                     let explicit_adapter_runtime_bin =
                         options.runtime.is_adapter_subprocess() && supplied_runtime_bin.is_some();
                     if options.runtime != supervise::SupervisorRuntime::Fake {
+                        let quota_allowed_runtimes =
+                            supervise::live_quota_context_for_run(&options.repo)?.map(|ctx| {
+                                ctx.config
+                                    .pools
+                                    .iter()
+                                    .map(|pool| pool.runtime.as_str().to_string())
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            });
                         let discovered = discover_installed_secondary_runtimes(
                             &options.repo,
                             options.run_id.as_str(),
                             options.runtime,
                         );
-                        if should_freeze_discovered_runtime_executables(
-                            normal_document.is_some(),
-                            explicit_adapter_runtime_bin,
-                            discovered.len(),
-                        ) {
-                            match resolve_primary_runtime_executable(
-                                &options.repo,
+                        let qualified_primary = resolve_primary_runtime_executable(
+                            &options.repo,
+                            options.runtime,
+                            supplied_runtime_bin.as_deref(),
+                            &options.codex_bin,
+                        );
+                        if let Some((primary, filtered_discovered)) =
+                            plan_discovered_runtime_executable_binding(
                                 options.runtime,
-                                supplied_runtime_bin.as_deref(),
-                                &options.codex_bin,
-                            ) {
-                                Some(primary) => {
-                                    Some(supervise::bind_explicit_runtime_executables(
-                                        &options.repo,
-                                        &options.run_id,
-                                        options.runtime,
-                                        &primary,
-                                        &discovered,
-                                    )?)
-                                }
-                                None if normal_document.is_some()
-                                    || supplied_runtime_bin.is_some() =>
-                                {
-                                    bail!(
-                                        "failed to qualify primary '{}' executable for runtime binding",
-                                        options.runtime.as_str()
-                                    )
-                                }
-                                None => None,
-                            }
+                                qualified_primary,
+                                discovered,
+                                normal_document.is_some(),
+                                explicit_adapter_runtime_bin,
+                                quota_allowed_runtimes.as_ref(),
+                            )?
+                        {
+                            Some(supervise::bind_explicit_runtime_executables(
+                                &options.repo,
+                                &options.run_id,
+                                options.runtime,
+                                &primary,
+                                &filtered_discovered,
+                            )?)
                         } else {
                             None
                         }
@@ -4205,17 +4206,43 @@ fn resolve_resume_primary_runtime_bin(
     }
 }
 
-/// Freeze the resolved executable allowlist whenever secondary runtimes were
-/// discovered, automatic normal intake selected the primary runtime, OR an
-/// explicit adapter `--runtime-bin` override was supplied (so adapter launch
-/// binding never discards the supplied path in favor of ambient env/defaults).
+/// Plan the frozen executable allowlist for a fresh Linux run without explicit
+/// `--additional-runtime-bin` / `--only-runtime` flags:
+/// - When an operator quota config is attached, filter auto-discovered
+///   secondaries to runtimes declared in that quota config so unconfigured
+///   secondary runtimes (such as ambient DeepSeek/Vibe/Antigravity) cannot
+///   break fail-closed quota parity.
+/// - Whenever the primary executable qualifies, freeze `[primary] + discovered`
+///   even when zero secondaries were discovered so `runtime_executables::runtime_allowed`
+///   never falls back to admitting unqualified ambient CAM secondaries.
+/// - Fail closed if primary qualification failed when automatic normal intake
+///   selected the primary, an explicit adapter `--runtime-bin` override was
+///   supplied, or secondary runtimes were discovered.
 #[cfg(any(target_os = "linux", test))]
-fn should_freeze_discovered_runtime_executables(
+fn plan_discovered_runtime_executable_binding(
+    primary_runtime: supervise::SupervisorRuntime,
+    qualified_primary: Option<PathBuf>,
+    mut discovered: Vec<(supervise::SupervisorRuntime, PathBuf)>,
     normal_intake_selected: bool,
     explicit_adapter_runtime_bin: bool,
-    discovered_secondary_count: usize,
-) -> bool {
-    normal_intake_selected || explicit_adapter_runtime_bin || discovered_secondary_count > 0
+    quota_allowed_runtimes: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Option<(PathBuf, Vec<(supervise::SupervisorRuntime, PathBuf)>)>> {
+    if let Some(allowed) = quota_allowed_runtimes {
+        discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
+    }
+    match qualified_primary {
+        Some(primary) => Ok(Some((primary, discovered))),
+        None if normal_intake_selected
+            || explicit_adapter_runtime_bin
+            || !discovered.is_empty() =>
+        {
+            bail!(
+                "failed to qualify primary '{}' executable for runtime binding",
+                primary_runtime.as_str()
+            )
+        }
+        None => Ok(None),
+    }
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -9194,16 +9221,110 @@ mod cli_integration_tests {
             ),
             Some(grok_override)
         );
-        // Normal intake or explicit adapter --runtime-bin must freeze the
-        // primary executable even when no secondary runtimes were discovered.
-        assert!(should_freeze_discovered_runtime_executables(true, false, 0));
-        assert!(should_freeze_discovered_runtime_executables(false, true, 0));
-        assert!(should_freeze_discovered_runtime_executables(
-            false, false, 1
-        ));
-        assert!(!should_freeze_discovered_runtime_executables(
-            false, false, 0
-        ));
+        // A qualified primary executable must always freeze even when zero
+        // secondaries were discovered, preventing ambient CAM accounts without
+        // qualified binaries from entering selection.
+        let codex_primary = PathBuf::from("/usr/bin/codex");
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                Some(codex_primary.clone()),
+                Vec::new(),
+                false,
+                false,
+                None,
+            )
+            .expect("explicit Codex with zero secondaries must freeze primary"),
+            Some((codex_primary.clone(), Vec::new()))
+        );
+        // Attached quota config filters auto-discovered secondaries to declared
+        // quota runtimes (excluding unconfigured DeepSeek/Vibe while preserving
+        // declared quota runtimes).
+        let discovered_mix = vec![
+            (
+                supervise::SupervisorRuntime::DeepSeek,
+                PathBuf::from("/usr/bin/dsh"),
+            ),
+            (
+                supervise::SupervisorRuntime::Vibe,
+                PathBuf::from("/usr/bin/vibe"),
+            ),
+        ];
+        let codex_only_quota = std::collections::BTreeSet::from(["codex".to_string()]);
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                Some(codex_primary.clone()),
+                discovered_mix.clone(),
+                false,
+                false,
+                Some(&codex_only_quota),
+            )
+            .expect("codex-only quota must drop unconfigured auto-discovered secondaries"),
+            Some((codex_primary.clone(), Vec::new()))
+        );
+        let codex_deepseek_quota =
+            std::collections::BTreeSet::from(["codex".to_string(), "deepseek".to_string()]);
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                Some(codex_primary.clone()),
+                discovered_mix.clone(),
+                false,
+                false,
+                Some(&codex_deepseek_quota),
+            )
+            .expect("codex+deepseek quota retains deepseek and drops vibe"),
+            Some((
+                codex_primary.clone(),
+                vec![(
+                    supervise::SupervisorRuntime::DeepSeek,
+                    PathBuf::from("/usr/bin/dsh")
+                )]
+            ))
+        );
+        // Missing/unqualified primary fails closed for normal intake, explicit
+        // adapter --runtime-bin, or non-empty discovered secondaries, and defers
+        // to downstream qualification only when none of those require binding.
+        assert!(plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::Codex,
+            None,
+            Vec::new(),
+            true,
+            false,
+            None,
+        )
+        .is_err());
+        assert!(plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::ClaudeCode,
+            None,
+            Vec::new(),
+            false,
+            true,
+            None,
+        )
+        .is_err());
+        assert!(plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::Codex,
+            None,
+            discovered_mix,
+            false,
+            false,
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                None,
+                Vec::new(),
+                false,
+                false,
+                None,
+            )
+            .expect("unqualified default primary with no secondaries defers downstream"),
+            None
+        );
 
         // Explicit mixed-runtime / only-runtime resume keeps raw supplied path,
         // while ordinary resume normalizes and fails closed on qualification errors.
