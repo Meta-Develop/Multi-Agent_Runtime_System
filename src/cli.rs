@@ -3126,9 +3126,7 @@ fn run_supervise_command(
             } else if additional_runtime_bins.is_empty() && args.only_runtime.is_none() {
                 #[cfg(target_os = "linux")]
                 {
-                    if options.runtime != supervise::SupervisorRuntime::Fake
-                        && supplied_runtime_bin.is_none()
-                    {
+                    if options.runtime != supervise::SupervisorRuntime::Fake {
                         let discovered = discover_installed_secondary_runtimes(
                             &options.repo,
                             options.run_id.as_str(),
@@ -3138,7 +3136,7 @@ fn run_supervise_command(
                             if let Some(primary) = resolve_primary_runtime_executable(
                                 &options.repo,
                                 options.runtime,
-                                None,
+                                supplied_runtime_bin.as_deref(),
                                 &options.codex_bin,
                             ) {
                                 Some(supervise::bind_explicit_runtime_executables(
@@ -4119,29 +4117,56 @@ fn canonical_executable(path: &Path) -> Option<PathBuf> {
     (canonical.is_absolute() && is_executable_file(&canonical)).then_some(canonical)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn standard_runtime_search_dirs(
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut search_dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if dir.is_absolute() && !search_dirs.iter().any(|existing| existing == &dir) {
+            search_dirs.push(dir);
+        }
+    };
+    if let Some(raw) = path_env {
+        for dir in std::env::split_paths(raw) {
+            push_unique(dir);
+        }
+    }
+    if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+        for rel in [
+            ".local/bin",
+            ".nix-profile/bin",
+            ".npm-global/bin",
+            ".cargo/bin",
+        ] {
+            push_unique(home.join(rel));
+        }
+    }
+    for system_dir in [
+        "/run/current-system/sw/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        push_unique(PathBuf::from(system_dir));
+    }
+    search_dirs
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
     if program.is_absolute() {
         return canonical_executable(program);
     }
     // Reject relative multi-component paths (e.g. `./agy`); only bare binary names
-    // are searched across absolute PATH entries and `$HOME/.local/bin`.
+    // are searched across absolute PATH entries and standard user/system bin dirs.
     if program.components().count() != 1 {
         return None;
     }
-    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|raw| std::env::split_paths(&raw).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin");
-        if !search_dirs.iter().any(|dir| dir == &local_bin) {
-            search_dirs.push(local_bin);
-        }
-    }
-    for dir in search_dirs {
-        if !dir.is_absolute() {
-            continue;
-        }
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for dir in standard_runtime_search_dirs(path_env.as_deref(), home.as_deref()) {
         let candidate = dir.join(program);
         if let Some(canonical) = canonical_executable(&candidate) {
             return Some(canonical);
@@ -4187,14 +4212,26 @@ fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
     .is_some()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn antigravity_local_auth_present(home: &Path) -> bool {
+    let gemini_dir = home.join(".gemini");
+    gemini_dir.join("oauth_creds.json").is_file()
+        || gemini_dir.join("antigravity-cli").is_dir()
+        || gemini_dir
+            .join("antigravity")
+            .join("antigravity_state.pbtxt")
+            .is_file()
+        || gemini_dir.join("antigravity-unified-session").is_file()
+}
+
 #[cfg(target_os = "linux")]
 fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntime) -> bool {
     use supervise::SupervisorRuntime;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match runtime {
-        SupervisorRuntime::Antigravity => home
-            .as_ref()
-            .is_some_and(|home| home.join(".gemini/oauth_creds.json").is_file()),
+        SupervisorRuntime::Antigravity => {
+            home.as_deref().is_some_and(antigravity_local_auth_present)
+        }
         SupervisorRuntime::Vibe => crate::external_agent::vibe::has_usable_credential(),
         SupervisorRuntime::ClaudeCode => has_selected_cam_account(run_id, "claude-code"),
         SupervisorRuntime::DeepSeek => {
@@ -4203,6 +4240,10 @@ fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntim
         SupervisorRuntime::Codex => {
             has_selected_cam_account(run_id, "codex-cli")
                 || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .filter(|dir| dir.is_absolute())
+                    .is_some_and(|dir| dir.join("auth.json").is_file())
                 || home
                     .as_ref()
                     .is_some_and(|home| home.join(".codex/auth.json").is_file())
@@ -4291,13 +4332,25 @@ fn resolve_secondary_runtime_executable(
             .and_then(|path| canonical_executable(&path))
         }
         SupervisorRuntime::ClaudeCode => {
+            let override_bin = std::env::var_os("MARS_CLAUDE_BIN").filter(|v| !v.is_empty());
             crate::runtime_adapter::claude::resolve_configured_claude_executable(
-                std::env::var_os("MARS_CLAUDE_BIN").as_deref(),
+                override_bin.as_deref(),
             )
             .ok()
             .and_then(|path| canonical_executable(&path))
             .filter(|path| {
                 crate::external_agent::validate_external_program_identity(path, false).is_ok()
+            })
+            .or_else(|| {
+                if override_bin.is_some() {
+                    None
+                } else {
+                    resolve_executable_in_standard_paths(Path::new(runtime.default_binary()))
+                        .filter(|path| {
+                            crate::external_agent::validate_external_program_identity(path, false)
+                                .is_ok()
+                        })
+                }
             })
         }
         SupervisorRuntime::Antigravity
@@ -8819,6 +8872,70 @@ mod cli_integration_tests {
             2
         );
         assert!(eval_harness_manifest_version(br#"{"experiment_id":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn standard_runtime_search_dirs_includes_user_and_system_fallbacks_without_duplicates() {
+        let home = PathBuf::from("/home/tester");
+        let path_env =
+            std::ffi::OsString::from("/custom/bin:relative/ignored:/usr/bin:/custom/bin");
+        let dirs = standard_runtime_search_dirs(Some(path_env.as_os_str()), Some(&home));
+        assert_eq!(dirs[0], PathBuf::from("/custom/bin"));
+        assert!(!dirs.contains(&PathBuf::from("relative/ignored")));
+        for expected in [
+            PathBuf::from("/home/tester/.local/bin"),
+            PathBuf::from("/home/tester/.nix-profile/bin"),
+            PathBuf::from("/home/tester/.npm-global/bin"),
+            PathBuf::from("/home/tester/.cargo/bin"),
+            PathBuf::from("/run/current-system/sw/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ] {
+            assert!(
+                dirs.contains(&expected),
+                "missing expected search dir {}",
+                expected.display()
+            );
+        }
+        let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len());
+    }
+
+    #[test]
+    fn antigravity_local_auth_present_detects_cli_and_state_locations() -> Result<()> {
+        let empty = tempfile::tempdir()?;
+        assert!(!antigravity_local_auth_present(empty.path()));
+
+        let with_cli_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_cli_dir.path().join(".gemini/antigravity-cli"))?;
+        assert!(antigravity_local_auth_present(with_cli_dir.path()));
+
+        let with_state_file = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_state_file.path().join(".gemini/antigravity"))?;
+        std::fs::write(
+            with_state_file
+                .path()
+                .join(".gemini/antigravity/antigravity_state.pbtxt"),
+            b"state",
+        )?;
+        assert!(antigravity_local_auth_present(with_state_file.path()));
+
+        let with_unified = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_unified.path().join(".gemini"))?;
+        std::fs::write(
+            with_unified
+                .path()
+                .join(".gemini/antigravity-unified-session"),
+            b"",
+        )?;
+        assert!(antigravity_local_auth_present(with_unified.path()));
+
+        let with_oauth = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_oauth.path().join(".gemini"))?;
+        std::fs::write(with_oauth.path().join(".gemini/oauth_creds.json"), b"{}")?;
+        assert!(antigravity_local_auth_present(with_oauth.path()));
+        Ok(())
     }
 }
 

@@ -191,6 +191,7 @@ pub(crate) fn base_input() -> SelectionInput {
             retry_count: 0,
             budget_signal: BudgetSignal::Continue,
             previous_choice: None,
+            prior_failed_choices: Vec::new(),
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
             review_author_runtime: None,
@@ -5442,4 +5443,172 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         &d7,
     );
     assert_eq!(d7.choice.as_ref().unwrap().candidate.runtime, "codex");
+}
+
+#[test]
+fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    let make_input = |retry_count: u32,
+                      previous_choice: Option<CandidateKey>,
+                      prior_failed_choices: Vec<CandidateKey>| {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        input.signals.retry_count = retry_count;
+        input.signals.previous_choice = previous_choice;
+        input.signals.prior_failed_choices = prior_failed_choices;
+        input
+    };
+
+    // Low-intensity routine worker starts at low and escalates monotonically:
+    // low -> medium -> high -> xhigh (never ping-ponging back to low).
+    let attempt1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("attempt 1 choice")
+            .candidate;
+    assert_eq!(attempt1.effort, ReasoningEffort::Low);
+
+    let attempt2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 2 choice")
+    .candidate;
+    assert_eq!(attempt2.effort, ReasoningEffort::Medium);
+
+    let attempt3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(attempt2.clone()), vec![attempt1.clone()]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 3 choice")
+    .candidate;
+    assert_eq!(
+        attempt3.effort,
+        ReasoningEffort::High,
+        "attempt 3 must escalate to high instead of ping-ponging back to low"
+    );
+
+    let attempt4 = select_with_loaded_routing_policy(
+        &make_input(3, Some(attempt3.clone()), vec![attempt1, attempt2]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 4 choice")
+    .candidate;
+    assert_eq!(attempt4.effort, ReasoningEffort::Xhigh);
+
+    // Moderate-intensity task starts at medium and escalates to high on retry
+    // (must not de-escalate to low).
+    receipt.features.complexity = 5_000;
+    let mod1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("moderate attempt 1 choice")
+            .candidate;
+    assert_eq!(mod1.effort, ReasoningEffort::Medium);
+
+    let mod2 =
+        select_with_loaded_routing_policy(&make_input(1, Some(mod1), vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("moderate attempt 2 choice")
+            .candidate;
+    assert_eq!(mod2.effort, ReasoningEffort::High);
+
+    // High-intensity task starts directly at high.
+    receipt.features.complexity = 8_000;
+    let hard1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("complex attempt 1 choice")
+            .candidate;
+    assert_eq!(hard1.effort, ReasoningEffort::High);
+    Ok(())
+}
+
+#[test]
+fn standard_routing_policy_enforces_auditor_and_gate_minimum_high_effort() -> anyhow::Result<()> {
+    for (role_name, authority_role, task_class, expected_min) in [
+        (
+            "auditor",
+            AuthorityRole::ReviewAuditor,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+        (
+            "gate_classifier",
+            AuthorityRole::FailureClassification,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+        (
+            "supervisor",
+            AuthorityRole::AcceptanceGate,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+    ] {
+        let mut receipt = loaded_policy_test_receipt()?;
+        receipt.role = role_name.to_string();
+        let mut input = base_input();
+        input.task.task_class = task_class.to_string();
+        input.task.authority_role = authority_role;
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            authority_role,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        let chosen = decision
+            .choice
+            .as_ref()
+            .expect("role must select an eligible effort");
+        assert!(
+            chosen.candidate.effort >= expected_min,
+            "role '{role_name}' chose {:?}, expected >= {expected_min:?}",
+            chosen.candidate.effort
+        );
+        for eval in &decision.candidate_set {
+            if eval.candidate.effort < expected_min {
+                assert!(
+                    !eval.eligible,
+                    "role '{role_name}' must mark {:?} ineligible",
+                    eval.candidate.effort
+                );
+            }
+        }
+    }
+    Ok(())
 }
