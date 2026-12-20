@@ -1388,6 +1388,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
+            append_forbidden_deepseek_catalog_for_quota_parity(&mut input, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
             apply_plan_launch_compatibility_for_role(
@@ -1753,12 +1754,12 @@ impl SupervisorAutomaticSelectionState {
             .map_or(0, |decision| decision.normalized_input.signals.retry_count)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn attach_quota_ledger_for_test(&mut self, ledger: RunBudgetLedger) {
         self.quota_ledger = Some(ledger);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn configure_cross_runtime_weekly_parent_for_test(
         &mut self,
         grok_model: &str,
@@ -2360,6 +2361,10 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             }
             .to_owned();
             if let Some(quota_context) = &state.quota_context {
+                append_forbidden_deepseek_catalog_for_quota_parity(
+                    &mut input,
+                    Some(quota_context),
+                )?;
                 apply_live_quota_selection_input(
                     &mut input,
                     quota_context,
@@ -3261,22 +3266,14 @@ pub(super) fn select_normal_account_intake_with_history(
     Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     SelectionProvenance,
 )> {
-    // Projection of unknown access must use this exact frozen argument, not an
-    // unrelated caller's ambient policy. Restore the caller's binding on exit.
-    let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
-    let role = plan
-        .assignments
-        .first()
-        .context("normal intake has no assignment")?
-        .role;
-    select_account_intake_for_role_with_history(
+    select_normal_account_intake_with_assessment(
         plan,
         frozen,
         observations,
         admission,
         objective,
         history,
-        role,
+        None,
     )
 }
 
@@ -3293,13 +3290,24 @@ pub(super) fn select_normal_account_intake_with_assessment(
     Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     SelectionProvenance,
 )> {
+    // Projection of unknown access must use this exact frozen argument, not an
+    // unrelated caller's ambient policy. Restore the caller's binding on exit.
     let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
     let role = plan
         .assignments
         .first()
         .context("normal intake has no assignment")?
         .role;
-    select_account_intake_for_role_with_assessment(
+    let extra_forbidden = whole_plan_infeasible_normal_intake_runtimes(
+        plan,
+        frozen,
+        observations,
+        admission,
+        objective,
+        history,
+        assessment,
+    )?;
+    select_account_intake_for_role_with_assessment_and_forbidden(
         plan,
         frozen,
         observations,
@@ -3308,7 +3316,120 @@ pub(super) fn select_normal_account_intake_with_assessment(
         history,
         role,
         assessment,
+        &extra_forbidden,
     )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn whole_plan_infeasible_normal_intake_runtimes(
+    plan: &SupervisorPlan,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    admission: &SupervisorAdmissionPolicyInput,
+    objective: &ResolvedObjectiveProfile,
+    history: Option<&FrozenOutcomeHistory>,
+    assessment: Option<&TaskRoutingAssessment>,
+) -> Result<BTreeSet<String>> {
+    let mut available = Vec::new();
+    for (runtime, _) in observations {
+        if !available.contains(runtime) {
+            available.push(*runtime);
+        }
+    }
+    let mut forbidden = launch_incompatible_normal_intake_runtimes(plan, &available);
+    let remaining: Vec<SupervisorRuntime> = available
+        .iter()
+        .copied()
+        .filter(|runtime| !forbidden.contains(runtime_name(*runtime)))
+        .collect();
+    if remaining.len() <= 1 {
+        return Ok(forbidden);
+    }
+
+    // Selecting a non-Codex primary drops secondary Codex before preflight
+    // (`scheduler.rs:8300-8305`). When multiple primaries remain, verify every
+    // required plan role (including mandatory judgment roles Supervisor,
+    // GateClassifier, and Auditor) on each primary's surviving observations and
+    // exclude any primary whose surviving set cannot satisfy the whole plan
+    // whenever another primary can.
+    let required_roles = required_selector_roles(plan);
+    let mut cached_codex_feasible: Option<bool> = None;
+    let mut cached_non_codex_feasible: Option<bool> = None;
+    let mut feasibility = Vec::with_capacity(remaining.len());
+    for candidate in &remaining {
+        let is_codex = *candidate == SupervisorRuntime::Codex;
+        let feasible = if is_codex {
+            if let Some(value) = cached_codex_feasible {
+                value
+            } else {
+                let mut all_ok = true;
+                for &req_role in &required_roles {
+                    let (selected, _) =
+                        select_account_intake_for_role_with_assessment_and_forbidden(
+                            plan,
+                            frozen,
+                            observations,
+                            admission,
+                            objective,
+                            history,
+                            req_role,
+                            assessment,
+                            &BTreeSet::new(),
+                        )?;
+                    if selected.is_none() {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                cached_codex_feasible = Some(all_ok);
+                all_ok
+            }
+        } else if let Some(value) = cached_non_codex_feasible {
+            value
+        } else {
+            let surviving: Vec<(SupervisorRuntime, AccountObserveResult)> = observations
+                .iter()
+                .filter(|(rt, _)| *rt != SupervisorRuntime::Codex)
+                .cloned()
+                .collect();
+            let all_ok = if surviving.is_empty() {
+                false
+            } else {
+                let mut ok = true;
+                for &req_role in &required_roles {
+                    let (selected, _) =
+                        select_account_intake_for_role_with_assessment_and_forbidden(
+                            plan,
+                            frozen,
+                            &surviving,
+                            admission,
+                            objective,
+                            history,
+                            req_role,
+                            assessment,
+                            &BTreeSet::new(),
+                        )?;
+                    if selected.is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            };
+            cached_non_codex_feasible = Some(all_ok);
+            all_ok
+        };
+        feasibility.push((*candidate, feasible));
+    }
+    if feasibility.iter().any(|(_, feasible)| *feasible) {
+        for (candidate, feasible) in feasibility {
+            if !feasible {
+                forbidden.insert(runtime_name(candidate).to_string());
+            }
+        }
+    }
+    Ok(forbidden)
 }
 
 /// Select the required review role before evaluation. The caller must keep its
@@ -3472,6 +3593,35 @@ fn select_account_intake_for_role_with_assessment(
     Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     SelectionProvenance,
 )> {
+    select_account_intake_for_role_with_assessment_and_forbidden(
+        plan,
+        frozen,
+        observations,
+        admission,
+        objective,
+        history,
+        role,
+        assessment,
+        &BTreeSet::new(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn select_account_intake_for_role_with_assessment_and_forbidden(
+    plan: &SupervisorPlan,
+    frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    observations: &[(SupervisorRuntime, AccountObserveResult)],
+    admission: &SupervisorAdmissionPolicyInput,
+    objective: &ResolvedObjectiveProfile,
+    history: Option<&FrozenOutcomeHistory>,
+    role: AgentRole,
+    assessment: Option<&TaskRoutingAssessment>,
+    extra_forbidden_runtimes: &BTreeSet<String>,
+) -> Result<(
+    Option<crate::selection::routing_policy::SelectedLaunchRequest>,
+    SelectionProvenance,
+)> {
     use crate::selection::routing_policy::{RoutingPolicyReceipt, SelectedLaunchRequest};
     let receipt = RoutingPolicyReceipt {
         frozen: frozen.clone(),
@@ -3523,7 +3673,19 @@ fn select_account_intake_for_role_with_assessment(
     let mut input = combined.context(
         "normal intake requires a selected account with observed supported model/effort metadata",
     )?;
-    apply_plan_launch_compatibility_for_role(plan, role, &mut input, false);
+    // Keep observed catalogs non-empty so incompatible runtimes fail closed
+    // with structured candidate audit evidence instead of an empty-catalog error.
+    apply_plan_launch_compatibility_for_role(plan, role, &mut input, true);
+    if !extra_forbidden_runtimes.is_empty() {
+        input
+            .constraints
+            .forbidden_runtimes
+            .extend(extra_forbidden_runtimes.iter().cloned());
+        input
+            .constraints
+            .allowed_runtimes
+            .retain(|runtime| !extra_forbidden_runtimes.contains(runtime));
+    }
     selection::runtime_model_policy::constrain(&mut input);
     let mut decision = selection::select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
     decision.outcome_history = history.map(|snapshot| snapshot.provenance.clone());
@@ -3748,6 +3910,7 @@ fn selection_input_for_role_with_assessment(
         operational_observations: None,
     };
     if let Some(quota_context) = quota_context {
+        append_forbidden_deepseek_catalog_for_quota_parity(&mut input, Some(quota_context))?;
         apply_live_quota_selection_input(&mut input, quota_context, quota_ledger, runtime_name)?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
@@ -3920,6 +4083,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         );
     }
     if let Some(quota_context) = args.quota_context {
+        append_forbidden_deepseek_catalog_for_quota_parity(&mut input, Some(quota_context))?;
         apply_live_quota_selection_input(
             &mut input,
             quota_context,
@@ -4406,6 +4570,70 @@ fn append_antigravity_catalog(
     Ok(())
 }
 
+/// When an operator quota config declares a `deepseek` entitlement alongside
+/// a bound DeepSeek executable, non-Researcher roles (such as mandatory
+/// judgment roles `Supervisor`, `GateClassifier`, `Auditor`, or ordinary
+/// `Worker`/`ChildOrchestrator`) do not expose DeepSeek as an eligible lane,
+/// but fail-closed quota projection requires every role's catalog runtime set
+/// to match the quota config's entitlement runtime set exactly. Append the
+/// validated frozen DeepSeek catalog exclusively for quota parity and mark
+/// `"deepseek"` unconditionally forbidden so it can never be selected on those
+/// roles.
+fn append_forbidden_deepseek_catalog_for_quota_parity(
+    input: &mut SelectionInput,
+    quota_context: Option<&LiveQuotaSelectionContext>,
+) -> Result<()> {
+    let Some(quota_context) = quota_context else {
+        return Ok(());
+    };
+    if !quota_context
+        .config
+        .pools
+        .iter()
+        .any(|pool| pool.runtime.as_str() == "deepseek")
+        || input
+            .catalogs
+            .iter()
+            .any(|catalog| catalog.runtime == "deepseek")
+    {
+        return Ok(());
+    }
+    let Some(program) =
+        super::runtime_executables::bound_catalog_program(SupervisorRuntime::DeepSeek)
+    else {
+        return Ok(());
+    };
+    super::runtime_executables::validate_executable(&program)?;
+    let mut catalog = runtime_catalog_from_priors(
+        "deepseek",
+        &RuntimeModelCatalog::OperatorDeclared,
+        &input.task,
+        &input.priors,
+    )?;
+    if catalog.models.is_empty() {
+        let researcher_task = task_profile_for_role(AgentRole::Researcher);
+        catalog = runtime_catalog_from_priors(
+            "deepseek",
+            &RuntimeModelCatalog::OperatorDeclared,
+            &researcher_task,
+            &input.priors,
+        )?;
+    }
+    let binding = serde_json::to_vec(&program)?;
+    catalog.revision = format!(
+        "{};quota-parity-forbidden;frozen-executable-sha256:{}",
+        catalog.revision,
+        crate::artifacts::state_auth::sha256_hex(&binding)
+    );
+    input.catalogs.push(catalog);
+    input
+        .constraints
+        .forbidden_runtimes
+        .insert("deepseek".to_string());
+    input.constraints.allowed_runtimes.remove("deepseek");
+    Ok(())
+}
+
 fn apply_plan_launch_compatibility_for_role(
     plan: &SupervisorPlan,
     role: AgentRole,
@@ -4435,6 +4663,102 @@ fn is_planning_worker(assignment: &OrchestratorAssignment) -> bool {
     assignment.role == AgentRole::Worker && assignment.phase == AssignmentPhase::Planning
 }
 
+fn supports_planning_worker_launch(runtime: SupervisorRuntime) -> bool {
+    !matches!(
+        runtime,
+        SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::ClaudeCode
+            | SupervisorRuntime::Grok
+            | SupervisorRuntime::GeminiCli
+            | SupervisorRuntime::DeepSeek
+    )
+}
+
+fn supports_unmanaged_child_orchestrator_launch(runtime: SupervisorRuntime) -> bool {
+    !matches!(
+        runtime,
+        SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::ClaudeCode
+            | SupervisorRuntime::Grok
+            | SupervisorRuntime::GeminiCli
+            | SupervisorRuntime::DeepSeek
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn surviving_normal_intake_runtimes(
+    candidate_primary: SupervisorRuntime,
+    available_runtimes: &[SupervisorRuntime],
+) -> Vec<SupervisorRuntime> {
+    available_runtimes
+        .iter()
+        .copied()
+        .filter(|runtime| {
+            candidate_primary == SupervisorRuntime::Codex || *runtime != SupervisorRuntime::Codex
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn plan_launch_compatible_with_runtimes(
+    plan: &SupervisorPlan,
+    surviving_runtimes: &[SupervisorRuntime],
+) -> bool {
+    if plan.assignments.iter().any(is_planning_worker)
+        && !surviving_runtimes
+            .iter()
+            .copied()
+            .any(supports_planning_worker_launch)
+    {
+        return false;
+    }
+    if plan.assignments.iter().any(is_unmanaged_child_orchestrator)
+        && !surviving_runtimes
+            .iter()
+            .copied()
+            .any(supports_unmanaged_child_orchestrator_launch)
+    {
+        return false;
+    }
+    if plan
+        .assignments
+        .iter()
+        .any(|assignment| assignment.role == AgentRole::Researcher)
+        && !surviving_runtimes
+            .iter()
+            .copied()
+            .any(SupervisorRuntime::supports_researcher_read_only)
+    {
+        return false;
+    }
+    if plan.assignments.iter().any(|assignment| {
+        assignment.role == AgentRole::Researcher && assignment.phase == AssignmentPhase::Planning
+    }) && !surviving_runtimes.iter().copied().any(|runtime| {
+        runtime.supports_researcher_read_only() && runtime != SupervisorRuntime::Vibe
+    }) {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn launch_incompatible_normal_intake_runtimes(
+    plan: &SupervisorPlan,
+    available_runtimes: &[SupervisorRuntime],
+) -> BTreeSet<String> {
+    available_runtimes
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            let surviving = surviving_normal_intake_runtimes(*candidate, available_runtimes);
+            !plan_launch_compatible_with_runtimes(plan, &surviving)
+        })
+        .map(|runtime| runtime_name(runtime).to_string())
+        .collect()
+}
+
 /// Direct planning-phase Workers (`phase == Planning`, valid under
 /// `plan_validation.rs:416-429,463`) are rejected at launch by adapter
 /// subprocesses (`Vibe`, `Antigravity`, `ClaudeCode`, `Grok`, `GeminiCli`,
@@ -4446,17 +4770,8 @@ fn enforce_planning_worker_launch_selection(
     input: &mut SelectionInput,
     preserve_catalogs_for_quota: bool,
 ) {
-    let supports = |runtime: &str| {
-        !matches!(
-            runtime_from_name(runtime),
-            Ok(SupervisorRuntime::Vibe
-                | SupervisorRuntime::Antigravity
-                | SupervisorRuntime::ClaudeCode
-                | SupervisorRuntime::Grok
-                | SupervisorRuntime::GeminiCli
-                | SupervisorRuntime::DeepSeek)
-        )
-    };
+    let supports =
+        |runtime: &str| runtime_from_name(runtime).map_or(true, supports_planning_worker_launch);
     for catalog in &input.catalogs {
         if !supports(&catalog.runtime) {
             input
@@ -4494,15 +4809,7 @@ fn enforce_unmanaged_child_orchestrator_launch_selection(
     preserve_catalogs_for_quota: bool,
 ) {
     let supports = |runtime: &str| {
-        !matches!(
-            runtime_from_name(runtime),
-            Ok(SupervisorRuntime::Vibe
-                | SupervisorRuntime::Antigravity
-                | SupervisorRuntime::ClaudeCode
-                | SupervisorRuntime::Grok
-                | SupervisorRuntime::GeminiCli
-                | SupervisorRuntime::DeepSeek)
-        )
+        runtime_from_name(runtime).map_or(true, supports_unmanaged_child_orchestrator_launch)
     };
     for catalog in &input.catalogs {
         if !supports(&catalog.runtime) {
@@ -15656,40 +15963,105 @@ pub(super) mod tests {
             .filter(|eval| eval.candidate.runtime == "grok")
             .all(|eval| !eval.eligible));
 
-        // Cross-assignment Researcher isolation: a Researcher assignment WITHOUT
-        // source_inputs must not inherit forbidden_runtimes from a sibling
-        // Researcher assignment that required source_inputs.
-        let mut mixed_research_plan = test_plan();
-        mixed_research_plan.assignments = vec![
+        // Whole-plan normal-intake launch feasibility (cross-platform):
+        // when the first assignment is a planning Researcher and a later
+        // assignment is a direct planning Worker, selecting Claude Code as
+        // primary would drop secondary Codex before preflight and make the
+        // later planning Worker unlaunchable. Exclude Claude Code even though
+        // the first assignment's role is Researcher.
+        let mut researcher_then_planning_worker = test_plan();
+        researcher_then_planning_worker.assignments = vec![
             serde_json::from_value(serde_json::json!({
-                "id": "researcher-with-sources",
+                "id": "planning-researcher",
                 "role": "researcher",
                 "phase": "planning",
                 "task": "Inspect bounded source snapshot",
                 "assigned_paths": ["README.md"]
             }))?,
             serde_json::from_value(serde_json::json!({
-                "id": "researcher-no-sources",
-                "role": "researcher",
+                "id": "later-planning-worker",
+                "role": "worker",
                 "phase": "planning",
-                "task": "Summarize repository architecture",
+                "task": "Produce direct planning artifact",
                 "assigned_paths": ["README.md"]
             }))?,
         ];
-        let mut source_inputs = BTreeMap::new();
-        source_inputs.insert(
-            "researcher-with-sources".to_string(),
-            vec![
-                crate::external_agent::researcher_inputs::ResearcherSourceInput {
-                    path: "README.md".to_string(),
-                    sha256: "a".repeat(64),
-                },
-            ],
+        assert_eq!(
+            launch_incompatible_normal_intake_runtimes(
+                &researcher_then_planning_worker,
+                &[SupervisorRuntime::Codex, SupervisorRuntime::ClaudeCode],
+            ),
+            BTreeSet::from(["claude-code".to_string()]),
+            "whole-plan intake compatibility must forbid Claude Code when a later planning Worker requires Codex"
         );
-        let shapes =
-            AssignmentSelectionShapes::default().with_researcher_source_inputs(&source_inputs);
+        let mut execution_worker_then_researcher = test_plan();
+        execution_worker_then_researcher.assignments = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "exec-worker",
+                "role": "worker",
+                "phase": "execution",
+                "task": "Implement bounded change",
+                "assigned_paths": ["README.md"]
+            }))?,
+            serde_json::from_value(serde_json::json!({
+                "id": "later-researcher",
+                "role": "researcher",
+                "phase": "planning",
+                "task": "Inspect bounded source",
+                "assigned_paths": ["README.md"]
+            }))?,
+        ];
+        assert_eq!(
+            launch_incompatible_normal_intake_runtimes(
+                &execution_worker_then_researcher,
+                &[SupervisorRuntime::Codex, SupervisorRuntime::Grok],
+            ),
+            BTreeSet::from(["grok".to_string()]),
+            "whole-plan intake compatibility must forbid Grok when a later Researcher requires a read-only-capable runtime"
+        );
+        assert!(
+            launch_incompatible_normal_intake_runtimes(
+                &execution_worker_then_researcher,
+                &[SupervisorRuntime::ClaudeCode, SupervisorRuntime::Grok],
+            )
+            .is_empty(),
+            "Grok remains compatible when Claude Code survives alongside it for the later Researcher"
+        );
+
         #[cfg(unix)]
         {
+            // Cross-assignment Researcher isolation: a Researcher assignment WITHOUT
+            // source_inputs must not inherit forbidden_runtimes from a sibling
+            // Researcher assignment that required source_inputs.
+            let mut mixed_research_plan = test_plan();
+            mixed_research_plan.assignments = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "researcher-with-sources",
+                    "role": "researcher",
+                    "phase": "planning",
+                    "task": "Inspect bounded source snapshot",
+                    "assigned_paths": ["README.md"]
+                }))?,
+                serde_json::from_value(serde_json::json!({
+                    "id": "researcher-no-sources",
+                    "role": "researcher",
+                    "phase": "planning",
+                    "task": "Summarize repository architecture",
+                    "assigned_paths": ["README.md"]
+                }))?,
+            ];
+            let mut source_inputs = BTreeMap::new();
+            source_inputs.insert(
+                "researcher-with-sources".to_string(),
+                vec![
+                    crate::external_agent::researcher_inputs::ResearcherSourceInput {
+                        path: "README.md".to_string(),
+                        sha256: "a".repeat(64),
+                    },
+                ],
+            );
+            let shapes =
+                AssignmentSelectionShapes::default().with_researcher_source_inputs(&source_inputs);
             use std::os::unix::fs::PermissionsExt;
             let exec_dir = tempfile::tempdir()?;
             std::fs::set_permissions(exec_dir.path(), std::fs::Permissions::from_mode(0o755))?;
@@ -16378,7 +16750,554 @@ pub(super) mod tests {
                 .constraints
                 .forbidden_runtimes
                 .contains("claude-code"));
+
+            // P2-2 quota parity for bound DeepSeek + Researcher (cross-platform
+            // Unix proof): attaching a two-runtime `{codex, deepseek}` quota
+            // config must succeed across Researcher AND mandatory judgment
+            // roles (`Supervisor`, `GateClassifier`, `Auditor`) and `Worker`
+            // while keeping DeepSeek strictly forbidden on every non-Researcher
+            // role.
+            let quota_repo_dir = tempfile::tempdir()?;
+            git2::Repository::init(quota_repo_dir.path())?;
+            let quota_repo = std::fs::canonicalize(quota_repo_dir.path())?;
+            let ds_run_id = RunId::new("deepseek-quota-parity-test")?;
+            let _ds_exec_guard = super::super::runtime_executables::bind_allowlist_for_test(
+                &quota_repo,
+                &ds_run_id,
+                SupervisorRuntime::Codex,
+                &codex_bin,
+                &[(SupervisorRuntime::DeepSeek, make_exec("dsh-quota")?)],
+            )?;
+            let mut ds_prior = codex_prior_for(|_| true)?;
+            ds_prior.runtime = "deepseek".into();
+            ds_prior.model = "deepseek-v4-1-flash-quota".into();
+            ds_prior.observed_on = "2026-12-19".into();
+            ds_prior.source_id = "synthetic-deepseek-quota-parity".into();
+            std::fs::write(
+                quota_repo.join("ds-priors.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 1,
+                    "dataset_id": "deepseek-quota-parity-fixture",
+                    "revision": "synthetic-v1",
+                    "published_on": "2026-12-19",
+                    "models": [ds_prior],
+                    "capability_policy": default_model_capability_policy(),
+                }))?,
+            )?;
+            let _ds_priors =
+                super::super::prior_input::bind_operator_prior_data(&quota_repo, "ds-priors.json")?;
+            let ds_quota_config = crate::optimizer::quota_pools::QuotaConfig {
+                version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
+                pools: vec![
+                    EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("codex")?,
+                        account: AccountId::new("primary-codex")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(100),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    },
+                    EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("deepseek")?,
+                        account: AccountId::new("secondary-deepseek")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(100),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    },
+                ],
+            };
+            ds_quota_config.validate()?;
+            let mut ds_consumption_ledger = ConsumptionLedger::new();
+            for pool in &ds_quota_config.pools {
+                ds_consumption_ledger.record_delta(pool.key(), 0, 0, "ds-rev-1")?;
+            }
+            let ds_quota_context = LiveQuotaSelectionContext {
+                repo: quota_repo.clone(),
+                relative_path: PathBuf::from("quota.json"),
+                config: ds_quota_config,
+            };
+            let admission = test_admission();
+            let objective = default_resolved_profile();
+            let empty_advertised = AdvertisedCatalogSet::empty();
+            for role in [
+                AgentRole::Supervisor,
+                AgentRole::GateClassifier,
+                AgentRole::Auditor,
+                AgentRole::Worker,
+            ] {
+                let mut role_input = selection_input_for_role(SelectionInputForRoleArgs {
+                    role,
+                    runtime: SupervisorRuntime::Codex,
+                    catalog: &catalog,
+                    advertised: &empty_advertised,
+                    admission: &admission,
+                    resolved_objective_profile: &objective,
+                    quota_context: None,
+                    quota_ledger: None,
+                    account_observation: None,
+                    signals: DynamicSignals {
+                        retry_count: 0,
+                        budget_signal: BudgetSignal::Continue,
+                        previous_choice: None,
+                        prior_failed_choices: Vec::new(),
+                        previous_catalog_digest: None,
+                        environment_rejections: Vec::new(),
+                        review_author_runtime: None,
+                        accepted_task_cost_context: None,
+                        accepted_task_cost_observations: Vec::new(),
+                    },
+                    debug_override: None,
+                    history: None,
+                })?;
+                assert!(
+                    role_input
+                        .catalogs
+                        .iter()
+                        .all(|catalog| catalog.runtime != "deepseek"),
+                    "{role:?} must not expose deepseek without quota parity"
+                );
+                append_forbidden_deepseek_catalog_for_quota_parity(
+                    &mut role_input,
+                    Some(&ds_quota_context),
+                )?;
+                selection_preflight::apply_frozen_quota(
+                    &mut role_input,
+                    SupervisorRuntime::Codex,
+                    Some(&ds_quota_context),
+                    Some(&ds_consumption_ledger),
+                )?;
+                let runtimes: BTreeSet<&str> = role_input
+                    .catalogs
+                    .iter()
+                    .map(|c| c.runtime.as_str())
+                    .collect();
+                assert_eq!(
+                    runtimes,
+                    BTreeSet::from(["codex", "deepseek"]),
+                    "{role:?} must preserve codex+deepseek catalog parity under quota"
+                );
+                assert!(
+                    role_input
+                        .constraints
+                        .forbidden_runtimes
+                        .contains("deepseek"),
+                    "{role:?} must unconditionally forbid deepseek"
+                );
+                let decision = selection::select(&role_input)?;
+                assert_eq!(
+                    decision
+                        .choice
+                        .as_ref()
+                        .map(|choice| choice.candidate.runtime.as_str()),
+                    Some("codex"),
+                    "{role:?} must select codex, never deepseek"
+                );
+            }
+            let mut researcher_quota_input = selection_input_for_role(SelectionInputForRoleArgs {
+                role: AgentRole::Researcher,
+                runtime: SupervisorRuntime::Codex,
+                catalog: &catalog,
+                advertised: &empty_advertised,
+                admission: &admission,
+                resolved_objective_profile: &objective,
+                quota_context: None,
+                quota_ledger: None,
+                account_observation: None,
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    prior_failed_choices: Vec::new(),
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    review_author_runtime: None,
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: None,
+                history: None,
+            })?;
+            append_forbidden_deepseek_catalog_for_quota_parity(
+                &mut researcher_quota_input,
+                Some(&ds_quota_context),
+            )?;
+            selection_preflight::apply_frozen_quota(
+                &mut researcher_quota_input,
+                SupervisorRuntime::Codex,
+                Some(&ds_quota_context),
+                Some(&ds_consumption_ledger),
+            )?;
+            assert!(
+                !researcher_quota_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("deepseek"),
+                "eligible Researcher must keep deepseek allowed under codex+deepseek quota"
+            );
+            let researcher_quota_decision = selection::select(&researcher_quota_input)?;
+            assert!(
+                researcher_quota_decision
+                    .candidate_set
+                    .iter()
+                    .any(|eval| eval.candidate.runtime == "deepseek" && eval.eligible),
+                "eligible Researcher must retain eligible deepseek candidates under quota parity"
+            );
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deepseek_quota_parity_succeeds_across_researcher_and_mandatory_judgment_roles() -> Result<()>
+    {
+        use crate::optimizer::{
+            ids::RuntimeSlug,
+            quota_pools::{
+                AccountId, EntitlementDescriptor, ExhaustionBehavior, NominalCapacity, PoolKind,
+                QuotaConfig, RateLimits, ResetWindow, QUOTA_CONFIG_VERSION,
+            },
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let _policy = bind_fixture_routing_policy()?;
+        let quota_repo_dir = tempfile::tempdir()?;
+        git2::Repository::init(quota_repo_dir.path())?;
+        let quota_repo = std::fs::canonicalize(quota_repo_dir.path())?;
+        let exec_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(exec_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        let canonical_exec_dir = std::fs::canonicalize(exec_dir.path())?;
+        let make_exec = |name: &str| -> Result<PathBuf> {
+            let path = canonical_exec_dir.join(name);
+            std::fs::write(&path, b"#!/bin/sh\nexit 0\n")?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            Ok(path)
+        };
+        let codex_bin = make_exec("codex")?;
+        let deepseek_bin = make_exec("dsh")?;
+        let ds_run_id = RunId::new("deepseek-quota-parity-linux-test")?;
+        let _ds_exec_guard = super::super::runtime_executables::bind_new(
+            &quota_repo,
+            &ds_run_id,
+            SupervisorRuntime::Codex,
+            &codex_bin,
+            &[(SupervisorRuntime::DeepSeek, deepseek_bin)],
+        )?;
+        let mut ds_prior = codex_prior_for(|_| true)?;
+        ds_prior.runtime = "deepseek".into();
+        ds_prior.model = "deepseek-v4-1-flash-quota".into();
+        ds_prior.observed_on = "2026-12-19".into();
+        ds_prior.source_id = "synthetic-deepseek-quota-parity-linux".into();
+        std::fs::write(
+            quota_repo.join("ds-priors.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "dataset_id": "deepseek-quota-parity-linux-fixture",
+                "revision": "synthetic-v1",
+                "published_on": "2026-12-19",
+                "models": [ds_prior],
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _ds_priors =
+            super::super::prior_input::bind_operator_prior_data(&quota_repo, "ds-priors.json")?;
+        let ds_quota_config = QuotaConfig {
+            version: QUOTA_CONFIG_VERSION,
+            pools: vec![
+                EntitlementDescriptor {
+                    runtime: RuntimeSlug::new("codex")?,
+                    account: AccountId::new("primary-codex")?,
+                    pool_kind: PoolKind::SubscriptionIncluded,
+                    window: ResetWindow::None,
+                    nominal_capacity: NominalCapacity::Units(100),
+                    rate_limits: RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                },
+                EntitlementDescriptor {
+                    runtime: RuntimeSlug::new("deepseek")?,
+                    account: AccountId::new("secondary-deepseek")?,
+                    pool_kind: PoolKind::SubscriptionIncluded,
+                    window: ResetWindow::None,
+                    nominal_capacity: NominalCapacity::Units(100),
+                    rate_limits: RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                },
+            ],
+        };
+        ds_quota_config.validate()?;
+        let mut ds_quota_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        ds_quota_ledger.attach_quota_config(&quota_repo, ds_run_id.as_str(), &ds_quota_config)?;
+        let ds_quota_context = LiveQuotaSelectionContext {
+            repo: quota_repo.clone(),
+            relative_path: PathBuf::from("quota.json"),
+            config: ds_quota_config,
+        };
+        let catalog = codex_catalog()?;
+        let mut ds_research_plan = test_plan();
+        ds_research_plan.assignments = vec![serde_json::from_value(serde_json::json!({
+            "id": "research-quota",
+            "role": "researcher",
+            "phase": "execution",
+            "task": "Inspect bounded source snapshot",
+            "assigned_paths": ["README.md"]
+        }))?];
+        let (ds_assessment, _, _) = fixture_task_assessment(&ds_research_plan)?;
+        let ds_resolution = initialize_supervisor_selection_with_assessment(
+            &mut ds_research_plan,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &test_admission(),
+            &AdvertisedCatalogSet::empty(),
+            Some(&default_resolved_profile()),
+            SupervisorQuotaSelectionInput {
+                context: Some(&ds_quota_context),
+                ledger: Some(&ds_quota_ledger),
+            },
+            None,
+            &[],
+            Some(&ds_assessment),
+        )?;
+        assert!(
+            ds_resolution.selection_preflight_failure.is_none(),
+            "codex+deepseek quota parity preflight must succeed: {:?}",
+            ds_resolution.selection_preflight_failure
+        );
+        for role in [
+            AgentRole::Supervisor,
+            AgentRole::GateClassifier,
+            AgentRole::Auditor,
+        ] {
+            let event = ds_resolution
+                .decisions
+                .iter()
+                .find(|decision| decision.role == role)
+                .with_context(|| format!("missing mandatory judgment role {role:?}"))?;
+            assert!(event
+                .provenance
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("deepseek"));
+            assert_eq!(
+                event
+                    .provenance
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex")
+            );
+        }
+        let mut ds_state = ds_resolution
+            .automatic_state
+            .context("deepseek quota automatic state")?;
+        let ds_reselect = reselect_assignment_from_supplied_catalog_snapshot(
+            &mut ds_state,
+            SupervisorRuntime::Codex,
+            &catalog,
+            &[AgentRole::Auditor],
+            1,
+            BudgetSignal::Continue,
+            &[],
+            Some("research-quota"),
+            None,
+        )?;
+        assert!(ds_reselect.decisions[0]
+            .1
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("deepseek"));
+        assert_eq!(
+            ds_reselect.decisions[0]
+                .1
+                .choice
+                .as_ref()
+                .map(|choice| choice.candidate.runtime.as_str()),
+            Some("codex")
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn normal_account_intake_enforces_whole_plan_feasibility_across_roles_and_judgment_gates(
+    ) -> Result<()> {
+        use crate::selection::routing_policy::*;
+
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let repo = std::fs::canonicalize(temp.path())?;
+        let frozen = load_routing_policy(&repo)?;
+        let _ambient = bind_routing_policy(None)?;
+
+        // Author a synthetic Claude Code prior with strictly cheaper execution
+        // economics than Codex so Claude Code would win first-assignment intake
+        // on economics alone unless whole-plan feasibility excludes it.
+        let mut cheap_claude = codex_prior_for(|_| true)?;
+        cheap_claude.runtime = "claude-code".into();
+        cheap_claude.model = "claude-sonnet-4-6".into();
+        cheap_claude.observed_on = "2026-12-19".into();
+        cheap_claude.source_id = "synthetic-cheap-claude-whole-plan-intake".into();
+        for fit in &mut cheap_claude.class_fit {
+            fit.execution_cost_microunits = 1_000;
+            fit.review_cost_microunits = 1_000;
+            fit.rework_cost_microunits = 1_000;
+            fit.rereview_cost_microunits = 1_000;
+        }
+        std::fs::write(
+            repo.join("claude-priors.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "dataset_id": "whole-plan-intake-fixture",
+                "revision": "synthetic-v1",
+                "published_on": "2026-12-19",
+                "models": [cheap_claude],
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _priors =
+            super::super::prior_input::bind_operator_prior_data(&repo, "claude-priors.json")?;
+
+        let make_obs = |provider: &str, model: &str, efforts: &[&str]| -> AccountObserveResult {
+            let mut obs = qualified_account_fixture(provider, model, efforts[0]);
+            obs.models
+                .as_mut()
+                .unwrap()
+                .content
+                .as_mut()
+                .unwrap()
+                .models[0]
+                .supported_efforts = Some(efforts.iter().map(|e| (*e).into()).collect());
+            obs
+        };
+
+        // Case 1: First assignment is planning Researcher, second is direct
+        // planning Worker. Economics favor Claude Code for the Researcher, but
+        // selecting Claude Code as primary would exclude secondary Codex at
+        // preflight and break the later planning Worker. Codex must win intake.
+        let mut mixed_plan = test_plan();
+        mixed_plan.assignments = vec![
+            serde_json::from_value(json!({
+                "id": "planning-researcher",
+                "role": "researcher",
+                "phase": "planning",
+                "task": "Inspect bounded source snapshot",
+                "assigned_paths": ["README.md"]
+            }))?,
+            serde_json::from_value(json!({
+                "id": "planning-worker",
+                "role": "worker",
+                "phase": "planning",
+                "task": "Draft direct planning deliverable",
+                "assigned_paths": ["README.md"]
+            }))?,
+        ];
+        let (mixed_assessment, _, _) = fixture_task_assessment(&mixed_plan)?;
+        let observations_both_high = [
+            (
+                SupervisorRuntime::Codex,
+                make_obs(
+                    "codex-cli",
+                    FRONTIER_PROFILE_MODEL,
+                    &["low", "high", "xhigh"],
+                ),
+            ),
+            (
+                SupervisorRuntime::ClaudeCode,
+                make_obs(
+                    "claude-code",
+                    "claude-sonnet-4-6",
+                    &["low", "high", "xhigh"],
+                ),
+            ),
+        ];
+        let (selected, decision) = select_normal_account_intake_with_assessment(
+            &mixed_plan,
+            &frozen,
+            &observations_both_high,
+            &test_admission(),
+            &default_resolved_profile(),
+            None,
+            Some(&mixed_assessment),
+        )?;
+        assert_eq!(
+            selected
+                .context("Codex must win whole-plan intake when later planning Worker exists")?
+                .candidate()
+                .runtime,
+            "codex"
+        );
+        assert!(decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
+
+        // Case 2: Single execution Worker where economics favor Claude Code at
+        // `low`, but Claude Code only offers `low` while Codex offers `low` and
+        // `high`/`xhigh`. Mandatory judgment roles (`Supervisor`, `GateClassifier`,
+        // `Auditor`) require `high`, so selecting Claude Code as primary would
+        // drop Codex and fail preflight. Codex must win intake.
+        let mut worker_plan = test_plan();
+        worker_plan.assignments = vec![serde_json::from_value(json!({
+            "id": "exec-worker",
+            "role": "worker",
+            "phase": "execution",
+            "task": "Implement bounded helper",
+            "assigned_paths": ["README.md"]
+        }))?];
+        let (worker_assessment, _, _) = fixture_task_assessment(&worker_plan)?;
+        let observations_judgment_gap = [
+            (
+                SupervisorRuntime::Codex,
+                make_obs(
+                    "codex-cli",
+                    FRONTIER_PROFILE_MODEL,
+                    &["low", "high", "xhigh"],
+                ),
+            ),
+            (
+                SupervisorRuntime::ClaudeCode,
+                make_obs("claude-code", "claude-sonnet-4-6", &["low"]),
+            ),
+        ];
+        let (selected_worker, worker_decision) = select_normal_account_intake_with_assessment(
+            &worker_plan,
+            &frozen,
+            &observations_judgment_gap,
+            &test_admission(),
+            &default_resolved_profile(),
+            None,
+            Some(&worker_assessment),
+        )?;
+        assert_eq!(
+            selected_worker
+                .context(
+                    "Codex must win intake when Claude Code cannot satisfy high judgment roles"
+                )?
+                .candidate()
+                .runtime,
+            "codex"
+        );
+        assert!(worker_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
         Ok(())
     }
 

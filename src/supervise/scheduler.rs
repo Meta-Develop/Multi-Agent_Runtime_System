@@ -956,7 +956,7 @@ impl AssignmentBudgetPolicy {
         self.selector_state = Some(state);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn from_selector_state_for_test(
         state: SupervisorAutomaticSelectionState,
         runtime: SupervisorRuntime,
@@ -970,7 +970,7 @@ impl AssignmentBudgetPolicy {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn attach_quota_ledger_for_test(&mut self, ledger: RunBudgetLedger) {
         if let Some(state) = self.selector_state.as_mut() {
             state.attach_quota_ledger_for_test(ledger);
