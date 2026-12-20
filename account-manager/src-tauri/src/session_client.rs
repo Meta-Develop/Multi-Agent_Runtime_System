@@ -1199,6 +1199,66 @@ mod operator_tests {
             json!("9007199254740993")
         );
 
+        // 256-byte model slug accepted; 257-byte model slug rejected
+        let slug_256 = format!("m{}", "a".repeat(255));
+        let slug_257 = format!("m{}", "a".repeat(256));
+        assert!(decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": {
+                    "models": [slug_256],
+                    "roles": {
+                        "worker": {
+                            "models": [slug_256],
+                            "cost_usd": 0.1,
+                            "total_tokens": 10
+                        }
+                    },
+                    "total_cost_usd": 0.1,
+                    "total_tokens": 10,
+                    "input_tokens": 5,
+                    "output_tokens": 5,
+                    "usage_complete": true
+                }
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .is_ok());
+        assert!(decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": {
+                    "models": [slug_257],
+                    "roles": {
+                        "worker": {
+                            "models": [slug_257],
+                            "cost_usd": 0.1,
+                            "total_tokens": 10
+                        }
+                    },
+                    "total_cost_usd": 0.1,
+                    "total_tokens": 10,
+                    "input_tokens": 5,
+                    "output_tokens": 5,
+                    "usage_complete": true
+                }
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .is_err());
+
         // Omitted telemetry remains backward-compatible
         let without = decode(
             &serde_json::to_vec(&base_envelope(json!({

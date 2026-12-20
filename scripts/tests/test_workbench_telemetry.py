@@ -129,6 +129,14 @@ class TelemetryProjectionTests(unittest.TestCase):
         bad_role["role_usage"]["worker"]["models"] = ["bad model\nwith newline"]
         with self.assertRaises(S.Refusal):
             S.run_telemetry(bad_role, "codex")
+        slug_256 = "m" + "a" * 255
+        ok_256 = sample_final_report()
+        ok_256["role_usage"]["worker"]["models"] = [slug_256]
+        self.assertIn(slug_256, S.run_telemetry(ok_256, "codex")["models"])
+        over_257 = sample_final_report()
+        over_257["role_usage"]["worker"]["models"] = ["m" + "a" * 256]
+        with self.assertRaises(S.Refusal):
+            S.run_telemetry(over_257, "codex")
 
     def test_mars_status_attaches_telemetry_and_persists_through_saved_snapshot_list(self):
         run_id = "wb-" + "b" * 32

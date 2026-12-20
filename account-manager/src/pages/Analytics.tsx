@@ -455,20 +455,22 @@ export default function Analytics() {
                     />
                   ))}
                 </svg>
-                <ul className="w-full space-y-2 text-sm">
+                <ul className="w-full min-w-0 space-y-2 text-sm">
                   {modelShare.slices.map((slice, idx) => (
                     <li
                       key={slice.id}
-                      className="flex items-center justify-between gap-2"
+                      className="flex min-w-0 items-center justify-between gap-2"
                     >
-                      <span className="flex items-center gap-2 font-mono text-xs text-ink">
+                      <span className="flex min-w-0 items-center gap-2 font-mono text-xs text-ink">
                         <span
                           aria-hidden="true"
                           className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${BAR_COLORS[idx % BAR_COLORS.length]}`}
                         />
-                        {slice.label}
+                        <span className="truncate" title={slice.label}>
+                          {slice.label}
+                        </span>
                       </span>
-                      <span className="font-mono text-xs text-ink-muted">
+                      <span className="shrink-0 font-mono text-xs text-ink-muted">
                         {slice.count} ({slice.percent}%)
                       </span>
                     </li>
