@@ -12,11 +12,22 @@ const TELEMETRY_ROLES: &[&str] = &[
     "researcher",
 ];
 
+fn serialize_opt_u64_decimal<S: serde::Serializer>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(count) => serializer.serialize_some(&count.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleTelemetry {
     pub models: Vec<String>,
     pub cost_usd: Option<f64>,
+    #[serde(serialize_with = "serialize_opt_u64_decimal")]
     pub total_tokens: Option<u64>,
 }
 
@@ -26,8 +37,11 @@ pub struct MarsTelemetry {
     pub models: Vec<String>,
     pub roles: BTreeMap<String, RoleTelemetry>,
     pub total_cost_usd: Option<f64>,
+    #[serde(serialize_with = "serialize_opt_u64_decimal")]
     pub total_tokens: Option<u64>,
+    #[serde(serialize_with = "serialize_opt_u64_decimal")]
     pub input_tokens: Option<u64>,
+    #[serde(serialize_with = "serialize_opt_u64_decimal")]
     pub output_tokens: Option<u64>,
     pub usage_complete: Option<bool>,
 }

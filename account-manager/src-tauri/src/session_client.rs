@@ -854,9 +854,9 @@ pub(crate) fn exchange(
     if response.binding.is_none() {
         response.capabilities.start = false;
     }
-    response.route_preference_saved = state
-        .remember(route.as_ref().expect("resolved route"))
-        .is_ok();
+    response.route_preference_saved = route
+        .as_ref()
+        .is_some_and(|resolved| state.remember(resolved).is_ok());
     Ok(response)
 }
 
@@ -1146,6 +1146,57 @@ mod operator_tests {
         assert_eq!(
             ok_json["runs"][0]["mars"]["telemetry"]["total_cost_usd"],
             json!(0.25)
+        );
+        assert_eq!(
+            ok_json["runs"][0]["mars"]["telemetry"]["total_tokens"],
+            json!("1200")
+        );
+        assert_eq!(
+            ok_json["runs"][0]["mars"]["telemetry"]["roles"]["worker"]["total_tokens"],
+            json!("1200")
+        );
+
+        // Large u64 token counts serialize as exact decimal strings across IPC
+        let large_u64 = decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": {
+                    "models": ["gpt-6.3-astra"],
+                    "roles": {
+                        "worker": {
+                            "models": ["gpt-6.3-astra"],
+                            "cost_usd": 0.0000004,
+                            "total_tokens": 9007199254740993u64
+                        }
+                    },
+                    "total_cost_usd": 0.0000004,
+                    "total_tokens": u64::MAX,
+                    "input_tokens": 9007199254740993u64,
+                    "output_tokens": 0u64,
+                    "usage_complete": true
+                }
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .unwrap();
+        let large_json = serde_json::to_value(large_u64).unwrap();
+        assert_eq!(
+            large_json["runs"][0]["mars"]["telemetry"]["total_tokens"],
+            json!("18446744073709551615")
+        );
+        assert_eq!(
+            large_json["runs"][0]["mars"]["telemetry"]["input_tokens"],
+            json!("9007199254740993")
+        );
+        assert_eq!(
+            large_json["runs"][0]["mars"]["telemetry"]["roles"]["worker"]["total_tokens"],
+            json!("9007199254740993")
         );
 
         // Omitted telemetry remains backward-compatible

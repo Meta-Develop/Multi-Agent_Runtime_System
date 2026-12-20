@@ -104,10 +104,10 @@ class TelemetryProjectionTests(unittest.TestCase):
         self.assertIsNone(S.run_telemetry({"run_id": "wb-" + "a" * 32, "runtime": "codex"}, "codex"))
 
     def test_rejects_malformed_costs_tokens_booleans_and_model_slugs(self):
-        for bad_cost in (-0.01, math.nan, math.inf, True, "0.5"):
+        for bad_cost in (-0.01, math.nan, math.inf, True, "0.5", 10**309):
             with self.assertRaises(S.Refusal):
                 S.run_telemetry(sample_final_report(total_cost_usd=bad_cost), "codex")
-        for bad_tokens in (-1, True, 1.5, "100"):
+        for bad_tokens in (-1, True, 1.5, "100", 2**64):
             with self.assertRaises(S.Refusal):
                 S.run_telemetry(
                     sample_final_report(
@@ -115,6 +115,14 @@ class TelemetryProjectionTests(unittest.TestCase):
                     ),
                     "codex",
                 )
+        max_u64 = (1 << 64) - 1
+        projected_max = S.run_telemetry(
+            sample_final_report(
+                total_usage={"input_tokens": max_u64, "output_tokens": 0, "total_tokens": max_u64}
+            ),
+            "codex",
+        )
+        self.assertEqual(projected_max["total_tokens"], max_u64)
         with self.assertRaises(S.Refusal):
             S.run_telemetry(sample_final_report(usage_complete="yes"), "codex")
         bad_role = sample_final_report()
@@ -200,6 +208,35 @@ class TelemetryProjectionTests(unittest.TestCase):
         self.assertIs(over_mars["source_report_success"], True)
         self.assertEqual(over_mars["runtime"], "codex")
         self.assertNotIn("telemetry", over_mars)
+
+        # Oversized token count (> u64::MAX) and overflowing integer cost drop telemetry
+        # without invalidating finalized status.
+        for label, bad_final in (
+            (
+                "u64_overflow",
+                sample_final_report(
+                    run_id=run_id,
+                    total_usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 2**64},
+                ),
+            ),
+            (
+                "float_overflow",
+                sample_final_report(run_id=run_id, total_cost_usd=10**309),
+            ),
+        ):
+            payload = json.dumps({
+                "run_id": run_id,
+                "lifecycle": "finalized",
+                "final_report_exists": True,
+                "final_report": bad_final,
+            })
+            with patch.object(S, "invoke", return_value=(0, payload)):
+                mars = service.mars_status(run_id)
+            self.assertTrue(mars["available"], label)
+            self.assertEqual(mars["lifecycle"], "finalized", label)
+            self.assertIs(mars["source_report_success"], True, label)
+            self.assertEqual(mars["runtime"], "codex", label)
+            self.assertNotIn("telemetry", mars, label)
 
 
 if __name__ == "__main__":

@@ -475,20 +475,27 @@ TELEMETRY_ROLES = (
     "researcher",
 )
 MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+U64_MAX = (1 << 64) - 1
 
 
 def _nonneg_float(value, label):
     if value is None:
         return None
-    require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+    require(type(value) in (int, float),
             "invalid_status", f"Invalid native {label}.")
-    return float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        raise Refusal("invalid_status", f"Invalid native {label}.")
+    require(math.isfinite(numeric) and numeric >= 0,
+            "invalid_status", f"Invalid native {label}.")
+    return numeric
 
 
 def _nonneg_int(value, label):
     if value is None:
         return None
-    require(type(value) is int and value >= 0,
+    require(type(value) is int and 0 <= value <= U64_MAX,
             "invalid_status", f"Invalid native {label}.")
     return value
 

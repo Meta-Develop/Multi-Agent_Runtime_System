@@ -301,15 +301,15 @@ export interface SessionRun {
 export interface RoleTelemetry {
   models: string[]
   cost_usd: number | null
-  total_tokens: number | null
+  total_tokens: string | null
 }
 export interface MarsTelemetry {
   models: string[]
   roles: Record<string, RoleTelemetry>
   total_cost_usd: number | null
-  total_tokens: number | null
-  input_tokens: number | null
-  output_tokens: number | null
+  total_tokens: string | null
+  input_tokens: string | null
+  output_tokens: string | null
   usage_complete: boolean | null
 }
 export interface Capabilities {
