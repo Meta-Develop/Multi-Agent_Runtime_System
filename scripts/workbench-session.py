@@ -474,7 +474,7 @@ TELEMETRY_ROLES = (
     "auditor",
     "researcher",
 )
-MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 U64_MAX = (1 << 64) - 1
 
 

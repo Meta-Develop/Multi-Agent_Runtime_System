@@ -48,7 +48,7 @@ pub struct MarsTelemetry {
 
 fn valid_model_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();
-    (1..=128).contains(&bytes.len())
+    (1..=256).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
         && bytes
             .iter()
