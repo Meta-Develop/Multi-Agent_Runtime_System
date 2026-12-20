@@ -374,9 +374,24 @@ pub fn select_with_loaded_routing_policy(
             "one-shot data-declared environment fallback selected after an evidenced native rejection"
                 .to_string();
     } else if let Some(mut selected) = if routing_policy.is_some() {
+        let superseded_by_higher_effort = |eval: &CandidateEvaluation| {
+            normalized.signals.retry_count > 0
+                && normalized.signals.budget_signal != BudgetSignal::Degrade
+                && highest_failed_effort_for_model(
+                    &normalized.signals,
+                    &eval.candidate.runtime,
+                    &eval.candidate.model,
+                ) == Some(eval.candidate.effort)
+                && candidate_set.iter().any(|other| {
+                    other.eligible
+                        && other.candidate.runtime == eval.candidate.runtime
+                        && other.candidate.model == eval.candidate.model
+                        && other.candidate.effort > eval.candidate.effort
+                })
+        };
         candidate_set
             .iter()
-            .filter(|candidate| candidate.eligible)
+            .filter(|candidate| candidate.eligible && !superseded_by_higher_effort(candidate))
             .min_by(candidate_score_order)
             .map(|candidate| selected_choice(candidate, ChoiceReason::LoadedRoutingPolicy))
             .transpose()?
@@ -1494,9 +1509,18 @@ fn evaluate_loaded_policy_candidate(
             "effort is below the loaded policy preference",
         );
     }
-    if let Some(highest_failed) = highest_failed_same_model {
-        if input.signals.budget_signal == BudgetSignal::Degrade {
-            let degraded_cap = highest_failed.max(floor_desired);
+    if input.signals.budget_signal == BudgetSignal::Degrade {
+        let degraded_anchor = input
+            .signals
+            .previous_choice
+            .as_ref()
+            .filter(|prior| prior.runtime == candidate.runtime && prior.model == candidate.model)
+            .map(|prior| prior.effort)
+            .or(highest_failed_same_model);
+        if let Some(anchor) = degraded_anchor {
+            let degraded_cap = role
+                .minimum_effort
+                .map_or(anchor, |minimum| anchor.max(minimum));
             if candidate.effort > degraded_cap {
                 reject(
                     &mut reasons,
@@ -1504,13 +1528,15 @@ fn evaluate_loaded_policy_candidate(
                     "budget degradation forbids escalating to a higher effort on retry",
                 );
             }
-        } else if candidate.effort < highest_failed {
-            reject(
-                &mut reasons,
-                IneligibilityCode::OperatorConstraint,
-                "effort is below a previously failed retry effort for this model",
-            );
         }
+    } else if highest_failed_same_model
+        .is_some_and(|highest_failed| candidate.effort < highest_failed)
+    {
+        reject(
+            &mut reasons,
+            IneligibilityCode::OperatorConstraint,
+            "effort is below a previously failed retry effort for this model",
+        );
     }
     if input
         .signals

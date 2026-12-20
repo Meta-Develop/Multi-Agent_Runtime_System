@@ -5736,6 +5736,109 @@ fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_hi
         .find(|eval| eval.candidate.effort == ReasoningEffort::Xhigh)
         .is_some_and(|eval| !eval.eligible));
 
+    // Sequential degraded retries: Medium -> Low -> Low (never bouncing back up
+    // to Medium after stepping down under continuous BudgetSignal::Degrade).
+    receipt.features.complexity = 5_000;
+    let deg_seq_1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 1")
+    .candidate;
+    assert_eq!(deg_seq_1.effort, ReasoningEffort::Medium);
+
+    let deg_seq_2 = select_with_loaded_routing_policy(
+        &make_input(1, BudgetSignal::Degrade, Some(deg_seq_1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 2")
+    .candidate;
+    assert!(
+        deg_seq_2.effort <= deg_seq_1.effort,
+        "degraded retry 1 must not escalate above Medium"
+    );
+
+    let deg_seq_3 = select_with_loaded_routing_policy(
+        &make_input(
+            2,
+            BudgetSignal::Degrade,
+            Some(deg_seq_2.clone()),
+            vec![deg_seq_1],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 3")
+    .candidate;
+    assert!(
+        deg_seq_3.effort <= deg_seq_2.effort,
+        "degraded retry 2 must stay <= {:?}, got {:?}",
+        deg_seq_2.effort,
+        deg_seq_3.effort
+    );
+
+    // Strict retry advancement under arbitrary valid costs: even when Medium
+    // costs > 400,000 microunits, retry 1 after Low must still escalate to
+    // Medium whenever an eligible higher effort exists, while falling back to
+    // Low only if every higher effort is independently ineligible.
+    receipt.features.complexity = 0;
+    let mut expensive_input = make_input(
+        1,
+        BudgetSignal::Continue,
+        Some(low_attempt1.clone()),
+        vec![],
+    );
+    for prior in &mut expensive_input.priors.models {
+        if prior.runtime == "codex" && prior.model == "gpt-6.3-astra" {
+            for fit in &mut prior.class_fit {
+                if fit.task_class == "localized_code_change" && fit.effort > ReasoningEffort::Low {
+                    fit.execution_cost_microunits = 450_000;
+                }
+            }
+        }
+    }
+    let strict_escalated =
+        select_with_loaded_routing_policy(&expensive_input, &[], Some(&receipt))?
+            .choice
+            .expect("strict escalation with expensive medium prior")
+            .candidate;
+    assert_eq!(
+        strict_escalated.effort,
+        ReasoningEffort::Medium,
+        "strict retry escalation must advance to an eligible higher effort regardless of prior cost"
+    );
+    let mut higher_ineligible = expensive_input;
+    for effort in [
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+    ] {
+        higher_ineligible
+            .signals
+            .environment_rejections
+            .push(EnvironmentRejectionState {
+                candidate: CandidateKey {
+                    runtime: "codex".to_string(),
+                    model: "gpt-6.3-astra".to_string(),
+                    effort,
+                },
+                rejection_code: "unsupported_effort".to_string(),
+                evidence_id: format!("env-reject-{}", effort.as_str()),
+                fallback_transition_used: false,
+            });
+    }
+    let fallback_when_higher_ineligible =
+        select_with_loaded_routing_policy(&higher_ineligible, &[], Some(&receipt))?
+            .choice
+            .expect("failed effort stays selectable when all higher efforts are ineligible")
+            .candidate;
+    assert_eq!(fallback_when_higher_ineligible.effort, ReasoningEffort::Low);
+
     // History count consistency checks reject malformed retry histories.
     assert!(matches!(
         select_with_loaded_routing_policy(
