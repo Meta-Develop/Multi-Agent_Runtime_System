@@ -6,7 +6,7 @@ The authoritative local environment for CI parity is the repository's Nix
 development shell:
 
 ```bash
-nix develop path:$PWD
+nix develop .
 ```
 
 It provides the Rust toolchain selected by `rust-toolchain.toml` and the Python
@@ -18,17 +18,17 @@ toolchain is not evidence of CI parity.
 Run these one-shot gates before sending changes for review:
 
 ```bash
-nix develop path:$PWD -c rustc --version --verbose
-nix develop path:$PWD -c cargo --version --verbose
-nix develop path:$PWD -c cargo clippy --version
-nix develop path:$PWD -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-nix develop path:$PWD -c python3 scripts/check_repository_portability.py
-nix develop path:$PWD -c cargo fmt --all -- --check
-nix develop path:$PWD -c cargo check --locked --all-targets
-nix develop path:$PWD -c cargo clippy --locked --all-targets -- -D warnings
-nix develop path:$PWD -c cargo test --locked --all-targets
-nix develop path:$PWD -c cargo audit --deny warnings
-nix develop path:$PWD -c cargo deny --locked check -D warnings advisories bans licenses sources
+nix develop . -c rustc --version --verbose
+nix develop . -c cargo --version --verbose
+nix develop . -c cargo clippy --version
+nix develop . -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+nix develop . -c python3 scripts/check_repository_portability.py
+nix develop . -c cargo fmt --all -- --check
+nix develop . -c cargo check --locked --all-targets
+nix develop . -c cargo clippy --locked --all-targets -- -D warnings
+nix develop . -c cargo test --locked --all-targets
+nix develop . -c cargo audit --deny warnings
+nix develop . -c cargo deny --locked check -D warnings advisories bans licenses sources
 ```
 
 These commands reproduce the Linux CI toolchain, the tracked-path portability
