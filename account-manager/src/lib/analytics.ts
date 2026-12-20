@@ -27,7 +27,7 @@ export interface RoleCostEntry {
   observedCostRuns: number
   totalCostUsd: number | null
   observedTokenRuns: number
-  totalTokens: number | null
+  totalTokens: bigint | null
   models: string[]
 }
 
@@ -41,7 +41,7 @@ export interface CostAndTokenSummary {
   incompleteUsageRuns: number
   unknownCompletenessRuns: number
   totalCostUsd: number | null
-  totalTokens: number | null
+  totalTokens: bigint | null
   roleBreakdown: RoleCostEntry[]
 }
 
@@ -176,6 +176,17 @@ export function computeModelSelectionShare(
   }
 }
 
+const DECIMAL_TOKEN_COUNT = /^(0|[1-9][0-9]*)$/
+
+function parseNonNegTokenCount(
+  value: string | null | undefined,
+): bigint | null {
+  if (typeof value !== 'string' || !DECIMAL_TOKEN_COUNT.test(value)) {
+    return null
+  }
+  return BigInt(value)
+}
+
 /**
  * Aggregate observed run-level API-equivalent cost, token usage, and
  * completeness independently. Withheld run-level costs are never reconstructed
@@ -190,7 +201,7 @@ export function computeCostAndTokenSummary(
   let incompleteUsageRuns = 0
   let unknownCompletenessRuns = 0
   let costSum = 0
-  let tokenSum = 0
+  let tokenSum = 0n
 
   const roleMap = new Map<
     string,
@@ -198,7 +209,7 @@ export function computeCostAndTokenSummary(
       observedCostRuns: number
       costSum: number
       observedTokenRuns: number
-      tokenSum: number
+      tokenSum: bigint
       models: Set<string>
     }
   >()
@@ -219,13 +230,10 @@ export function computeCostAndTokenSummary(
       costSum += tel.total_cost_usd
     }
 
-    if (
-      typeof tel.total_tokens === 'number' &&
-      Number.isFinite(tel.total_tokens) &&
-      tel.total_tokens >= 0
-    ) {
+    const runTokens = parseNonNegTokenCount(tel.total_tokens)
+    if (runTokens !== null) {
       observedTokenRuns += 1
-      tokenSum += tel.total_tokens
+      tokenSum += runTokens
     }
 
     if (tel.usage_complete === true) {
@@ -243,7 +251,7 @@ export function computeCostAndTokenSummary(
           observedCostRuns: 0,
           costSum: 0,
           observedTokenRuns: 0,
-          tokenSum: 0,
+          tokenSum: 0n,
           models: new Set<string>(),
         }
         roleMap.set(role, agg)
@@ -256,13 +264,10 @@ export function computeCostAndTokenSummary(
         agg.observedCostRuns += 1
         agg.costSum += entry.cost_usd
       }
-      if (
-        typeof entry.total_tokens === 'number' &&
-        Number.isFinite(entry.total_tokens) &&
-        entry.total_tokens >= 0
-      ) {
+      const roleTokens = parseNonNegTokenCount(entry.total_tokens)
+      if (roleTokens !== null) {
         agg.observedTokenRuns += 1
-        agg.tokenSum += entry.total_tokens
+        agg.tokenSum += roleTokens
       }
       for (const m of entry.models) {
         if (m.trim()) agg.models.add(m.trim())
@@ -274,8 +279,7 @@ export function computeCostAndTokenSummary(
     .map(([role, agg]) => ({
       role,
       observedCostRuns: agg.observedCostRuns,
-      totalCostUsd:
-        agg.observedCostRuns > 0 ? Math.round(agg.costSum * 1e6) / 1e6 : null,
+      totalCostUsd: agg.observedCostRuns > 0 ? agg.costSum : null,
       observedTokenRuns: agg.observedTokenRuns,
       totalTokens: agg.observedTokenRuns > 0 ? agg.tokenSum : null,
       models: Array.from(agg.models).sort((a, b) => a.localeCompare(b)),
@@ -283,7 +287,7 @@ export function computeCostAndTokenSummary(
     .sort((a, b) => {
       if (a.totalCostUsd !== null && b.totalCostUsd !== null) {
         if (b.totalCostUsd !== a.totalCostUsd) {
-          return b.totalCostUsd - a.totalCostUsd
+          return b.totalCostUsd > a.totalCostUsd ? 1 : -1
         }
       } else if (a.totalCostUsd !== null) {
         return -1
@@ -292,7 +296,7 @@ export function computeCostAndTokenSummary(
       }
       if (a.totalTokens !== null && b.totalTokens !== null) {
         if (b.totalTokens !== a.totalTokens) {
-          return b.totalTokens - a.totalTokens
+          return b.totalTokens > a.totalTokens ? 1 : -1
         }
       } else if (a.totalTokens !== null) {
         return -1
@@ -311,7 +315,7 @@ export function computeCostAndTokenSummary(
     completeUsageRuns,
     incompleteUsageRuns,
     unknownCompletenessRuns,
-    totalCostUsd: observedCostRuns > 0 ? Math.round(costSum * 1e6) / 1e6 : null,
+    totalCostUsd: observedCostRuns > 0 ? costSum : null,
     totalTokens: observedTokenRuns > 0 ? tokenSum : null,
     roleBreakdown,
   }

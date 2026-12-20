@@ -34,7 +34,9 @@ const BAR_COLORS = [
 ] as const
 
 function formatUsd(value: number): string {
+  if (!Number.isFinite(value)) return 'Overflow'
   if (value === 0) return '$0.00'
+  if (value > 0 && value < 0.0001) return '<$0.0001'
   if (value < 0.01) return `$${value.toFixed(4)}`
   return `$${value.toFixed(2)}`
 }

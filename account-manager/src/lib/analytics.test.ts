@@ -230,18 +230,18 @@ describe('analytics pure helpers', () => {
               worker: {
                 models: ['gpt-6.3-astra', 'gpt-5.4-mini', 'gpt-6.3-astra'],
                 cost_usd: 0.3,
-                total_tokens: 900,
+                total_tokens: '900',
               },
               auditor: {
                 models: ['gpt-6.3-astra'],
                 cost_usd: 0.1,
-                total_tokens: 300,
+                total_tokens: '300',
               },
             },
             total_cost_usd: 0.4,
-            total_tokens: 1200,
-            input_tokens: 900,
-            output_tokens: 300,
+            total_tokens: '1200',
+            input_tokens: '900',
+            output_tokens: '300',
             usage_complete: true,
           },
         },
@@ -275,13 +275,13 @@ describe('analytics pure helpers', () => {
               worker: {
                 models: ['gpt-6.3-astra'],
                 cost_usd: 0.25,
-                total_tokens: 1000,
+                total_tokens: '1000',
               },
             },
             total_cost_usd: null,
-            total_tokens: 1000,
-            input_tokens: 700,
-            output_tokens: 300,
+            total_tokens: '1000',
+            input_tokens: '700',
+            output_tokens: '300',
             usage_complete: false,
           },
         },
@@ -307,7 +307,7 @@ describe('analytics pure helpers', () => {
     expect(withheldCost.unobservedCostRuns).toBe(2)
     expect(withheldCost.totalCostUsd).toBeNull()
     expect(withheldCost.observedTokenRuns).toBe(1)
-    expect(withheldCost.totalTokens).toBe(1000)
+    expect(withheldCost.totalTokens).toBe(1000n)
     expect(withheldCost.completeUsageRuns).toBe(0)
     expect(withheldCost.incompleteUsageRuns).toBe(1)
     expect(withheldCost.unknownCompletenessRuns).toBe(1)
@@ -317,7 +317,7 @@ describe('analytics pure helpers', () => {
         observedCostRuns: 1,
         totalCostUsd: 0.25,
         observedTokenRuns: 1,
-        totalTokens: 1000,
+        totalTokens: 1000n,
         models: ['gpt-6.3-astra'],
       },
     ])
@@ -332,9 +332,9 @@ describe('analytics pure helpers', () => {
             models: ['local-model'],
             roles: {},
             total_cost_usd: 0,
-            total_tokens: 50,
-            input_tokens: 30,
-            output_tokens: 20,
+            total_tokens: '50',
+            input_tokens: '30',
+            output_tokens: '20',
             usage_complete: true,
           },
         },
@@ -342,7 +342,79 @@ describe('analytics pure helpers', () => {
     ])
     expect(zeroCost.observedCostRuns).toBe(1)
     expect(zeroCost.totalCostUsd).toBe(0)
+    expect(zeroCost.totalTokens).toBe(50n)
     expect(zeroCost.completeUsageRuns).toBe(1)
+
+    // Exact BigInt token summation above Number.MAX_SAFE_INTEGER and unrounded positive/large costs
+    const precision = computeCostAndTokenSummary([
+      makeRun('p1', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: ['gpt-6.3-astra'],
+            roles: {
+              worker: {
+                models: ['gpt-6.3-astra'],
+                cost_usd: 0.0000004,
+                total_tokens: '9007199254740991',
+              },
+            },
+            total_cost_usd: 0.0000004,
+            total_tokens: '9007199254740991',
+            input_tokens: '9007199254740991',
+            output_tokens: '0',
+            usage_complete: true,
+          },
+        },
+      }),
+      makeRun('p2', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: ['gpt-6.3-astra'],
+            roles: {
+              worker: {
+                models: ['gpt-6.3-astra'],
+                cost_usd: 0,
+                total_tokens: '2',
+              },
+            },
+            total_cost_usd: 0,
+            total_tokens: '2',
+            input_tokens: '2',
+            output_tokens: '0',
+            usage_complete: true,
+          },
+        },
+      }),
+    ])
+    expect(precision.totalTokens).toBe(9007199254740993n)
+    expect(precision.roleBreakdown[0]?.totalTokens).toBe(9007199254740993n)
+    expect(precision.totalCostUsd).toBe(0.0000004)
+    expect(precision.roleBreakdown[0]?.totalCostUsd).toBe(0.0000004)
+
+    // Large finite costs stay finite rather than overflowing via * 1e6 rounding
+    const largeCost = computeCostAndTokenSummary([
+      makeRun('large', {
+        mars: {
+          available: true,
+          runtime: 'codex',
+          telemetry: {
+            models: ['gpt-6.3-astra'],
+            roles: {},
+            total_cost_usd: 1e303,
+            total_tokens: '9007199254740993',
+            input_tokens: null,
+            output_tokens: null,
+            usage_complete: true,
+          },
+        },
+      }),
+    ])
+    expect(largeCost.totalCostUsd).toBe(1e303)
+    expect(largeCost.totalTokens).toBe(9007199254740993n)
   })
 
   it('sorts quota utilization and preserves honest no-signal and failed outcomes', () => {
