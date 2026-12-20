@@ -2858,6 +2858,7 @@ fn run_concurrent_assignment_schedule(
                     let concurrency = progress.concurrency.clone();
                     let (admission_commit, admission_receiver) = AdmissionCommitSignal::new();
                     let prior_binding = super::prior_input::captured_binding();
+                    let quota_binding = super::current_operator_quota_config_binding();
                     let routing_policy = crate::selection::routing_policy::current_routing_policy();
                     let selected_authorizations =
                         crate::selection::routing_policy::captured_selected_authorizations();
@@ -2879,6 +2880,8 @@ fn run_concurrent_assignment_schedule(
                         };
                         let _prior_binding_guard =
                             super::prior_input::install_captured(prior_binding);
+                        let _quota_binding_guard =
+                            super::install_operator_quota_config_binding(quota_binding);
                         let _routing_policy_guard =
                             crate::selection::routing_policy::bind_routing_policy(routing_policy)
                                 .expect("already validated frozen routing policy");
@@ -7361,12 +7364,13 @@ pub(crate) fn select_normal_intake(
             "automatic task assessment is unassessed: adopt task_estimation in the loaded routing policy before normal intake",
         )?;
         assessment.validate_for_task(frozen, &plan.task)?;
+        let quota_context = live_quota_context_for_run(repo)?;
         let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
             repo,
             config.max_concurrent_children,
             SupervisorAdmissionConfig::default(),
             config.admission_overrides,
-            None,
+            quota_context.as_ref(),
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
         let (observations, runtime_reasons) = discover_normal_intake_observations(

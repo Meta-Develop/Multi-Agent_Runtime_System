@@ -1388,7 +1388,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
-            append_forbidden_deepseek_catalog_for_quota_parity(&mut input, quota_context)?;
+            ensure_configured_secondary_quota_parity(&mut input, role, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
             apply_plan_launch_compatibility_for_role(
@@ -2361,10 +2361,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             }
             .to_owned();
             if let Some(quota_context) = &state.quota_context {
-                append_forbidden_deepseek_catalog_for_quota_parity(
-                    &mut input,
-                    Some(quota_context),
-                )?;
+                ensure_configured_secondary_quota_parity(&mut input, role, Some(quota_context))?;
                 apply_live_quota_selection_input(
                     &mut input,
                     quota_context,
@@ -3337,7 +3334,19 @@ fn whole_plan_infeasible_normal_intake_runtimes(
             available.push(*runtime);
         }
     }
-    let mut forbidden = launch_incompatible_normal_intake_runtimes(plan, &available);
+    let quota_runtimes = super::current_operator_quota_config_binding().map(|binding| {
+        binding
+            .config
+            .pools
+            .iter()
+            .map(|pool| pool.runtime.as_str().to_string())
+            .collect::<BTreeSet<_>>()
+    });
+    let mut forbidden = launch_incompatible_normal_intake_runtimes_with_quota(
+        plan,
+        &available,
+        quota_runtimes.as_ref(),
+    );
     let remaining: Vec<SupervisorRuntime> = available
         .iter()
         .copied()
@@ -3348,12 +3357,26 @@ fn whole_plan_infeasible_normal_intake_runtimes(
     }
 
     // Selecting a non-Codex primary drops secondary Codex before preflight
-    // (`scheduler.rs:8300-8305`). When multiple primaries remain, verify every
-    // required plan role (including mandatory judgment roles Supervisor,
-    // GateClassifier, and Auditor) on each primary's surviving observations and
-    // exclude any primary whose surviving set cannot satisfy the whole plan
-    // whenever another primary can.
+    // (`scheduler.rs:8300-8305`), and attached operator quota filtering drops
+    // unconfigured CAM runtimes before executable binding. When multiple
+    // primaries remain, verify every required plan role (including mandatory
+    // judgment roles Supervisor, GateClassifier, and Auditor) on each primary's
+    // surviving observations and exclude any primary whose surviving set cannot
+    // satisfy the whole plan whenever another primary can.
     let required_roles = required_selector_roles(plan);
+    let surviving_observations =
+        |is_codex: bool| -> Vec<(SupervisorRuntime, AccountObserveResult)> {
+            observations
+                .iter()
+                .filter(|(rt, _)| is_codex || *rt != SupervisorRuntime::Codex)
+                .filter(|(rt, _)| {
+                    quota_runtimes
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(runtime_name(*rt)))
+                })
+                .cloned()
+                .collect()
+        };
     let mut cached_codex_feasible: Option<bool> = None;
     let mut cached_non_codex_feasible: Option<bool> = None;
     let mut feasibility = Vec::with_capacity(remaining.len());
@@ -3363,36 +3386,38 @@ fn whole_plan_infeasible_normal_intake_runtimes(
             if let Some(value) = cached_codex_feasible {
                 value
             } else {
-                let mut all_ok = true;
-                for &req_role in &required_roles {
-                    let (selected, _) =
-                        select_account_intake_for_role_with_assessment_and_forbidden(
-                            plan,
-                            frozen,
-                            observations,
-                            admission,
-                            objective,
-                            history,
-                            req_role,
-                            assessment,
-                            &BTreeSet::new(),
-                        )?;
-                    if selected.is_none() {
-                        all_ok = false;
-                        break;
+                let surviving = surviving_observations(true);
+                let all_ok = if surviving.is_empty() {
+                    false
+                } else {
+                    let mut ok = true;
+                    for &req_role in &required_roles {
+                        let (selected, _) =
+                            select_account_intake_for_role_with_assessment_and_forbidden(
+                                plan,
+                                frozen,
+                                &surviving,
+                                admission,
+                                objective,
+                                history,
+                                req_role,
+                                assessment,
+                                &BTreeSet::new(),
+                            )?;
+                        if selected.is_none() {
+                            ok = false;
+                            break;
+                        }
                     }
-                }
+                    ok
+                };
                 cached_codex_feasible = Some(all_ok);
                 all_ok
             }
         } else if let Some(value) = cached_non_codex_feasible {
             value
         } else {
-            let surviving: Vec<(SupervisorRuntime, AccountObserveResult)> = observations
-                .iter()
-                .filter(|(rt, _)| *rt != SupervisorRuntime::Codex)
-                .cloned()
-                .collect();
+            let surviving = surviving_observations(false);
             let all_ok = if surviving.is_empty() {
                 false
             } else {
@@ -3910,7 +3935,7 @@ fn selection_input_for_role_with_assessment(
         operational_observations: None,
     };
     if let Some(quota_context) = quota_context {
-        append_forbidden_deepseek_catalog_for_quota_parity(&mut input, Some(quota_context))?;
+        ensure_configured_secondary_quota_parity(&mut input, role, Some(quota_context))?;
         apply_live_quota_selection_input(&mut input, quota_context, quota_ledger, runtime_name)?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
@@ -4083,7 +4108,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         );
     }
     if let Some(quota_context) = args.quota_context {
-        append_forbidden_deepseek_catalog_for_quota_parity(&mut input, Some(quota_context))?;
+        ensure_configured_secondary_quota_parity(&mut input, args.role, Some(quota_context))?;
         apply_live_quota_selection_input(
             &mut input,
             quota_context,
@@ -4570,67 +4595,117 @@ fn append_antigravity_catalog(
     Ok(())
 }
 
-/// When an operator quota config declares a `deepseek` entitlement alongside
-/// a bound DeepSeek executable, non-Researcher roles (such as mandatory
-/// judgment roles `Supervisor`, `GateClassifier`, `Auditor`, or ordinary
-/// `Worker`/`ChildOrchestrator`) do not expose DeepSeek as an eligible lane,
-/// but fail-closed quota projection requires every role's catalog runtime set
-/// to match the quota config's entitlement runtime set exactly. Append the
-/// validated frozen DeepSeek catalog exclusively for quota parity and mark
-/// `"deepseek"` unconditionally forbidden so it can never be selected on those
-/// roles.
-fn append_forbidden_deepseek_catalog_for_quota_parity(
+/// Preserve exact catalog-to-pool quota parity across every role when an
+/// operator quota config declares bound secondary runtimes (`deepseek`,
+/// `vibe`, `antigravity`), while enforcing strict capability and override
+/// exclusions through selection constraints:
+/// - `deepseek`: under an attached quota config, strictly forbid `"deepseek"`
+///   on every non-Researcher role (`Supervisor`, `GateClassifier`, `Auditor`,
+///   `ChildOrchestrator`, `Worker`), even if a qualification Worker catalog was
+///   previously appended, and append the validated frozen catalog when absent
+///   so quota projection sees the complete entitlement runtime universe.
+/// - `vibe` / `antigravity`: when an explicit `role_models` override targets
+///   another runtime (or an authority gate excludes Vibe), keep the validated
+///   frozen catalog present for quota parity and forbid the excluded runtime.
+fn ensure_configured_secondary_quota_parity(
     input: &mut SelectionInput,
+    role: AgentRole,
     quota_context: Option<&LiveQuotaSelectionContext>,
 ) -> Result<()> {
     let Some(quota_context) = quota_context else {
         return Ok(());
     };
-    if !quota_context
-        .config
-        .pools
-        .iter()
-        .any(|pool| pool.runtime.as_str() == "deepseek")
-        || input
-            .catalogs
+    let has_pool = |runtime: &str| {
+        quota_context
+            .config
+            .pools
             .iter()
-            .any(|catalog| catalog.runtime == "deepseek")
-    {
-        return Ok(());
-    }
-    let Some(program) =
-        super::runtime_executables::bound_catalog_program(SupervisorRuntime::DeepSeek)
-    else {
-        return Ok(());
+            .any(|pool| pool.runtime.as_str() == runtime)
     };
-    super::runtime_executables::validate_executable(&program)?;
-    let mut catalog = runtime_catalog_from_priors(
-        "deepseek",
-        &RuntimeModelCatalog::OperatorDeclared,
-        &input.task,
-        &input.priors,
-    )?;
-    if catalog.models.is_empty() {
-        let researcher_task = task_profile_for_role(AgentRole::Researcher);
-        catalog = runtime_catalog_from_priors(
-            "deepseek",
+    let append_frozen_secondary_catalog = |input: &mut SelectionInput,
+                                           runtime: SupervisorRuntime,
+                                           fallback_role: AgentRole,
+                                           tag: &str|
+     -> Result<bool> {
+        let name = runtime_name(runtime);
+        if input.catalogs.iter().any(|catalog| catalog.runtime == name) {
+            return Ok(true);
+        }
+        let Some(program) = super::runtime_executables::bound_catalog_program(runtime) else {
+            return Ok(false);
+        };
+        super::runtime_executables::validate_executable(&program)?;
+        let mut catalog = runtime_catalog_from_priors(
+            name,
             &RuntimeModelCatalog::OperatorDeclared,
-            &researcher_task,
+            &input.task,
             &input.priors,
         )?;
+        if catalog.models.is_empty() {
+            let fallback_task = task_profile_for_role(fallback_role);
+            catalog = runtime_catalog_from_priors(
+                name,
+                &RuntimeModelCatalog::OperatorDeclared,
+                &fallback_task,
+                &input.priors,
+            )?;
+        }
+        let binding = serde_json::to_vec(&program)?;
+        catalog.revision = format!(
+            "{};{tag};frozen-executable-sha256:{}",
+            catalog.revision,
+            crate::artifacts::state_auth::sha256_hex(&binding)
+        );
+        input.catalogs.push(catalog);
+        Ok(true)
+    };
+
+    if has_pool("deepseek")
+        && role != AgentRole::Researcher
+        && append_frozen_secondary_catalog(
+            input,
+            SupervisorRuntime::DeepSeek,
+            AgentRole::Researcher,
+            "quota-parity-forbidden",
+        )?
+    {
+        input
+            .constraints
+            .forbidden_runtimes
+            .insert("deepseek".to_string());
+        input.constraints.allowed_runtimes.remove("deepseek");
     }
-    let binding = serde_json::to_vec(&program)?;
-    catalog.revision = format!(
-        "{};quota-parity-forbidden;frozen-executable-sha256:{}",
-        catalog.revision,
-        crate::artifacts::state_auth::sha256_hex(&binding)
-    );
-    input.catalogs.push(catalog);
-    input
-        .constraints
-        .forbidden_runtimes
-        .insert("deepseek".to_string());
-    input.constraints.allowed_runtimes.remove("deepseek");
+
+    for (runtime, fallback_role) in [
+        (SupervisorRuntime::Vibe, AgentRole::Worker),
+        (SupervisorRuntime::Antigravity, AgentRole::Worker),
+    ] {
+        let name = runtime_name(runtime);
+        if !has_pool(name) || input.catalogs.iter().any(|catalog| catalog.runtime == name) {
+            continue;
+        }
+        let authority_excluded = runtime == SupervisorRuntime::Vibe
+            && matches!(
+                input.task.authority_role,
+                AuthorityRole::GitPublication | AuthorityRole::UnknownJudgment
+            );
+        let override_excluded = input
+            .debug_override
+            .as_ref()
+            .is_some_and(|request| request.candidate.runtime != name);
+        if !authority_excluded && !override_excluded {
+            continue;
+        }
+        if append_frozen_secondary_catalog(input, runtime, fallback_role, "quota-parity-override")?
+        {
+            input
+                .constraints
+                .forbidden_runtimes
+                .insert(name.to_string());
+            input.constraints.allowed_runtimes.remove(name);
+        }
+    }
+
     Ok(())
 }
 
@@ -4744,19 +4819,57 @@ fn plan_launch_compatible_with_runtimes(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn launch_incompatible_normal_intake_runtimes(
+fn is_non_cam_operator_declared_runtime(runtime: SupervisorRuntime) -> bool {
+    matches!(
+        runtime,
+        SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity | SupervisorRuntime::DeepSeek
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn launch_incompatible_normal_intake_runtimes_with_quota(
     plan: &SupervisorPlan,
     available_runtimes: &[SupervisorRuntime],
+    quota_runtimes: Option<&BTreeSet<String>>,
 ) -> BTreeSet<String> {
     available_runtimes
         .iter()
         .copied()
         .filter(|candidate| {
-            let surviving = surviving_normal_intake_runtimes(*candidate, available_runtimes);
+            let mut surviving = surviving_normal_intake_runtimes(*candidate, available_runtimes);
+            if let Some(allowed) = quota_runtimes {
+                if !allowed.contains(runtime_name(*candidate)) {
+                    return true;
+                }
+                surviving.retain(|runtime| allowed.contains(runtime_name(*runtime)));
+                // Every CAM-backed runtime declared in the operator quota config
+                // must survive primary selection (in particular, selecting a
+                // non-Codex primary drops secondary Codex and breaks exact quota
+                // parity whenever the quota config includes `codex`).
+                let covers_required_cam_quota =
+                    allowed
+                        .iter()
+                        .all(|quota_runtime| match runtime_from_name(quota_runtime) {
+                            Ok(runtime) if is_non_cam_operator_declared_runtime(runtime) => true,
+                            Ok(runtime) => surviving.contains(&runtime),
+                            Err(_) => false,
+                        });
+                if !covers_required_cam_quota {
+                    return true;
+                }
+            }
             !plan_launch_compatible_with_runtimes(plan, &surviving)
         })
         .map(|runtime| runtime_name(runtime).to_string())
         .collect()
+}
+
+#[cfg(test)]
+fn launch_incompatible_normal_intake_runtimes(
+    plan: &SupervisorPlan,
+    available_runtimes: &[SupervisorRuntime],
+) -> BTreeSet<String> {
+    launch_incompatible_normal_intake_runtimes_with_quota(plan, available_runtimes, None)
 }
 
 /// Direct planning-phase Workers (`phase == Planning`, valid under
@@ -16865,8 +16978,9 @@ pub(super) mod tests {
                         .all(|catalog| catalog.runtime != "deepseek"),
                     "{role:?} must not expose deepseek without quota parity"
                 );
-                append_forbidden_deepseek_catalog_for_quota_parity(
+                ensure_configured_secondary_quota_parity(
                     &mut role_input,
+                    role,
                     Some(&ds_quota_context),
                 )?;
                 selection_preflight::apply_frozen_quota(
@@ -16926,8 +17040,9 @@ pub(super) mod tests {
                 debug_override: None,
                 history: None,
             })?;
-            append_forbidden_deepseek_catalog_for_quota_parity(
+            ensure_configured_secondary_quota_parity(
                 &mut researcher_quota_input,
+                AgentRole::Researcher,
                 Some(&ds_quota_context),
             )?;
             selection_preflight::apply_frozen_quota(
@@ -16950,6 +17065,281 @@ pub(super) mod tests {
                     .iter()
                     .any(|eval| eval.candidate.runtime == "deepseek" && eval.eligible),
                 "eligible Researcher must retain eligible deepseek candidates under quota parity"
+            );
+
+            // P2-1 cross-platform quota-feasibility check: when `{codex, claude-code}`
+            // quota pools are configured, selecting Claude Code as primary drops
+            // secondary Codex and breaks exact quota parity, so Claude Code must
+            // be excluded even for an execution-only Worker plan; conversely, a
+            // Claude-only quota excludes Codex.
+            let mut simple_exec_plan = test_plan();
+            simple_exec_plan.assignments = vec![serde_json::from_value(serde_json::json!({
+                "id": "exec-only",
+                "role": "worker",
+                "phase": "execution",
+                "task": "Update helper",
+                "assigned_paths": ["README.md"]
+            }))?];
+            let codex_and_claude_quota =
+                BTreeSet::from(["codex".to_string(), "claude-code".to_string()]);
+            assert_eq!(
+                launch_incompatible_normal_intake_runtimes_with_quota(
+                    &simple_exec_plan,
+                    &[SupervisorRuntime::Codex, SupervisorRuntime::ClaudeCode],
+                    Some(&codex_and_claude_quota),
+                ),
+                BTreeSet::from(["claude-code".to_string()]),
+                "codex+claude-code quota must exclude Claude Code primary because secondary Codex would be dropped"
+            );
+            let claude_only_quota = BTreeSet::from(["claude-code".to_string()]);
+            assert_eq!(
+                launch_incompatible_normal_intake_runtimes_with_quota(
+                    &simple_exec_plan,
+                    &[SupervisorRuntime::Codex, SupervisorRuntime::ClaudeCode],
+                    Some(&claude_only_quota),
+                ),
+                BTreeSet::from(["codex".to_string()]),
+                "claude-code-only quota must exclude unconfigured Codex primary"
+            );
+
+            // P2-2 thread-local operator quota binding propagation: capturing and
+            // installing `current_operator_quota_config_binding` restores the bound
+            // quota config inside concurrent assignment threads and restores prior
+            // thread-local state on drop.
+            std::fs::write(
+                quota_repo.join("thread-quota.json"),
+                serde_json::to_vec(&ds_quota_context.config)?,
+            )?;
+            {
+                let _bound_quota =
+                    super::super::bind_operator_quota_config(&quota_repo, "thread-quota.json")?;
+                let captured = super::super::current_operator_quota_config_binding();
+                assert!(captured.is_some());
+                let repo_for_thread = quota_repo.clone();
+                let observed_in_thread = std::thread::spawn(move || {
+                    assert!(super::super::current_operator_quota_config_binding().is_none());
+                    let _guard = super::super::install_operator_quota_config_binding(captured);
+                    let live = super::super::live_quota_context_for_run(&repo_for_thread)
+                        .expect("thread quota context lookup");
+                    live.map(|ctx| ctx.relative_path)
+                })
+                .join()
+                .expect("quota propagation test thread");
+                assert_eq!(observed_in_thread, Some(PathBuf::from("thread-quota.json")));
+            }
+            assert!(super::super::current_operator_quota_config_binding().is_none());
+
+            // P2-3 strict DeepSeek Worker exclusion under attached quota config:
+            // even when a pre-populated qualification Worker catalog already
+            // contains `"deepseek"`, attaching `{codex, deepseek}` quota must
+            // still mark `"deepseek"` forbidden on non-Researcher roles.
+            let ds_worker_override = DebugOverride {
+                candidate: CandidateKey {
+                    runtime: "deepseek".into(),
+                    model: "deepseek-v4-1-flash-quota".into(),
+                    effort: SelectorEffort::High,
+                },
+                requested_by: "supervisor_plan.role_models".into(),
+                reason: "qualification override under quota".into(),
+            };
+            let mut ds_qual_worker_input = selection_input_for_role(SelectionInputForRoleArgs {
+                role: AgentRole::Worker,
+                runtime: SupervisorRuntime::Codex,
+                catalog: &catalog,
+                advertised: &empty_advertised,
+                admission: &admission,
+                resolved_objective_profile: &objective,
+                quota_context: None,
+                quota_ledger: None,
+                account_observation: None,
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    prior_failed_choices: Vec::new(),
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    review_author_runtime: None,
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: Some(ds_worker_override),
+                history: None,
+            })?;
+            if !ds_qual_worker_input
+                .catalogs
+                .iter()
+                .any(|c| c.runtime == "deepseek")
+            {
+                let ds_qual_catalog = runtime_catalog_from_priors(
+                    "deepseek",
+                    &RuntimeModelCatalog::OperatorDeclared,
+                    &ds_qual_worker_input.task,
+                    &ds_qual_worker_input.priors,
+                )?;
+                ds_qual_worker_input.catalogs.push(ds_qual_catalog);
+                ds_qual_worker_input
+                    .constraints
+                    .allowed_runtimes
+                    .insert("deepseek".to_string());
+            }
+            ensure_configured_secondary_quota_parity(
+                &mut ds_qual_worker_input,
+                AgentRole::Worker,
+                Some(&ds_quota_context),
+            )?;
+            selection_preflight::apply_frozen_quota(
+                &mut ds_qual_worker_input,
+                SupervisorRuntime::Codex,
+                Some(&ds_quota_context),
+                Some(&ds_consumption_ledger),
+            )?;
+            assert!(
+                ds_qual_worker_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("deepseek"),
+                "attached quota config must enforce strict non-Researcher deepseek exclusion even with qualification catalog present"
+            );
+            let ds_qual_decision = selection::select(&ds_qual_worker_input)?;
+            assert_eq!(ds_qual_decision.status, DecisionStatus::FailClosed);
+
+            // P2-4 explicit role override with configured Vibe/Antigravity quota
+            // pools: specifying a Codex Worker override must keep Vibe and
+            // Antigravity catalogs present for exact quota parity while forbidding
+            // non-target runtimes so Codex wins cleanly.
+            let va_run_id = RunId::new("vibe-agy-override-quota-parity")?;
+            let _va_exec_guard = super::super::runtime_executables::bind_allowlist_for_test(
+                &quota_repo,
+                &va_run_id,
+                SupervisorRuntime::Codex,
+                &codex_bin,
+                &[
+                    (SupervisorRuntime::Vibe, make_exec("vibe-quota")?),
+                    (SupervisorRuntime::Antigravity, make_exec("agy-quota")?),
+                ],
+            )?;
+            let va_quota_config = crate::optimizer::quota_pools::QuotaConfig {
+                version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
+                pools: vec![
+                    EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("codex")?,
+                        account: AccountId::new("primary-codex")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(100),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    },
+                    EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("vibe")?,
+                        account: AccountId::new("secondary-vibe")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(100),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    },
+                    EntitlementDescriptor {
+                        runtime: RuntimeSlug::new("antigravity")?,
+                        account: AccountId::new("secondary-agy")?,
+                        pool_kind: PoolKind::SubscriptionIncluded,
+                        window: ResetWindow::None,
+                        nominal_capacity: NominalCapacity::Units(100),
+                        rate_limits: RateLimits::default(),
+                        priority_tier: None,
+                        exhaustion_behavior: ExhaustionBehavior::FailClosed,
+                        authorized_alternatives: Vec::new(),
+                        declared_list_price_microunits: None,
+                    },
+                ],
+            };
+            va_quota_config.validate()?;
+            let mut va_ledger = ConsumptionLedger::new();
+            for pool in &va_quota_config.pools {
+                va_ledger.record_delta(pool.key(), 0, 0, "va-rev-1")?;
+            }
+            let va_quota_context = LiveQuotaSelectionContext {
+                repo: quota_repo.clone(),
+                relative_path: PathBuf::from("va-quota.json"),
+                config: va_quota_config,
+            };
+            let codex_worker_override = DebugOverride {
+                candidate: CandidateKey {
+                    runtime: "codex".into(),
+                    model: FRONTIER_PROFILE_MODEL.into(),
+                    effort: SelectorEffort::High,
+                },
+                requested_by: "supervisor_plan.role_models".into(),
+                reason: "explicit Codex Worker override under multi-runtime quota".into(),
+            };
+            let mut va_override_input = selection_input_for_role(SelectionInputForRoleArgs {
+                role: AgentRole::Worker,
+                runtime: SupervisorRuntime::Codex,
+                catalog: &catalog,
+                advertised: &empty_advertised,
+                admission: &admission,
+                resolved_objective_profile: &objective,
+                quota_context: None,
+                quota_ledger: None,
+                account_observation: None,
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    prior_failed_choices: Vec::new(),
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    review_author_runtime: None,
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: Some(codex_worker_override),
+                history: None,
+            })?;
+            ensure_configured_secondary_quota_parity(
+                &mut va_override_input,
+                AgentRole::Worker,
+                Some(&va_quota_context),
+            )?;
+            selection_preflight::apply_frozen_quota(
+                &mut va_override_input,
+                SupervisorRuntime::Codex,
+                Some(&va_quota_context),
+                Some(&va_ledger),
+            )?;
+            let va_runtimes: BTreeSet<&str> = va_override_input
+                .catalogs
+                .iter()
+                .map(|c| c.runtime.as_str())
+                .collect();
+            assert_eq!(
+                va_runtimes,
+                BTreeSet::from(["codex", "vibe", "antigravity"]),
+                "explicit Codex override must preserve bound Vibe and Antigravity catalogs for quota parity"
+            );
+            assert!(va_override_input
+                .constraints
+                .forbidden_runtimes
+                .contains("vibe"));
+            assert!(va_override_input
+                .constraints
+                .forbidden_runtimes
+                .contains("antigravity"));
+            let va_override_decision = selection::select(&va_override_input)?;
+            assert_eq!(
+                va_override_decision
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("codex"),
+                "explicit Codex override must select Codex cleanly under codex+vibe+antigravity quota"
             );
         }
         Ok(())
@@ -17294,6 +17684,73 @@ pub(super) mod tests {
             "codex"
         );
         assert!(worker_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
+
+        // Case 3 (P2-1): Single execution Worker where BOTH Codex and Claude
+        // Code offer `low`/`high`/`xhigh` (so economics favor Claude Code), AND
+        // an operator quota config declares pools for both `codex` and
+        // `claude-code`. Selecting Claude Code as primary would drop secondary
+        // Codex before preflight and fail exact quota parity. Codex must win.
+        let dual_quota = crate::optimizer::quota_pools::QuotaConfig {
+            version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
+            pools: vec![
+                crate::optimizer::quota_pools::EntitlementDescriptor {
+                    runtime: crate::optimizer::ids::RuntimeSlug::new("codex")?,
+                    account: crate::optimizer::quota_pools::AccountId::new("primary-codex")?,
+                    pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
+                    window: crate::optimizer::quota_pools::ResetWindow::None,
+                    nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
+                    rate_limits: crate::optimizer::quota_pools::RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior:
+                        crate::optimizer::quota_pools::ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                },
+                crate::optimizer::quota_pools::EntitlementDescriptor {
+                    runtime: crate::optimizer::ids::RuntimeSlug::new("claude-code")?,
+                    account: crate::optimizer::quota_pools::AccountId::new("secondary-claude")?,
+                    pool_kind: crate::optimizer::quota_pools::PoolKind::SubscriptionIncluded,
+                    window: crate::optimizer::quota_pools::ResetWindow::None,
+                    nominal_capacity: crate::optimizer::quota_pools::NominalCapacity::Units(100),
+                    rate_limits: crate::optimizer::quota_pools::RateLimits::default(),
+                    priority_tier: None,
+                    exhaustion_behavior:
+                        crate::optimizer::quota_pools::ExhaustionBehavior::FailClosed,
+                    authorized_alternatives: Vec::new(),
+                    declared_list_price_microunits: None,
+                },
+            ],
+        };
+        dual_quota.validate()?;
+        std::fs::write(
+            repo.join("dual-quota.json"),
+            serde_json::to_vec(&dual_quota)?,
+        )?;
+        let _quota_guard = super::super::bind_operator_quota_config(&repo, "dual-quota.json")?;
+        let (selected_quota_worker, quota_worker_decision) =
+            select_normal_account_intake_with_assessment(
+                &worker_plan,
+                &frozen,
+                &observations_both_high,
+                &test_admission(),
+                &default_resolved_profile(),
+                None,
+                Some(&worker_assessment),
+            )?;
+        assert_eq!(
+            selected_quota_worker
+                .context(
+                    "Codex must win intake when quota config includes both codex and claude-code"
+                )?
+                .candidate()
+                .runtime,
+            "codex"
+        );
+        assert!(quota_worker_decision
             .normalized_input
             .constraints
             .forbidden_runtimes
