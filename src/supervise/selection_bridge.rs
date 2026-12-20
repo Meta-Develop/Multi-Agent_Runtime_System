@@ -3618,13 +3618,14 @@ fn selection_input_for_role_with_assessment(
     Ok(input)
 }
 
-/// Local-auth Codex has no CAM identity to put in an AccountObserveResult.
-/// Other providers' selected accounts must not displace its acquired catalog,
-/// including in the snapshot retained for retries. When the run explicitly or
-/// automatically binds secondary runtimes, retain their CAM account observations
-/// so they compete alongside LocalAuth Codex instead of being dropped. A
-/// configured authority with no primary selection remains a refusal rather than
-/// unmanaged admission.
+/// Primaries without a CAM account binding (local-auth Codex when no CAM
+/// authority socket is configured, plus Vibe, Antigravity, and DeepSeek which
+/// have no CAM provider mapping) have no primary `AccountObserveResult`.
+/// When the run binds secondary runtimes, retain their allowed CAM account
+/// observations so they compete alongside the primary instead of being dropped
+/// or causing a missing-primary-binding refusal. A configured CAM authority
+/// with no Codex primary selection remains a refusal rather than unmanaged
+/// admission.
 fn account_catalog_set_for_primary(
     runtime: SupervisorRuntime,
     accounts: &[(SupervisorRuntime, AccountObserveResult)],
@@ -3633,20 +3634,26 @@ fn account_catalog_set_for_primary(
         return Ok(accounts.to_vec());
     }
     #[cfg(target_os = "linux")]
-    if runtime == SupervisorRuntime::Codex {
-        if crate::account_authority::configured_cam_authority_socket().is_none() {
-            if super::runtime_executables::captured_binding().is_some() {
-                return Ok(accounts
-                    .iter()
-                    .filter(|(observed, _)| {
-                        *observed != runtime
-                            && super::runtime_executables::runtime_allowed(*observed)
-                    })
-                    .cloned()
-                    .collect());
-            }
-            return Ok(Vec::new());
+    let non_cam_primary = matches!(
+        runtime,
+        SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity | SupervisorRuntime::DeepSeek
+    ) || (runtime == SupervisorRuntime::Codex
+        && crate::account_authority::configured_cam_authority_socket().is_none());
+    #[cfg(target_os = "linux")]
+    if non_cam_primary {
+        if super::runtime_executables::captured_binding().is_some() {
+            return Ok(accounts
+                .iter()
+                .filter(|(observed, _)| {
+                    *observed != runtime && super::runtime_executables::runtime_allowed(*observed)
+                })
+                .cloned()
+                .collect());
         }
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    if runtime == SupervisorRuntime::Codex {
         bail!("configured CAM account catalog set is missing the selected primary runtime binding");
     }
     if accounts.is_empty() {
@@ -6047,10 +6054,13 @@ fn decision_for_assignment_role<'a>(
 ) -> Option<&'a SupervisorSelectionEvent> {
     decisions.iter().rev().find(|event| {
         event.role == role
-            && event
-                .assignment_id
-                .as_deref()
-                .is_none_or(|id| id == assignment_id)
+            && match event.parent_assignment_id.as_deref() {
+                Some(parent_id) => parent_id == assignment_id,
+                None => event
+                    .assignment_id
+                    .as_deref()
+                    .is_none_or(|id| id == assignment_id),
+            }
     })
 }
 
@@ -8757,19 +8767,24 @@ pub(super) mod tests {
         let _fixture_policy = bind_fixture_routing_policy()?;
         let catalog = codex_catalog()?;
         let mut plan = test_plan();
-        plan.assignments = vec![child_assignment("assignment-a")];
-        plan.assignments[0].worker_assignments = vec![WorkerAssignment {
-            id: "worker-a".to_string(),
-            role: AgentRole::Worker,
-            role_category: None,
-            selection_source: None,
-            assigned_paths: vec![PathBuf::from("README.md")],
-            semantic_symbols: Vec::new(),
-            semantic_modules: Vec::new(),
-            task: None,
-            environment_requirements: Vec::new(),
-            report_path: None,
-        }];
+        plan.assignments = vec![
+            child_assignment("assignment-a"),
+            child_assignment("assignment-b"),
+        ];
+        for assignment in &mut plan.assignments {
+            assignment.worker_assignments = vec![WorkerAssignment {
+                id: "worker-a".to_string(),
+                role: AgentRole::Worker,
+                role_category: None,
+                selection_source: None,
+                assigned_paths: vec![PathBuf::from("README.md")],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                task: None,
+                environment_requirements: Vec::new(),
+                report_path: None,
+            }];
+        }
         let resolution = initialize_supervisor_selection(
             &mut plan,
             SupervisorRuntime::Codex,
@@ -8783,12 +8798,24 @@ pub(super) mod tests {
             .find(|event| event.role == AgentRole::Worker)
             .context("initial Worker selector event")?
             .clone();
-        retry.assignment_id = Some("assignment-a".to_string());
+        // Production nested Worker capacity-retry events carry the child worker ID
+        // in assignment_id and the enclosing top-level parent ID in parent_assignment_id.
+        retry.assignment_id = Some("worker-a".to_string());
+        retry.parent_assignment_id = Some("assignment-a".to_string());
         retry.attempt = 2;
         retry.primary_cause = SupervisorSelectionEventCause::Retry;
         decisions.push(retry);
         let mut ledger =
             build_assignment_selection_ledger(&plan, &decisions, SupervisorRuntime::Codex);
+        let sibling_worker = ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "assignment-b" && entry.role == AgentRole::Worker)
+            .context("sibling Worker ledger entry")?;
+        assert_eq!(
+            sibling_worker.selection_source,
+            AssignmentSelectionSource::Automatic,
+            "nested Worker retry under assignment-a must not leak into sibling assignment-b's ledger"
+        );
         let before = ledger
             .iter()
             .find(|entry| entry.assignment_id == "assignment-a" && entry.role == AgentRole::Worker)
@@ -15499,6 +15526,37 @@ pub(super) mod tests {
             replay_runtimes.contains("codex") && replay_runtimes.contains("claude-code"),
             "retry replay must retain both LocalAuth codex and bound CAM claude-code catalogs, got {replay_runtimes:?}"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_cam_adapter_primaries_retain_bound_secondary_cam_accounts() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, repo) = super::super::tests::injected_repository();
+        let claude_observation =
+            qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high");
+        let accounts = vec![(SupervisorRuntime::ClaudeCode, claude_observation)];
+        for primary in [SupervisorRuntime::Vibe, SupervisorRuntime::Antigravity] {
+            let primary_bin = repo.join(format!("{}-bin", primary.as_str()));
+            let claude_bin = repo.join(format!("{}-claude-bin", primary.as_str()));
+            for path in [&primary_bin, &claude_bin] {
+                std::fs::write(path, b"#!/bin/sh\nexit 0\n")?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let run_id = RunId::new(format!("non-cam-{}-plus-claude", primary.as_str()))?;
+            let _binding = super::super::runtime_executables::bind_new(
+                &repo,
+                &run_id,
+                primary,
+                &primary_bin,
+                &[(SupervisorRuntime::ClaudeCode, claude_bin)],
+            )?;
+            let retained = account_catalog_set_for_primary(primary, &accounts)?;
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].0, SupervisorRuntime::ClaudeCode);
+        }
         Ok(())
     }
 }

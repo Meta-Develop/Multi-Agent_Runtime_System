@@ -229,12 +229,50 @@ fn same_role_assignment_shapes_enforce_cheap_lane_ceilings() -> Result<()> {
                     })
                     .collect::<Vec<_>>();
                 assert!(!cheap.is_empty());
+                let cheap_shape_rejected = cheap.iter().all(|candidate| {
+                    candidate.ineligibility_reasons.iter().any(|reason| {
+                        matches!(
+                            reason.code,
+                            selection::IneligibilityCode::TaskShapeNotAdvertised
+                                | selection::IneligibilityCode::LongContextProhibited
+                        )
+                    })
+                });
                 assert_eq!(
-                    cheap.iter().any(|candidate| candidate.eligible),
+                    !cheap_shape_rejected,
                     assignment.id == "tight",
-                    "{} {retry} {budget_signal:?}",
+                    "{} {retry} {budget_signal:?} task-shape ceiling",
                     assignment.id
                 );
+                let degraded_effort_capped = retry > 0
+                    && budget_signal == BudgetSignal::Degrade
+                    && decision
+                        .normalized_input
+                        .signals
+                        .previous_choice
+                        .as_ref()
+                        .is_some_and(|prior| prior.effort < SelectorEffort::Xhigh);
+                if degraded_effort_capped && assignment.id == "tight" {
+                    assert!(
+                        cheap.iter().all(|candidate| {
+                            !candidate.eligible
+                                && candidate.ineligibility_reasons.iter().any(|reason| {
+                                    reason.code == selection::IneligibilityCode::OperatorConstraint
+                                        && reason
+                                            .detail
+                                            .contains("forbids escalating to a higher effort")
+                                })
+                        }),
+                        "degraded retry must cap Xhigh cheap lane below prior effort"
+                    );
+                } else {
+                    assert_eq!(
+                        cheap.iter().any(|candidate| candidate.eligible),
+                        assignment.id == "tight",
+                        "{} {retry} {budget_signal:?}",
+                        assignment.id
+                    );
+                }
                 assert_eq!(
                     decision
                         .normalized_input
@@ -625,7 +663,8 @@ fn undeclared_assignment_shape_remains_unknown() -> Result<()> {
 }
 
 #[test]
-fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignments() -> Result<()> {
+fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignments() -> Result<()>
+{
     let _policy = bind_fixture_routing_policy()?;
     let (mut plan, shapes, _) = delegating_shape_fixture(false, true)?;
     let parent_id = plan.assignments[0].id.clone();
@@ -650,14 +689,15 @@ fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignme
     let mut budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
     budget_report.action = BudgetAction::Degrade;
     budget_report.reasons = vec![BudgetReason::SoftTokenCeilingReached];
-    let parent_policy = super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
-        initial.clone(),
-        &plan.assignments[0],
-        &budget_report,
-        &plan,
-        &catalog,
-        SupervisorRuntime::Codex,
-    )?;
+    let parent_policy =
+        super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
+            initial.clone(),
+            &plan.assignments[0],
+            &budget_report,
+            &plan,
+            &catalog,
+            SupervisorRuntime::Codex,
+        )?;
     assert_eq!(parent_policy.active_budget_signal, BudgetSignal::Degrade);
 
     let initial_worker_effort = parent_policy
@@ -681,7 +721,10 @@ fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignme
         &child_a,
         1,
     )?;
-    assert_eq!(isolated_retry[0].assignment_id.as_deref(), Some(child_a.as_str()));
+    assert_eq!(
+        isolated_retry[0].assignment_id.as_deref(),
+        Some(child_a.as_str())
+    );
     assert_eq!(
         isolated_retry[0]
             .provenance
@@ -724,7 +767,8 @@ fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignme
     let mut isolated_events = parent_policy.selector_decisions.clone();
     isolated_events.extend(isolated_retry);
     let mut manager_isolated = initial.clone();
-    manager_isolated.commit_completed_selection_events(SupervisorRuntime::Codex, &isolated_events)?;
+    manager_isolated
+        .commit_completed_selection_events(SupervisorRuntime::Codex, &isolated_events)?;
 
     let mut nested_events = parent_policy.selector_decisions.clone();
     nested_events.extend(nested_a_retry);
@@ -752,6 +796,10 @@ fn child_worker_capacity_retry_chains_commit_cleanly_and_reject_foreign_assignme
 fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identities() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let catalog = codex_catalog()?;
+    let mut multi_effort_codex =
+        CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+    multi_effort_codex.client_version = Some("0.179.0".to_string());
+    let multi_effort_catalog = RuntimeModelCatalog::Codex(multi_effort_codex);
 
     // 1. Legacy plan validated via AssignmentSelectionShapes::validate (no assignment_shape)
     //    must reject unregistered root IDs and standalone nested workers while accepting
@@ -779,7 +827,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
     let legacy_resolution = initialize_supervisor_selection_with_shapes(
         &mut legacy_plan,
         SupervisorRuntime::Codex,
-        &catalog,
+        &multi_effort_catalog,
         &test_admission(),
         &AdvertisedCatalogSet::empty(),
         Some(&default_resolved_profile()),
@@ -797,7 +845,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
     let legacy_retry = reselect_assignment_from_supplied_catalog_snapshot(
         &mut legacy_retry_state,
         SupervisorRuntime::Codex,
-        &catalog,
+        &multi_effort_catalog,
         &[AgentRole::ChildOrchestrator],
         1,
         BudgetSignal::Continue,
@@ -840,7 +888,7 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
     let legacy_nested = reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         &mut legacy_nested_state,
         SupervisorRuntime::Codex,
-        &catalog,
+        &multi_effort_catalog,
         &[AgentRole::Worker],
         1,
         BudgetSignal::Continue,
@@ -849,6 +897,17 @@ fn legacy_and_shaped_completion_reject_unregistered_or_mismatched_root_identitie
         Some("legacy-parent"),
         None,
     )?;
+    let legacy_nested_chosen = legacy_nested.decisions[0]
+        .1
+        .choice
+        .as_ref()
+        .context("legacy nested retry choice")?
+        .candidate
+        .clone();
+    assert_ne!(
+        legacy_nested_chosen, dispatched_worker,
+        "legacy nested retry must advance Worker choice so concurrent dispatch snapshot is exercised"
+    );
     let legacy_nested_event = SupervisorSelectionEvent {
         assignment_id: Some("legacy-worker".to_string()),
         parent_assignment_id: Some("legacy-parent".to_string()),
@@ -1345,8 +1404,16 @@ fn repeated_child_capacity_retries_across_enclosing_attempts_commit_and_reject_t
         3,
     )?;
     assert_eq!(
-        cycle1_retry[0].provenance.normalized_input.signals.previous_choice,
-        cycle2_retry[0].provenance.normalized_input.signals.previous_choice,
+        cycle1_retry[0]
+            .provenance
+            .normalized_input
+            .signals
+            .previous_choice,
+        cycle2_retry[0]
+            .provenance
+            .normalized_input
+            .signals
+            .previous_choice,
         "fresh enclosing attempts start from the same enclosing parent Worker choice"
     );
 
@@ -1393,7 +1460,10 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
     let _policy = bind_fixture_routing_policy()?;
     let (mut plan, shapes, _) = delegating_shape_fixture(false, true)?;
     let parent_id = plan.assignments[0].id.clone();
-    let catalog = codex_catalog()?;
+    let mut multi_effort_codex =
+        CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+    multi_effort_codex.client_version = Some("0.179.0".to_string());
+    let catalog = RuntimeModelCatalog::Codex(multi_effort_codex);
     let resolution = initialize_supervisor_selection_with_shapes(
         &mut plan,
         SupervisorRuntime::Codex,
@@ -1409,30 +1479,43 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
     )?;
     assert!(resolution.selection_preflight_failure.is_none());
     let initial = resolution.automatic_state.context("delegating state")?;
-    let mut report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
-    report.action = BudgetAction::Degrade;
-    report.reasons = vec![BudgetReason::SoftTokenCeilingReached];
-    let initial_policy =
+    // Start the parent at Medium (after a Continue retry at attempt 1), then enter
+    // budget degradation so weekly continuation (attempt 2) drops Medium -> Low (A -> B).
+    let continue_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+    let mut pre_continuation_policy =
         super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
             initial.clone(),
             &plan.assignments[0],
-            &report,
+            &continue_report,
             &plan,
             &catalog,
             SupervisorRuntime::Codex,
         )?;
-    assert_eq!(initial_policy.active_budget_signal, BudgetSignal::Degrade);
-    let initial_parent_choice = initial_policy
-        .selector_decisions
-        .iter()
-        .find(|event| event.role == AgentRole::ChildOrchestrator)
-        .and_then(|event| event.provenance.choice.as_ref())
-        .context("initial parent choice")?
+    let escalated_events = pre_continuation_policy.reselect(
+        SupervisorRuntime::Codex,
+        &catalog,
+        super::super::scheduler::SelectorReselectionRequest {
+            roles: &[AgentRole::ChildOrchestrator],
+            assignment_id: Some(&parent_id),
+            attempt: 1,
+            primary_cause: SupervisorSelectionEventCause::Retry,
+            retry_count: 1,
+            budget_signal: BudgetSignal::Continue,
+            environment_rejections: &[],
+        },
+    )?;
+    let initial_parent_choice = escalated_events[0]
+        .provenance
+        .choice
+        .as_ref()
+        .context("escalated parent choice A")?
         .candidate
         .clone();
+    assert_eq!(initial_parent_choice.effort, SelectorEffort::Medium);
+    pre_continuation_policy.active_budget_signal = BudgetSignal::Degrade;
 
-    // Weekly continuation reselects on a cloned policy (attempt 2): A -> B.
-    let mut continuation_policy = initial_policy.clone();
+    // Weekly continuation reselects on a cloned policy (attempt 2): A (Medium) -> B (Low).
+    let mut continuation_policy = pre_continuation_policy.clone();
     let continuation_events = continuation_policy.reselect_with_weekly_source(
         SupervisorRuntime::Codex,
         &catalog,
@@ -1442,7 +1525,7 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
             attempt: 2,
             primary_cause: SupervisorSelectionEventCause::Retry,
             retry_count: 1,
-            budget_signal: initial_policy.active_budget_signal,
+            budget_signal: pre_continuation_policy.active_budget_signal,
             environment_rejections: &[],
         },
         Some(SupervisorRuntime::Codex),
@@ -1463,10 +1546,18 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
             .as_ref(),
         Some(&initial_parent_choice)
     );
-    assert!(continuation_choice.effort <= initial_parent_choice.effort);
+    assert!(
+        continuation_choice.effort < initial_parent_choice.effort,
+        "degraded weekly continuation must drop effort below A ({initial_parent_choice:?} -> {continuation_choice:?})"
+    );
+    assert_ne!(
+        continuation_choice, initial_parent_choice,
+        "weekly continuation must select a distinct candidate B from A to exercise chain continuity"
+    );
 
     // Carrying continuation_policy into active_budget_policy ensures a subsequent
-    // corrective parent cycle (attempt 3) chains from B (never stale A) and commits cleanly.
+    // corrective parent cycle (attempt 3) chains from B (never stale A) and preserves
+    // B's degraded effort cap without restoring A's higher Medium cap.
     let mut carried_policy = continuation_policy;
     let corrective_events = carried_policy.reselect(
         SupervisorRuntime::Codex,
@@ -1502,7 +1593,8 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
         "degraded corrective retry after weekly continuation must not exceed continuation effort"
     );
 
-    let mut carried_batch = initial_policy.selector_decisions.clone();
+    let mut carried_batch = pre_continuation_policy.selector_decisions.clone();
+    carried_batch.extend(escalated_events.clone());
     carried_batch.extend(continuation_events.clone());
     carried_batch.extend(corrective_events);
     let mut manager_carried = initial.clone();
@@ -1514,12 +1606,8 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
     )?;
 
     // Contrast: dropping continuation_policy so corrective attempt 3 starts from stale A
-    // fails completion whenever B != A.
-    assert_ne!(
-        continuation_choice, initial_parent_choice,
-        "weekly continuation must select a distinct candidate B from A to exercise chain continuity"
-    );
-    let mut stale_policy = initial_policy.clone();
+    // fails completion because completion expects previous_choice == B.
+    let mut stale_policy = pre_continuation_policy.clone();
     let stale_corrective = stale_policy.reselect(
         SupervisorRuntime::Codex,
         &catalog,
@@ -1533,7 +1621,8 @@ fn weekly_continuation_carries_selected_policy_into_subsequent_corrective_cycle(
             environment_rejections: &[],
         },
     )?;
-    let mut stale_batch = initial_policy.selector_decisions.clone();
+    let mut stale_batch = pre_continuation_policy.selector_decisions.clone();
+    stale_batch.extend(escalated_events);
     stale_batch.extend(continuation_events);
     stale_batch.extend(stale_corrective);
     let mut manager_stale = initial;
