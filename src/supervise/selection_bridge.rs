@@ -681,6 +681,7 @@ pub(super) struct SupervisorAutomaticSelectionState {
     decisions: BTreeMap<AgentRole, SelectionProvenance>,
     base_forbidden_runtimes: BTreeMap<AgentRole, BTreeSet<String>>,
     base_pools: BTreeMap<AgentRole, Vec<RuntimePoolState>>,
+    planning_researcher_assignments: BTreeSet<String>,
     assignment_shapes: AssignmentSelectionShapes,
     history: Option<FrozenOutcomeHistory>,
     advertised: AdvertisedCatalogSet,
@@ -698,6 +699,7 @@ impl PartialEq for SupervisorAutomaticSelectionState {
         self.decisions == other.decisions
             && self.base_forbidden_runtimes == other.base_forbidden_runtimes
             && self.base_pools == other.base_pools
+            && self.planning_researcher_assignments == other.planning_researcher_assignments
             && self.assignment_shapes == other.assignment_shapes
             && self.history == other.history
             && self.advertised == other.advertised
@@ -1173,6 +1175,15 @@ fn initialize_supervisor_selection_with_task_binding(
     assignment_shapes: &AssignmentSelectionShapes,
 ) -> Result<SupervisorSelectionResolution> {
     let frozen_policy = crate::selection::routing_policy::current_routing_policy();
+    let planning_researcher_assignments: BTreeSet<String> = plan
+        .assignments
+        .iter()
+        .filter(|assignment| {
+            assignment.role == AgentRole::Researcher
+                && assignment.phase == AssignmentPhase::Planning
+        })
+        .map(|assignment| assignment.id.clone())
+        .collect();
     let routing_features =
         routing_features_with_task_binding(plan, assessment, frozen_policy.as_ref(), task_binding)?;
     if runtime == SupervisorRuntime::Fake {
@@ -1360,17 +1371,22 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
-            if role == AgentRole::Researcher {
-                enforce_researcher_launch_capable_selection(&mut input, quota_context.is_some());
-            }
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
-            if role == AgentRole::Researcher && assignment_shapes.has_any_researcher_source_inputs()
-            {
-                enforce_source_input_capable_researcher_selection(
-                    &mut input,
-                    quota_context.is_some(),
-                );
+            if role == AgentRole::Researcher {
+                enforce_researcher_launch_capable_selection(&mut input, quota_context.is_some());
+                if !planning_researcher_assignments.is_empty() {
+                    enforce_non_vibe_planning_researcher_selection(
+                        &mut input,
+                        quota_context.is_some(),
+                    );
+                }
+                if assignment_shapes.has_any_researcher_source_inputs() {
+                    enforce_source_input_capable_researcher_selection(
+                        &mut input,
+                        quota_context.is_some(),
+                    );
+                }
             }
             selection_preflight::apply_frozen_quota(
                 &mut input,
@@ -1552,6 +1568,7 @@ fn initialize_supervisor_selection_with_task_binding(
     if let Some(state) = automatic_state.as_mut() {
         state.base_forbidden_runtimes = base_forbidden_runtimes;
         state.base_pools = base_pools;
+        state.planning_researcher_assignments = planning_researcher_assignments;
         state.assignment_shapes = assignment_shapes.clone();
         state.history = history.cloned();
     }
@@ -1609,6 +1626,7 @@ impl SupervisorAutomaticSelectionState {
             decisions: by_role,
             base_forbidden_runtimes: BTreeMap::new(),
             base_pools: BTreeMap::new(),
+            planning_researcher_assignments: BTreeSet::new(),
             assignment_shapes: AssignmentSelectionShapes::default(),
             history: None,
             advertised,
@@ -2156,23 +2174,43 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             }
         }
         if constructed.len() != constructed_count {
-            let primary_pool = input
-                .pools
+            let missing_appended = constructed[constructed_count..]
                 .iter()
-                .find(|pool| pool.runtime == runtime_name(runtime))
+                .filter(|appended| {
+                    !input
+                        .pools
+                        .iter()
+                        .any(|existing| existing.runtime == appended.runtime)
+                })
                 .cloned()
-                .context("automatic selector replay has no primary admission pool")?;
-            for pool in pools_for_constructed_catalogs(
-                &constructed[constructed_count..],
-                runtime_name(runtime),
-                primary_pool,
-            ) {
-                if !input
+                .collect::<Vec<_>>();
+            if !missing_appended.is_empty() {
+                let template_pool = input
                     .pools
                     .iter()
-                    .any(|existing| existing.runtime == pool.runtime)
-                {
-                    input.pools.push(pool);
+                    .find(|pool| pool.runtime == runtime_name(runtime))
+                    .or_else(|| {
+                        state.base_pools.get(&role).and_then(|pools| {
+                            pools
+                                .iter()
+                                .find(|pool| pool.runtime == runtime_name(runtime))
+                        })
+                    })
+                    .or_else(|| input.pools.first())
+                    .cloned()
+                    .context("automatic selector replay has no admission pool template")?;
+                for pool in pools_for_constructed_catalogs(
+                    &missing_appended,
+                    runtime_name(runtime),
+                    template_pool,
+                ) {
+                    if !input
+                        .pools
+                        .iter()
+                        .any(|existing| existing.runtime == pool.runtime)
+                    {
+                        input.pools.push(pool);
+                    }
                 }
             }
         }
@@ -2188,9 +2226,17 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         input.catalogs = constructed;
         if role == AgentRole::Researcher {
             enforce_researcher_launch_capable_selection(&mut input, state.quota_context.is_some());
-        }
-        let researcher_requires_source_inputs = role == AgentRole::Researcher
-            && assignment_id.map_or_else(
+            let researcher_is_planning = assignment_id.map_or_else(
+                || !state.planning_researcher_assignments.is_empty(),
+                |id| state.planning_researcher_assignments.contains(id),
+            );
+            if researcher_is_planning {
+                enforce_non_vibe_planning_researcher_selection(
+                    &mut input,
+                    state.quota_context.is_some(),
+                );
+            }
+            let researcher_requires_source_inputs = assignment_id.map_or_else(
                 || state.assignment_shapes.has_any_researcher_source_inputs(),
                 |id| {
                     state
@@ -2198,11 +2244,12 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
                         .assignment_has_researcher_source_inputs(id)
                 },
             );
-        if researcher_requires_source_inputs {
-            enforce_source_input_capable_researcher_selection(
-                &mut input,
-                state.quota_context.is_some(),
-            );
+            if researcher_requires_source_inputs {
+                enforce_source_input_capable_researcher_selection(
+                    &mut input,
+                    state.quota_context.is_some(),
+                );
+            }
         }
         input.constraints.allow_debug_override = false;
         input.debug_override = None;
@@ -4332,6 +4379,32 @@ fn enforce_researcher_launch_capable_selection(
     let supports = |runtime: &str| {
         runtime_from_name(runtime).is_ok_and(SupervisorRuntime::supports_researcher_read_only)
     };
+    for catalog in &input.catalogs {
+        if !supports(&catalog.runtime) {
+            input
+                .constraints
+                .forbidden_runtimes
+                .insert(catalog.runtime.clone());
+        }
+    }
+    input
+        .constraints
+        .allowed_runtimes
+        .retain(|runtime| supports(runtime));
+    if !preserve_catalogs_for_quota {
+        input.catalogs.retain(|catalog| supports(&catalog.runtime));
+        input.pools.retain(|pool| supports(&pool.runtime));
+    }
+}
+
+/// Vibe read-only Researchers require `AssignmentPhase::Execution`
+/// (`vibe_worker::validate_assignment`), so planning-phase Researcher
+/// selection must forbid Vibe while leaving execution-phase siblings eligible.
+fn enforce_non_vibe_planning_researcher_selection(
+    input: &mut SelectionInput,
+    preserve_catalogs_for_quota: bool,
+) {
+    let supports = |runtime: &str| runtime != "vibe";
     for catalog in &input.catalogs {
         if !supports(&catalog.runtime) {
             input
@@ -15336,7 +15409,7 @@ pub(super) mod tests {
                 &codex_bin,
                 &[
                     (SupervisorRuntime::DeepSeek, deepseek_bin),
-                    (SupervisorRuntime::Grok, grok_bin),
+                    (SupervisorRuntime::Grok, grok_bin.clone()),
                 ],
             )?;
 
@@ -15476,6 +15549,149 @@ pub(super) mod tests {
                         candidate.candidate.runtime == "deepseek" && candidate.eligible
                     }),
                 "sibling Researcher without source_inputs must have an eligible deepseek candidate"
+            );
+            drop(_exec_guard);
+
+            // Excluded primary runtime (Grok) with bound eligible secondaries (Antigravity + Vibe):
+            // 1. Replay must not fail with "no primary admission pool" when Grok is excluded for Researcher.
+            // 2. Planning Researcher must forbid Vibe (execution-phase only) and select Antigravity.
+            // 3. Execution-phase Researcher sibling must keep Vibe eligible while keeping Grok forbidden.
+            let agy_bin = make_exec("agy")?;
+            let vibe_bin = make_exec("vibe")?;
+            let grok_primary_run = RunId::new("grok-primary-researcher-phase-test")?;
+            let _grok_exec_guard = super::super::runtime_executables::bind_allowlist_for_test(
+                &canonical_exec_dir,
+                &grok_primary_run,
+                SupervisorRuntime::Grok,
+                &grok_bin,
+                &[
+                    (SupervisorRuntime::Antigravity, agy_bin),
+                    (SupervisorRuntime::Vibe, vibe_bin),
+                ],
+            )?;
+            let mut phase_plan = test_plan();
+            phase_plan.assignments = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "researcher-planning",
+                    "role": "researcher",
+                    "phase": "planning",
+                    "task": "Analyze architecture during planning",
+                    "assigned_paths": ["README.md"]
+                }))?,
+                serde_json::from_value(serde_json::json!({
+                    "id": "researcher-execution",
+                    "role": "researcher",
+                    "phase": "execution",
+                    "task": "Inspect files during execution",
+                    "assigned_paths": ["README.md"]
+                }))?,
+            ];
+            let (phase_assessment, _, _) = fixture_task_assessment(&phase_plan)?;
+            let phase_resolution = initialize_supervisor_selection_with_shapes(
+                &mut phase_plan,
+                SupervisorRuntime::Grok,
+                &RuntimeModelCatalog::OperatorDeclared,
+                &test_admission(),
+                &advertised,
+                Some(&default_resolved_profile()),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&phase_assessment),
+                &AssignmentSelectionShapes::default(),
+            )?;
+            assert!(
+                phase_resolution.selection_preflight_failure.is_none(),
+                "Grok-primary Researcher preflight with Antigravity + Vibe must succeed: {:?}",
+                phase_resolution.selection_preflight_failure
+            );
+            let initial_researcher = phase_resolution
+                .decisions
+                .iter()
+                .find(|event| event.role == AgentRole::Researcher)
+                .context("initial Researcher decision")?;
+            assert_eq!(
+                initial_researcher
+                    .provenance
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("antigravity"),
+                "plan containing a planning Researcher must exclude both Grok and Vibe in initial preflight"
+            );
+            let mut phase_state = phase_resolution
+                .automatic_state
+                .context("phase automatic state")?;
+
+            let planning_reselect = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut phase_state,
+                SupervisorRuntime::Grok,
+                &RuntimeModelCatalog::OperatorDeclared,
+                &[AgentRole::Researcher],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("researcher-planning"),
+                None,
+            )?;
+            assert!(planning_reselect.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("vibe"));
+            assert!(planning_reselect.decisions[0]
+                .1
+                .normalized_input
+                .constraints
+                .forbidden_runtimes
+                .contains("grok"));
+            assert_eq!(
+                planning_reselect.decisions[0]
+                    .1
+                    .choice
+                    .as_ref()
+                    .map(|choice| choice.candidate.runtime.as_str()),
+                Some("antigravity"),
+                "planning Researcher must not select unlaunchable Vibe or Grok"
+            );
+
+            let execution_reselect = reselect_assignment_from_supplied_catalog_snapshot(
+                &mut phase_state,
+                SupervisorRuntime::Grok,
+                &RuntimeModelCatalog::OperatorDeclared,
+                &[AgentRole::Researcher],
+                0,
+                BudgetSignal::Continue,
+                &[],
+                Some("researcher-execution"),
+                None,
+            )?;
+            assert!(
+                !execution_reselect.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("vibe"),
+                "execution-phase Researcher sibling must keep Vibe allowed"
+            );
+            assert!(
+                execution_reselect.decisions[0]
+                    .1
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("grok"),
+                "Grok must stay forbidden even for execution-phase Researcher"
+            );
+            assert!(
+                execution_reselect.decisions[0]
+                    .1
+                    .candidate_set
+                    .iter()
+                    .any(|candidate| candidate.candidate.runtime == "vibe" && candidate.eligible),
+                "execution-phase Researcher sibling must retain eligible Vibe candidates"
             );
         }
         Ok(())
