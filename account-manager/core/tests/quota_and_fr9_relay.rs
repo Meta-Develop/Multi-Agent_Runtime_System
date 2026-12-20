@@ -968,9 +968,28 @@ fn account_observe_uses_single_bounded_codex_probe_and_enforces_deadline() {
     assert_eq!(content.snapshots.len(), 1);
     assert_eq!(content.plan_label.as_deref(), Some("plus"));
 
-    // An exhausted authority request deadline must fail closed without launching the probe.
+    // An exhausted adapter deadline must fail closed as a category failure without
+    // launching the probe (deterministic, independent of global registry lock contention).
+    let stored_meta = registry.account("codex-cli", "work").expect("stored meta");
     PROBE_CALLS.store(0, Ordering::SeqCst);
-    let timed_out = observe_selected_account_with_deadline(
+    let adapter_timed_out = adapter
+        .observe_account_with_deadline(
+            &stored_meta,
+            &std::collections::BTreeSet::from([ObserveCategory::Quota]),
+            None,
+            Some(Instant::now() + Duration::from_millis(10)),
+        )
+        .expect("adapter deadline exceeded surfaces as category failure");
+    assert_eq!(PROBE_CALLS.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        adapter_timed_out.quota.expect("quota").outcome,
+        ObservationOutcome::Failed { .. }
+    ));
+
+    // End-to-end exhausted authority request deadline must also fail closed without
+    // launching the probe (either busy at lease acquisition or category failure).
+    PROBE_CALLS.store(0, Ordering::SeqCst);
+    match observe_selected_account_with_deadline(
         &registry,
         &adapter,
         AccountObserveRequest {
@@ -979,13 +998,15 @@ fn account_observe_uses_single_bounded_codex_probe_and_enforces_deadline() {
         },
         None,
         Some(Instant::now() + Duration::from_millis(10)),
-    )
-    .expect("deadline exceeded surfaces as category failure");
+    ) {
+        Ok(timed_out) => assert!(matches!(
+            timed_out.quota.expect("quota").outcome,
+            ObservationOutcome::Failed { .. }
+        )),
+        Err(coding_agent_manager_lib::error::Error::AccountAuthorityBusy { .. }) => {}
+        Err(other) => panic!("unexpected error for exhausted deadline: {other:?}"),
+    }
     assert_eq!(PROBE_CALLS.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        timed_out.quota.expect("quota").outcome,
-        ObservationOutcome::Failed { .. }
-    ));
 
     // Generic adapters whose `plan_label_for_account` fails must surface Failed, not swallow it.
     struct PlanFailureAdapter;

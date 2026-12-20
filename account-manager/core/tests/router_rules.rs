@@ -1089,3 +1089,122 @@ fn malformed_reset_header_cannot_satisfy_quota_gated_route() {
         Err(RouteError::NoEligibleRoute)
     );
 }
+
+#[test]
+fn duplicate_numeric_quota_headers_cannot_admit_quota_gated_route() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use coding_agent_manager_lib::quota_cache::parse_rate_limit_headers;
+
+    let observed_at = OffsetDateTime::parse(
+        "2030-01-01T00:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("ts");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-ratelimit-limit-requests",
+        HeaderValue::from_static("100"),
+    );
+    headers.append(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("90"),
+    );
+    headers.append(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("0"),
+    );
+    let parsed = parse_rate_limit_headers(
+        &headers,
+        "acct-1",
+        Some("gpt-5"),
+        StatusCode::OK,
+        observed_at,
+    );
+    assert!(parsed.is_empty());
+
+    let mut router = RouterState::default();
+    let rules = vec![gated_rule("gpt-*", "codex-cli", "gpt-5", 0.8)];
+    let accounts = vec![account("codex-cli", "acct-1")];
+    let quotas = vec![available("codex-cli", parsed)];
+    assert_eq!(
+        router.select_next(&rules, &accounts, &quotas, "gpt-5", 0, observed_at),
+        Err(RouteError::NoEligibleRoute)
+    );
+}
+
+#[tokio::test]
+async fn routed_429_with_duplicate_retry_after_falls_back_to_sixty_second_cooldown() {
+    use axum::body::Body;
+    use axum::http::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Response::builder()
+                .status(429)
+                .header("content-type", "application/json")
+                .header("retry-after", "86400")
+                .header("retry-after", "10")
+                .body(Body::from(r#"{"error":{"message":"rate limited"}}"#))
+                .expect("429 response")
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let rules = vec![rule("gpt-*", "codex-cli", "gpt-5")];
+    let relay_target = RelayTarget::new(
+        &format!("http://{addr}/"),
+        WireFormat::OpenAiChatCompletions,
+    )
+    .expect("relay target")
+    .with_auth(RelayUpstreamAuth::bearer(Secret::new(
+        b"FAKE-dup-key".to_vec(),
+    )))
+    .expect("relay auth");
+    let target = RoutedRelayTarget::new("codex-cli", "acct-dup", relay_target).expect("target");
+    let relay = RelayServer::start_routed_with_settings(
+        ephemeral_relay(),
+        rules,
+        coding_agent_manager_lib::model::RelaySettings::default(),
+        vec![target],
+        quota_source(),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start routed relay");
+
+    let before = OffsetDateTime::now_utc();
+    let resp = routed_request(relay.status().port, "gpt-5").await;
+    let after = OffsetDateTime::now_utc();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().get("retry-after").is_none());
+    let deadline = cache
+        .throttle_until_at("codex-cli", "acct-dup", before)
+        .expect("fallback cooldown recorded");
+    assert!(
+        deadline >= before + time::Duration::seconds(55)
+            && deadline <= after + time::Duration::seconds(65),
+        "expected ~60s fallback cooldown rather than 86400s first header, got {deadline}"
+    );
+
+    relay.stop().await.expect("stop relay");
+    let _ = shutdown_tx.send(());
+    let _ = task.await;
+}

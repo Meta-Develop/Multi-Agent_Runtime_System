@@ -2458,22 +2458,15 @@ pub(super) fn select_authored_review_lens(
             .iter_mut()
             .find(|pool| pool.runtime == runtime.as_str()),
     ) {
-        if let Some(content) = observation
+        let (pressure_bp, reset_bp) = observation
             .quota
             .as_ref()
             .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
             .and_then(|category| category.content.as_ref())
-        {
-            if let Some((pressure_bp, reset_bp)) =
-                observed_quota_pressure_and_reset_basis_points(content)
-            {
-                pool.pool_pressure_basis_points = pressure_bp;
-                pool.reset_remaining_basis_points = reset_bp;
-            } else {
-                pool.pool_pressure_basis_points = 0;
-                pool.reset_remaining_basis_points = None;
-            }
-        }
+            .and_then(observed_quota_pressure_and_reset_basis_points)
+            .unwrap_or((0, None));
+        pool.pool_pressure_basis_points = pressure_bp;
+        pool.reset_remaining_basis_points = reset_bp;
         pool.observation_revision = format!(
             "account-observe-sha256:{}",
             crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(observation)?)
