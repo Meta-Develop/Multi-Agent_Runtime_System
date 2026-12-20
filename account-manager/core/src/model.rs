@@ -97,6 +97,10 @@ pub struct Account {
     pub is_incomplete: bool,
     /// RFC 3339 timestamp, when the adapter can determine one.
     pub expires_at: Option<String>,
+    /// Authority-assigned incarnation for registered stored accounts. Non-secret
+    /// fencing token so stale UI confirmations cannot delete a replacement account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_incarnation: Option<String>,
 }
 
 /// Durable lifecycle of application-owned account metadata.
@@ -153,7 +157,52 @@ pub struct LaunchedProcess {
     pub process_id: u32,
 }
 
-/// One user-authored routing rule, evaluated in list order (FR-7).
+/// Categorical reasoning effort accepted by OpenAI and Gemini targets (FR-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// User-authored reasoning/thinking policy (FR-9).
+///
+/// Mutually exclusive between categorical effort and explicit token budget so
+/// callers never supply contradictory settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ReasoningBudgetConfig {
+    Effort {
+        effort: ReasoningEffort,
+    },
+    BudgetTokens {
+        #[serde(rename = "budgetTokens")]
+        budget_tokens: u64,
+    },
+}
+
+/// Persisted user defaults for the local relay (FR-9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelaySettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_budget: Option<ReasoningBudgetConfig>,
+}
+
+/// One user-authored routing rule, evaluated in list order (FR-7, FR-9).
 ///
 /// A rule identifies a provider, not a credential. The native router resolves
 /// that provider to exactly one configured account before a request can be
@@ -169,6 +218,9 @@ pub struct RouteRule {
     pub target_model: String,
     /// Optional maximum consumed fraction, inclusive, in `0.0..=1.0`.
     pub max_utilization: Option<f32>,
+    /// Optional per-route reasoning budget/effort override (FR-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget: Option<ReasoningBudgetConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +246,11 @@ pub struct QuotaSnapshot {
     pub resets_at: Option<String>,
     pub captured_at: String,
     pub source: QuotaSource,
+    /// Authority-assigned incarnation of the account that produced this snapshot,
+    /// when known (non-secret). Lets UI surfaces reject predecessor observations
+    /// after concurrent account replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_incarnation: Option<String>,
 }
 
 /// Per-provider result of quota collection.
@@ -205,6 +262,13 @@ pub struct QuotaSnapshot {
 pub struct ProviderQuotaList {
     pub provider_id: String,
     pub plan_label: Option<String>,
+    /// Explicit owner account ID of `plan_label`, when established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_account_id: Option<String>,
+    /// Authority incarnation of `plan_account_id`, when `plan_label` belongs to a
+    /// registered stored account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_account_incarnation: Option<String>,
     pub snapshots: Vec<QuotaSnapshot>,
     pub outcome: QuotaListOutcome,
 }
@@ -418,6 +482,7 @@ mod tests {
             is_stored: true,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         };
         assert_eq!(
             serde_json::to_value(&stored).unwrap(),
@@ -446,6 +511,7 @@ mod tests {
             is_stored: false,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         };
         assert_eq!(
             serde_json::to_value(&live).unwrap(),
@@ -474,6 +540,7 @@ mod tests {
             is_stored: true,
             is_incomplete: true,
             expires_at: None,
+            account_incarnation: None,
         };
         assert_eq!(
             serde_json::to_value(&incomplete).unwrap(),
@@ -513,6 +580,8 @@ mod tests {
         let quota = ProviderQuotaList {
             provider_id: "codex-cli".to_string(),
             plan_label: None,
+            plan_account_id: None,
+            plan_account_incarnation: None,
             snapshots: Vec::new(),
             outcome: QuotaListOutcome::NoSignal,
         };
@@ -532,6 +601,8 @@ mod tests {
         let quota = ProviderQuotaList {
             provider_id: "example".to_string(),
             plan_label: Some("Example plan".to_string()),
+            plan_account_id: None,
+            plan_account_incarnation: None,
             snapshots: vec![QuotaSnapshot {
                 account_id: "work".to_string(),
                 model: Some("example-model".to_string()),
@@ -540,6 +611,7 @@ mod tests {
                 resets_at: Some("2030-01-01T00:00:00Z".to_string()),
                 captured_at: "2029-12-31T23:00:00Z".to_string(),
                 source: QuotaSource::LocalFile,
+                account_incarnation: None,
             }],
             outcome: QuotaListOutcome::Available,
         };

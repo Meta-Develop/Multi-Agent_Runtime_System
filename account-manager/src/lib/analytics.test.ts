@@ -211,11 +211,155 @@ describe('analytics pure helpers', () => {
       },
     ]
 
-    const summary = computeQuotaUtilizationSummary(quota)
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-18T00:05:00Z'),
+    )
     expect(summary.entries.map((entry) => entry.model)).toEqual([
       'jst-sooner',
       'utc-later',
     ])
+    // Distinct accounts with identical windows must produce unique keys and
+    // must not share an unowned provider-wide plan label.
+    expect(new Set(summary.entries.map((entry) => entry.key)).size).toBe(2)
+    expect(summary.entries.every((entry) => entry.planLabel === null)).toBe(
+      true,
+    )
+    // Expiring one account's snapshot must not reassign an ownerless plan label
+    // to the remaining account.
+    const afterOneExpired = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-18T01:30:00Z'),
+    )
+    expect(afterOneExpired.entries).toHaveLength(1)
+    expect(afterOneExpired.entries[0]?.planLabel).toBeNull()
+  })
+
+  it('attributes planLabel only to its explicit owner and drops expired snapshots', () => {
+    const quota: ProviderQuotaList[] = [
+      {
+        providerId: 'codex-cli',
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-work-2',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-2',
+            model: 'gpt-5',
+            utilization: 0.4,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'personal',
+            accountIncarnation: 'inc-personal-1',
+            model: 'gpt-5',
+            utilization: 0.2,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'expired',
+            accountIncarnation: 'inc-expired-1',
+            model: 'gpt-5',
+            utilization: 0.9,
+            windowLabel: '5h',
+            resetsAt: '2026-12-19T23:59:00Z',
+            capturedAt: '2026-12-19T19:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+    ]
+
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-20T00:05:00Z'),
+    )
+    expect(summary.entries).toHaveLength(2)
+    expect(summary.entries[0]?.accountId).toBe('work')
+    expect(summary.entries[0]?.planLabel).toBe('Pro')
+    expect(summary.entries[1]?.accountId).toBe('personal')
+    expect(summary.entries[1]?.planLabel).toBeNull()
+    expect(summary.entries[0]?.key).not.toBe(summary.entries[1]?.key)
+  })
+
+  it('distinguishes colliding same-ID incarnations and requires explicit plan ownership for incarnation-bearing rows', () => {
+    const quota: ProviderQuotaList[] = [
+      {
+        providerId: 'codex-cli',
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-work-2',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-1',
+            model: 'gpt-5',
+            utilization: 0.7,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-2',
+            model: 'gpt-5',
+            utilization: 0.3,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+      {
+        providerId: 'claude-code',
+        planLabel: 'Max',
+        // Missing explicit planAccountId on an incarnation-bearing observation must fail closed.
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'solo',
+            accountIncarnation: 'ambient:0123456789abcdef',
+            model: 'claude-sonnet',
+            utilization: 0.2,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'header',
+          },
+        ],
+      },
+    ]
+
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-20T00:05:00Z'),
+    )
+    expect(summary.entries).toHaveLength(3)
+    const oldWork = summary.entries.find(
+      (entry) => entry.accountIncarnation === 'inc-work-1',
+    )
+    const newWork = summary.entries.find(
+      (entry) => entry.accountIncarnation === 'inc-work-2',
+    )
+    const solo = summary.entries.find((entry) => entry.accountId === 'solo')
+
+    expect(oldWork?.incarnationTag).toBe('#inc-work-1')
+    expect(newWork?.incarnationTag).toBe('#inc-work-2')
+    expect(oldWork?.planLabel).toBeNull()
+    expect(newWork?.planLabel).toBe('Pro')
+    expect(solo?.incarnationTag).toBeNull()
+    expect(solo?.planLabel).toBeNull()
   })
 
   it('sorts quota utilization and preserves honest no-signal and failed outcomes', () => {
@@ -266,7 +410,10 @@ describe('analytics pure helpers', () => {
       },
     ]
 
-    const summary = computeQuotaUtilizationSummary(quota)
+    const summary = computeQuotaUtilizationSummary(
+      quota,
+      Date.parse('2026-12-18T14:00:00Z'),
+    )
     expect(summary.entries).toHaveLength(2)
     expect(summary.entries[0]?.usedPercent).toBe(82)
     expect(summary.entries[0]?.remainingPercent).toBe(18)

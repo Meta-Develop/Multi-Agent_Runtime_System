@@ -2458,16 +2458,15 @@ pub(super) fn select_authored_review_lens(
             .iter_mut()
             .find(|pool| pool.runtime == runtime.as_str()),
     ) {
-        if let Some(content) = observation
+        let (pressure_bp, reset_bp) = observation
             .quota
             .as_ref()
             .filter(|category| matches!(category.outcome, ObservationOutcome::Observed))
             .and_then(|category| category.content.as_ref())
-        {
-            let (pressure_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(content);
-            pool.pool_pressure_basis_points = pressure_bp;
-            pool.reset_remaining_basis_points = reset_bp;
-        }
+            .and_then(observed_quota_pressure_and_reset_basis_points)
+            .unwrap_or((0, None));
+        pool.pool_pressure_basis_points = pressure_bp;
+        pool.reset_remaining_basis_points = reset_bp;
         pool.observation_revision = format!(
             "account-observe-sha256:{}",
             crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(observation)?)
@@ -4285,16 +4284,22 @@ fn account_observation_primary_pool(
         .context("failed to normalize account observation for selection")?;
     let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
-            let (pressure, reset_remaining) = category
+            match category
                 .content
                 .as_ref()
-                .map(observed_quota_pressure_and_reset_basis_points)
-                .unwrap_or((0, None));
-            (
-                pressure,
-                reset_remaining,
-                "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
-            )
+                .and_then(observed_quota_pressure_and_reset_basis_points)
+            {
+                Some((pressure, reset_remaining)) => (
+                    pressure,
+                    reset_remaining,
+                    "account observation supplies utilization as pool pressure only; unit remaining, consumption, and marginal price were not projected",
+                ),
+                None => (
+                    0,
+                    None,
+                    "supervisor admission supplies a bounded active-runtime inflight pool; observed quota snapshots were expired",
+                ),
+            }
         }
         _ => (
             0,
@@ -4327,11 +4332,51 @@ fn account_observation_primary_pool(
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
+const MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS: i64 = 15 * 60;
+
+#[cfg(any(target_os = "linux", test))]
+fn quota_snapshot_is_fresh_at(
+    resets_at: Option<&str>,
+    captured_at: &str,
+    now_unix_secs: i64,
+) -> bool {
+    if let Some(raw_reset) = resets_at {
+        return parse_quota_rfc3339_seconds(raw_reset)
+            .is_some_and(|reset_secs| reset_secs > now_unix_secs);
+    }
+    let Some(captured_secs) = parse_quota_rfc3339_seconds(captured_at) else {
+        return false;
+    };
+    now_unix_secs.saturating_sub(captured_secs) <= MAX_QUOTA_SNAPSHOT_AGE_WITHOUT_RESET_SECS
+}
+
 #[cfg(target_os = "linux")]
-fn observed_quota_pressure_and_reset_basis_points(quota: &QuotaObservation) -> (u16, Option<u16>) {
+fn observed_quota_pressure_and_reset_basis_points(
+    quota: &QuotaObservation,
+) -> Option<(u16, Option<u16>)> {
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0);
+    observed_quota_pressure_and_reset_basis_points_at(quota, now_unix_secs)
+}
+
+#[cfg(target_os = "linux")]
+fn observed_quota_pressure_and_reset_basis_points_at(
+    quota: &QuotaObservation,
+    now_unix_secs: i64,
+) -> Option<(u16, Option<u16>)> {
     quota
         .snapshots
         .iter()
+        .filter(|snapshot| {
+            quota_snapshot_is_fresh_at(
+                snapshot.resets_at.as_deref(),
+                &snapshot.captured_at,
+                now_unix_secs,
+            )
+        })
         .map(|snapshot| {
             let scaled = (f64::from(snapshot.utilization) * 10_000.0).round();
             let raw_bp = if scaled.is_finite() {
@@ -4347,7 +4392,6 @@ fn observed_quota_pressure_and_reset_basis_points(quota: &QuotaObservation) -> (
             (raw_bp, reset_bp)
         })
         .max_by_key(|&(raw_bp, reset_bp)| effective_window_pressure_bp(raw_bp, reset_bp))
-        .unwrap_or((0, None))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -4380,13 +4424,24 @@ fn snapshot_reset_remaining_basis_points(
 #[cfg(any(target_os = "linux", test))]
 fn parse_quota_window_seconds(label: &str) -> Option<i64> {
     let trimmed = label.trim().to_ascii_lowercase();
-    let (digits, multiplier) = if let Some(v) = trimmed.strip_suffix('m') {
+    // Accept optional `<limit_id>:` prefixes emitted by multi-bucket providers
+    // such as Codex (`codex:5h`, `codex_mini:7d`) while rejecting empty prefixes.
+    let duration_part = match trimmed.rsplit_once(':') {
+        Some((prefix, suffix)) => {
+            if prefix.trim().is_empty() {
+                return None;
+            }
+            suffix.trim()
+        }
+        None => trimmed.as_str(),
+    };
+    let (digits, multiplier) = if let Some(v) = duration_part.strip_suffix('m') {
         (v, 60_i64)
-    } else if let Some(v) = trimmed.strip_suffix('h') {
+    } else if let Some(v) = duration_part.strip_suffix('h') {
         (v, 3_600_i64)
-    } else if let Some(v) = trimmed.strip_suffix('d') {
+    } else if let Some(v) = duration_part.strip_suffix('d') {
         (v, 86_400_i64)
-    } else if let Some(v) = trimmed.strip_suffix('w') {
+    } else if let Some(v) = duration_part.strip_suffix('w') {
         (v, 7 * 86_400_i64)
     } else {
         return None;
@@ -13837,6 +13892,8 @@ pub(super) mod tests {
     #[test]
     fn account_observe_observed_quota_projects_utilization_without_price() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
+        let captured_at =
+            crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
         let observation = account_observe_result(
             "codex-cli",
             observed_sol_high_xhigh(),
@@ -13847,8 +13904,9 @@ pub(super) mod tests {
                     utilization: 0.25,
                     window_label: Some("5h".to_string()),
                     resets_at: None,
-                    captured_at: "2026-09-19T00:00:00Z".to_string(),
+                    captured_at,
                     source: coding_agent_manager_lib::model::QuotaSource::LocalFile,
+                    account_incarnation: None,
                 }],
                 plan_label: None,
             })),
@@ -13873,6 +13931,8 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn account_observe_quota_does_not_become_environment_microunits() -> Result<()> {
+        let captured_at =
+            crate::orchestration_event::format_rfc3339_utc(std::time::SystemTime::now())?;
         let observed_zero = account_observe_result(
             "codex-cli",
             observed_sol_high_xhigh(),
@@ -13883,8 +13943,9 @@ pub(super) mod tests {
                     utilization: 0.0,
                     window_label: Some("5h".to_string()),
                     resets_at: None,
-                    captured_at: "2026-09-19T00:00:00Z".to_string(),
+                    captured_at,
                     source: coding_agent_manager_lib::model::QuotaSource::LocalFile,
+                    account_incarnation: None,
                 }],
                 plan_label: None,
             })),
@@ -14239,5 +14300,97 @@ pub(super) mod tests {
             .max_by_key(|&(raw, reset)| effective_window_pressure_bp(raw, reset))
             .unwrap();
         assert_eq!(winner, (8_500, Some(9_500)));
+
+        // Multi-bucket Codex window labels (`codex:5h`, `codex_mini:7d`) must parse
+        // identically to bare durations for reset-aware pressure calculations, while
+        // empty prefixes (`:5h`) and malformed suffixes fail closed.
+        assert_eq!(parse_quota_window_seconds("codex:5h"), Some(18_000));
+        assert_eq!(parse_quota_window_seconds("codex_mini:7d"), Some(604_800));
+        assert_eq!(parse_quota_window_seconds("codex:30m"), Some(1_800));
+        assert_eq!(parse_quota_window_seconds(":5h"), None);
+        assert_eq!(parse_quota_window_seconds("codex:abc"), None);
+        assert_eq!(
+            snapshot_reset_remaining_basis_points(
+                Some("2026-12-19T00:15:00Z"),
+                "2026-12-19T00:00:00Z",
+                Some("codex:5h"),
+            ),
+            Some(500)
+        );
+        assert_eq!(
+            snapshot_reset_remaining_basis_points(
+                Some("2026-12-25T15:36:00Z"),
+                "2026-12-19T00:00:00Z",
+                Some("codex_mini:7d"),
+            ),
+            Some(9_500)
+        );
+
+        // Freshness predicate matches cache/router rules: expired explicit reset or
+        // reset-less snapshots older than 15 minutes are rejected.
+        let now = parse_quota_rfc3339_seconds("2026-12-19T00:20:00Z").unwrap();
+        assert!(!quota_snapshot_is_fresh_at(
+            Some("2026-12-19T00:19:59Z"),
+            "2026-12-19T00:19:00Z",
+            now,
+        ));
+        assert!(quota_snapshot_is_fresh_at(
+            Some("2026-12-19T00:20:01Z"),
+            "2026-12-19T00:00:00Z",
+            now,
+        ));
+        assert!(!quota_snapshot_is_fresh_at(
+            None,
+            "2026-12-19T00:04:59Z",
+            now,
+        ));
+        assert!(quota_snapshot_is_fresh_at(
+            None,
+            "2026-12-19T00:05:00Z",
+            now,
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codex_adapter_rate_limit_output_feeds_scheduler_reset_pressure() -> Result<()> {
+        fn sample_codex_probe(_codex_home: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let reset_5h = now_epoch + 1_800; // 10% of 5h remaining
+            let reset_7d = now_epoch + 544_320; // 90% of 7d remaining
+            Ok(format!(
+                "{{\"id\":2,\"result\":{{\"rateLimitsByLimitId\":{{\
+                \"codex\":{{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{{\"usedPercent\":90,\"windowDurationMins\":300,\"resetsAt\":{reset_5h}}}}},\
+                \"codex_mini\":{{\"limitId\":\"codex_mini\",\"planType\":\"pro\",\"secondary\":{{\"usedPercent\":80,\"windowDurationMins\":10080,\"resetsAt\":{reset_7d}}}}}\
+                }}}}}}\n"
+            )
+            .into_bytes())
+        }
+
+        let dir = tempfile::tempdir()?;
+        let codex_dir = dir.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir)?;
+        std::fs::write(
+            codex_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok","account_id":"acct_1"}}"#,
+        )?;
+        let adapter =
+            coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter::with_home(dir.path())
+                .with_quota_runner(sample_codex_probe);
+        let (snapshots, plan_label) = adapter.quota_and_plan()?;
+        assert_eq!(snapshots.len(), 2);
+        let observation = QuotaObservation {
+            snapshots,
+            plan_label,
+        };
+        let (raw_bp, reset_bp) = observed_quota_pressure_and_reset_basis_points(&observation)
+            .context("fresh observed quota snapshots")?;
+        // 80% used with ~90% of 7d left (~72% effective) must beat 90% used with ~10% of 5h left (~9% effective).
+        assert_eq!(raw_bp, 8_000);
+        assert!(reset_bp.is_some_and(|bp| bp >= 8_500 && bp <= 9_500));
+        Ok(())
     }
 }

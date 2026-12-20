@@ -235,8 +235,10 @@ mod tests {
                 &adapter_for_registry(&registry)?,
                 &account,
             )?)?;
-            std::fs::create_dir_all(&home)?;
-            std::fs::write(home.join("auth.json"), b"synthetic-lifecycle-material")?;
+            std::fs::write(
+                home.join("auth.json"),
+                br#"{"tokens":{"access_token":"synthetic-lifecycle-material","account_id":"acct-work"}}"#,
+            )?;
             exercise(
                 &registry,
                 CODEX_CLI_PROVIDER_ID,
@@ -245,9 +247,14 @@ mod tests {
                     let authority =
                         finish_codex_launch_authority(&registry, &frozen, None, Some(admission))?;
                     let material = authority.launch.construct(|| {
-                        Ok(std::fs::read_to_string(
+                        let raw = std::fs::read_to_string(
                             authority.managed_codex_home().join("auth.json"),
-                        )?)
+                        )?;
+                        let doc: serde_json::Value = serde_json::from_str(&raw)?;
+                        Ok(doc["tokens"]["access_token"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string())
                     })?;
                     Ok((authority, material))
                 },
@@ -274,6 +281,17 @@ mod tests {
                     StoredAccountMaterial::VendorHome,
                 )
                 .unwrap();
+            let managed_home = root
+                .path()
+                .join("accounts")
+                .join(CODEX_CLI_PROVIDER_ID)
+                .join(account);
+            std::fs::create_dir_all(&managed_home).unwrap();
+            std::fs::write(
+                managed_home.join("auth.json"),
+                format!(r#"{{"tokens":{{"access_token":"FAKE-{account}-oauth","account_id":"acct-{account}"}}}}"#),
+            )
+            .unwrap();
             registry
                 .complete_add(CODEX_CLI_PROVIDER_ID, account)
                 .unwrap();
