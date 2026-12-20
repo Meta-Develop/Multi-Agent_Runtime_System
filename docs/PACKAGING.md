@@ -132,7 +132,7 @@ apply.
 From a checkout of this repository:
 
 ```bash
-nix profile install path:$PWD#mars
+nix profile install .#mars
 mars --version
 ```
 
@@ -146,7 +146,7 @@ nix profile install github:Meta-Develop/Multi-Agent_Runtime_System#mars
 One-shot execution without a profile install:
 
 ```bash
-nix run path:$PWD -- --version
+nix run . -- --version
 ```
 
 A NixOS or Home Manager configuration can take the same package from this
