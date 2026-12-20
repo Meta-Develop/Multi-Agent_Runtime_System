@@ -3543,6 +3543,54 @@ fn assignment_specific_worker_role_binding(
         .iter()
         .filter(|entry| entry.role == AgentRole::Worker)
     {
+        if let Some((parent_id, worker_id)) =
+            entry.assignment_id.split_once("::").filter(|(p, w)| {
+                plan.assignments.iter().any(|assignment| {
+                    assignment.id == *p
+                        && assignment
+                            .worker_assignments
+                            .iter()
+                            .any(|worker| worker.id == *w)
+                })
+            })
+        {
+            let latest_parent_cycle_start =
+                super::selection_bridge::latest_parent_cycle_start_for_worker(
+                    selection_decisions,
+                    parent_id,
+                );
+            let matching_sibling_event = selection_decisions.iter().rev().any(|event| {
+                if event.role != AgentRole::Worker
+                    || event.attempt != entry.attempt
+                    || event.provenance.status != crate::selection::DecisionStatus::Selected
+                    || event.provenance.choice.is_none()
+                {
+                    return false;
+                }
+                match event.parent_assignment_id.as_deref() {
+                    Some(event_parent) => {
+                        event_parent == parent_id
+                            && event.assignment_id.as_deref() == Some(worker_id)
+                            && latest_parent_cycle_start
+                                .is_none_or(|cycle_start| event.attempt >= cycle_start)
+                    }
+                    None => event
+                        .assignment_id
+                        .as_deref()
+                        .is_none_or(|id| id == parent_id),
+                }
+            });
+            if matching_sibling_event {
+                if let (Some(runtime), Some(model), Some(effort)) = (
+                    entry.selected_runtime.clone(),
+                    entry.selected_model.clone(),
+                    entry.selected_reasoning_effort.clone(),
+                ) {
+                    observed.insert((runtime, model, effort));
+                }
+            }
+            continue;
+        }
         let latest_parent_cycle_start =
             super::selection_bridge::latest_parent_cycle_start_for_worker(
                 selection_decisions,
@@ -13050,7 +13098,7 @@ mod selection_policy_tests {
         cycle1_with_cont.extend(cycle1_worker_retry.clone());
         cycle1_with_cont.extend(cycle1_continuation);
         let cycle1_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
-            &plan,
+            &single_worker_plan,
             &cycle1_with_cont,
             SupervisorRuntime::Codex,
         );
@@ -13143,7 +13191,7 @@ mod selection_policy_tests {
         cycle2_with_worker_retry.extend(cycle2_worker_retry);
         let cycle2_retried_ledger =
             super::super::selection_bridge::build_assignment_selection_ledger(
-                &plan,
+                &single_worker_plan,
                 &cycle2_with_worker_retry,
                 SupervisorRuntime::Codex,
             );
@@ -13180,6 +13228,38 @@ mod selection_policy_tests {
             &plan,
             &cycle2_with_worker_retry,
             SupervisorRuntime::Codex,
+        );
+        let worker_a_row = mixed_ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "parent-a::worker-a" && entry.role == AgentRole::Worker
+            })
+            .context("mixed-effort ledger must retain sibling worker-a row")?;
+        assert_eq!(
+            worker_a_row.selection_source,
+            AssignmentSelectionSource::Retry
+        );
+        assert_eq!(
+            worker_a_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+        let worker_b_row = mixed_ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "parent-a::worker-b" && entry.role == AgentRole::Worker
+            })
+            .context("mixed-effort ledger must retain sibling worker-b baseline row")?;
+        assert_eq!(
+            worker_b_row.selection_source,
+            AssignmentSelectionSource::Automatic
+        );
+        assert_eq!(
+            worker_b_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            ))
         );
         let mixed_aggregate = assignment_specific_worker_role_binding(
             &plan,
