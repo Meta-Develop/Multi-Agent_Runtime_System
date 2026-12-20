@@ -835,8 +835,33 @@ impl StoredAccountRegistry {
         &self,
         expected: &SelectedAccountBinding,
     ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
-        let _process = in_process_guard()?;
-        let _registry = RegistryFileLock::acquire(&self.path)?;
+        self.acquire_selected_use_snapshot_impl(expected, None)
+    }
+
+    /// Freeze metadata with selection validation and lease acquisition bounded by
+    /// an absolute `deadline`, returning [`Error::AccountAuthorityBusy`] if an
+    /// exclusive lock/lease prevents acquisition before `deadline`.
+    pub(crate) fn acquire_selected_use_snapshot_with_deadline(
+        &self,
+        expected: &SelectedAccountBinding,
+        deadline: std::time::Instant,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        self.acquire_selected_use_snapshot_impl(expected, Some(deadline))
+    }
+
+    fn acquire_selected_use_snapshot_impl(
+        &self,
+        expected: &SelectedAccountBinding,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let _process = match deadline {
+            Some(deadline) => in_process_guard_until(deadline)?,
+            None => in_process_guard()?,
+        };
+        let _registry = match deadline {
+            Some(deadline) => RegistryFileLock::acquire_until(&self.path, deadline)?,
+            None => RegistryFileLock::acquire(&self.path)?,
+        };
         let document = self.read_document_under_lock()?;
         let binding = selected_binding_from_document(&document, &expected.provider_id)
             .ok_or_else(|| Error::NoSelectedAccount(expected.provider_id.clone()))?;
@@ -873,7 +898,12 @@ impl StoredAccountRegistry {
                 account_id: expected.account_id.clone(),
             });
         }
-        let lease = SelectedUseLease::acquire_while_registry_held(&self.path, expected)?;
+        let lease = match deadline {
+            Some(deadline) => {
+                SelectedUseLease::acquire_while_registry_held_until(&self.path, expected, deadline)?
+            }
+            None => SelectedUseLease::acquire_while_registry_held(&self.path, expected)?,
+        };
         Ok((lease, account.clone()))
     }
 
@@ -1102,6 +1132,28 @@ fn in_process_guard() -> Result<MutexGuard<'static, ()>> {
             "stored-account metadata lock is poisoned",
         ))
     })
+}
+
+fn in_process_guard_until(deadline: std::time::Instant) -> Result<MutexGuard<'static, ()>> {
+    loop {
+        match STORED_ACCOUNTS_IN_PROCESS_LOCK.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::AccountAuthorityBusy {
+                        reason: "stored-account in-process registry lock timed out".to_string(),
+                    });
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(Error::Io(std::io::Error::other(
+                    "stored-account metadata lock is poisoned",
+                )));
+            }
+        }
+    }
 }
 
 fn verify_pending_login_target(

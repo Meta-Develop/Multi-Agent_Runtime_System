@@ -55,6 +55,9 @@ export function planLabelForAccount(
       ? result.planLabel
       : null
   }
+  if (normalizeRegisteredIncarnation(account.accountIncarnation) !== null) {
+    return null
+  }
   const fallbackOwner = providerHasSelected
     ? account.isSelectedForLaunch
     : account.isActive

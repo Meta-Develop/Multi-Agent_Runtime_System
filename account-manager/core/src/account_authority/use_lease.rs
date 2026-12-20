@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 
@@ -56,20 +57,31 @@ impl SelectedUseLease {
         metadata_path: &Path,
         binding: &SelectedAccountBinding,
     ) -> Result<Self> {
-        Self::acquire(metadata_path, binding, false)
+        Self::acquire(metadata_path, binding, false, None)
+    }
+
+    /// Acquire a shared lease bounded by an absolute `deadline`, returning
+    /// [`Error::AccountAuthorityBusy`] if an exclusive lease outlives `deadline`.
+    pub(crate) fn acquire_while_registry_held_until(
+        metadata_path: &Path,
+        binding: &SelectedAccountBinding,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::acquire(metadata_path, binding, false, Some(deadline))
     }
 
     pub(crate) fn acquire_exclusive_while_registry_held(
         metadata_path: &Path,
         binding: &SelectedAccountBinding,
     ) -> Result<Self> {
-        Self::acquire(metadata_path, binding, true)
+        Self::acquire(metadata_path, binding, true, None)
     }
 
     fn acquire(
         metadata_path: &Path,
         binding: &SelectedAccountBinding,
         exclusive: bool,
+        deadline: Option<Instant>,
     ) -> Result<Self> {
         let path = use_lock_path(metadata_path, binding)?;
         if let Some(parent) = path.parent() {
@@ -78,6 +90,20 @@ impl SelectedUseLease {
         let file = open_or_create_use_lock_file(&path)?;
         let result = if exclusive {
             FileExt::try_lock_exclusive(&file)
+        } else if let Some(deadline) = deadline {
+            loop {
+                match FileExt::try_lock_shared(&file) {
+                    Ok(()) => break Ok(()),
+                    Err(source) if is_lock_contention(&source) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break Err(source);
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                    }
+                    Err(source) => break Err(source),
+                }
+            }
         } else {
             FileExt::lock_shared(&file)
         };

@@ -157,10 +157,179 @@ describe('Dashboard quota visibility', () => {
     expect(
       within(card).getByText(/current remaining quota is unverified/i),
     ).toBeVisible()
-    expect(within(card).getByTitle(resetsAt)).toHaveAttribute(
+    const snapshotList = within(card).getByRole('list', {
+      name: 'Sourced quota snapshots',
+    })
+    expect(within(snapshotList).getByTitle(resetsAt)).toHaveAttribute(
       'dateTime',
       resetsAt,
     )
+    expect(within(card).getByText(/Next reset/i)).toBeVisible()
+    expect(within(card).getAllByTitle(resetsAt)).toHaveLength(2)
+  })
+
+  it('shows per-window resets and earliest Next reset in both window orders and views', async () => {
+    const user = userEvent.setup()
+    const provider = CODEX_PROVIDER
+    const capturedAt = new Date(Date.now() - 60_000).toISOString()
+    const fiveHourReset = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
+    const sevenDayReset = new Date(
+      Date.now() + 7 * 24 * 60 * 60_000,
+    ).toISOString()
+
+    for (const orderedSnapshots of [
+      [
+        {
+          accountId: 'work',
+          accountIncarnation: 'inc-work',
+          model: 'codex',
+          utilization: 0.4,
+          windowLabel: 'codex:7d',
+          resetsAt: sevenDayReset,
+          capturedAt,
+          source: 'api' as const,
+        },
+        {
+          accountId: 'work',
+          accountIncarnation: 'inc-work',
+          model: 'codex',
+          utilization: 0.25,
+          windowLabel: 'codex:5h',
+          resetsAt: fiveHourReset,
+          capturedAt,
+          source: 'api' as const,
+        },
+      ],
+      [
+        {
+          accountId: 'work',
+          accountIncarnation: 'inc-work',
+          model: 'codex',
+          utilization: 0.25,
+          windowLabel: 'codex:5h',
+          resetsAt: fiveHourReset,
+          capturedAt,
+          source: 'api' as const,
+        },
+        {
+          accountId: 'work',
+          accountIncarnation: 'inc-work',
+          model: 'codex',
+          utilization: 0.4,
+          windowLabel: 'codex:7d',
+          resetsAt: sevenDayReset,
+          capturedAt,
+          source: 'api' as const,
+        },
+      ],
+    ]) {
+      vi.mocked(listProviders).mockResolvedValue([provider])
+      vi.mocked(listAccounts).mockResolvedValue([
+        listing(provider, [
+          account(provider, {
+            id: 'work',
+            label: 'Work',
+            isSelectedForLaunch: true,
+            accountIncarnation: 'inc-work',
+          }),
+        ]),
+      ])
+      vi.mocked(listQuota).mockResolvedValue([
+        {
+          providerId: provider.id,
+          planLabel: 'Plus',
+          planAccountId: 'work',
+          planAccountIncarnation: 'inc-work',
+          outcome: { kind: 'available' },
+          snapshots: orderedSnapshots,
+        },
+      ])
+
+      const { unmount } = render(<Dashboard />, { wrapper: MemoryRouter })
+
+      const assertCardResets = async () => {
+        const card = await screen.findByRole('article', { name: 'Work quota' })
+        const items = within(
+          within(card).getByRole('list', { name: 'Sourced quota snapshots' }),
+        ).getAllByRole('listitem')
+        expect(items).toHaveLength(2)
+
+        const fiveHourItem = items.find((item) =>
+          item.textContent?.includes('codex:5h'),
+        )
+        const sevenDayItem = items.find((item) =>
+          item.textContent?.includes('codex:7d'),
+        )
+        expect(fiveHourItem).toBeDefined()
+        expect(sevenDayItem).toBeDefined()
+        expect(within(fiveHourItem!).getByTitle(fiveHourReset)).toBeVisible()
+        expect(within(sevenDayItem!).getByTitle(sevenDayReset)).toBeVisible()
+
+        // Account-level summary explicitly identifies Next reset and always selects the earliest future timestamp.
+        const nextResetLine = within(card)
+          .getByText(/Next reset/i)
+          .closest('p')
+        expect(nextResetLine).not.toBeNull()
+        expect(within(nextResetLine!).getByTitle(fiveHourReset)).toBeVisible()
+        expect(
+          within(nextResetLine!).queryByTitle(sevenDayReset),
+        ).not.toBeInTheDocument()
+      }
+
+      // Grid view (default)
+      await assertCardResets()
+      // List view
+      await user.click(screen.getByRole('button', { name: 'List' }))
+      await assertCardResets()
+      unmount()
+    }
+  })
+
+  it('rejects ambient quota and plan when live on-disk identity changes between listAccounts and listQuota', async () => {
+    const provider = CODEX_PROVIDER
+    const capturedAt = new Date(Date.now() - 60_000).toISOString()
+    const resetsAt = new Date(Date.now() + 5 * 60 * 60_000).toISOString()
+
+    vi.mocked(listProviders).mockResolvedValue([provider])
+    vi.mocked(listAccounts).mockResolvedValue([
+      listing(provider, [
+        account(provider, {
+          id: 'codex-cli-on-disk',
+          label: 'Codex CLI',
+          isActive: true,
+          isStored: false,
+          accountIncarnation: 'ambient:aaaaaaaaaaaaaaaa',
+        }),
+      ]),
+    ])
+    vi.mocked(listQuota).mockResolvedValue([
+      {
+        providerId: provider.id,
+        planLabel: 'Pro',
+        planAccountId: 'codex-cli-on-disk',
+        planAccountIncarnation: 'ambient:bbbbbbbbbbbbbbbb',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'codex-cli-on-disk',
+            accountIncarnation: 'ambient:bbbbbbbbbbbbbbbb',
+            model: 'codex',
+            utilization: 0.5,
+            windowLabel: 'codex:5h',
+            resetsAt,
+            capturedAt,
+            source: 'api',
+          },
+        ],
+      },
+    ])
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const card = await screen.findByRole('article', { name: 'Codex CLI quota' })
+    expect(within(card).getByText('No quota signal available')).toBeVisible()
+    expect(within(card).queryByText('50% remaining')).not.toBeInTheDocument()
+    expect(within(card).queryByText('Pro')).not.toBeInTheDocument()
   })
 
   it('expires mounted dashboard quota cards automatically after explicit resetsAt', async () => {
@@ -721,7 +890,11 @@ describe('Dashboard quota visibility', () => {
       '0',
     )
     expect(within(card).getByTitle(capturedAt)).toBeVisible()
-    expect(within(card).getByTitle(resetsAt)).toBeVisible()
+    const snapshotList = within(card).getByRole('list', {
+      name: 'Sourced quota snapshots',
+    })
+    expect(within(snapshotList).getByTitle(resetsAt)).toBeVisible()
+    expect(within(card).getByText(/Next reset/i)).toBeVisible()
     expect(
       within(card).getByText(/current remaining quota is unverified/i),
     ).toBeVisible()

@@ -251,6 +251,47 @@ pub(super) fn stored_pair_from_objects(
     })
 }
 
+/// Parse an already-read JSON document as a JSON object without echoing file
+/// content or serde error text (NFR-1).
+pub(super) fn parse_object_bytes(
+    bytes: &[u8],
+    path: &Path,
+    provider: &str,
+) -> Result<Map<String, Value>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| config_read(provider, format!("{} is not valid UTF-8", path.display())))?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| config_read(provider, format!("{} is not valid JSON", path.display())))?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(config_read(
+            provider,
+            format!("{} is not a JSON object", path.display()),
+        )),
+    }
+}
+
+/// Parse a complete managed pair directly from bytes captured in a single
+/// consistent filesystem observation so callers never re-read disk to derive a
+/// legacy slot token.
+pub(super) fn parse_stored_pair_bytes(
+    credentials_bytes: &[u8],
+    identity_bytes: &[u8],
+    dir: &Path,
+    provider: &str,
+) -> Result<StoredPair> {
+    let paths = stored_paths(dir);
+    let credentials = parse_object_bytes(credentials_bytes, &paths.credentials, provider)?;
+    let identity = parse_object_bytes(identity_bytes, &paths.identity, provider)?;
+    stored_pair_from_objects(
+        &credentials,
+        &identity,
+        &paths.credentials,
+        &paths.identity,
+        provider,
+    )
+}
+
 /// Load a complete managed pair. `None` means the slot is missing or
 /// incomplete (no credentials file). Unreadable files stay errors so a
 /// switch does not guess.

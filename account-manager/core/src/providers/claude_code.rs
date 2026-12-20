@@ -52,10 +52,13 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value};
 
+#[cfg(test)]
+use super::read_consistent_legacy_slot_with_hook;
 use super::{
-    account_id_is_safe, binary_on_path, home_dir, legacy_slot_identity_token, managed_account_dir,
-    process_named_is_running, ActivationMechanism, LaunchSpec, ManagedAccountPlan,
-    PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
+    account_id_is_safe, ambient_identity_token, binary_on_path, home_dir, managed_account_dir,
+    process_named_is_running, read_consistent_legacy_slot, ActivationMechanism,
+    AmbientPlanWithOwner, LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan,
+    PreparedPendingOAuthHome, ProviderAdapter,
 };
 use crate::account_authority::StoredAccountRegistry;
 use crate::backup::BackupStore;
@@ -80,6 +83,19 @@ use claude_switch::SwitchFault;
 /// therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "claude-code-on-disk";
 
+#[cfg(test)]
+#[derive(Clone)]
+struct TestPathHook(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestPathHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestPathHook(..)")
+    }
+}
+
+type ClaudeAmbientLiveSnapshot = ([u8; 32], Option<Vec<u8>>);
+
 #[derive(Debug, Default)]
 pub struct ClaudeCodeAdapter {
     /// Injected home directory. `None` means the real user home, which is
@@ -99,6 +115,10 @@ pub struct ClaudeCodeAdapter {
     login_runner: Option<fn(&Path) -> std::io::Result<i32>>,
     #[cfg(test)]
     fault: SwitchFault,
+    #[cfg(test)]
+    legacy_slot_read_hook: Option<TestPathHook>,
+    #[cfg(test)]
+    ambient_plan_read_hook: Option<TestPathHook>,
 }
 
 impl ClaudeCodeAdapter {
@@ -137,6 +157,10 @@ impl ClaudeCodeAdapter {
             login_runner: self.login_runner,
             #[cfg(test)]
             fault: self.fault,
+            #[cfg(test)]
+            legacy_slot_read_hook: self.legacy_slot_read_hook.clone(),
+            #[cfg(test)]
+            ambient_plan_read_hook: self.ambient_plan_read_hook.clone(),
         }
     }
 
@@ -429,16 +453,18 @@ enum ManagedSlot {
     Complete {
         account_id: String,
         pair: claude_switch::StoredPair,
+        legacy_token: String,
     },
     Incomplete {
         account_id: String,
+        legacy_token: String,
     },
 }
 
 impl ManagedSlot {
     fn account_id(&self) -> &str {
         match self {
-            Self::Complete { account_id, .. } | Self::Incomplete { account_id } => account_id,
+            Self::Complete { account_id, .. } | Self::Incomplete { account_id, .. } => account_id,
         }
     }
 }
@@ -482,16 +508,52 @@ fn leftover_managed_path(dir: &Path) -> PathBuf {
 }
 
 impl ClaudeCodeAdapter {
+    fn read_optional_regular_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!("{} ({})", path.display(), error.kind())));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(self.config_read(format!("{} is not a regular file", path.display())));
+        }
+        fs::read(path)
+            .map(Some)
+            .map_err(|error| self.config_read(format!("{} ({})", path.display(), error.kind())))
+    }
+
+    fn observe_legacy_slot(&self, dir: &Path) -> Option<super::ObservedLegacySlot> {
+        let files = &[".credentials.json", ".claude.json"];
+        #[cfg(test)]
+        if let Some(hook) = &self.legacy_slot_read_hook {
+            return read_consistent_legacy_slot_with_hook(dir, files, || (hook.0)(dir));
+        }
+        read_consistent_legacy_slot(dir, files)
+    }
+
     fn live_slot(&self) -> LiveSlot {
         let Some(home) = self.resolved_home() else {
             return LiveSlot::Absent;
         };
         let paths = claude_switch::live_paths(&home);
-        let credentials = match self.read_optional_object(&paths.credentials) {
-            Ok(Some(object)) => object,
-            Ok(None) => return LiveSlot::Absent,
-            Err(error) => return LiveSlot::Damaged(error),
+        let cred_bytes = match fs::read(&paths.credentials) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return LiveSlot::Absent,
+            Err(error) => {
+                return LiveSlot::Damaged(self.config_read(format!(
+                    "{} ({})",
+                    paths.credentials.display(),
+                    error.kind()
+                )));
+            }
         };
+        let credentials =
+            match claude_switch::parse_object_bytes(&cred_bytes, &paths.credentials, self.id()) {
+                Ok(object) => object,
+                Err(error) => return LiveSlot::Damaged(error),
+            };
         if let Some(oauth) = credentials.get(OAUTH_KEY) {
             if !oauth.is_object() {
                 return LiveSlot::Damaged(self.config_read(format!(
@@ -500,22 +562,33 @@ impl ClaudeCodeAdapter {
                 )));
             }
         }
-        let identity = match self.read_optional_object(&paths.identity) {
-            Ok(value) => value,
-            Err(Error::ConfigRead { .. }) => None,
-            Err(error) => return LiveSlot::Damaged(error),
+        let (identity, id_bytes) = match fs::read(&paths.identity) {
+            Ok(bytes) => {
+                match claude_switch::parse_object_bytes(&bytes, &paths.identity, self.id()) {
+                    Ok(object) => (Some(object), Some(bytes)),
+                    Err(Error::ConfigRead { .. }) => (None, None),
+                    Err(error) => return LiveSlot::Damaged(error),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (None, None),
+            Err(_) => (None, None),
         };
+        let mut account = account_from_credentials(
+            self.id(),
+            ON_DISK_ACCOUNT_ID,
+            "Claude Code",
+            &credentials,
+            true,
+            false,
+        );
+        account.account_incarnation = Some(ambient_identity_token(
+            self.id(),
+            &[&cred_bytes, id_bytes.as_deref().unwrap_or(&[])],
+        ));
         LiveSlot::Present {
-            credentials: credentials.clone(),
-            identity: identity.clone(),
-            account: account_from_credentials(
-                self.id(),
-                ON_DISK_ACCOUNT_ID,
-                "Claude Code",
-                &credentials,
-                true,
-                false,
-            ),
+            credentials,
+            identity,
+            account,
         }
     }
 
@@ -589,13 +662,29 @@ impl ClaudeCodeAdapter {
                         continue;
                     }
                     let dir = managed_account_dir(&data_dir, self.id(), account_id);
-                    match claude_switch::load_stored_pair(&dir, self.id()) {
-                        Ok(Some(pair)) => slots.push(ManagedSlot::Complete {
+                    let Some(observed) = self.observe_legacy_slot(&dir) else {
+                        continue;
+                    };
+                    let cred_bytes = observed.files.first().and_then(|bytes| bytes.as_deref());
+                    let id_bytes = observed.files.get(1).and_then(|bytes| bytes.as_deref());
+                    match (cred_bytes, id_bytes) {
+                        (Some(cred), Some(id)) => {
+                            match claude_switch::parse_stored_pair_bytes(cred, id, &dir, self.id())
+                            {
+                                Ok(pair) => slots.push(ManagedSlot::Complete {
+                                    account_id: account_id.to_string(),
+                                    pair,
+                                    legacy_token: observed.token,
+                                }),
+                                Err(_) => slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: observed.token,
+                                }),
+                            }
+                        }
+                        _ => slots.push(ManagedSlot::Incomplete {
                             account_id: account_id.to_string(),
-                            pair,
-                        }),
-                        Ok(None) | Err(_) => slots.push(ManagedSlot::Incomplete {
-                            account_id: account_id.to_string(),
+                            legacy_token: observed.token,
                         }),
                     }
                 }
@@ -611,20 +700,22 @@ impl ClaudeCodeAdapter {
         let mut accounts = Vec::with_capacity(slots.len());
         for slot in slots {
             match slot {
-                ManagedSlot::Incomplete { account_id } => {
+                ManagedSlot::Incomplete {
+                    account_id,
+                    legacy_token,
+                } => {
                     let mut account = incomplete_account(self.id(), &account_id);
                     account.account_incarnation = incarnations_by_id
                         .get(account_id.as_str())
                         .map(|inc| (*inc).to_string())
-                        .or_else(|| {
-                            legacy_slot_identity_token(
-                                &managed_account_dir(&data_dir, self.id(), &account_id),
-                                &[".credentials.json", ".claude.json"],
-                            )
-                        });
+                        .or(Some(legacy_token));
                     accounts.push(account);
                 }
-                ManagedSlot::Complete { account_id, pair } => {
+                ManagedSlot::Complete {
+                    account_id,
+                    pair,
+                    legacy_token,
+                } => {
                     let is_active = live_credentials.is_some_and(|credentials| {
                         claude_switch::live_matches_stored(credentials, live_identity, &pair)
                     }) && !claimed_active;
@@ -644,12 +735,7 @@ impl ClaudeCodeAdapter {
                     account.account_incarnation = incarnations_by_id
                         .get(account_id.as_str())
                         .map(|inc| (*inc).to_string())
-                        .or_else(|| {
-                            legacy_slot_identity_token(
-                                &managed_account_dir(&data_dir, self.id(), &account_id),
-                                &[".credentials.json", ".claude.json"],
-                            )
-                        });
+                        .or(Some(legacy_token));
                     accounts.push(account);
                 }
             }
@@ -823,6 +909,14 @@ impl ClaudeCodeAdapter {
         let Some(identity) = self.read_optional_object(identity_path)? else {
             return Ok(None);
         };
+        self.plan_label_from_identity_object(&identity, identity_path)
+    }
+
+    fn plan_label_from_identity_object(
+        &self,
+        identity: &Map<String, Value>,
+        identity_path: &Path,
+    ) -> Result<Option<String>> {
         let Some(oauth_account) = identity.get("oauthAccount") else {
             return Ok(None);
         };
@@ -854,6 +948,90 @@ impl ClaudeCodeAdapter {
             }
         };
         Ok(plan_label)
+    }
+
+    fn ambient_live_snapshot(
+        &self,
+        paths: &claude_switch::LivePaths,
+    ) -> Result<Option<ClaudeAmbientLiveSnapshot>> {
+        use sha2::{Digest, Sha256};
+
+        let Some(cred_bytes) = self.read_optional_regular_bytes(&paths.credentials)? else {
+            return Ok(None);
+        };
+        let id_bytes = self.read_optional_regular_bytes(&paths.identity)?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"cam-claude-ambient-plan-v1\0");
+        hasher.update((cred_bytes.len() as u64).to_le_bytes());
+        hasher.update(Sha256::digest(&cred_bytes));
+        match &id_bytes {
+            Some(bytes) => {
+                hasher.update(b"\0id:present:");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(Sha256::digest(bytes));
+            }
+            None => hasher.update(b"\0id:absent"),
+        }
+        Ok(Some((hasher.finalize().into(), id_bytes)))
+    }
+
+    fn active_ambient_account(&self) -> Result<Option<(String, Option<String>)>> {
+        let (accounts, live_error) = self.list_accounts_detailed()?;
+        if let Some(error) = live_error {
+            return Err(error);
+        }
+        Ok(accounts
+            .into_iter()
+            .find(|account| account.is_active)
+            .map(|account| (account.id, account.account_incarnation)))
+    }
+
+    /// Collect the live Claude `billingType` plan label together with its
+    /// atomically verified active owner `(account_id, account_incarnation)`.
+    ///
+    /// Revalidates live credentials, identity bytes, and active ownership
+    /// before and after extraction, discarding the plan if ownership cannot be
+    /// established or changes mid-collection.
+    pub fn ambient_plan_with_owner(&self) -> Result<AmbientPlanWithOwner> {
+        self.recover_crashed_switch()?;
+        let Some(home) = self.resolved_home() else {
+            return Ok((None, None));
+        };
+        let paths = claude_switch::live_paths(&home);
+        let Some((before_fp, id_bytes)) = self.ambient_live_snapshot(&paths)? else {
+            return Ok((None, None));
+        };
+        let Some((before_id, before_inc)) = self.active_ambient_account()? else {
+            return Ok((None, None));
+        };
+        if before_inc.is_none() {
+            return Ok((None, None));
+        }
+        let plan = match id_bytes {
+            Some(bytes) => {
+                let identity =
+                    claude_switch::parse_object_bytes(&bytes, &paths.identity, self.id())?;
+                self.plan_label_from_identity_object(&identity, &paths.identity)?
+            }
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.ambient_plan_read_hook {
+            (hook.0)(&home);
+        }
+        let Some((after_fp, _)) = self.ambient_live_snapshot(&paths)? else {
+            return Ok((None, None));
+        };
+        let Some((after_id, after_inc)) = self.active_ambient_account()? else {
+            return Ok((None, None));
+        };
+        if before_fp != after_fp || before_id != after_id || before_inc != after_inc {
+            return Ok((None, None));
+        }
+        match plan {
+            Some(label) => Ok((Some(label), Some((before_id, before_inc)))),
+            None => Ok((None, None)),
+        }
     }
 }
 
@@ -982,6 +1160,10 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             return Ok(None);
         };
         self.plan_label_from_identity_file(&home.join(".claude.json"))
+    }
+
+    fn ambient_plan_with_owner(&self) -> Result<AmbientPlanWithOwner> {
+        ClaudeCodeAdapter::ambient_plan_with_owner(self)
     }
 
     fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
@@ -1353,6 +1535,15 @@ mod tests {
         .expect("expected json");
         expected[0]["isSelectedForLaunch"] = serde_json::Value::Bool(false);
         let got = serde_json::to_value(&accounts).expect("serialize");
+        let ambient_token = accounts[0]
+            .account_incarnation
+            .as_deref()
+            .expect("live on-disk Claude account carries opaque ambient token");
+        assert!(
+            ambient_token.starts_with("ambient:"),
+            "expected ambient: prefix, got {ambient_token}"
+        );
+        expected[0]["accountIncarnation"] = got[0]["accountIncarnation"].clone();
         assert_eq!(got, expected);
 
         assert_eq!(accounts.len(), 1);
@@ -1367,6 +1558,10 @@ mod tests {
 
         let again = adapter.list_accounts().expect("second list");
         assert_eq!(again[0].id, accounts[0].id);
+        assert_eq!(
+            again[0].account_incarnation,
+            accounts[0].account_incarnation
+        );
     }
 
     #[test]
@@ -2369,5 +2564,157 @@ mod tests {
             .delete_account("no-such-account")
             .expect_err("unknown");
         assert!(matches!(error, Error::UnknownAccount(_)));
+    }
+
+    #[test]
+    fn legacy_listing_never_pairs_predecessor_identity_with_replacement_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/legacy-slot");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-old"},"organizationUuid":"org-old-0001"}"#,
+        )
+        .expect("write old creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#,
+        )
+        .expect("write old identity");
+
+        let token_before = super::super::legacy_slot_identity_token(
+            &slot_dir,
+            &[".credentials.json", ".claude.json"],
+        )
+        .expect("token before");
+
+        // Case 1: One-shot replacement mid-listing must retry and yield the
+        // replacement's identity paired with the replacement's own token — never
+        // the predecessor's masked_identity with the replacement's token.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        let mut adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            if calls_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::remove_dir_all(slot).expect("remove predecessor slot");
+                fs::create_dir_all(slot).expect("recreate replacement slot");
+                fs::write(
+                    slot.join(".credentials.json"),
+                    br#"{"claudeAiOauth":{"accessToken":"tok-new"},"organizationUuid":"org-new-9999"}"#,
+                )
+                .expect("write new creds");
+                fs::write(
+                    slot.join(".claude.json"),
+                    br#"{"oauthAccount":{"emailAddress":"new@example.com"}}"#,
+                )
+                .expect("write new identity");
+            }
+        })));
+
+        let accounts = adapter.list_accounts().expect("list during one-shot swap");
+        let listed = accounts
+            .iter()
+            .find(|account| account.id == "legacy-slot")
+            .expect("consistent replacement row listed after retry");
+        let token_after = super::super::legacy_slot_identity_token(
+            &slot_dir,
+            &[".credentials.json", ".claude.json"],
+        )
+        .expect("token after");
+        assert_ne!(token_before, token_after);
+        assert_eq!(listed.masked_identity.as_deref(), Some("****9999"));
+        assert_eq!(
+            listed.account_incarnation.as_deref(),
+            Some(token_after.as_str())
+        );
+
+        // Case 2: Continuous mutation across both verification attempts must
+        // discard the unstable slot rather than returning a mismatched row.
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_for_hook = Arc::clone(&seq);
+        let mut unstable_adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        unstable_adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            let n = seq_for_hook.fetch_add(1, Ordering::SeqCst);
+            fs::write(
+                slot.join(".credentials.json"),
+                format!(
+                    r#"{{"claudeAiOauth":{{"accessToken":"tok-mut-{n}"}},"organizationUuid":"org-mut-{n:04}"}}"#
+                ),
+            )
+            .expect("mutate creds");
+        })));
+        let unstable_accounts = unstable_adapter
+            .list_accounts()
+            .expect("list during continuous mutation");
+        assert!(
+            unstable_accounts
+                .iter()
+                .all(|account| account.id != "legacy-slot"),
+            "continuously mutating legacy slot must be discarded: {unstable_accounts:?}"
+        );
+    }
+
+    #[test]
+    fn ambient_plan_with_owner_verifies_live_identity_and_discards_on_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Missing credentials with leftover .claude.json must discard orphan plan.
+        let orphan_home = tempfile::tempdir().expect("orphan home");
+        write_identity(
+            orphan_home.path(),
+            r#"{"oauthAccount":{"billingType":"max"}}"#,
+        );
+        let (orphan_plan, orphan_owner) = ClaudeCodeAdapter::with_home(orphan_home.path())
+            .ambient_plan_with_owner()
+            .expect("orphan plan lookup");
+        assert_eq!(orphan_plan, None);
+        assert_eq!(orphan_owner, None);
+
+        // Stable live account returns plan and matching opaque ambient owner.
+        let live_home = tempfile::tempdir().expect("live home");
+        write_credentials(
+            live_home.path(),
+            r#"{"claudeAiOauth":{"accessToken":"tok-a"},"organizationUuid":"org-aaaa-0001"}"#,
+        );
+        write_identity(
+            live_home.path(),
+            r#"{"oauthAccount":{"billingType":"pro"}}"#,
+        );
+        let adapter = ClaudeCodeAdapter::with_home(live_home.path());
+        let listed = adapter.list_accounts().expect("list live");
+        let expected_inc = listed[0].account_incarnation.clone();
+        assert!(expected_inc
+            .as_deref()
+            .is_some_and(|inc| inc.starts_with("ambient:")));
+        let (plan, owner) = adapter
+            .ambient_plan_with_owner()
+            .expect("stable ambient plan");
+        assert_eq!(plan.as_deref(), Some("pro"));
+        assert_eq!(owner, Some((ON_DISK_ACCOUNT_ID.to_string(), expected_inc)));
+
+        // Mid-collection live switch from account A to account B must discard A's plan.
+        let switched = Arc::new(AtomicBool::new(false));
+        let switched_for_hook = Arc::clone(&switched);
+        let mut racing = ClaudeCodeAdapter::with_home(live_home.path());
+        racing.ambient_plan_read_hook = Some(TestPathHook(Arc::new(move |home| {
+            if !switched_for_hook.swap(true, Ordering::SeqCst) {
+                write_credentials(
+                    home,
+                    r#"{"claudeAiOauth":{"accessToken":"tok-b"},"organizationUuid":"org-bbbb-0002"}"#,
+                );
+                write_identity(home, r#"{"oauthAccount":{"billingType":"team"}}"#);
+            }
+        })));
+        let (raced_plan, raced_owner) = racing
+            .ambient_plan_with_owner()
+            .expect("raced ambient plan discards cleanly");
+        assert_eq!(raced_plan, None);
+        assert_eq!(raced_owner, None);
     }
 }

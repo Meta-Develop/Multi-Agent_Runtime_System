@@ -231,8 +231,96 @@ fn stalled_codex_probe_returns_failed_observation_within_socket_deadline() {
         response["result"]["quota"]["outcome"]["kind"], "failed",
         "stalled probe must return a structured failed observation before socket deadline: {response}"
     );
+    // Configured deadline is 800ms; allow a documented 250ms OS thread-scheduling tolerance.
     assert!(
-        elapsed < Duration::from_millis(2_000),
-        "probe teardown + socket reply must stay bounded, took {elapsed:?}"
+        elapsed < Duration::from_millis(1_050),
+        "probe teardown + socket reply must fit within 800ms deadline + 250ms tolerance, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn exclusive_lease_contention_returns_busy_within_socket_deadline() {
+    use crate::model::{AuthKind, StoredAccountMaterial};
+    use crate::providers::codex_cli::CodexCliAdapter;
+
+    let directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let registry = StoredAccountRegistry::new(data.join("stored-accounts.json"));
+    registry
+        .begin_add(
+            "codex-cli",
+            "work",
+            "Work",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    let managed_home = data.join("accounts/codex-cli/work");
+    fs::create_dir_all(&managed_home).unwrap();
+    fs::write(
+        managed_home.join("auth.json"),
+        br#"{"tokens":{"access_token":"tok-busy","account_id":"acct-busy"}}"#,
+    )
+    .unwrap();
+    registry.complete_add("codex-cli", "work").unwrap();
+    registry.select_complete("codex-cli", "work").unwrap();
+    let binding = registry.selected_binding("codex-cli").unwrap().unwrap();
+
+    // Simulate a concurrent exclusive catalog refresh holding the exclusive lease.
+    let (_exclusive_lease, _) = registry
+        .acquire_complete_account_catalog_refresh("codex-cli", "work")
+        .unwrap();
+
+    let adapter = Arc::new(CodexCliAdapter::with_home(root.join("home")).with_data_dir(&data));
+    let mut context = AuthorityContext::new(registry)
+        .without_registry_fallback()
+        .with_adapter(adapter);
+    context.bounds.request_io_deadline = Duration::from_millis(700);
+    let authority_id = context.authority_id.clone();
+    let listener = listen(
+        resolve_socket_path(root.join("authority.sock")).unwrap(),
+        AuthorityServerConfig::new(context).unwrap(),
+    )
+    .unwrap();
+
+    let mut client = UnixStream::connect(listener.path()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let request = serde_json::to_vec(&serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "busy-observe",
+        "operation": "account.observe",
+        "authorityId": authority_id,
+        "binding": binding,
+        "categories": ["quota"],
+    }))
+    .unwrap();
+    let started = Instant::now();
+    client
+        .write_all(&(request.len() as u32).to_be_bytes())
+        .unwrap();
+    client.write_all(&request).unwrap();
+    listener.accept_once().unwrap();
+
+    let mut size = [0; 4];
+    client.read_exact(&mut size).unwrap();
+    let mut response_bytes = vec![0; u32::from_be_bytes(size) as usize];
+    client.read_exact(&mut response_bytes).unwrap();
+    let elapsed = started.elapsed();
+
+    let response: serde_json::Value = serde_json::from_slice(&response_bytes).unwrap();
+    assert_eq!(response["requestId"], "busy-observe");
+    assert_eq!(
+        response["error"]["code"], "busy",
+        "exclusive lease contention must return structured busy before socket deadline: {response}"
+    );
+    // Configured deadline is 700ms; allow a documented 250ms OS thread-scheduling tolerance.
+    assert!(
+        elapsed < Duration::from_millis(950),
+        "busy response must arrive within 700ms deadline + 250ms tolerance, took {elapsed:?}"
     );
 }

@@ -43,7 +43,7 @@ export default function AccountQuotaCard({
 }) {
   const plan = planLabel?.trim() ?? ''
   const freshSnapshots = useFreshSnapshots(snapshots)
-  const reset = resetTimestamp(freshSnapshots)
+  const nextReset = earliestFutureResetTimestamp(freshSnapshots)
 
   return (
     <article
@@ -88,13 +88,13 @@ export default function AccountQuotaCard({
         />
       </div>
       <p className={`text-sm ${view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3'}`}>
-        <span className="text-ink-muted">Reset </span>
+        <span className="text-ink-muted">Next reset </span>
         {loading ? (
           <span className="text-ink-muted">…</span>
-        ) : reset === null ? (
+        ) : nextReset === null ? (
           <>—</>
         ) : (
-          <Timestamp value={reset} />
+          <Timestamp value={nextReset} />
         )}
       </p>
     </article>
@@ -175,6 +175,15 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
       {windowLabel !== '' && (
         <p className="mt-1 text-ink-muted">{windowLabel}</p>
       )}
+      <p className="mt-1 text-xs text-ink-muted">
+        {snapshot.resetsAt !== null && snapshot.resetsAt !== '' ? (
+          <>
+            Resets <Timestamp value={snapshot.resetsAt} />
+          </>
+        ) : (
+          'Reset unknown'
+        )}
+      </p>
       {snapshot.model && (
         <p className="mt-1 break-words text-xs text-ink-muted">
           Model: {snapshot.model}
@@ -230,13 +239,23 @@ function Timestamp({ value }: { value: string }) {
   )
 }
 
-function resetTimestamp(snapshots: QuotaSnapshot[]): string | null {
+function earliestFutureResetTimestamp(
+  snapshots: readonly QuotaSnapshot[],
+): string | null {
+  const nowMs = Date.now()
+  let bestValue: string | null = null
+  let bestMs = Number.POSITIVE_INFINITY
   for (const snapshot of snapshots) {
-    if (snapshot.resetsAt !== null && snapshot.resetsAt !== '') {
-      return snapshot.resetsAt
+    if (snapshot.resetsAt === null || snapshot.resetsAt === '') {
+      continue
+    }
+    const parsedMs = Date.parse(snapshot.resetsAt)
+    if (Number.isFinite(parsedMs) && parsedMs > nowMs && parsedMs < bestMs) {
+      bestMs = parsedMs
+      bestValue = snapshot.resetsAt
     }
   }
-  return null
+  return bestValue
 }
 
 function remainingPercent(utilization: number): number | null {

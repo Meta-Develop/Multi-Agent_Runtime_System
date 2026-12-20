@@ -43,6 +43,7 @@ export interface QuotaUtilizationEntry {
   providerId: ProviderId
   accountId: string
   accountIncarnation: string | null
+  incarnationTag: string | null
   planLabel: string | null
   model: string | null
   windowLabel: string | null
@@ -240,8 +241,23 @@ export function computeQuotaUtilizationSummary(
     const planOwnerInc = normalizeRegisteredIncarnation(
       provider.planAccountIncarnation,
     )
+    const incarnationsByAccount = new Map<string, Set<string | null>>()
+    for (const snap of freshSnapshots) {
+      const snapInc = normalizeRegisteredIncarnation(snap.accountIncarnation)
+      const set = incarnationsByAccount.get(snap.accountId) ?? new Set()
+      set.add(snapInc)
+      incarnationsByAccount.set(snap.accountId, set)
+    }
+    const tagsByAccount = new Map<string, Map<string | null, string>>()
+    for (const [accountId, incSet] of incarnationsByAccount.entries()) {
+      if (incSet.size > 1) {
+        tagsByAccount.set(accountId, buildIncarnationTags(incSet))
+      }
+    }
     freshSnapshots.forEach((snap, idx) => {
       const snapInc = normalizeRegisteredIncarnation(snap.accountIncarnation)
+      const incarnationTag =
+        tagsByAccount.get(snap.accountId)?.get(snapInc) ?? null
       const planLabel =
         provider.planLabel === null
           ? null
@@ -251,7 +267,7 @@ export function computeQuotaUtilizationSummary(
               snapInc === planOwnerInc
               ? provider.planLabel
               : null
-            : distinctOwners.size === 1
+            : snapInc === null && distinctOwners.size === 1
               ? provider.planLabel
               : null
       const usedPercent = Math.round(snap.utilization * 1000) / 10
@@ -261,6 +277,7 @@ export function computeQuotaUtilizationSummary(
         providerId: provider.providerId,
         accountId: snap.accountId,
         accountIncarnation: snapInc,
+        incarnationTag,
         planLabel,
         model: snap.model,
         windowLabel: snap.windowLabel,
@@ -293,6 +310,43 @@ export function computeQuotaUtilizationSummary(
   })
 
   return { entries, issues }
+}
+
+function formatShortIncarnation(incarnation: string | null): string {
+  if (incarnation === null) return 'unregistered'
+  for (const prefix of ['legacy:', 'ambient:']) {
+    if (incarnation.startsWith(prefix)) {
+      const rest = incarnation.slice(prefix.length)
+      return `${prefix}${rest.slice(0, 8)}`
+    }
+  }
+  return incarnation.length <= 12
+    ? `#${incarnation}`
+    : `#${incarnation.slice(0, 8)}`
+}
+
+function buildIncarnationTags(
+  incarnations: ReadonlySet<string | null>,
+): Map<string | null, string> {
+  const tags = new Map<string | null, string>()
+  const counts = new Map<string, number>()
+  for (const inc of incarnations) {
+    const tag = formatShortIncarnation(inc)
+    tags.set(inc, tag)
+    counts.set(tag, (counts.get(tag) ?? 0) + 1)
+  }
+  // Disambiguate any prefix collision with a short non-secret tail slice.
+  for (const inc of incarnations) {
+    const current = tags.get(inc)
+    if (
+      inc !== null &&
+      current !== undefined &&
+      (counts.get(current) ?? 0) > 1
+    ) {
+      tags.set(inc, `#${inc.slice(0, 6)}…${inc.slice(-4)}`)
+    }
+  }
+  return tags
 }
 
 /**
