@@ -304,8 +304,13 @@ the protocol layer golden-file testable (see [`TESTING.md`](TESTING.md)).
   clear error. It is never dropped silently.
 
 The HTTP transport uses `storage::Secret` as the single secret representation
-for listener and upstream authentication. The relay does not call
-`CredentialStore`; runtime construction supplies any target secret. A
+for listener and upstream authentication. The listener itself does not call
+`CredentialStore`; runtime construction supplies any target secret either from
+explicit `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` environment groups or
+(when explicitly opted in by native callers) from
+`relay::resolve_managed_account_relay_targets` for selected, complete
+`CredentialStore`-backed API-key accounts (attaching both `account_incarnation`
+and `SelectedUseLease`, and refusing vendor-written OAuth homes). A
 non-loopback listener is refused without a nonempty bearer token.
 
 ### Routing

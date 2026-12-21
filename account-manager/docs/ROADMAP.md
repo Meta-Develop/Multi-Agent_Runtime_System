@@ -177,12 +177,26 @@ Satisfies: `FR-6`, `FR-8`, `FR-9`.
 - Non-loopback binding gated on an auth token, enforced and tested.
 
 M5 is partial. The implemented subset has six ingress paths, all 12 ordered
-non-streaming text-format pairs, and 74 golden cases. Supported streaming routes
-translate event by event. Cross-dialect streaming requests from OpenAI
-Responses and cross-dialect streaming targets to OpenAI Responses are explicit
-errors. Gemini-target tool-call streams that would require partial argument
-assembly are also rejected. Image translation is limited to OpenAI Images and
-Gemini; Anthropic image endpoints are rejected.
+non-streaming text-format pairs, and 76 golden cases. Supported streaming routes
+translate event by event, including upstream OpenAI Responses SSE streams
+(`response.created`, `response.in_progress`, text/function-call deltas,
+`response.function_call_arguments.done`, `response.completed`, and
+`response.incomplete`) translated to Chat Completions, Anthropic Messages, and
+Gemini targets. Cross-dialect streaming requests from OpenAI Responses (whose
+target response stream would be OpenAI Responses) and cross-dialect streaming
+targets into OpenAI Responses remain explicit errors because the relay never
+buffers generated content. Gemini-target tool-call streams that would require
+partial argument assembly are also rejected. Image translation is limited to
+OpenAI Images and Gemini; Anthropic image endpoints are rejected.
+
+Opt-in managed-account target resolution (`resolve_managed_account_relay_targets`)
+bridges `Complete`, selected `CredentialStore`-backed API-key accounts (such as
+`gemini-cli` API-key accounts) into incarnation-bound, `SelectedUseLease`-backed
+`RoutedRelayTarget` instances so live response-header quota observations and 429
+cooldowns stay scoped to the exact account incarnation. Vendor-written OAuth
+homes (`StoredAccountMaterial::VendorHome`) are explicitly refused without
+extraction, and headless `cam-relay` / default environment-routed startup stay
+strictly isolated from `CredentialStore`.
 
 `FR-9` is implemented in the core relay and both UI surfaces: a persisted user
 default reasoning budget (`relay-settings.json`, edited on the Relay page) and
@@ -194,8 +208,9 @@ the next relay start. Coverage is local fake-upstream tests only.
 
 Still open:
 
-- Integration between relay targets and provider-selected managed accounts.
-  Targets come only from explicit runtime environment groups.
+- Desktop UI/IPC toggle to opt into managed API-key account targets alongside
+  runtime environment groups, and vendor-supported API-key profiles for other
+  providers beyond `gemini-cli`.
 - A real AI agent driven through the relay against another provider. This
   check is deferred because it requires real accounts.
 
