@@ -1,27 +1,5 @@
 use super::*;
-
-/// Canonicalized temporary directory wrapper for `safe_state` tests so macOS
-/// default `TMPDIR` (`/var/folders/...` -> `/private/var/folders/...`) does not
-/// trigger symlink-ancestor rejections in strict `O_NOFOLLOW` directory tests.
-struct TempDir {
-    _inner: tempfile::TempDir,
-    canonical: PathBuf,
-}
-
-impl TempDir {
-    fn new() -> std::io::Result<Self> {
-        let inner = tempfile::TempDir::new()?;
-        let canonical = fs::canonicalize(inner.path())?;
-        Ok(Self {
-            _inner: inner,
-            canonical,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.canonical
-    }
-}
+use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -771,7 +749,7 @@ fn safe_root_mount_identity_rechecks_path_and_direct_child() {
 #[cfg(unix)]
 #[test]
 fn directory_binding_guard_rejects_pathname_replacement() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = tempfile::tempdir().expect("tempdir");
     let bound = temp.path().join("bound");
     let displaced = temp.path().join("displaced");
     fs::create_dir(&bound).expect("create bound directory");
@@ -788,7 +766,7 @@ fn directory_binding_guard_rejects_pathname_replacement() {
 
 #[test]
 fn directory_binding_guard_allows_child_entry_churn() {
-    let temp = TempDir::new().expect("tempdir");
+    let temp = tempfile::tempdir().expect("tempdir");
     let bound = temp.path().join("bound");
     fs::create_dir(&bound).expect("create bound directory");
     let guard = DirectoryBindingGuard::bind(&bound).expect("bind directory");
@@ -2175,7 +2153,7 @@ fn bounded_tree_walk_enforces_entry_depth_and_path_budgets() {
 #[cfg(unix)]
 #[test]
 fn bounded_tree_walk_checks_deadline_after_callback() {
-    let root = TempDir::new().expect("tempdir");
+    let root = tempfile::tempdir().expect("tempdir");
     fs::write(root.path().join("entry"), "data").expect("write entry");
     let limits = BoundedTreeWalkLimits {
         max_depth: 8,

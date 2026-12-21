@@ -7,8 +7,7 @@ use super::*;
 #[cfg(unix)]
 fn init_repo(identity: bool) -> (tempfile::TempDir, std::path::PathBuf) {
     let temp = tempfile::tempdir().expect("temporary repository");
-    let canonical = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
-    let repo = canonical.join("repo");
+    let repo = temp.path().join("repo");
     let repository = git2::Repository::init(&repo).expect("initialize repository");
     if identity {
         let mut local =
@@ -190,8 +189,7 @@ fn assert_refused_before_reservation(
 ) {
     let calls = AtomicUsize::new(0);
     let root = tempfile::tempdir().expect("options root");
-    let root_path = std::fs::canonicalize(root.path()).expect("canonical options root");
-    let mut options = injected_options(repo, &root_path, "static-repository-preflight");
+    let mut options = injected_options(repo, root.path(), "static-repository-preflight");
     options.runtime = SupervisorRuntime::Fake;
     let result = run_supervisor_plan_with_runner(
         writable_plan(),
@@ -339,8 +337,7 @@ fn clean_repository_passes_static_conditions() {
 
     let calls = AtomicUsize::new(0);
     let root = tempfile::tempdir().expect("options root");
-    let root_path = std::fs::canonicalize(root.path()).expect("canonical options root");
-    let mut options = injected_options(&repo, &root_path, "static-repository-clean");
+    let mut options = injected_options(&repo, root.path(), "static-repository-clean");
     options.runtime = SupervisorRuntime::Fake;
     let result = run_supervisor_plan_with_runner(
         writable_plan(),
@@ -380,8 +377,7 @@ fn assert_plan_skips_identity_check(plan: SupervisorPlan) {
 
     let calls = AtomicUsize::new(0);
     let root = tempfile::tempdir().expect("options root");
-    let root_path = std::fs::canonicalize(root.path()).expect("canonical options root");
-    let mut options = injected_options(&repo, &root_path, "static-repository-readonly");
+    let mut options = injected_options(&repo, root.path(), "static-repository-readonly");
     options.runtime = SupervisorRuntime::Fake;
     let result = run_supervisor_plan_with_runner(
         plan,
