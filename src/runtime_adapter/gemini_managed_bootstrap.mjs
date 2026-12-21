@@ -95,10 +95,10 @@ export function inspectOfflineProfile() {
   return Object.freeze({ cgroup, network: "isolated_loopback_down", profile: "empty_private", mountsSha256: digest(mounts), productionEvidence: false });
 }
 
-export async function loadOfflineCodeAssist({ parent, physicalSink }) {
+export async function loadOfflineCodeAssist({ parent, physicalSink, vendorRoot = VENDOR_ROOT }) {
   const profile = inspectOfflineProfile();
   if (typeof physicalSink !== "function") throw new Error("bootstrap: offline_sink_or_duplicate");
-  return loadGuardedCodeAssist({ parent, physicalSink, profile, candidate: "/candidate" });
+  return loadGuardedCodeAssist({ parent, physicalSink, profile, candidate: "/candidate", vendorRoot });
 }
 
 // Called only by the source-bound native invocation wrapper below. An ACK means
@@ -146,7 +146,8 @@ async function loadGuardedCodeAssist({
   vendorRoot = VENDOR_ROOT,
 }) {
   if (globalThis[guardKey]) throw new Error("bootstrap: offline_sink_or_duplicate");
-  if (typeof vendorRoot !== "string" || !path.isAbsolute(vendorRoot)) {
+  if (typeof vendorRoot !== "string" || !path.isAbsolute(vendorRoot)
+      || !vendorRoot.startsWith("/nix/store/") || vendorRoot.split("/").some((segment) => segment === "." || segment === "..")) {
     throw new Error("bootstrap: vendor_root");
   }
   const activeVendorRoot = vendorRoot.replace(/\/+$/, "");
@@ -583,6 +584,8 @@ async function managedEntry(manifestPath) {
   if ((!offline && !online) || !path.isAbsolute(m.candidate) || process.cwd() !== m.candidate
       || realpathSync(m.candidate) !== m.candidate || root.startsWith(`${m.candidate}/`)
       || typeof m.vendorRoot !== "string" || !path.isAbsolute(m.vendorRoot)
+      || !m.vendorRoot.startsWith("/nix/store/")
+      || m.vendorRoot.split("/").some((segment) => segment === "." || segment === "..")
       || (online && (!["read_only", "read_write"].includes(m.workspaceAccess) || !path.isAbsolute(m.promptPath)
         || !path.isAbsolute(m.resultPath)))
       || typeof m.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(m.model)

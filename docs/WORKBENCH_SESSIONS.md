@@ -64,8 +64,9 @@ source checkout with:
 This is a build operation, not installation. `scripts/workbench/workbench-SOURCE.json`
 binds the **current combined service** by Git blob and SHA-256. The archive includes
 that manifest and `provenance.json`, with the actual entry/service/manifest digests.
-The older `3430b960ad9c4e2a1e4340a4bb9b401dde06257f` implementation is recorded only
-as `derived_from`; its digest does not describe this service. The current service
+The older `403bdbe9fefbdb8e5fc2a75585a1e150c1b64cfe` implementation (at its historical
+`scripts/workbench-session.py` path) is recorded only as `derived_from`; its digest
+does not describe this service. The current service
 emits `service_identity` and enforces expected service IDs and partial persistence.
 The builder refuses changed service bytes until the checked-in SOURCE binding is
 reviewed and updated. UTF-8 source is normalized from CRLF to LF before packaging,
