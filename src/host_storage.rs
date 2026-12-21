@@ -78,6 +78,19 @@ pub(crate) struct WslRoute {
     pub(crate) checks: Vec<Check>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct EmbeddedVmObservation {
+    pub(crate) route_state: &'static str,
+    pub(crate) native_arch: String,
+    pub(crate) translation: &'static str,
+    pub(crate) hv_support: &'static str,
+    pub(crate) install_root: &'static str,
+    pub(crate) helper_identity: &'static str,
+    pub(crate) production_policy: &'static str,
+    pub(crate) source_parity: &'static str,
+    pub(crate) detail: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct MacOsRoute {
     pub(crate) arch: String,
@@ -86,6 +99,8 @@ pub(crate) struct MacOsRoute {
     pub(crate) trusted_helpers: Vec<Check>,
     pub(crate) containment_status: Check,
     pub(crate) interim_routes: Vec<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) embedded_vm: Option<EmbeddedVmObservation>,
 }
 
 #[derive(Debug, Clone, Serialize)]

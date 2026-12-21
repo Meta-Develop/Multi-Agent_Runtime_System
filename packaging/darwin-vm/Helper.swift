@@ -1,0 +1,793 @@
+import Darwin
+import Foundation
+import Security
+import Virtualization
+
+// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-a).
+//
+// Authority boundary:
+// - Owns VZVirtualMachine configuration validation (5v-a) and lifecycle execution (5v-b+).
+// - Holds zero repository, provider, credential, or publication authority.
+// - Deployment floor: macOS 12.0 (VZGenericPlatformConfiguration + destructive stop).
+// - Strictly excludes VirtioFS/directory sharing, shared clipboard, USB, consoles,
+//   forwarded agents, host socket mounts, and com.apple.vm.networking.
+//
+// Attachment binding note:
+// - Apple's VZDiskImageStorageDeviceAttachment and VZLinuxBootLoader APIs accept
+//   file URLs rather than open file descriptors. To bind attached artifacts tightly
+//   against symlink redirection and substitution, the helper enforces full protected
+//   root-to-parent directory traversal (O_DIRECTORY | O_NOFOLLOW + F_GETPATH +
+//   ownership/mode checks), mandatory (size, dev, ino) incarnation pinning on EVERY
+//   artifact (kernel, initrd, rootfs, scratch, credential disk), retained parent and
+//   file descriptors across attachment/validation, and post-attach fstatat/F_GETPATH
+//   revalidation under root-owned or owner-private directories.
+
+private let helperVersion = "0.3.0"
+private let minMacOsVersion = "12.0"
+private let maxRootfsBytes: UInt64 = 5 * 1024 * 1024 * 1024
+private let maxConfigFileBytes: UInt64 = 256 * 1024
+private let virtualizationEntitlement = "com.apple.security.virtualization"
+private let forbiddenNetworkingEntitlement = "com.apple.vm.networking"
+
+private struct PreflightReport: Codable {
+    let schema_version: Int
+    let helper_version: String
+    let min_macos_version: String
+    let arch: String
+    let macos_version: String
+    let macos_build: String?
+    let rosetta_translated: String
+    let hv_support: String
+    let vz_supported: Bool
+    let virtualization_entitlement: String
+    let forbidden_networking_entitlement: String
+    let boot_implemented: Bool
+}
+
+private struct PinnedFileInput: Codable {
+    let path: String
+    let expected_size_bytes: UInt64
+    let expected_dev: UInt64
+    let expected_ino: UInt64
+}
+
+private struct AttachmentInput: Codable {
+    let path: String
+    let read_only: Bool
+    let expected_size_bytes: UInt64
+    let expected_dev: UInt64
+    let expected_ino: UInt64
+}
+
+private struct DeviceGraphConfigInput: Codable {
+    let schema_version: Int
+    let architecture: String
+    let cpu_count: Int
+    let memory_bytes: UInt64
+    let kernel: PinnedFileInput
+    let initrd: PinnedFileInput
+    let kernel_cmdline: String
+    let rootfs: AttachmentInput
+    let scratch: AttachmentInput?
+    let credential_disk: AttachmentInput?
+    let network_profile: String
+    let require_root_owned_immutable: Bool?
+    let directory_sharing_devices: Int?
+    let console_devices: Int?
+    let usb_devices: Int?
+    let shared_clipboard: Bool?
+}
+
+private struct ValidationReport: Codable {
+    let schema_version: Int
+    let valid: Bool
+    let vz_validated: Bool
+    let architecture: String
+    let network_profile: String
+    let directory_sharing_devices: Int
+    let console_devices: Int
+    let vsock_devices: Int
+    let entropy_devices: Int
+}
+
+private enum HelperError: Error, CustomStringConvertible {
+    case message(String)
+
+    var description: String {
+        switch self {
+        case .message(let text):
+            return text
+        }
+    }
+}
+
+private enum SysctlIntResult {
+    case value(Int32)
+    case failure(Int32)
+}
+
+private struct PinnedRegularFile {
+    let url: URL
+    let path: String
+    let parentPath: String
+    let leafName: String
+    let parentFd: Int32
+    let parentDev: UInt64
+    let parentIno: UInt64
+    let parentUid: uid_t
+    let fd: Int32
+    let dev: UInt64
+    let ino: UInt64
+    let size: UInt64
+    let ownerUid: uid_t
+    let requireRootOwned: Bool
+
+    func closeHandle() {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parentFd)
+    }
+
+    func verifyUnchangedAtPath(label: String) throws {
+        var parentSt = stat()
+        guard fstat(parentFd, &parentSt) == 0 else {
+            throw HelperError.message("\(label) post-attach parent fstat failed (errno=\(errno))")
+        }
+        guard (parentSt.st_mode & S_IFMT) == S_IFDIR,
+              isTrustedOwner(parentSt.st_uid, requireRootOwned: requireRootOwned),
+              parentSt.st_uid == parentUid,
+              (parentSt.st_mode & 0o022) == 0,
+              UInt64(bitPattern: Int64(parentSt.st_dev)) == parentDev,
+              UInt64(parentSt.st_ino) == parentIno else {
+            throw HelperError.message("\(label) retained parent directory identity or protection changed")
+        }
+        let resolvedParent = try resolveDescriptorPath(parentFd, label: "\(label) parent")
+        guard resolvedParent == parentPath else {
+            throw HelperError.message("\(label) parent directory path drifted ('\(resolvedParent)' != '\(parentPath)')")
+        }
+
+        var leafSt = stat()
+        let rc = leafName.withCString { fstatat(parentFd, $0, &leafSt, AT_SYMLINK_NOFOLLOW) }
+        guard rc == 0 else {
+            throw HelperError.message("\(label) post-attach fstatat failed (errno=\(errno))")
+        }
+        guard (leafSt.st_mode & S_IFMT) == S_IFREG else {
+            throw HelperError.message("\(label) ceased to be a regular non-symlink file")
+        }
+        guard isTrustedOwner(leafSt.st_uid, requireRootOwned: requireRootOwned),
+              leafSt.st_uid == ownerUid,
+              (leafSt.st_mode & 0o022) == 0 else {
+            throw HelperError.message("\(label) ownership or mode protection failed post-attach verification")
+        }
+        guard leafSt.st_nlink == 1 else {
+            throw HelperError.message("\(label) hard-link count changed around VZ attachment")
+        }
+        guard UInt64(bitPattern: Int64(leafSt.st_dev)) == dev,
+              UInt64(leafSt.st_ino) == ino,
+              UInt64(max(0, leafSt.st_size)) == size else {
+            throw HelperError.message("\(label) file incarnation changed around VZ attachment")
+        }
+        let resolvedLeaf = try resolveDescriptorPath(fd, label: label)
+        guard resolvedLeaf == path else {
+            throw HelperError.message("\(label) descriptor path drifted ('\(resolvedLeaf)' != '\(path)')")
+        }
+    }
+}
+
+private func isTrustedOwner(_ uid: uid_t, requireRootOwned: Bool) -> Bool {
+    if requireRootOwned {
+        return uid == 0
+    }
+    return uid == 0 || uid == geteuid()
+}
+
+private func currentArch() -> String {
+    #if arch(arm64)
+    return "arm64"
+    #elseif arch(x86_64)
+    return "x86_64"
+    #else
+    return "unsupported"
+    #endif
+}
+
+private func readSysctlInt32(_ name: String) -> SysctlIntResult {
+    var value: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    let rc = name.withCString { cName in
+        sysctlbyname(cName, &value, &size, nil, 0)
+    }
+    if rc == 0 {
+        return .value(value)
+    }
+    return .failure(errno)
+}
+
+private func readSysctlString(_ name: String) -> String? {
+    var size: Int = 0
+    let first = name.withCString { cName in
+        sysctlbyname(cName, nil, &size, nil, 0)
+    }
+    guard first == 0, size > 0, size <= 256 else {
+        return nil
+    }
+    var buffer = [CChar](repeating: 0, count: size)
+    let second = name.withCString { cName in
+        sysctlbyname(cName, &buffer, &size, nil, 0)
+    }
+    guard second == 0 else {
+        return nil
+    }
+    let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    return String(decoding: utf8Bytes, as: UTF8.self)
+}
+
+private func resolveDescriptorPath(_ fd: Int32, label: String) throws -> String {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    let rc: Int32 = buffer.withUnsafeMutableBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else {
+            return -1
+        }
+        return fcntl(fd, F_GETPATH, base)
+    }
+    guard rc != -1 else {
+        throw HelperError.message("\(label) fcntl(F_GETPATH) failed (errno=\(errno))")
+    }
+    let utf8Bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    return String(decoding: utf8Bytes, as: UTF8.self)
+}
+
+private func probeRosettaTranslation() -> String {
+    switch readSysctlInt32("sysctl.proc_translated") {
+    case .value(0):
+        return "native"
+    case .value(1):
+        return "rosetta_translated"
+    case .failure(ENOENT):
+        return "native"
+    case .value, .failure:
+        return "unknown"
+    }
+}
+
+private func probeHvSupport() -> String {
+    switch readSysctlInt32("kern.hv_support") {
+    case .value(1):
+        return "supported"
+    case .value(0):
+        return "unsupported"
+    case .value, .failure:
+        return "unknown"
+    }
+}
+
+private func probeEntitlementStatus(_ key: String) -> String {
+    guard let task = SecTaskCreateFromSelf(nil) else {
+        return "error"
+    }
+    var cfError: Unmanaged<CFError>?
+    let rawValue = SecTaskCopyValueForEntitlement(task, key as CFString, &cfError)
+    if let err = cfError {
+        _ = err.takeRetainedValue()
+        return "error"
+    }
+    guard let value = rawValue else {
+        return "absent"
+    }
+    if CFGetTypeID(value) == CFBooleanGetTypeID() {
+        let flag = CFBooleanGetValue((value as! CFBoolean))
+        return flag ? "true" : "false"
+    }
+    return "other"
+}
+
+private struct VerifiedParentDir {
+    let path: String
+    let leafName: String
+    let fd: Int32
+    let dev: UInt64
+    let ino: UInt64
+    let uid: uid_t
+}
+
+/// Walks every directory component from `/` down to the parent of `path` using
+/// `open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `fstat` +
+/// `fcntl(F_GETPATH)` to ensure zero symlink ancestors, trusted ownership
+/// (`uid == 0` when `requireRootOwned`, else `uid == 0 || uid == geteuid()`),
+/// and protected modes, returning a retained file descriptor for the parent.
+private func openProtectedParentDirectory(
+    _ path: String,
+    label: String,
+    requireRootOwned: Bool
+) throws -> VerifiedParentDir {
+    guard path.hasPrefix("/") else {
+        throw HelperError.message("\(label) must be an absolute path")
+    }
+    let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count >= 2 else {
+        throw HelperError.message("\(label) must name a file below /")
+    }
+    let leaf = String(parts[parts.count - 1])
+    guard !leaf.isEmpty, leaf != ".", leaf != ".." else {
+        throw HelperError.message("\(label) has invalid leaf filename")
+    }
+
+    var cursor = "/"
+    var parentFd: Int32 = -1
+    var parentDev: UInt64 = 0
+    var parentIno: UInt64 = 0
+    var parentUid: uid_t = 0
+
+    let dirComponents: [String]
+    if parts.count == 2 {
+        dirComponents = ["/"]
+    } else {
+        var list = ["/"]
+        var built = ""
+        for index in 1..<(parts.count - 1) {
+            let component = parts[index]
+            guard !component.isEmpty, component != ".", component != ".." else {
+                throw HelperError.message("\(label) contains non-canonical component '\(component)'")
+            }
+            built += "/\(component)"
+            list.append(built)
+        }
+        dirComponents = list
+    }
+
+    for (idx, dirPath) in dirComponents.enumerated() {
+        let isParentDir = idx == dirComponents.count - 1
+        let fd = dirPath.withCString { open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else {
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' open(O_DIRECTORY|O_NOFOLLOW) failed (errno=\(errno))")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let saved = errno
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' fstat failed (errno=\(saved))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' is not a real directory")
+        }
+        guard isTrustedOwner(st.st_uid, requireRootOwned: requireRootOwned) else {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' has untrusted owner uid=\(st.st_uid)")
+        }
+        let resolved: String
+        do {
+            resolved = try resolveDescriptorPath(fd, label: "\(label) ancestor '\(dirPath)'")
+        } catch {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw error
+        }
+        guard resolved == dirPath else {
+            _ = Darwin.close(fd)
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            throw HelperError.message("\(label) ancestor '\(dirPath)' resolved through symlink/alias to '\(resolved)'")
+        }
+        let groupOrWorldWritable = (st.st_mode & 0o022) != 0
+        let rootSticky = st.st_uid == 0 && (st.st_mode & 0o1000) != 0
+        if isParentDir {
+            if groupOrWorldWritable {
+                _ = Darwin.close(fd)
+                if parentFd >= 0 { _ = Darwin.close(parentFd) }
+                throw HelperError.message("\(label) parent directory '\(dirPath)' must not be group/world-writable")
+            }
+            if parentFd >= 0 { _ = Darwin.close(parentFd) }
+            parentFd = fd
+            parentDev = UInt64(bitPattern: Int64(st.st_dev))
+            parentIno = UInt64(st.st_ino)
+            parentUid = st.st_uid
+            cursor = dirPath
+        } else {
+            if groupOrWorldWritable && !rootSticky {
+                _ = Darwin.close(fd)
+                if parentFd >= 0 { _ = Darwin.close(parentFd) }
+                throw HelperError.message("\(label) ancestor '\(dirPath)' is group/world-writable without root-owned sticky bit")
+            }
+            _ = Darwin.close(fd)
+        }
+    }
+
+    return VerifiedParentDir(
+        path: cursor,
+        leafName: leaf,
+        fd: parentFd,
+        dev: parentDev,
+        ino: parentIno,
+        uid: parentUid
+    )
+}
+
+private func pinRegularNonSymlinkFile(
+    _ path: String,
+    label: String,
+    requireRootOwned: Bool,
+    expectedSize: UInt64?,
+    expectedDev: UInt64?,
+    expectedIno: UInt64?,
+    strictUpperBoundBytes: UInt64? = nil
+) throws -> PinnedRegularFile {
+    let parent = try openProtectedParentDirectory(path, label: label, requireRootOwned: requireRootOwned)
+    let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) }
+    guard fd >= 0 else {
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) open(O_NOFOLLOW) failed (errno=\(errno))")
+    }
+    var st = stat()
+    guard fstat(fd, &st) == 0 else {
+        let saved = errno
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) fstat failed (errno=\(saved))")
+    }
+    guard (st.st_mode & S_IFMT) == S_IFREG else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) must be a regular non-symlink file")
+    }
+    guard isTrustedOwner(st.st_uid, requireRootOwned: requireRootOwned) else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) has untrusted owner uid=\(st.st_uid)")
+    }
+    guard (st.st_mode & 0o022) == 0 else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) must not be group/world-writable")
+    }
+    guard st.st_nlink == 1 else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) must have a single hard link")
+    }
+
+    let actualDev = UInt64(bitPattern: Int64(st.st_dev))
+    let actualIno = UInt64(st.st_ino)
+    let actualSize = UInt64(max(0, st.st_size))
+
+    // Bind leaf descriptor to the retained verified parent directory via fstatat + F_GETPATH.
+    var atSt = stat()
+    let atRc = parent.leafName.withCString { fstatat(parent.fd, $0, &atSt, AT_SYMLINK_NOFOLLOW) }
+    guard atRc == 0,
+          (atSt.st_mode & S_IFMT) == S_IFREG,
+          atSt.st_uid == st.st_uid,
+          UInt64(bitPattern: Int64(atSt.st_dev)) == actualDev,
+          UInt64(atSt.st_ino) == actualIno else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) failed parent-relative fstatat binding")
+    }
+    do {
+        let resolved = try resolveDescriptorPath(fd, label: label)
+        guard resolved == path else {
+            _ = Darwin.close(fd)
+            _ = Darwin.close(parent.fd)
+            throw HelperError.message("\(label) canonical descriptor path '\(resolved)' does not match '\(path)'")
+        }
+    } catch {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw error
+    }
+
+    guard actualSize > 0 else {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) must be non-empty")
+    }
+    if let limit = strictUpperBoundBytes, actualSize >= limit {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) size \(actualSize) meets or exceeds ceiling \(limit)")
+    }
+    if let expected = expectedSize, actualSize != expected {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) size \(actualSize) does not match expected \(expected)")
+    }
+    if let dev = expectedDev, actualDev != dev {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) device identity mismatch")
+    }
+    if let ino = expectedIno, actualIno != ino {
+        _ = Darwin.close(fd)
+        _ = Darwin.close(parent.fd)
+        throw HelperError.message("\(label) inode identity mismatch")
+    }
+    return PinnedRegularFile(
+        url: URL(fileURLWithPath: path, isDirectory: false),
+        path: path,
+        parentPath: parent.path,
+        leafName: parent.leafName,
+        parentFd: parent.fd,
+        parentDev: parent.dev,
+        parentIno: parent.ino,
+        parentUid: parent.uid,
+        fd: fd,
+        dev: actualDev,
+        ino: actualIno,
+        size: actualSize,
+        ownerUid: st.st_uid,
+        requireRootOwned: requireRootOwned
+    )
+}
+
+private func pinRequiredArtifact(
+    path: String,
+    label: String,
+    requireRootOwned: Bool,
+    expectedSize: UInt64,
+    expectedDev: UInt64,
+    expectedIno: UInt64,
+    strictUpperBoundBytes: UInt64? = nil
+) throws -> PinnedRegularFile {
+    try pinRegularNonSymlinkFile(
+        path,
+        label: label,
+        requireRootOwned: requireRootOwned,
+        expectedSize: expectedSize,
+        expectedDev: expectedDev,
+        expectedIno: expectedIno,
+        strictUpperBoundBytes: strictUpperBoundBytes
+    )
+}
+
+private func validateConfigurationFixture(at configPath: String) throws -> ValidationReport {
+    let pinnedConfig = try pinRegularNonSymlinkFile(
+        configPath,
+        label: "config_file",
+        requireRootOwned: false,
+        expectedSize: nil,
+        expectedDev: nil,
+        expectedIno: nil,
+        strictUpperBoundBytes: maxConfigFileBytes
+    )
+    defer { pinnedConfig.closeHandle() }
+    let configHandle = FileHandle(fileDescriptor: pinnedConfig.fd, closeOnDealloc: false)
+    let rawData = try configHandle.readToEnd() ?? Data()
+    let input = try JSONDecoder().decode(DeviceGraphConfigInput.self, from: rawData)
+
+    guard input.schema_version == 1 else {
+        throw HelperError.message("unsupported config schema_version \(input.schema_version)")
+    }
+    let hostArch = currentArch()
+    guard input.architecture == hostArch || (hostArch == "arm64" && input.architecture == "aarch64") else {
+        throw HelperError.message("config architecture '\(input.architecture)' does not match native '\(hostArch)'")
+    }
+    guard probeRosettaTranslation() == "native" else {
+        throw HelperError.message("Rosetta translation is refused; native execution is required")
+    }
+    guard probeEntitlementStatus(virtualizationEntitlement) == "true" else {
+        throw HelperError.message("effective entitlement \(virtualizationEntitlement)=true is required")
+    }
+    guard probeEntitlementStatus(forbiddenNetworkingEntitlement) == "absent" else {
+        throw HelperError.message("forbidden entitlement \(forbiddenNetworkingEntitlement) must be absent")
+    }
+    guard VZVirtualMachine.isSupported else {
+        throw HelperError.message("VZVirtualMachine.isSupported is false on this host; configuration cannot be validated")
+    }
+    guard (input.directory_sharing_devices ?? 0) == 0 else {
+        throw HelperError.message("VirtioFS and directory sharing devices are forbidden")
+    }
+    guard (input.console_devices ?? 0) == 0 else {
+        throw HelperError.message("interactive consoles are forbidden")
+    }
+    guard (input.usb_devices ?? 0) == 0 else {
+        throw HelperError.message("USB passthrough is forbidden")
+    }
+    guard (input.shared_clipboard ?? false) == false else {
+        throw HelperError.message("shared clipboard is forbidden")
+    }
+    guard input.rootfs.read_only else {
+        throw HelperError.message("rootfs attachment must be read_only=true")
+    }
+    guard input.network_profile == "none" || input.network_profile == "apple_nat" else {
+        throw HelperError.message("unsupported network_profile '\(input.network_profile)'")
+    }
+    if input.network_profile == "none", input.credential_disk != nil {
+        throw HelperError.message("offline network_profile='none' must attach zero credential disks")
+    }
+
+    var pinnedFiles: [PinnedRegularFile] = []
+    defer {
+        for pinned in pinnedFiles {
+            pinned.closeHandle()
+        }
+    }
+
+    let requireRootImmutable = input.require_root_owned_immutable ?? true
+    let pinnedKernel = try pinRequiredArtifact(
+        path: input.kernel.path,
+        label: "kernel",
+        requireRootOwned: requireRootImmutable,
+        expectedSize: input.kernel.expected_size_bytes,
+        expectedDev: input.kernel.expected_dev,
+        expectedIno: input.kernel.expected_ino
+    )
+    pinnedFiles.append(pinnedKernel)
+    let pinnedInitrd = try pinRequiredArtifact(
+        path: input.initrd.path,
+        label: "initrd",
+        requireRootOwned: requireRootImmutable,
+        expectedSize: input.initrd.expected_size_bytes,
+        expectedDev: input.initrd.expected_dev,
+        expectedIno: input.initrd.expected_ino
+    )
+    pinnedFiles.append(pinnedInitrd)
+    let pinnedRootfs = try pinRequiredArtifact(
+        path: input.rootfs.path,
+        label: "rootfs",
+        requireRootOwned: requireRootImmutable,
+        expectedSize: input.rootfs.expected_size_bytes,
+        expectedDev: input.rootfs.expected_dev,
+        expectedIno: input.rootfs.expected_ino,
+        strictUpperBoundBytes: maxRootfsBytes
+    )
+    pinnedFiles.append(pinnedRootfs)
+
+    let config = VZVirtualMachineConfiguration()
+    config.platform = VZGenericPlatformConfiguration()
+    config.cpuCount = input.cpu_count
+    config.memorySize = input.memory_bytes
+
+    let bootLoader = VZLinuxBootLoader(kernelURL: pinnedKernel.url)
+    bootLoader.initialRamdiskURL = pinnedInitrd.url
+    bootLoader.commandLine = input.kernel_cmdline
+    config.bootLoader = bootLoader
+
+    var storageDevices: [VZStorageDeviceConfiguration] = []
+    let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: pinnedRootfs.url, readOnly: true)
+    try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
+    storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
+
+    if let scratch = input.scratch {
+        let pinnedScratch = try pinRequiredArtifact(
+            path: scratch.path,
+            label: "scratch",
+            requireRootOwned: false,
+            expectedSize: scratch.expected_size_bytes,
+            expectedDev: scratch.expected_dev,
+            expectedIno: scratch.expected_ino
+        )
+        pinnedFiles.append(pinnedScratch)
+        let scratchAttachment = try VZDiskImageStorageDeviceAttachment(
+            url: pinnedScratch.url,
+            readOnly: scratch.read_only
+        )
+        try pinnedScratch.verifyUnchangedAtPath(label: "scratch")
+        storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: scratchAttachment))
+    }
+
+    if let cred = input.credential_disk {
+        let pinnedCred = try pinRequiredArtifact(
+            path: cred.path,
+            label: "credential_disk",
+            requireRootOwned: false,
+            expectedSize: cred.expected_size_bytes,
+            expectedDev: cred.expected_dev,
+            expectedIno: cred.expected_ino
+        )
+        pinnedFiles.append(pinnedCred)
+        let credAttachment = try VZDiskImageStorageDeviceAttachment(
+            url: pinnedCred.url,
+            readOnly: cred.read_only
+        )
+        try pinnedCred.verifyUnchangedAtPath(label: "credential_disk")
+        storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: credAttachment))
+    }
+
+    config.storageDevices = storageDevices
+    config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+    config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    config.directorySharingDevices = []
+    config.audioDevices = []
+    var consoleCount = 0
+    if #available(macOS 13.0, *) {
+        config.consoleDevices = []
+        consoleCount = config.consoleDevices.count
+    }
+
+    if input.network_profile == "apple_nat" {
+        let nic = VZVirtioNetworkDeviceConfiguration()
+        nic.attachment = VZNATNetworkDeviceAttachment()
+        config.networkDevices = [nic]
+    } else {
+        config.networkDevices = []
+    }
+
+    guard config.directorySharingDevices.isEmpty, consoleCount == 0 else {
+        throw HelperError.message("forbidden device attachment present after construction")
+    }
+
+    try config.validate()
+    try pinnedKernel.verifyUnchangedAtPath(label: "kernel")
+    try pinnedInitrd.verifyUnchangedAtPath(label: "initrd")
+    try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
+
+    return ValidationReport(
+        schema_version: 1,
+        valid: true,
+        vz_validated: true,
+        architecture: hostArch,
+        network_profile: input.network_profile,
+        directory_sharing_devices: config.directorySharingDevices.count,
+        console_devices: consoleCount,
+        vsock_devices: config.socketDevices.count,
+        entropy_devices: config.entropyDevices.count
+    )
+}
+
+// Single-queue VZ lifecycle ownership boundary reserved for Phase 5v-b.
+// Parent-loss and absolute-deadline supervision remain outside this queue.
+private let vzLifecycleQueue = DispatchQueue(
+    label: "dev.meta-develop.mars.darwin-vm.vz",
+    qos: .userInitiated
+)
+
+private func writeJSON<T: Encodable>(_ value: T) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let data = try encoder.encode(value)
+    try FileHandle.standardOutput.write(contentsOf: data)
+    try FileHandle.standardOutput.write(contentsOf: Data([0x0A]))
+}
+
+private func runMain() -> Int32 {
+    let args = Array(CommandLine.arguments.dropFirst())
+    if args == ["--version"] {
+        print("mars-darwin-vm \(helperVersion)")
+        print("min_macos=\(minMacOsVersion)")
+        print("arch=\(currentArch())")
+        return 0
+    }
+    if args == ["--preflight-json"] {
+        let report = PreflightReport(
+            schema_version: 1,
+            helper_version: helperVersion,
+            min_macos_version: minMacOsVersion,
+            arch: currentArch(),
+            macos_version: ProcessInfo.processInfo.operatingSystemVersionString,
+            macos_build: readSysctlString("kern.osversion"),
+            rosetta_translated: probeRosettaTranslation(),
+            hv_support: probeHvSupport(),
+            vz_supported: VZVirtualMachine.isSupported,
+            virtualization_entitlement: probeEntitlementStatus(virtualizationEntitlement),
+            forbidden_networking_entitlement: probeEntitlementStatus(forbiddenNetworkingEntitlement),
+            boot_implemented: false
+        )
+        do {
+            try writeJSON(report)
+            return 0
+        } catch {
+            fputs("mars-darwin-vm error: \(error)\n", stderr)
+            return 1
+        }
+    }
+    if args.count == 2 && args[0] == "--validate-config" {
+        do {
+            let report = try vzLifecycleQueue.sync {
+                try validateConfigurationFixture(at: args[1])
+            }
+            try writeJSON(report)
+            return 0
+        } catch {
+            fputs("mars-darwin-vm validation failed: \(error)\n", stderr)
+            return 2
+        }
+    }
+    fputs(
+        "Usage: mars-darwin-vm (--version | --preflight-json | --validate-config PATH)\n",
+        stderr
+    )
+    return 64
+}
+
+exit(runMain())
