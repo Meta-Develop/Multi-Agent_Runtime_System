@@ -467,7 +467,20 @@ fn requested_path_traverses_roots(
             Component::RootDir => current.push(component.as_os_str()),
             Component::CurDir => continue,
             Component::ParentDir => {
-                current.pop();
+                // Match kernel path resolution: resolve symlinks in `current`
+                // before stepping up `..` so `<symlink>/..` resolves from the
+                // symlink target's parent rather than lexically popping the link.
+                // Once canonicalized, `pop()` steps cleanly on both POSIX and
+                // Windows verbatim (`\\?\`) paths.
+                if let Ok(resolved) = fs::canonicalize(&current) {
+                    if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
+                        return true;
+                    }
+                    current = resolved;
+                    current.pop();
+                } else {
+                    current.push(Component::ParentDir.as_os_str());
+                }
             }
             Component::Normal(part) => {
                 current.push(part);
@@ -477,6 +490,7 @@ fn requested_path_traverses_roots(
             if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
                 return true;
             }
+            current = resolved;
         }
     }
     false
@@ -1045,6 +1059,49 @@ mod tests {
                 Some(dir.path()),
                 &resolved_vendor_roots,
             ));
+
+            // `<symlink>/..` must step from the symlink target's parent (as the
+            // kernel does) rather than lexically popping the symlink name.
+            let sibling_root = dir.path().join("dotdot-tree");
+            let safe_sibling = sibling_root.join("safe-sibling");
+            let protected_sibling = sibling_root.join("protected-vendor");
+            let allowed_sibling = sibling_root.join("allowed-sibling");
+            fs::create_dir_all(&safe_sibling).expect("mkdir safe");
+            fs::create_dir_all(&protected_sibling).expect("mkdir protected");
+            fs::create_dir_all(&allowed_sibling).expect("mkdir allowed");
+            let allowed_sibling_rules = write(
+                &allowed_sibling,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let escape_link = protected_sibling.join("escape");
+            std::os::unix::fs::symlink(&outside_dir, &escape_link).expect("symlink escape");
+            let entry_link = dir.path().join("entry-to-safe-sibling");
+            std::os::unix::fs::symlink(&safe_sibling, &entry_link).expect("symlink entry");
+            let via_symlink_dotdot = entry_link
+                .join("..")
+                .join("protected-vendor")
+                .join("escape")
+                .join(ROUTE_RULES_FILE);
+            let allowed_via_symlink_dotdot = entry_link
+                .join("..")
+                .join("allowed-sibling")
+                .join(ROUTE_RULES_FILE);
+            let dotdot_roots = resolve_forbidden_roots(vec![protected_sibling]);
+            assert!(requested_path_traverses_roots(
+                &via_symlink_dotdot,
+                Some(dir.path()),
+                &dotdot_roots,
+            ));
+            assert!(!requested_path_traverses_roots(
+                &allowed_via_symlink_dotdot,
+                Some(dir.path()),
+                &dotdot_roots,
+            ));
+            assert_eq!(
+                fs::canonicalize(&allowed_via_symlink_dotdot).expect("canon allowed"),
+                fs::canonicalize(&allowed_sibling_rules).expect("canon target")
+            );
         }
         let empty_codex_roots = forbidden_document_roots_with(
             Some(&data_dir),
