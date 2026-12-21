@@ -3304,6 +3304,7 @@ struct CandidatePrimaryFeasibility {
 #[cfg(any(target_os = "linux", all(test, unix)))]
 struct WholePlanCandidateContext<'a> {
     plan: &'a SupervisorPlan,
+    admission: &'a SupervisorAdmissionPolicyInput,
     candidate_primary: SupervisorRuntime,
     secondary_executables: &'a [(SupervisorRuntime, PathBuf)],
     quota_context: Option<&'a LiveQuotaSelectionContext>,
@@ -3381,22 +3382,17 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
         lookup_secondary(SupervisorRuntime::Vibe),
     )?;
     if input.catalogs.len() != base_catalog_count {
-        let primary_pool = input
-            .pools
-            .iter()
-            .find(|pool| pool.runtime == runtime_name(ctx.candidate_primary))
-            .cloned()
-            .context("whole-plan intake catalog set has no primary admission pool")?;
-        input.pools.extend(pools_for_constructed_catalogs(
-            &input.catalogs[base_catalog_count..],
-            runtime_name(ctx.candidate_primary),
-            primary_pool,
-        ));
-        input.constraints.allowed_runtimes.extend(
-            input.catalogs[base_catalog_count..]
-                .iter()
-                .map(|catalog| catalog.runtime.clone()),
-        );
+        for catalog in &input.catalogs[base_catalog_count..] {
+            input.pools.push(primary_pool_for_selection(
+                &catalog.runtime,
+                ctx.admission,
+                None,
+            )?);
+            input
+                .constraints
+                .allowed_runtimes
+                .insert(catalog.runtime.clone());
+        }
     }
     let mut source_exhausted = false;
     if let Some(quota_context) = ctx.quota_context {
@@ -3753,6 +3749,7 @@ fn evaluate_whole_plan_normal_intake_feasibility(
             } else {
                 let candidate_ctx = WholePlanCandidateContext {
                     plan,
+                    admission,
                     candidate_primary: candidate,
                     secondary_executables: &non_cam_secondaries,
                     quota_context,
@@ -4460,22 +4457,17 @@ fn selection_input_for_role_with_assessment_and_accounts(
         &input.priors,
     )?;
     if input.catalogs.len() != account_catalog_count {
-        let primary_pool = input
-            .pools
-            .iter()
-            .find(|pool| pool.runtime == runtime_name(args.runtime))
-            .cloned()
-            .context("account catalog set has no primary admission pool")?;
-        input.pools.extend(pools_for_constructed_catalogs(
-            &input.catalogs[account_catalog_count..],
-            runtime_name(args.runtime),
-            primary_pool,
-        ));
-        input.constraints.allowed_runtimes.extend(
-            input.catalogs[account_catalog_count..]
-                .iter()
-                .map(|catalog| catalog.runtime.clone()),
-        );
+        for catalog in &input.catalogs[account_catalog_count..] {
+            input.pools.push(primary_pool_for_selection(
+                &catalog.runtime,
+                args.admission,
+                None,
+            )?);
+            input
+                .constraints
+                .allowed_runtimes
+                .insert(catalog.runtime.clone());
+        }
     }
     if let Some(quota_context) = args.quota_context {
         ensure_configured_secondary_quota_parity(&mut input, args.role, Some(quota_context))?;
@@ -5249,7 +5241,6 @@ fn plan_launch_compatible_with_runtimes(
     true
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn is_non_cam_operator_declared_runtime(runtime: SupervisorRuntime) -> bool {
     matches!(
         runtime,
@@ -6235,6 +6226,43 @@ fn pools_for_constructed_catalogs(
                 RuntimePoolState {
                     runtime: runtime_catalog.runtime.clone(),
                     ..primary_pool.clone()
+                }
+            } else if primary_pool
+                .observation_revision
+                .starts_with("account-observe-sha256:")
+                && runtime_from_name(&runtime_catalog.runtime)
+                    .is_ok_and(is_non_cam_operator_declared_runtime)
+            {
+                // Local-auth non-CAM secondaries must never inherit CAM account
+                // observation provenance (`account-observe-sha256:`), which the
+                // local-auth review guard rejects fail-closed.
+                RuntimePoolState {
+                    runtime: runtime_catalog.runtime.clone(),
+                    admission_open: primary_pool.admission_open,
+                    pool_reference: None,
+                    pool_kind: None,
+                    entitlement_bounded: false,
+                    entitlement_capacity_units: 0,
+                    entitlement_remaining_units: 0,
+                    pool_pressure_basis_points: 0,
+                    reset_remaining_basis_points: None,
+                    observed_consumption_units: 0,
+                    marginal_cost_microunits: 0,
+                    exhausted: false,
+                    exhaustion_behavior: None,
+                    authorized_alternatives: Vec::new(),
+                    observation_revision: format!(
+                        "local-auth-secondary-sha256:{}",
+                        crate::artifacts::state_auth::sha256_hex(
+                            runtime_catalog.revision.as_bytes()
+                        )
+                    ),
+                    observation_source: None,
+                    admission_provenance: "local-auth secondary runtime participates in selection without reusing CAM account observations".to_string(),
+                    failover_provenance: Some(
+                        "advertised runtime catalogs participate in selection; launch uses the selected pair"
+                            .to_string(),
+                    ),
                 }
             } else {
                 RuntimePoolState {
@@ -18638,6 +18666,106 @@ pub(super) mod tests {
                     .all(|catalog| catalog.runtime != "antigravity"),
                 "primary selection must remain CAM-backed even when Antigravity participates in whole-plan feasibility"
             );
+
+            // Case 6c (P2-1 local-auth Auditor execution after CAM-backed intake):
+            // carry the Case 6b CAM Claude Code primary + bound Antigravity
+            // secondary (without operator quota config) through actual
+            // supervisor preflight and `select_authored_review_lens` for
+            // `ReviewLensAccount::LocalAuth`. Antigravity must receive an
+            // independent `supervisor-admission-sha256:` pool (never inheriting
+            // Claude's `account-observe-sha256:` prefix) so local-auth review
+            // succeeds while Claude's CAM pool retains its guard provenance.
+            let _case6c_policy = bind_routing_policy(Some(frozen.clone()))?;
+            let mut case6c_plan = worker_plan.clone();
+            let claude_only_obs = [observations_both_high[1].clone()];
+            let case6c_resolution = initialize_supervisor_selection_with_assessment(
+                &mut case6c_plan,
+                SupervisorRuntime::ClaudeCode,
+                &RuntimeModelCatalog::OperatorDeclared,
+                &test_admission(),
+                &AdvertisedCatalogSet::empty(),
+                Some(&default_resolved_profile()),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &claude_only_obs,
+                Some(&worker_assessment),
+            )?;
+            assert!(
+                case6c_resolution.selection_preflight_failure.is_none(),
+                "{:?}",
+                case6c_resolution.selection_preflight_failure
+            );
+            let auditor_event = case6c_resolution
+                .events
+                .iter()
+                .find(|event| event.role == AgentRole::Auditor)
+                .context("Case 6c assessed Auditor event")?;
+            let auditor_choice = auditor_event
+                .provenance
+                .choice
+                .as_ref()
+                .context("Case 6c Auditor choice")?;
+            assert_eq!(auditor_choice.candidate.runtime, "antigravity");
+            assert_eq!(auditor_choice.candidate.model, "gemini-4-neon-high");
+            assert_eq!(auditor_choice.candidate.effort, SelectorEffort::Xhigh);
+            let agy_pool = auditor_event
+                .provenance
+                .normalized_input
+                .pools
+                .iter()
+                .find(|pool| pool.runtime == "antigravity")
+                .context("Antigravity pool in assessed Auditor provenance")?;
+            assert!(
+                agy_pool
+                    .observation_revision
+                    .starts_with("supervisor-admission-sha256:"),
+                "non-CAM secondary pool must use independent local-auth admission revision, got {}",
+                agy_pool.observation_revision
+            );
+            let claude_pool = auditor_event
+                .provenance
+                .normalized_input
+                .pools
+                .iter()
+                .find(|pool| pool.runtime == "claude-code")
+                .context("Claude CAM pool in assessed Auditor provenance")?;
+            assert!(
+                claude_pool
+                    .observation_revision
+                    .starts_with("account-observe-sha256:"),
+                "CAM primary pool must retain its account-observe provenance"
+            );
+            let agy_lens = ReviewLensConfig {
+                id: "case6c-antigravity-auditor".to_string(),
+                backend: ReviewLensBackendConfig::Model {
+                    backend_id: "antigravity".to_string(),
+                    model: "gemini-4-neon-high".to_string(),
+                    model_provider: None,
+                    reasoning_effort: Some("xhigh".to_string()),
+                },
+                information_scope: ReviewInformationScope::DiffOnly,
+            };
+            let selected_agy_lens = select_authored_review_lens(
+                &agy_lens,
+                "xhigh",
+                SupervisorRuntime::Antigravity,
+                &RuntimeModelCatalog::OperatorDeclared,
+                &auditor_event.provenance,
+                ReviewLensAccount::LocalAuth {
+                    run_id: case6b_run.as_str(),
+                },
+                SupervisorQuotaSelectionInput::default(),
+            )?;
+            let (_lens_guard, lens_provenance) = selected_agy_lens.bind()?;
+            assert_eq!(
+                lens_provenance
+                    .choice
+                    .as_ref()
+                    .context("selected Antigravity review lens choice")?
+                    .candidate
+                    .runtime,
+                "antigravity"
+            );
         }
 
         // P2-2 per-runtime account observation lookup: when both Codex
@@ -19105,6 +19233,7 @@ pub(super) mod tests {
              -> Result<CandidatePrimaryFeasibility> {
                 let ctx = WholePlanCandidateContext {
                     plan: &worker_plan,
+                    admission: &admission,
                     candidate_primary,
                     secondary_executables: secondaries,
                     quota_context,
@@ -19631,6 +19760,7 @@ pub(super) mod tests {
         //    and must be marked infeasible and forbidden.
         let low_only_ctx = WholePlanCandidateContext {
             plan: &worker_plan,
+            admission: &admission,
             candidate_primary: SupervisorRuntime::ClaudeCode,
             secondary_executables: &[],
             quota_context: None,
@@ -19679,6 +19809,85 @@ pub(super) mod tests {
         );
         assert!(single_low_final.feasible_primaries.is_empty());
         assert!(single_low_final.forbidden_primaries.contains("claude-code"));
+
+        // 5. P2-1 non-CAM secondary local-auth pool provenance: when a CAM
+        //    primary carries `account-observe-sha256:` provenance (and no
+        //    operator quota config is attached), appended non-CAM secondaries
+        //    (`antigravity`, `vibe`, `deepseek`) must receive independent
+        //    local-auth admission pools rather than inheriting
+        //    `account-observe-sha256:` (which local-auth review guards reject).
+        let receipt = RoutingPolicyReceipt {
+            frozen: frozen.clone(),
+            role: AgentRole::Auditor.as_str().to_string(),
+            features: routing_features_with_assessment(
+                &worker_plan,
+                Some(&worker_assessment),
+                Some(&frozen),
+            )?,
+        };
+        let mut cam_tagged_input = build_combined_input(
+            &[SupervisorRuntime::ClaudeCode],
+            AgentRole::Auditor,
+            &receipt,
+        )?;
+        cam_tagged_input.pools[0].observation_revision =
+            "account-observe-sha256:synthetic-cam-primary-digest".to_string();
+        cam_tagged_input.pools[0].reset_remaining_basis_points = Some(4_500);
+        let cam_ctx = WholePlanCandidateContext {
+            plan: &worker_plan,
+            admission: &admission,
+            candidate_primary: SupervisorRuntime::ClaudeCode,
+            secondary_executables: &agy_secondary,
+            quota_context: None,
+            quota_consumption: None,
+        };
+        let (auditor_ok, _) = evaluate_whole_plan_role_input_with_secondaries_and_quota(
+            &mut cam_tagged_input,
+            AgentRole::Auditor,
+            &cam_ctx,
+            &receipt,
+        )?;
+        assert!(auditor_ok);
+        let agy_pool = cam_tagged_input
+            .pools
+            .iter()
+            .find(|pool| pool.runtime == "antigravity")
+            .context("independent Antigravity pool")?;
+        assert!(
+            agy_pool
+                .observation_revision
+                .starts_with("supervisor-admission-sha256:"),
+            "Antigravity secondary pool must not inherit CAM observation revision, got {}",
+            agy_pool.observation_revision
+        );
+        assert_eq!(agy_pool.reset_remaining_basis_points, None);
+
+        // Also verify `pools_for_constructed_catalogs` fallback (used during
+        // retry/replay) strips CAM `account-observe-sha256:` provenance from
+        // non-CAM secondary catalogs while preserving it on the CAM primary.
+        let constructed = pools_for_constructed_catalogs(
+            &cam_tagged_input.catalogs,
+            "claude-code",
+            cam_tagged_input.pools[0].clone(),
+        );
+        let constructed_claude = constructed
+            .iter()
+            .find(|pool| pool.runtime == "claude-code")
+            .context("constructed claude pool")?;
+        let constructed_agy = constructed
+            .iter()
+            .find(|pool| pool.runtime == "antigravity")
+            .context("constructed agy pool")?;
+        assert!(constructed_claude
+            .observation_revision
+            .starts_with("account-observe-sha256:"));
+        assert!(
+            !constructed_agy
+                .observation_revision
+                .starts_with("account-observe-sha256:"),
+            "pools_for_constructed_catalogs must never leak account-observe-sha256: to non-CAM secondaries"
+        );
+        assert_eq!(constructed_agy.reset_remaining_basis_points, None);
         Ok(())
     }
 }

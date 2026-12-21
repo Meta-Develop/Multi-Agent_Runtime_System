@@ -4653,14 +4653,39 @@ fn resolve_primary_runtime_executable(
                     supplied.as_os_str(),
                 ))
                 .ok()
-                .and_then(|path| qualified_external_executable(&path))
+                .and_then(|path| {
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, &path, repo,
+                    )
+                    .ok()
+                })
             }
             SupervisorRuntime::ClaudeCode => {
                 crate::runtime_adapter::claude::resolve_configured_claude_executable(Some(
                     supplied.as_os_str(),
                 ))
                 .ok()
-                .and_then(|path| qualified_external_executable(&path))
+                .and_then(|path| {
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, &path, repo,
+                    )
+                    .ok()
+                })
+            }
+            SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
+                if supplied.is_absolute() {
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, supplied, repo,
+                    )
+                    .ok()
+                } else {
+                    resolve_executable_in_standard_paths(supplied).and_then(|path| {
+                        crate::external_agent::qualify_runtime_executable_for_selection(
+                            runtime, &path, repo,
+                        )
+                        .ok()
+                    })
+                }
             }
             SupervisorRuntime::Codex => {
                 crate::external_agent::qualify_runtime_executable_for_selection(
@@ -4670,66 +4695,138 @@ fn resolve_primary_runtime_executable(
                 )
                 .ok()
             }
-            _ => resolve_executable_in_standard_paths(supplied),
+            SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
+                resolve_executable_in_standard_paths(supplied)
+            }
+            SupervisorRuntime::Fake => None,
         };
     }
     match runtime {
         SupervisorRuntime::Codex => {
-            crate::external_agent::qualify_runtime_executable_for_selection(
-                SupervisorRuntime::Codex,
-                default_codex_bin,
-                repo,
-            )
-            .ok()
+            qualify_ambient_cam_runtime_executable(repo, runtime, Some(default_codex_bin)).ok()
         }
         _ => resolve_secondary_runtime_executable(repo, runtime),
     }
 }
 
+/// Resolve and qualify Claude Code when no frozen executable or explicit
+/// `--additional-runtime-bin` binding exists. When `MARS_CLAUDE_BIN` is set,
+/// fail closed without searching ambient standard directories. When unset, try
+/// the PATH resolver first; if its returned candidate fails qualification (for
+/// example, a non-executable `0644` file earlier in `PATH`) or is missing,
+/// fall back to qualified candidates in standard user/system directories while
+/// preserving the original error when no qualified binary exists anywhere.
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn discover_ambient_claude_in_dirs(
+fn resolve_claude_program_with_fallback<Q>(
+    path_candidate: Result<PathBuf>,
     override_bin: Option<&std::ffi::OsStr>,
     search_dirs: &[PathBuf],
-) -> Option<PathBuf> {
-    if override_bin.is_some_and(|value| !value.is_empty()) {
-        return None;
+    qualify: Q,
+) -> Result<PathBuf>
+where
+    Q: Fn(&Path) -> Result<PathBuf>,
+{
+    let has_override = override_bin.is_some_and(|value| !value.is_empty());
+    let first_error = match path_candidate {
+        Ok(candidate) => match qualify(&candidate) {
+            Ok(qualified) => return Ok(qualified),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    if !has_override {
+        if let Some(fallback) = resolve_executable_in_dirs(
+            Path::new(supervise::SupervisorRuntime::ClaudeCode.default_binary()),
+            search_dirs,
+        ) {
+            if let Ok(qualified) = qualify(&fallback) {
+                return Ok(qualified);
+            }
+        }
     }
-    resolve_executable_in_dirs(
-        Path::new(supervise::SupervisorRuntime::ClaudeCode.default_binary()),
-        search_dirs,
-    )
+    Err(first_error)
 }
 
+/// Resolve and qualify Cursor / Gemini CLI adapter executables identically
+/// across intake and automatic secondary binding. Explicit env overrides are
+/// passed un-canonicalized straight to adapter qualification so explicit
+/// symlinks (for example, `MARS_CURSOR_BIN` pointing to a symlink) fail closed;
+/// only when no override is configured are ambient standard directories searched.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_explicit_or_ambient_adapter_program<Q>(
+    explicit_override: Option<&Path>,
+    default_binary: &str,
+    search_dirs: &[PathBuf],
+    qualify: Q,
+) -> Result<PathBuf>
+where
+    Q: Fn(&Path) -> Result<PathBuf>,
+{
+    if let Some(explicit) = explicit_override {
+        return qualify(explicit);
+    }
+    if let Some(discovered) = resolve_executable_in_dirs(Path::new(default_binary), search_dirs) {
+        return qualify(&discovered);
+    }
+    qualify(Path::new(default_binary))
+}
+
+/// Single shared CAM runtime discovery and qualification path used by both
+/// normal intake (`scheduler::qualify_normal_intake_runtime_with_explicit`)
+/// and automatic executable binding (`resolve_secondary_runtime_executable`).
 #[cfg(target_os = "linux")]
-pub(crate) fn discover_ambient_cam_runtime_executable(
+pub(crate) fn qualify_ambient_cam_runtime_executable(
+    repo: &Path,
     runtime: supervise::SupervisorRuntime,
-) -> Option<PathBuf> {
+    codex_bin: Option<&Path>,
+) -> Result<PathBuf> {
     use supervise::SupervisorRuntime;
     let path_env = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let search_dirs = standard_runtime_search_dirs(path_env.as_deref(), home.as_deref());
+    let qualify = |program: &Path| {
+        crate::external_agent::qualify_runtime_executable_for_selection(runtime, program, repo)
+    };
     match runtime {
+        SupervisorRuntime::Codex => {
+            let program = codex_bin.unwrap_or_else(|| Path::new(runtime.default_binary()));
+            qualify(program)
+        }
+        SupervisorRuntime::Grok => {
+            let program = crate::runtime_adapter::grok::resolve_configured_grok_executable(
+                std::env::var_os("MARS_GROK_BIN").as_deref(),
+            )?;
+            qualify(&program)
+        }
         SupervisorRuntime::ClaudeCode => {
-            let override_bin = std::env::var_os("MARS_CLAUDE_BIN");
-            discover_ambient_claude_in_dirs(override_bin.as_deref(), &search_dirs)
+            let override_bin = std::env::var_os("MARS_CLAUDE_BIN").filter(|v| !v.is_empty());
+            let path_candidate =
+                crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                    override_bin.as_deref(),
+                );
+            resolve_claude_program_with_fallback(
+                path_candidate,
+                override_bin.as_deref(),
+                &search_dirs,
+                qualify,
+            )
         }
         SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
             let configured =
-                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)
-                    .ok()
-                    .and_then(|cfg| cfg.binary)
+                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?
+                    .binary
                     .filter(|path| !path.as_os_str().is_empty());
-            match configured {
-                Some(explicit) if explicit.components().count() == 1 => {
-                    resolve_executable_in_dirs(&explicit, &search_dirs)
-                }
-                Some(_) => None,
-                None => {
-                    resolve_executable_in_dirs(Path::new(runtime.default_binary()), &search_dirs)
-                }
-            }
+            resolve_explicit_or_ambient_adapter_program(
+                configured.as_deref(),
+                runtime.default_binary(),
+                &search_dirs,
+                qualify,
+            )
         }
-        _ => None,
+        _ => bail!(
+            "ambient CAM qualification requested for non-CAM runtime '{}'",
+            runtime.as_str()
+        ),
     }
 }
 
@@ -4740,62 +4837,19 @@ fn resolve_secondary_runtime_executable(
 ) -> Option<PathBuf> {
     use supervise::SupervisorRuntime;
     match runtime {
+        SupervisorRuntime::Codex
+        | SupervisorRuntime::Grok
+        | SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::Cursor
+        | SupervisorRuntime::GeminiCli => {
+            qualify_ambient_cam_runtime_executable(repo, runtime, None).ok()
+        }
         SupervisorRuntime::DeepSeek => {
             crate::runtime_adapter::deepseek::resolve_configured_executable(
                 std::env::var_os("MARS_DSH_BIN").as_deref(),
             )
             .ok()
             .and_then(|path| qualified_external_executable(&path))
-        }
-        SupervisorRuntime::Grok => {
-            crate::runtime_adapter::grok::resolve_configured_grok_executable(
-                std::env::var_os("MARS_GROK_BIN").as_deref(),
-            )
-            .ok()
-            .and_then(|path| {
-                crate::external_agent::qualify_runtime_executable_for_selection(
-                    runtime, &path, repo,
-                )
-                .ok()
-            })
-        }
-        SupervisorRuntime::ClaudeCode => {
-            let override_bin = std::env::var_os("MARS_CLAUDE_BIN").filter(|v| !v.is_empty());
-            crate::runtime_adapter::claude::resolve_configured_claude_executable(
-                override_bin.as_deref(),
-            )
-            .ok()
-            .and_then(|path| qualified_external_executable(&path))
-            .or_else(|| {
-                if override_bin.is_some() {
-                    None
-                } else {
-                    resolve_executable_in_standard_paths(Path::new(runtime.default_binary()))
-                }
-            })
-            .and_then(|path| {
-                crate::external_agent::qualify_runtime_executable_for_selection(
-                    runtime, &path, repo,
-                )
-                .ok()
-            })
-        }
-        SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
-            let configured =
-                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)
-                    .ok()
-                    .and_then(|cfg| cfg.binary)
-                    .filter(|path| !path.as_os_str().is_empty());
-            let candidate = match configured {
-                Some(explicit) => resolve_executable_in_standard_paths(&explicit),
-                None => resolve_executable_in_standard_paths(Path::new(runtime.default_binary())),
-            };
-            candidate.and_then(|path| {
-                crate::external_agent::qualify_runtime_executable_for_selection(
-                    runtime, &path, repo,
-                )
-                .ok()
-            })
         }
         SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
             let configured =
@@ -4807,14 +4861,6 @@ fn resolve_secondary_runtime_executable(
                 Some(explicit) => resolve_executable_in_standard_paths(&explicit),
                 None => resolve_executable_in_standard_paths(Path::new(runtime.default_binary())),
             }
-        }
-        SupervisorRuntime::Codex => {
-            crate::external_agent::qualify_runtime_executable_for_selection(
-                SupervisorRuntime::Codex,
-                Path::new(runtime.default_binary()),
-                repo,
-            )
-            .ok()
         }
         SupervisorRuntime::Fake => None,
     }
@@ -9236,27 +9282,87 @@ mod cli_integration_tests {
         std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
         let canonical_claude = std::fs::canonicalize(&claude)?;
 
-        let empty_path_dir = home.join("empty-path");
-        std::fs::create_dir_all(&empty_path_dir)?;
+        // P2-2: put a non-executable `0644` `claude` in the only PATH directory,
+        // mirroring `resolve_configured_claude_executable` returning `Ok(rejected)`
+        // for diagnostics while a qualified `$HOME/.local/bin/claude` exists outside PATH.
+        let path_dir = home.join("only-path");
+        std::fs::create_dir_all(&path_dir)?;
+        let non_exec_claude = path_dir.join("claude");
+        std::fs::write(&non_exec_claude, b"not executable\n")?;
+        std::fs::set_permissions(&non_exec_claude, std::fs::Permissions::from_mode(0o644))?;
+        let canonical_non_exec = std::fs::canonicalize(&non_exec_claude)?;
+
         let search_dirs =
-            standard_runtime_search_dirs(Some(empty_path_dir.as_os_str()), Some(home.as_path()));
-        // With MARS_CLAUDE_BIN unset (or empty), intake discovers `$HOME/.local/bin/claude`
-        // even when `$HOME/.local/bin` is absent from PATH.
+            standard_runtime_search_dirs(Some(path_dir.as_os_str()), Some(home.as_path()));
+        let qualify_non_symlink = |program: &Path| -> Result<PathBuf> {
+            if std::fs::symlink_metadata(program)?.file_type().is_symlink() {
+                bail!("explicit external executable may not be a symlink");
+            }
+            let canonical = std::fs::canonicalize(program)?;
+            crate::external_agent::validate_external_program_identity(&canonical, false)?;
+            Ok(canonical)
+        };
+
+        // Rejected PATH candidate (0644) falls through to qualified `$HOME/.local/bin/claude`.
         assert_eq!(
-            discover_ambient_claude_in_dirs(None, &search_dirs),
-            Some(canonical_claude.clone())
-        );
-        assert_eq!(
-            discover_ambient_claude_in_dirs(Some(std::ffi::OsStr::new("")), &search_dirs),
-            Some(canonical_claude)
-        );
-        // When MARS_CLAUDE_BIN is explicitly set, ambient standard-dir fallback stays closed.
-        assert_eq!(
-            discover_ambient_claude_in_dirs(
-                Some(std::ffi::OsStr::new("/nonexistent/override-claude")),
+            resolve_claude_program_with_fallback(
+                Ok(canonical_non_exec.clone()),
+                None,
                 &search_dirs,
-            ),
-            None
+                qualify_non_symlink,
+            )?,
+            canonical_claude
+        );
+        // Missing PATH candidate (NotFound) also discovers `$HOME/.local/bin/claude`.
+        assert_eq!(
+            resolve_claude_program_with_fallback(
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not found in PATH",
+                ))),
+                Some(std::ffi::OsStr::new("")),
+                &search_dirs,
+                qualify_non_symlink,
+            )?,
+            canonical_claude
+        );
+        // Explicit `MARS_CLAUDE_BIN` refuses ambient fallback even when `$HOME/.local/bin/claude` exists.
+        assert!(resolve_claude_program_with_fallback(
+            Ok(canonical_non_exec),
+            Some(std::ffi::OsStr::new("/nonexistent/override-claude")),
+            &search_dirs,
+            qualify_non_symlink,
+        )
+        .is_err());
+
+        // P2-3: explicit Cursor override symlink must reach adapter qualification
+        // un-canonicalized and fail closed, whereas ambient discovery (no override)
+        // resolves qualified standard-dir binaries cleanly.
+        let cursor_wrapper = local_bin.join("cursor-agent");
+        std::fs::write(&cursor_wrapper, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&cursor_wrapper, std::fs::Permissions::from_mode(0o755))?;
+        let canonical_cursor = std::fs::canonicalize(&cursor_wrapper)?;
+        let cursor_symlink = home.join("cursor-symlink");
+        std::os::unix::fs::symlink(&canonical_cursor, &cursor_symlink)?;
+
+        let symlink_err = resolve_explicit_or_ambient_adapter_program(
+            Some(cursor_symlink.as_path()),
+            "cursor-agent",
+            &search_dirs,
+            qualify_non_symlink,
+        )
+        .expect_err(
+            "explicit absolute Cursor symlink must fail closed without pre-canonicalization",
+        );
+        assert!(symlink_err.to_string().contains("may not be a symlink"));
+        assert_eq!(
+            resolve_explicit_or_ambient_adapter_program(
+                None,
+                "cursor-agent",
+                &search_dirs,
+                qualify_non_symlink,
+            )?,
+            canonical_cursor
         );
         Ok(())
     }

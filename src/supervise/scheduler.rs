@@ -7272,32 +7272,21 @@ pub(super) fn qualify_normal_intake_runtime_with_explicit(
         .iter()
         .find(|(candidate, _)| *candidate == runtime)
         .map(|(_, path)| path.clone());
-    let program = match super::runtime_executables::catalog_program(repo, runtime)? {
-        Some(Some(program)) => program,
+    match super::runtime_executables::catalog_program(repo, runtime)? {
+        Some(Some(program)) => {
+            crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
+        }
         Some(None) => bail!("runtime has no frozen executable binding"),
         None => match explicit_program {
             Some(program) => {
                 super::runtime_executables::validate_executable(&program)?;
-                program
+                crate::external_agent::qualify_runtime_executable_for_selection(
+                    runtime, &program, repo,
+                )
             }
-            None => {
-                match super::assignment_execution::configured_runtime_program(runtime, codex_bin) {
-                    Ok(program) => {
-                        if !program.is_absolute() {
-                            crate::cli::discover_ambient_cam_runtime_executable(runtime)
-                                .unwrap_or(program)
-                        } else {
-                            program
-                        }
-                    }
-                    Err(error) => {
-                        crate::cli::discover_ambient_cam_runtime_executable(runtime).ok_or(error)?
-                    }
-                }
-            }
+            None => crate::cli::qualify_ambient_cam_runtime_executable(repo, runtime, codex_bin),
         },
-    };
-    crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
