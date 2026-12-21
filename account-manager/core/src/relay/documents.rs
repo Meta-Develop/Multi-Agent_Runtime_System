@@ -5,7 +5,7 @@
 //! reject unknown fields and unsupported versions, repeat rule validation, and
 //! never put file content or filesystem paths into an error.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -168,7 +168,7 @@ fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
     if metadata.len() > MAX_DOCUMENT_BYTES {
         return Err(read_error(provider, "the file is too large"));
     }
-    let file = open_nonblocking(&canonical).map_err(|error| {
+    let file = open_canonical_nonblocking(&canonical).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             read_error(provider, "the file does not exist")
         } else {
@@ -184,6 +184,10 @@ fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
     if opened.len() > MAX_DOCUMENT_BYTES {
         return Err(read_error(provider, "the file is too large"));
     }
+    // Bind protected-path validation to the opened file handle before reading
+    // any bytes so a concurrent swap between canonicalization and open cannot
+    // smuggle a forbidden file into the loader.
+    verify_open_document_handle(&file, path, &opened, provider)?;
     let mut bytes = Vec::new();
     file.take(MAX_DOCUMENT_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -194,24 +198,121 @@ fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn open_nonblocking(path: &Path) -> io::Result<File> {
+fn open_canonical_nonblocking(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        // `path` is already canonicalized, so `O_NOFOLLOW` prevents a symlink
+        // swap on the leaf while `O_NONBLOCK` prevents blocking on a FIFO.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: refuse to follow a swapped reparse point.
+        options.custom_flags(0x0020_0000);
     }
     options.open(path)
 }
 
+fn verify_open_document_handle(
+    file: &File,
+    requested_path: &Path,
+    opened: &fs::Metadata,
+    provider: &str,
+) -> Result<()> {
+    if let Some(handle_path) = open_handle_live_path(file) {
+        if is_forbidden_document_path(&handle_path) {
+            return Err(read_error(
+                provider,
+                "relay documents may not resolve into managed vendor or credential paths",
+            ));
+        }
+    }
+    let rechecked = fs::canonicalize(requested_path)
+        .map_err(|_| read_error(provider, "the file could not be read"))?;
+    if is_forbidden_document_path(&rechecked) {
+        return Err(read_error(
+            provider,
+            "relay documents may not resolve into managed vendor or credential paths",
+        ));
+    }
+    if !open_handle_matches_canonical_path(file, opened, &rechecked)
+        .map_err(|_| read_error(provider, "the file could not be read"))?
+    {
+        return Err(read_error(provider, "the file changed while being opened"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn open_handle_live_path(file: &File) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` is valid for `libc::PATH_MAX` bytes as required by macOS `F_GETPATH`.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+}
+
+#[cfg(target_os = "linux")]
+fn open_handle_live_path(file: &File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    fs::canonicalize(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn open_handle_live_path(_file: &File) -> Option<PathBuf> {
+    None
+}
+
+fn open_handle_matches_canonical_path(
+    file: &File,
+    opened: &fs::Metadata,
+    canonical: &Path,
+) -> io::Result<bool> {
+    let path_meta = fs::symlink_metadata(canonical)?;
+    if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        Ok((opened.dev(), opened.ino()) == (path_meta.dev(), path_meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = opened;
+        let handle_id = same_file::Handle::from_file(file.try_clone()?)?;
+        let path_id = same_file::Handle::from_path(canonical)?;
+        Ok(handle_id == path_id)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, opened);
+        Ok(false)
+    }
+}
+
 fn is_forbidden_document_path(canonical: &Path) -> bool {
     let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
-    let home_dir = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf());
+    let base_dirs = directories::BaseDirs::new();
+    let home_dir = base_dirs.as_ref().map(|base| base.home_dir().to_path_buf());
+    let config_dir = base_dirs
+        .as_ref()
+        .map(|base| base.config_dir().to_path_buf());
     let cwd = std::env::current_dir().ok();
     let mut roots = forbidden_document_roots_with(
         data_dir.as_deref(),
         home_dir.as_deref(),
+        config_dir.as_deref(),
         cwd.as_deref(),
         |name| std::env::var_os(name),
     );
@@ -227,6 +328,7 @@ fn is_forbidden_document_path(canonical: &Path) -> bool {
 fn forbidden_document_roots_with(
     data_dir: Option<&Path>,
     home_dir: Option<&Path>,
+    config_dir: Option<&Path>,
     cwd: Option<&Path>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
@@ -252,6 +354,9 @@ fn forbidden_document_roots_with(
         }
         roots.push(home.join(".config").join("cursor"));
     }
+    if let Some(config) = config_dir {
+        roots.push(config.join("cursor"));
+    }
     for env_name in [
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
@@ -259,11 +364,18 @@ fn forbidden_document_roots_with(
         "GROK_HOME",
         "GROK_AUTH_PATH",
         "CURSOR_CONFIG_DIR",
+        "COPILOT_HOME",
+        "COPILOT_PROVIDERS_CONFIG",
     ] {
         if let Some(value) = env_lookup(env_name) {
             if !value.is_empty() {
                 roots.push(PathBuf::from(value));
             }
+        }
+    }
+    if let Some(value) = env_lookup("XDG_CONFIG_HOME") {
+        if !value.is_empty() {
+            roots.push(PathBuf::from(value).join("cursor"));
         }
     }
     // `GEMINI_CLI_HOME` relocates the parent home of `.gemini/`, not `.gemini/` itself.
@@ -272,25 +384,29 @@ fn forbidden_document_roots_with(
             roots.push(PathBuf::from(value).join(".gemini"));
         }
     }
-    // Reuse Gemini CLI's canonical system-settings resolution so both platform
-    // defaults and the derived sibling `system-defaults.json` are refused.
+    // Reuse Gemini CLI's canonical system-settings resolution so platform
+    // defaults, explicit overrides, and derived sibling `system-defaults.json`
+    // (including when `GEMINI_CLI_SYSTEM_SETTINGS_PATH` is explicitly empty)
+    // are all refused without blocking unrelated files in `cwd`.
     let base_cwd = cwd.unwrap_or_else(|| Path::new(""));
     let (default_system, default_system_defaults) =
         providers::gemini_cli::resolve_system_settings_paths(base_cwd, None, None);
     roots.push(default_system);
     roots.push(default_system_defaults);
-    let gemini_settings_override =
-        env_lookup("GEMINI_CLI_SYSTEM_SETTINGS_PATH").filter(|value| !value.is_empty());
-    let gemini_defaults_override =
-        env_lookup("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").filter(|value| !value.is_empty());
+    let gemini_settings_override = env_lookup("GEMINI_CLI_SYSTEM_SETTINGS_PATH");
+    let gemini_defaults_override = env_lookup("GEMINI_CLI_SYSTEM_DEFAULTS_PATH");
     let (resolved_system, resolved_system_defaults) =
         providers::gemini_cli::resolve_system_settings_paths(
             base_cwd,
             gemini_settings_override.as_deref(),
             gemini_defaults_override.as_deref(),
         );
-    roots.push(resolved_system);
-    roots.push(resolved_system_defaults);
+    if gemini_settings_override.as_deref() != Some(OsStr::new("")) {
+        roots.push(resolved_system);
+    }
+    if gemini_defaults_override.as_deref() != Some(OsStr::new("")) {
+        roots.push(resolved_system_defaults);
+    }
     roots
 }
 
@@ -391,7 +507,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let data_dir = dir.path().join("app-data");
         let home_dir = dir.path().join("home");
+        let config_dir = dir.path().join("xdg-config");
         let cursor_override = dir.path().join("custom-cursor");
+        let copilot_override = dir.path().join("custom-copilot");
+        let copilot_providers_override = dir.path().join("custom-copilot-providers.json");
         let grok_auth_override = dir.path().join("standalone-grok-auth.json");
         let codex_override = dir.path().join("custom-codex");
         let gemini_home_override = dir.path().join("custom-gemini-home");
@@ -410,7 +529,9 @@ mod tests {
             home_dir.join(".cursor"),
             home_dir.join(".config/cursor"),
             home_dir.join(".copilot"),
+            config_dir.join("cursor"),
             cursor_override.clone(),
+            copilot_override.clone(),
             codex_override.clone(),
             gemini_home_override.join(".gemini"),
             gemini_system_dir.clone(),
@@ -431,8 +552,11 @@ mod tests {
             home_dir.join(".gemini/settings.json"),
             home_dir.join(".cursor/auth.json"),
             home_dir.join(".config/cursor/cli-config.json"),
+            config_dir.join("cursor/cli-config.json"),
             home_dir.join(".copilot/config.json"),
             cursor_override.join("cli-config.json"),
+            copilot_override.join("config.json"),
+            copilot_providers_override.clone(),
             grok_auth_override.clone(),
             codex_override.join("auth.json"),
             gemini_home_override.join(".gemini/settings.json"),
@@ -455,6 +579,10 @@ mod tests {
         let lookup = |name: &str| match name {
             "CODEX_HOME" => Some(codex_override.as_os_str().to_os_string()),
             "CURSOR_CONFIG_DIR" => Some(cursor_override.as_os_str().to_os_string()),
+            "COPILOT_HOME" => Some(copilot_override.as_os_str().to_os_string()),
+            "COPILOT_PROVIDERS_CONFIG" => {
+                Some(copilot_providers_override.as_os_str().to_os_string())
+            }
             "GROK_AUTH_PATH" => Some(grok_auth_override.as_os_str().to_os_string()),
             "GEMINI_CLI_HOME" => Some(gemini_home_override.as_os_str().to_os_string()),
             "GEMINI_CLI_SYSTEM_SETTINGS_PATH" => {
@@ -468,6 +596,7 @@ mod tests {
             let roots = forbidden_document_roots_with(
                 Some(&data_dir),
                 Some(&home_dir),
+                Some(&config_dir),
                 Some(dir.path()),
                 lookup,
             );
@@ -485,17 +614,52 @@ mod tests {
         let default_roots = forbidden_document_roots_with(
             Some(&data_dir),
             Some(&home_dir),
+            Some(&config_dir),
             Some(dir.path()),
             |_| None,
         );
         assert!(default_roots.contains(&platform_system));
         assert!(default_roots.contains(&platform_defaults));
 
+        // Explicitly empty `GEMINI_CLI_SYSTEM_SETTINGS_PATH=""` causes Gemini CLI
+        // to derive `<cwd>/system-defaults.json`: refuse that file while still
+        // allowing unrelated relay documents in `<cwd>`.
+        let cwd_defaults = write(
+            dir.path(),
+            "system-defaults.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let cwd_rules = write(
+            dir.path(),
+            ROUTE_RULES_FILE,
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let empty_override_lookup = |name: &str| match name {
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH" => Some(OsString::new()),
+            _ => None,
+        };
+        let empty_override_roots = forbidden_document_roots_with(
+            Some(&data_dir),
+            Some(&home_dir),
+            Some(&config_dir),
+            Some(dir.path()),
+            empty_override_lookup,
+        );
+        assert!(matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_defaults).expect("canonicalize"),
+            empty_override_roots.clone(),
+        ));
+        assert!(!matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_rules).expect("canonicalize"),
+            empty_override_roots,
+        ));
+
         for file in &allowed_files {
             let canonical = fs::canonicalize(file).expect("canonicalize");
             let roots = forbidden_document_roots_with(
                 Some(&data_dir),
                 Some(&home_dir),
+                Some(&config_dir),
                 Some(dir.path()),
                 lookup,
             );
@@ -505,5 +669,25 @@ mod tests {
                 file.display()
             );
         }
+    }
+
+    #[test]
+    fn open_handle_verification_rejects_mismatched_file_identity() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = write(
+            dir.path(),
+            "first.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let second = write(
+            dir.path(),
+            "second.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let file = open_canonical_nonblocking(&fs::canonicalize(&first).expect("canon"))
+            .expect("open first");
+        let opened = file.metadata().expect("meta");
+        assert!(verify_open_document_handle(&file, &first, &opened, "router").is_ok());
+        assert!(verify_open_document_handle(&file, &second, &opened, "router").is_err());
     }
 }

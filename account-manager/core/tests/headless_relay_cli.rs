@@ -79,6 +79,20 @@ fn assert_clean(output: &Output, sandbox: &Sandbox) {
     );
 }
 
+fn assert_failure(output: &Output, expected_code: i32, expected_stderr: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected_code),
+        "unexpected exit status: {output:?}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), expected_stderr);
+}
+
 const RULES: &str = r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","reasoningBudget":{"kind":"effort","effort":"high"}}]}"#;
 const SETTINGS: &str =
     r#"{"schemaVersion":1,"settings":{"defaultReasoningBudget":{"kind":"effort","effort":"low"}}}"#;
@@ -122,61 +136,81 @@ fn help_and_version_exit_zero() {
 #[test]
 fn rejects_malformed_invocations() {
     let sandbox = Sandbox::new();
-    let cases: &[(&[&str], &str, bool)] = &[
-        (&["--bogus"], "unknown argument", true),
+    let cases: &[(&[&str], i32, &str, bool)] = &[
+        (
+            &["--bogus"],
+            2,
+            "cam-relay: unknown argument\nTry `cam-relay --help`.\n",
+            true,
+        ),
         (
             &["--port", "70000"],
-            "the port must be an integer from 0 to 65535",
+            1,
+            "cam-relay: the port must be an integer from 0 to 65535\n",
             true,
         ),
         (
             &["--port", "abc"],
-            "the port must be an integer from 0 to 65535",
+            1,
+            "cam-relay: the port must be an integer from 0 to 65535\n",
             true,
         ),
         (
             &["--bind", "not-an-ip"],
-            "the bind address must be an IP address",
+            1,
+            "cam-relay: the bind address must be an IP address\n",
             true,
         ),
         (
             &["--port", "1", "--port", "2"],
-            "duplicate flag --port",
+            2,
+            "cam-relay: duplicate flag --port\nTry `cam-relay --help`.\n",
             true,
         ),
         (
             &["--check-config", "--check-config"],
-            "duplicate flag --check-config",
+            2,
+            "cam-relay: duplicate flag --check-config\nTry `cam-relay --help`.\n",
             true,
         ),
-        (&["--bind"], "--bind requires a value", false),
+        (
+            &["--bind"],
+            2,
+            "cam-relay: --bind requires a value\nTry `cam-relay --help`.\n",
+            false,
+        ),
         (
             &["--mode", "auto"],
-            "the mode must be `routed` or `fixed`",
+            1,
+            "cam-relay: the mode must be `routed` or `fixed`\n",
             true,
         ),
         (
             &["--allow-non-loopback=1"],
-            "--allow-non-loopback does not take a value",
+            2,
+            "cam-relay: --allow-non-loopback does not take a value\nTry `cam-relay --help`.\n",
             true,
         ),
         (
             &["--auth-token-env", "bad name"],
-            "--auth-token-env must be a valid variable name",
+            2,
+            "cam-relay: --auth-token-env must be a valid variable name\nTry `cam-relay --help`.\n",
             true,
         ),
         (
             &["--auth-token-env", "ABSENT_TOKEN_VAR_X"],
-            "the configured auth token environment variable is not set",
+            1,
+            "cam-relay: the configured auth token environment variable is not set\n",
             true,
         ),
         (
             &["--mode", "fixed", "--route-rules", "x.json"],
-            "route rules and relay settings apply only to routed mode",
+            1,
+            "cam-relay: route rules and relay settings apply only to routed mode\n",
             false,
         ),
     ];
-    for &(args, expected, attach_empty_docs) in cases {
+    for &(args, expected_code, expected_stderr, attach_empty_docs) in cases {
         let mut full = vec!["--check-config"];
         full.extend_from_slice(args);
         let output = if attach_empty_docs {
@@ -184,12 +218,27 @@ fn rejects_malformed_invocations() {
         } else {
             sandbox.run(&full, &[])
         };
-        assert!(!output.status.success(), "{args:?} must fail");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "{args:?} stderr did not contain {expected:?}: {stderr}"
-        );
+        assert_failure(&output, expected_code, expected_stderr);
+        assert_clean(&output, &sandbox);
+    }
+
+    // Missing a separate document argument must never consume `--check-config`
+    // and accidentally start a listener during a validation-only invocation.
+    let _decoy = sandbox.file("--check-config", r#"{"schemaVersion":1,"rules":[]}"#);
+    for (flag, expected_stderr) in [
+        (
+            "--route-rules",
+            "cam-relay: --route-rules requires a value\nTry `cam-relay --help`.\n",
+        ),
+        (
+            "--relay-settings",
+            "cam-relay: --relay-settings requires a value\nTry `cam-relay --help`.\n",
+        ),
+    ] {
+        let mut command = sandbox.command(&[flag, "--check-config"]);
+        command.current_dir(sandbox.home.path());
+        let output = command.output().expect("run cam-relay");
+        assert_failure(&output, 2, expected_stderr);
         assert_clean(&output, &sandbox);
     }
 }
@@ -197,30 +246,25 @@ fn rejects_malformed_invocations() {
 #[test]
 fn rejects_invalid_environment_values() {
     let sandbox = Sandbox::new();
-    for (name, value, expected) in [
+    for (name, value, expected_stderr) in [
         (
             "CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK",
             "yes",
-            "must be one of 1, true, 0, false",
+            "cam-relay: CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK must be one of 1, true, 0, false\n",
         ),
         (
             "CODING_AGENT_MANAGER_RELAY_PORT",
             "99999",
-            "the port must be an integer from 0 to 65535",
+            "cam-relay: the port must be an integer from 0 to 65535\n",
         ),
         (
             "CODING_AGENT_MANAGER_RELAY_BIND",
             "nope",
-            "the bind address must be an IP address",
+            "cam-relay: the bind address must be an IP address\n",
         ),
     ] {
         let output = sandbox.run_with_empty_documents(&["--check-config"], &[(name, value)]);
-        assert!(!output.status.success(), "{name}={value} must fail");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "{name}={value} stderr did not contain {expected:?}: {stderr}"
-        );
+        assert_failure(&output, 1, expected_stderr);
         assert_clean(&output, &sandbox);
     }
 }
@@ -251,25 +295,24 @@ fn env_var_cannot_implicitly_enable_fixed_mode() {
 fn custom_auth_token_env_errors_never_echo_identifier_shaped_argument() {
     let sandbox = Sandbox::new();
     let sentinel = "FAKE_SECRET_314159";
-    for (envs, expected) in [
+    for (envs, expected_stderr) in [
         (
             &[][..],
-            "the configured auth token environment variable is not set",
+            "cam-relay: the configured auth token environment variable is not set\n",
         ),
         (
             &[(sentinel, "")][..],
-            "the configured auth token environment variable is set but empty",
+            "cam-relay: the configured auth token environment variable is set but empty\n",
         ),
     ] {
         let output = sandbox
             .run_with_empty_documents(&["--check-config", "--auth-token-env", sentinel], envs);
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "expected {expected:?} in stderr: {stderr}"
+        assert_failure(&output, 1, expected_stderr);
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
-        let combined = format!("{}{}", String::from_utf8_lossy(&output.stdout), stderr);
         assert!(
             !combined.contains(sentinel),
             "custom auth-token-env argument leaked: {combined}"
@@ -285,18 +328,22 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
 
     let codex_dir = sandbox.home.path().join("vendor-codex");
     let cursor_dir = sandbox.home.path().join("vendor-cursor");
+    let copilot_dir = sandbox.home.path().join("vendor-copilot");
     let grok_auth = sandbox.home.path().join("grok-auth-override.json");
     let gemini_system_dir = sandbox.home.path().join("vendor-gemini-system");
     let gemini_system_settings = gemini_system_dir.join("settings.json");
     let gemini_derived_defaults = gemini_system_dir.join("system-defaults.json");
     std::fs::create_dir_all(&codex_dir).expect("mkdir");
     std::fs::create_dir_all(&cursor_dir).expect("mkdir");
+    std::fs::create_dir_all(&copilot_dir).expect("mkdir");
     std::fs::create_dir_all(&gemini_system_dir).expect("mkdir");
     let codex_target = codex_dir.join("rules.json");
     let cursor_target = cursor_dir.join("rules.json");
+    let copilot_target = copilot_dir.join("config.json");
     for path in [
         &codex_target,
         &cursor_target,
+        &copilot_target,
         &grok_auth,
         &gemini_system_settings,
         &gemini_derived_defaults,
@@ -318,6 +365,12 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             "cursor",
         ),
         (
+            "COPILOT_HOME",
+            copilot_dir.as_path(),
+            copilot_target.as_path(),
+            "copilot",
+        ),
+        (
             "GROK_AUTH_PATH",
             grok_auth.as_path(),
             grok_auth.as_path(),
@@ -330,6 +383,7 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             "gemini-derived-defaults",
         ),
     ];
+    const FORBIDDEN_DOC_ERR: &str = "cam-relay: configuration for `router` could not be read: relay documents may not resolve into managed vendor or credential paths\n";
     for (env_name, env_path, doc_path, label) in env_cases {
         let env_str = env_path.to_str().expect("utf8");
         let output = sandbox.run(
@@ -342,13 +396,7 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             ],
             &[(env_name, env_str)],
         );
-        assert!(!output.status.success(), "direct {label} must fail");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("may not resolve into managed vendor or credential paths"),
-            "unexpected diagnostic for {label}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_failure(&output, 1, FORBIDDEN_DOC_ERR);
         assert_clean(&output, &sandbox);
 
         #[cfg(unix)]
@@ -365,16 +413,43 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
                 ],
                 &[(env_name, env_str)],
             );
-            assert!(!output.status.success(), "symlinked {label} must fail");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("may not resolve into managed vendor or credential paths"),
-                "unexpected symlink diagnostic for {label}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_failure(&output, 1, FORBIDDEN_DOC_ERR);
             assert_clean(&output, &sandbox);
         }
     }
+
+    // Explicitly empty `GEMINI_CLI_SYSTEM_SETTINGS_PATH=""` derives
+    // `<cwd>/system-defaults.json`: refuse that file while still allowing a
+    // sibling relay document in `<cwd>`.
+    let cwd_defaults = sandbox.file("system-defaults.json", r#"{"schemaVersion":1,"rules":[]}"#);
+    let cwd_rules = sandbox.file("cwd-rules.json", r#"{"schemaVersion":1,"rules":[]}"#);
+    let mut cmd_refused = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        cwd_defaults.to_str().expect("utf8"),
+        "--relay-settings",
+        settings_arg,
+    ]);
+    cmd_refused
+        .current_dir(sandbox.home.path())
+        .env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", "");
+    let refused = cmd_refused.output().expect("run cam-relay");
+    assert_failure(&refused, 1, FORBIDDEN_DOC_ERR);
+    assert_clean(&refused, &sandbox);
+
+    let mut cmd_allowed = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        cwd_rules.to_str().expect("utf8"),
+        "--relay-settings",
+        settings_arg,
+    ]);
+    cmd_allowed
+        .current_dir(sandbox.home.path())
+        .env("GEMINI_CLI_SYSTEM_SETTINGS_PATH", "");
+    let allowed = cmd_allowed.output().expect("run cam-relay");
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_clean(&allowed, &sandbox);
 
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
     // directories cleanly inside the sandbox.
@@ -394,7 +469,7 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             ],
             &[],
         );
-        assert!(!output.status.success(), "~/.copilot must fail");
+        assert_failure(&output, 1, FORBIDDEN_DOC_ERR);
         assert_clean(&output, &sandbox);
 
         #[cfg(target_os = "macos")]
@@ -418,7 +493,7 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             ],
             &[],
         );
-        assert!(!output.status.success(), "credentials.enc.json must fail");
+        assert_failure(&output, 1, FORBIDDEN_DOC_ERR);
         assert_clean(&output, &sandbox);
     }
 }
@@ -428,18 +503,47 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
 fn rejects_non_utf8_environment() {
     use std::os::unix::ffi::OsStrExt;
     let sandbox = Sandbox::new();
-    let mut command = sandbox.command(&["--check-config"]);
+    let (empty_rules, empty_settings) = sandbox.empty_documents();
+    let rules_arg = empty_rules.to_str().expect("utf8");
+    let settings_arg = empty_settings.to_str().expect("utf8");
+
+    let mut command = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        rules_arg,
+        "--relay-settings",
+        settings_arg,
+    ]);
     command.env(
         "CODING_AGENT_MANAGER_RELAY_BIND",
         std::ffi::OsStr::from_bytes(b"\xff\xfe"),
     );
-    assert!(!command.output().expect("run").status.success());
-    let mut command = sandbox.command(&["--check-config"]);
+    let output = command.output().expect("run");
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: environment variable CODING_AGENT_MANAGER_RELAY_BIND is not valid UTF-8\n",
+    );
+    assert_clean(&output, &sandbox);
+
+    let mut command = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        rules_arg,
+        "--relay-settings",
+        settings_arg,
+    ]);
     command.env(
         "CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN",
         std::ffi::OsStr::from_bytes(b"\xff\xfe"),
     );
-    assert!(!command.output().expect("run").status.success());
+    let output = command.output().expect("run");
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: the configured auth token environment variable is not valid UTF-8\n",
+    );
+    assert_clean(&output, &sandbox);
 }
 
 #[test]
