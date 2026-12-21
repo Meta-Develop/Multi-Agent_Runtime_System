@@ -7251,28 +7251,48 @@ pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) explicit_additional_runtime_bins: Option<&'a [(SupervisorRuntime, PathBuf)]>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn qualify_normal_intake_runtime(
     repo: &Path,
     runtime: SupervisorRuntime,
     codex_bin: Option<&Path>,
 ) -> Result<PathBuf> {
+    qualify_normal_intake_runtime_with_explicit(repo, runtime, codex_bin, &[])
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn qualify_normal_intake_runtime_with_explicit(
+    repo: &Path,
+    runtime: SupervisorRuntime,
+    codex_bin: Option<&Path>,
+    explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
+) -> Result<PathBuf> {
     crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+    let explicit_program = explicit_additional_runtime_bins
+        .iter()
+        .find(|(candidate, _)| *candidate == runtime)
+        .map(|(_, path)| path.clone());
     let program = match super::runtime_executables::catalog_program(repo, runtime)? {
         Some(Some(program)) => program,
         Some(None) => bail!("runtime has no frozen executable binding"),
-        None => super::assignment_execution::configured_runtime_program(runtime, codex_bin)?,
+        None => match explicit_program {
+            Some(program) => {
+                super::runtime_executables::validate_executable(&program)?;
+                program
+            }
+            None => super::assignment_execution::configured_runtime_program(runtime, codex_bin)?,
+        },
     };
     crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn discover_normal_intake_observations(
     repo: &Path,
     run_id: Option<&str>,
     codex_bin: Option<&Path>,
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
-    discover_normal_intake_observations_filtered(repo, run_id, codex_bin, false)
+    discover_normal_intake_observations_filtered(repo, run_id, codex_bin, false, &[])
 }
 
 #[cfg(target_os = "linux")]
@@ -7281,6 +7301,7 @@ fn discover_normal_intake_observations_filtered(
     run_id: Option<&str>,
     codex_bin: Option<&Path>,
     exclude_secondary_codex: bool,
+    explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
@@ -7290,7 +7311,14 @@ fn discover_normal_intake_observations_filtered(
         .collect::<Vec<_>>();
     normal_intake_observations(
         runtimes,
-        |runtime| qualify_normal_intake_runtime(repo, runtime, codex_bin),
+        |runtime| {
+            qualify_normal_intake_runtime_with_explicit(
+                repo,
+                runtime,
+                codex_bin,
+                explicit_additional_runtime_bins,
+            )
+        },
         |runtime| account_observation_for_launch_runtime(runtime, run_id),
     )
 }
@@ -7384,6 +7412,16 @@ pub(crate) fn select_normal_intake(
         let (secondary_executables, explicit_secondary_allowlist) = if let Some(explicit) =
             config.explicit_additional_runtime_bins
         {
+            let mut seen = Vec::with_capacity(explicit.len());
+            for (runtime, _) in explicit {
+                if seen.contains(runtime) {
+                    bail!(
+                        "held-out additional runtime binding for '{}' is duplicated",
+                        runtime.as_str()
+                    );
+                }
+                seen.push(*runtime);
+            }
             (explicit.to_vec(), true)
         } else if super::runtime_executables::captured_binding().is_some() {
             (
@@ -7404,6 +7442,7 @@ pub(crate) fn select_normal_intake(
             }
             (discovered, false)
         };
+        let explicit_bins = config.explicit_additional_runtime_bins.unwrap_or(&[]);
         let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
             repo,
             config.max_concurrent_children,
@@ -7412,10 +7451,12 @@ pub(crate) fn select_normal_intake(
             quota_context.as_ref(),
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let (observations, runtime_reasons) = discover_normal_intake_observations(
+        let (observations, runtime_reasons) = discover_normal_intake_observations_filtered(
             repo,
             Some(run_id.as_str()),
             Some(config.codex_bin),
+            false,
+            explicit_bins,
         )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
@@ -7442,8 +7483,13 @@ pub(crate) fn select_normal_intake(
             )
         })?;
         let runtime = super::selection_bridge::runtime_from_name(&selected.candidate().runtime)?;
-        qualify_normal_intake_runtime(repo, runtime, Some(config.codex_bin))
-            .context("normal intake executable qualification changed before dispatch")?;
+        qualify_normal_intake_runtime_with_explicit(
+            repo,
+            runtime,
+            Some(config.codex_bin),
+            explicit_bins,
+        )
+        .context("normal intake executable qualification changed before dispatch")?;
         // Check the complete live tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
         let provider = &selected.account_binding().provider_id;
@@ -8349,6 +8395,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                         current_run.map(RunId::as_str),
                         codex_bin,
                         runtime != SupervisorRuntime::Codex,
+                        &[],
                     )?
                     .0
                 }

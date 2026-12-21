@@ -1,5 +1,8 @@
 use super::*;
-use crate::supervise::scheduler::{normal_intake_observations, qualify_normal_intake_runtime};
+use crate::supervise::scheduler::{
+    normal_intake_observations, qualify_normal_intake_runtime,
+    qualify_normal_intake_runtime_with_explicit,
+};
 use coding_agent_manager_lib::account_authority::ModelAccessOutcome;
 use std::os::unix::fs::PermissionsExt;
 
@@ -598,5 +601,35 @@ fn normal_intake_and_cross_runtime_dispatch_use_the_same_codex_program() -> Resu
     );
     assert!(selected_runtime_program(SupervisorRuntime::Cursor, &options).is_err());
     assert!(!trusted.with_extension("executed").exists());
+    Ok(())
+}
+
+#[test]
+fn normal_intake_qualifies_explicit_cam_secondary_outside_path() -> Result<()> {
+    let device = DeviceFixture::new()?;
+    let custom_dir = device.root.path().join("isolated-explicit-bin");
+    fs::create_dir_all(&custom_dir)?;
+    let claude = custom_dir.join("claude-explicit");
+    fs::copy(&device.codex, &claude)?;
+    let canonical_claude = fs::canonicalize(&claude)?;
+    let qualified = qualify_normal_intake_runtime_with_explicit(
+        device.root.path(),
+        SupervisorRuntime::ClaudeCode,
+        Some(&device.codex),
+        &[(SupervisorRuntime::ClaudeCode, canonical_claude.clone())],
+    )?;
+    assert_eq!(qualified, canonical_claude);
+    // Relative / symlink explicit CAM secondary bindings fail closed rather than
+    // falling back to ambient PATH.
+    let link = custom_dir.join("claude-link");
+    std::os::unix::fs::symlink(&canonical_claude, &link)?;
+    assert!(qualify_normal_intake_runtime_with_explicit(
+        device.root.path(),
+        SupervisorRuntime::ClaudeCode,
+        Some(&device.codex),
+        &[(SupervisorRuntime::ClaudeCode, link)],
+    )
+    .is_err());
+    assert!(!canonical_claude.with_extension("executed").exists());
     Ok(())
 }
