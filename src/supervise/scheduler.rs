@@ -376,8 +376,16 @@ fn prepare_semantic_warn_assignments(
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
 ) -> Result<Vec<PreparedSemanticAssignment>> {
-    let mut prepared = plan
-        .assignments
+    prepare_semantic_warn_assignments_slice(store, plan, schedule, 0)
+}
+
+fn prepare_semantic_warn_assignments_slice(
+    store: &SemanticIntentStore,
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    start_index: usize,
+) -> Result<Vec<PreparedSemanticAssignment>> {
+    let mut prepared = plan.assignments[start_index..]
         .iter()
         .map(|_| PreparedSemanticAssignment::default())
         .collect::<Vec<_>>();
@@ -386,7 +394,8 @@ fn prepare_semantic_warn_assignments(
     }
 
     let mut planned_preview_intents = Vec::<(usize, SemanticIntent)>::new();
-    for (index, assignment) in plan.assignments.iter().enumerate() {
+    for (offset, assignment) in plan.assignments[start_index..].iter().enumerate() {
+        let index = start_index + offset;
         let additional_active =
             semantic_preview_intents_for_assignment(index, schedule, &planned_preview_intents);
         let report = match store.preview_with_additional_active(
@@ -395,10 +404,10 @@ fn prepare_semantic_warn_assignments(
         ) {
             Ok(report) => report,
             Err(error) if semantic_resolution_error(&error) => {
-                prepared[index]
+                prepared[offset]
                     .findings
                     .push(semantic_resolution_finding(assignment, &error));
-                prepared[index].assignment_failed = true;
+                prepared[offset].assignment_failed = true;
                 continue;
             }
             Err(error) => return Err(error),
@@ -407,7 +416,7 @@ fn prepare_semantic_warn_assignments(
             let conflict_count = report
                 .blocking_conflict_count
                 .saturating_add(report.advisory_conflict_count);
-            prepared[index].findings.push(Finding {
+            prepared[offset].findings.push(Finding {
                 severity: FindingSeverity::Warning,
                 message: format!(
                     "semantic coordination warn-mode preview for assignment '{}' found {} conflict(s)",
@@ -416,13 +425,13 @@ fn prepare_semantic_warn_assignments(
                 ),
                 paths: assignment.assigned_paths.clone(),
             });
-            prepared[index]
+            prepared[offset]
                 .health_signals
                 .push(SwarmHealthSignal::SemanticConflictWarned {
                     conflicts: conflict_count,
                 });
         }
-        prepared[index].token = Some(report.intent.token.get());
+        prepared[offset].token = Some(report.intent.token.get());
         planned_preview_intents.push((index, report.intent));
     }
     Ok(prepared)
@@ -534,7 +543,85 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
     Ok(())
 }
 
+fn append_dynamic_o1_planned_dispatches<'a>(
+    ledger: &RunBudgetLedger,
+    budget: &SupervisorBudgetConfig,
+    assignments: impl Iterator<Item = &'a OrchestratorAssignment>,
+    review_lens_count: usize,
+    planned_dispatches_enabled: bool,
+) -> Result<()> {
+    use crate::supervise_budget::PlannedBudgetDispatch;
+
+    if !planned_dispatches_enabled || ledger.effective_limits().hard_tokens.is_none() {
+        return Ok(());
+    }
+    let collected_assignments: Vec<&OrchestratorAssignment> = assignments.collect();
+    let has_concurrent_wave_scope = collected_assignments.len() >= 2
+        || collected_assignments.iter().any(|assignment| {
+            is_managed_execution_coordinator(assignment) && assignment.worker_assignments.len() > 1
+        });
+    if !has_concurrent_wave_scope {
+        return Ok(());
+    }
+    let mut dispatches = Vec::new();
+    let mut add = |owner: &str, role: AgentRole, task_id: String| -> Result<()> {
+        let estimate_tokens = budget.reservation_tokens(role).with_context(|| {
+            format!("run budget has no token reservation for {}", role.as_str())
+        })?;
+        dispatches.push(PlannedBudgetDispatch {
+            owner: owner.to_owned(),
+            task_id,
+            role,
+            estimate_tokens,
+        });
+        Ok(())
+    };
+    for assignment in collected_assignments {
+        add(&assignment.id, assignment.role, assignment.id.clone())?;
+        if is_managed_execution_coordinator(assignment) {
+            add(&assignment.id, assignment.role, assignment.id.clone())?;
+            for worker in &assignment.worker_assignments {
+                add(&assignment.id, worker.role, worker.id.clone())?;
+            }
+        }
+        for index in 0..review_lens_count {
+            add(
+                &assignment.id,
+                AgentRole::Auditor,
+                review_lens_auditor_id(assignment, index),
+            )?;
+        }
+    }
+    if !dispatches.is_empty() {
+        ledger.append_planned_dispatches(dispatches)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn protect_concurrent_coordinator_dispatches(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    outcomes: &[Option<AssignmentExecutionOutcome>],
+    pending: BTreeSet<usize>,
+    selected: Vec<usize>,
+    width: usize,
+) -> Result<()> {
+    protect_concurrent_coordinator_dispatches_with_revisions(
+        ledger,
+        plan,
+        schedule,
+        outcomes,
+        pending,
+        selected,
+        width,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn protect_concurrent_coordinator_dispatches_with_revisions(
     ledger: &RunBudgetLedger,
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
@@ -542,16 +629,19 @@ fn protect_concurrent_coordinator_dispatches(
     mut pending: BTreeSet<usize>,
     mut selected: Vec<usize>,
     width: usize,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
 ) -> Result<()> {
-    // Follow the actual admission order and path-conflict check. Only owners
-    // that can fill the current slots should hold headroom against live grants.
+    // Follow the actual admission order, revision dependency edges, and
+    // path-conflict check. Only owners that can fill the current slots should
+    // hold headroom against live grants.
     while selected.len() < width {
-        let Some(index) = select_ready_nonoverlapping_assignment(
+        let Some(index) = select_ready_nonoverlapping_assignment_with_revisions(
             &pending,
             schedule,
             outcomes,
             plan,
             selected.iter().copied(),
+            plan_revisions,
         )?
         else {
             break;
@@ -586,7 +676,7 @@ fn refresh_coordinator_dispatch_budget(
                 .is_none_or(|decisions| decisions[*index].allows_path_claim())
         })
         .collect();
-    protect_concurrent_coordinator_dispatches(
+    protect_concurrent_coordinator_dispatches_with_revisions(
         context.budget_ledger,
         context.plan,
         context.assignment_schedule,
@@ -594,11 +684,13 @@ fn refresh_coordinator_dispatch_budget(
         pending,
         selected.collect(),
         progress.budget_degradation.effective_fan_out,
+        &progress.plan_revisions,
     )
 }
 
 struct SchedulerProgress {
     indexed_outcomes: Vec<Option<AssignmentExecutionOutcome>>,
+    plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     prepared_preclaim_decisions: Option<Vec<PreclaimDecision>>,
     prepared_preclaim_evidence: Option<PreclaimRunEvidence>,
     health_breaker: SwarmHealthCircuitBreaker,
@@ -630,6 +722,7 @@ impl SchedulerProgress {
     ) -> Result<Self> {
         Ok(Self {
             indexed_outcomes: (0..assignment_count).map(|_| None).collect(),
+            plan_revisions: Vec::new(),
             prepared_preclaim_decisions: None,
             prepared_preclaim_evidence: None,
             health_breaker: SwarmHealthCircuitBreaker::default(),
@@ -656,6 +749,12 @@ impl SchedulerProgress {
         }
         self.prepared_preclaim_decisions = Some(decisions);
         Ok(())
+    }
+
+    fn push_preclaim_decision(&mut self, decision: PreclaimDecision) {
+        if let Some(decisions) = self.prepared_preclaim_decisions.as_mut() {
+            decisions.push(decision);
+        }
     }
 
     fn prepared_preclaim_decision(&self, index: usize) -> Result<Option<PreclaimDecision>> {
@@ -695,6 +794,7 @@ pub(super) struct AssignmentBudgetPolicy {
     selector_runtime_overrides: BTreeMap<AgentRole, SupervisorRuntime>,
     pub(super) selector_decisions: Vec<SupervisorSelectionEvent>,
     pub(super) initial_selector_decisions: Vec<SupervisorSelectionEvent>,
+    pub(super) active_budget_signal: crate::selection::BudgetSignal,
     this_run_run_dir: Option<PathBuf>,
 }
 
@@ -770,13 +870,33 @@ impl AssignmentBudgetPolicy {
         effective
     }
 
+    pub(super) fn current_retry_count_for_role(&self, role: AgentRole) -> u32 {
+        self.selector_state
+            .as_ref()
+            .map_or(0, |state| state.current_retry_count_for_role(role))
+    }
+
+    pub(super) fn next_retry_count_for_role(&self, role: AgentRole) -> u32 {
+        self.current_retry_count_for_role(role).saturating_add(1)
+    }
+
     pub(super) fn reselect(
         &mut self,
         runtime: SupervisorRuntime,
         catalog: &RuntimeModelCatalog,
         request: SelectorReselectionRequest<'_>,
     ) -> Result<Vec<SupervisorSelectionEvent>> {
-        self.reselect_with_weekly_source(runtime, catalog, request, None)
+        self.reselect_with_context(runtime, catalog, request, None, None)
+    }
+
+    pub(super) fn reselect_nested_worker(
+        &mut self,
+        runtime: SupervisorRuntime,
+        catalog: &RuntimeModelCatalog,
+        parent_id: &str,
+        request: SelectorReselectionRequest<'_>,
+    ) -> Result<Vec<SupervisorSelectionEvent>> {
+        self.reselect_with_context(runtime, catalog, request, Some(parent_id), None)
     }
 
     pub(super) fn reselect_with_weekly_source(
@@ -784,6 +904,17 @@ impl AssignmentBudgetPolicy {
         runtime: SupervisorRuntime,
         catalog: &RuntimeModelCatalog,
         request: SelectorReselectionRequest<'_>,
+        weekly_continuation_source: Option<SupervisorRuntime>,
+    ) -> Result<Vec<SupervisorSelectionEvent>> {
+        self.reselect_with_context(runtime, catalog, request, None, weekly_continuation_source)
+    }
+
+    fn reselect_with_context(
+        &mut self,
+        runtime: SupervisorRuntime,
+        catalog: &RuntimeModelCatalog,
+        request: SelectorReselectionRequest<'_>,
+        nested_parent_id: Option<&str>,
         weekly_continuation_source: Option<SupervisorRuntime>,
     ) -> Result<Vec<SupervisorSelectionEvent>> {
         let SelectorReselectionRequest {
@@ -802,7 +933,7 @@ impl AssignmentBudgetPolicy {
             let load = load_this_run_outcome_records(run_dir)?;
             state.set_this_run_outcomes(load.records, load.exclusions);
         }
-        let reselection = reselect_assignment_from_supplied_catalog_snapshot(
+        let reselection = reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             state,
             runtime,
             catalog,
@@ -811,6 +942,7 @@ impl AssignmentBudgetPolicy {
             budget_signal,
             environment_rejections,
             assignment_id,
+            nested_parent_id,
             weekly_continuation_source,
         )?;
         self.selector_overrides.extend(reselection.overrides);
@@ -821,6 +953,7 @@ impl AssignmentBudgetPolicy {
             .into_iter()
             .map(|(role, provenance)| SupervisorSelectionEvent {
                 assignment_id: assignment_id.map(str::to_string),
+                parent_assignment_id: nested_parent_id.map(str::to_string),
                 attempt,
                 role,
                 primary_cause,
@@ -829,9 +962,17 @@ impl AssignmentBudgetPolicy {
             .collect())
     }
 
-    fn commit_completed_selection_events(
+    fn expected_top_level_assignment_id(&self, index: usize) -> Option<&str> {
+        self.selector_state
+            .as_ref()
+            .and_then(|state| state.expected_top_level_assignment_id(index))
+    }
+
+    fn commit_completed_selection_events_for_assignment(
         &mut self,
         runtime: SupervisorRuntime,
+        expected_root_assignment_id: Option<&str>,
+        dispatched_worker_choice: Option<&crate::selection::CandidateKey>,
         events: &[SupervisorSelectionEvent],
     ) -> Result<()> {
         let Some(state) = self.selector_state.as_mut() else {
@@ -840,7 +981,12 @@ impl AssignmentBudgetPolicy {
             }
             bail!("completed automatic-selection events have no manager replay state");
         };
-        let bindings = state.commit_completed_selection_events(runtime, events)?;
+        let bindings = state.commit_completed_selection_events_for_assignment(
+            runtime,
+            expected_root_assignment_id,
+            dispatched_worker_choice,
+            events,
+        )?;
         self.selector_overrides.extend(bindings.model_overrides);
         self.selector_runtime_overrides
             .extend(bindings.runtime_overrides);
@@ -851,12 +997,13 @@ impl AssignmentBudgetPolicy {
         self.selector_runtime_overrides.get(&role).copied()
     }
 
-    pub(super) fn account_observe_environment_decision(
+    pub(super) fn account_observe_environment_decision_for_runtime(
         &self,
+        runtime: SupervisorRuntime,
     ) -> Option<(AccountObserveOutcomeKind, Option<u64>)> {
         self.selector_state
             .as_ref()
-            .and_then(SupervisorAutomaticSelectionState::account_observe_environment_decision)
+            .and_then(|state| state.account_observe_environment_decision_for_runtime(runtime))
     }
 
     pub(super) fn refresh_observed_accepted_task_cost(
@@ -908,6 +1055,27 @@ impl AssignmentBudgetPolicy {
     pub(super) fn set_selector_state_for_test(&mut self, state: SupervisorAutomaticSelectionState) {
         self.selector_state = Some(state);
     }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn from_selector_state_for_test(
+        state: SupervisorAutomaticSelectionState,
+        runtime: SupervisorRuntime,
+    ) -> Result<Self> {
+        let bindings = state.executable_bindings(runtime)?;
+        Ok(Self {
+            selector_state: Some(state),
+            selector_overrides: bindings.model_overrides,
+            selector_runtime_overrides: bindings.runtime_overrides,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn attach_quota_ledger_for_test(&mut self, ledger: RunBudgetLedger) {
+        if let Some(state) = self.selector_state.as_mut() {
+            state.attach_quota_ledger_for_test(ledger);
+        }
+    }
 }
 
 pub(super) struct SelectorReselectionRequest<'a> {
@@ -939,6 +1107,7 @@ struct BudgetDegradationController {
     assignment_effort_bindings: Vec<AssignmentEffortBinding>,
     last_new_dispatch_allowed: bool,
     next_selection_commit_index: usize,
+    dispatched_worker_choices: BTreeMap<String, crate::selection::CandidateKey>,
 }
 
 pub(super) struct AssignmentBudgetPolicyRequest<'a> {
@@ -983,7 +1152,19 @@ impl BudgetDegradationController {
             assignment_effort_bindings: Vec::new(),
             last_new_dispatch_allowed: true,
             next_selection_commit_index: 0,
+            dispatched_worker_choices: BTreeMap::new(),
         })
+    }
+
+    fn register_dynamic_assignment(
+        &mut self,
+        assignment: &OrchestratorAssignment,
+        entry: AssignmentScheduleEntry,
+    ) -> Result<()> {
+        if let Some(state) = self.policy.selector_state.as_mut() {
+            state.register_dynamic_assignment(assignment, entry)?;
+        }
+        Ok(())
     }
 
     fn commit_completed_selection_prefix(
@@ -993,14 +1174,30 @@ impl BudgetDegradationController {
         run_dir: &Path,
     ) -> Result<()> {
         while let Some(Some(outcome)) = indexed_outcomes.get(self.next_selection_commit_index) {
+            let expected_assignment_id = self
+                .policy
+                .expected_top_level_assignment_id(self.next_selection_commit_index)
+                .map(str::to_string);
+            let dispatched_worker = expected_assignment_id
+                .as_deref()
+                .and_then(|id| self.dispatched_worker_choices.get(id))
+                .cloned();
             self.policy
-                .commit_completed_selection_events(runtime, &outcome.selection_decisions)
+                .commit_completed_selection_events_for_assignment(
+                    runtime,
+                    expected_assignment_id.as_deref(),
+                    dispatched_worker.as_ref(),
+                    &outcome.selection_decisions,
+                )
                 .with_context(|| {
                     format!(
                         "failed to commit automatic-selection events for schedule index {}",
                         self.next_selection_commit_index
                     )
                 })?;
+            if let Some(id) = expected_assignment_id.as_deref() {
+                self.dispatched_worker_choices.remove(id);
+            }
             self.next_selection_commit_index = self
                 .next_selection_commit_index
                 .checked_add(1)
@@ -1074,8 +1271,7 @@ impl BudgetDegradationController {
         {
             selection_roles.push(AgentRole::Researcher);
         }
-        if assignment.assignment_shape.is_some()
-            && assignment.role == AgentRole::ChildOrchestrator
+        if assignment.role == AgentRole::ChildOrchestrator
             && assignment
                 .worker_assignments
                 .iter()
@@ -1110,12 +1306,21 @@ impl BudgetDegradationController {
         )?;
         self.last_new_dispatch_allowed = report.new_dispatch_allowed;
         let mut policy = self.policy.clone();
+        if let Some(worker_choice) = policy
+            .selector_state
+            .as_ref()
+            .and_then(|state| state.selected_candidate_for(AgentRole::Worker))
+        {
+            self.dispatched_worker_choices
+                .insert(assignment.id.clone(), worker_choice);
+        }
         policy.worker_dispatch_limit = self.effective_fan_out;
         if mechanical_duties.is_none() {
             policy.model_overrides.remove(&AgentRole::Worker);
             policy.worker_effort_degradation_steps = 0;
         }
         policy.assignment_reasoning_effort = requested_reasoning_effort;
+        policy.active_budget_signal = budget_signal;
         policy.selector_decisions = selector_decisions;
         if mechanical_duties.is_some()
             && self.records.len() == records_before
@@ -1775,6 +1980,7 @@ struct CollectedAssignmentOutcomes {
     acquired_claim_tokens: Vec<ClaimToken>,
     acquired_semantic_tokens: Vec<crate::semantic_coord::SemanticIntentToken>,
     quarantined_authority: QuarantinedAssignmentAuthority,
+    created_worktree_incarnations: Vec<ManagedWorktreeIncarnationBinding>,
     concurrently_released_claims: Vec<PathClaim>,
     concurrent_release_errors: Vec<String>,
     concurrently_released_semantic_intents: Vec<SemanticIntent>,
@@ -1783,6 +1989,8 @@ struct CollectedAssignmentOutcomes {
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     orchestrator_reports: Vec<OrchestratorReviewReport>,
+    escalation_ledger: super::escalation::RunEscalationLedger,
+    plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
     gate_denials: Vec<GateDenial>,
     pre_action_review_metrics: Vec<ReviewMetricSnapshot>,
     gate_correction_outcomes: Vec<GateCorrectionOutcomeRecord>,
@@ -1812,6 +2020,11 @@ fn collect_indexed_assignment_outcomes(
             .semantic_tokens
             .append(&mut outcome.quarantined_authority.semantic_tokens);
         collected.external_containment_failed |= outcome.authority_requires_quarantine();
+        if !outcome.assignment_failed && !outcome.authority_requires_quarantine() {
+            collected
+                .created_worktree_incarnations
+                .extend(outcome.created_worktree_incarnations);
+        }
         collected.command_records.extend(outcome.command_records);
         collected.usage_samples.extend(outcome.usage_samples);
         collected.usage_incomplete |= outcome.usage_incomplete;
@@ -1853,7 +2066,44 @@ fn collect_indexed_assignment_outcomes(
                 .candidate_inspections
                 .insert(report.id.clone(), inspection);
         }
+        for proposal in outcome.escalation_proposals {
+            if let Err(err) = collected.escalation_ledger.ingest_idempotent(proposal) {
+                collected.findings.push(Finding {
+                    severity: FindingSeverity::Error,
+                    message: format!("invalid or conflicting escalation proposal: {err:#}"),
+                    paths: Vec::new(),
+                });
+                collected.assignment_execution_failed = true;
+            }
+        }
         if let Some(report) = outcome.report {
+            let report_proposals: Vec<_> = report
+                .escalation_proposals
+                .iter()
+                .chain(
+                    report
+                        .worker_reports
+                        .iter()
+                        .flat_map(|w| w.escalation_proposals.iter()),
+                )
+                .chain(
+                    report
+                        .audit_reports
+                        .iter()
+                        .flat_map(|a| a.escalation_proposals.iter()),
+                )
+                .cloned()
+                .collect();
+            for proposal in report_proposals {
+                if let Err(err) = collected.escalation_ledger.ingest_idempotent(proposal) {
+                    collected.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: format!("invalid or conflicting escalation proposal: {err:#}"),
+                        paths: Vec::new(),
+                    });
+                    collected.assignment_execution_failed = true;
+                }
+            }
             collected.orchestrator_reports.push(report);
         }
         if let Some(error) = outcome.fatal_error {
@@ -1863,6 +2113,398 @@ fn collect_indexed_assignment_outcomes(
     fatal_errors
 }
 
+/// Appends O2-authorized dynamically expanded O1 assignments and their
+/// recorded [`super::dynamic_replan::PlanRevision`] into an active run's
+/// plan, schedule, outcomes, and pending queue.
+fn apply_admitted_o1_plan_revision(
+    plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    pending: &mut BTreeSet<usize>,
+    admission: super::dynamic_replan::DynamicO1AdmissionOutcome,
+) -> Result<Option<super::dynamic_replan::PlanRevision>> {
+    match admission {
+        super::dynamic_replan::DynamicO1AdmissionOutcome::RequiresHumanApproval { .. } => Ok(None),
+        super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+            revision,
+            admitted_assignments,
+        } => {
+            for assignment in admitted_assignments {
+                let index = plan.assignments.len();
+                let entry = AssignmentScheduleEntry {
+                    assignment_id: assignment.id.clone(),
+                    parent_assignment_id: None,
+                    depth: 1,
+                    flattened_index: index,
+                };
+                progress
+                    .budget_degradation
+                    .register_dynamic_assignment(&assignment, entry.clone())?;
+                assignment_schedule.push(entry);
+                plan.assignments.push(assignment);
+                progress.indexed_outcomes.push(None);
+                pending.insert(index);
+            }
+            progress.plan_revisions.push(revision.clone());
+            Ok(Some(revision))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicBudgetHeadroom {
+    new_dispatch_allowed: bool,
+    has_any_ceiling: bool,
+    remaining_hard_tokens: Option<usize>,
+    per_o1_estimated_tokens: Option<usize>,
+}
+
+impl DynamicBudgetHeadroom {
+    fn from_ledger_and_config(
+        budget_ledger: &RunBudgetLedger,
+        budget_config: &SupervisorBudgetConfig,
+        review_lens_count: usize,
+    ) -> Self {
+        let has_any_ceiling = budget_ledger.effective_limits().has_any_ceiling();
+        let per_o1_estimated_tokens = budget_config
+            .reservation_tokens(AgentRole::ChildOrchestrator)
+            .and_then(|o1_tokens| {
+                if review_lens_count == 0 {
+                    Some(o1_tokens)
+                } else {
+                    let auditor_tokens = budget_config.reservation_tokens(AgentRole::Auditor)?;
+                    let review_tokens = auditor_tokens.checked_mul(review_lens_count)?;
+                    o1_tokens.checked_add(review_tokens)
+                }
+            });
+        match budget_ledger.report() {
+            Ok(report) => Self {
+                new_dispatch_allowed: report.new_dispatch_allowed,
+                has_any_ceiling,
+                remaining_hard_tokens: report.remaining.hard_tokens,
+                per_o1_estimated_tokens,
+            },
+            Err(_) => Self {
+                new_dispatch_allowed: false,
+                has_any_ceiling,
+                remaining_hard_tokens: Some(0),
+                per_o1_estimated_tokens,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn unbounded(allowed: bool) -> Self {
+        Self {
+            new_dispatch_allowed: allowed,
+            has_any_ceiling: false,
+            remaining_hard_tokens: None,
+            per_o1_estimated_tokens: None,
+        }
+    }
+
+    fn allows_wave(&self, candidate_count: usize) -> bool {
+        if !self.new_dispatch_allowed {
+            return false;
+        }
+        if !self.has_any_ceiling {
+            return true;
+        }
+        let Some(per_o1) = self.per_o1_estimated_tokens else {
+            return false;
+        };
+        let Some(needed) = per_o1.checked_mul(candidate_count) else {
+            return false;
+        };
+        self.remaining_hard_tokens
+            .is_none_or(|remaining| remaining >= needed)
+    }
+}
+
+#[derive(Default)]
+struct DynamicReplanWaveEvaluation {
+    admitted_revision: Option<super::dynamic_replan::PlanRevision>,
+    admitted_indices: BTreeSet<usize>,
+    added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry>,
+    escalation_ingestion_failed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_o2_dynamic_replan_wave(
+    completed_wave_indices: &BTreeSet<usize>,
+    plan: &mut SupervisorPlan,
+    requested_plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    controller: &mut super::dynamic_replan::DynamicO1ExpansionController,
+    ledger: &mut super::escalation::RunEscalationLedger,
+    allow_new_expansion: bool,
+    budget_headroom: DynamicBudgetHeadroom,
+    primary_worktree_target: bool,
+    evidence_only_reaudit: bool,
+) -> Result<DynamicReplanWaveEvaluation> {
+    let mut evaluation = DynamicReplanWaveEvaluation::default();
+    let wave_had_scheduler_abort = completed_wave_indices.iter().any(|idx| {
+        progress
+            .indexed_outcomes
+            .get(*idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|outcome| outcome.requires_scheduler_abort())
+    });
+
+    // 1. Ingest escalation proposals emitted during the completed wave from
+    //    non-aborted, non-quarantined outcomes. Invalid/conflicting proposals
+    //    halt dynamic expansion fail-closed here and are reported once during
+    //    terminal outcome collection.
+    for &idx in completed_wave_indices {
+        let Some(outcome) = progress.indexed_outcomes.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        if outcome.requires_scheduler_abort() {
+            continue;
+        }
+        for proposal in &outcome.escalation_proposals {
+            if ledger.ingest_idempotent(proposal.clone()).is_err() {
+                evaluation.escalation_ingestion_failed = true;
+            }
+        }
+        if let Some(report) = outcome.report.as_ref() {
+            for proposal in report
+                .escalation_proposals
+                .iter()
+                .chain(
+                    report
+                        .worker_reports
+                        .iter()
+                        .flat_map(|w| w.escalation_proposals.iter()),
+                )
+                .chain(
+                    report
+                        .audit_reports
+                        .iter()
+                        .flat_map(|a| a.escalation_proposals.iter()),
+                )
+            {
+                if ledger.ingest_idempotent(proposal.clone()).is_err() {
+                    evaluation.escalation_ingestion_failed = true;
+                }
+            }
+        }
+    }
+
+    // 2. Record assignment completions so verified dynamic O1s resolve ApprovedReplan proposals.
+    for &idx in completed_wave_indices {
+        let Some(outcome) = progress.indexed_outcomes.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        let assignment_id = plan.assignments[idx].id.clone();
+        let succeeded = assignment_outcome_succeeded(outcome);
+        controller.record_assignment_completion(&assignment_id, succeeded, ledger)?;
+    }
+
+    if !allow_new_expansion || wave_had_scheduler_abort || evaluation.escalation_ingestion_failed {
+        return Ok(evaluation);
+    }
+
+    // 3. Collect remaining Pending proposals for O2 evaluation.
+    let pending_records: Vec<_> = ledger
+        .records()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.state,
+                super::escalation::EscalationDispositionState::Pending
+            )
+        })
+        .collect();
+    if pending_records.is_empty() {
+        return Ok(evaluation);
+    }
+
+    // Track already-failed assignments so we fail closed to AwaitingHuman
+    // before admitting any overlapping O1 candidate that prerequisite checks
+    // would immediately suppress.
+    let failed_assignment_ids: BTreeSet<String> = progress
+        .indexed_outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            let outcome = slot.as_ref()?;
+            (!assignment_outcome_succeeded(outcome))
+                .then(|| plan.assignments.get(idx).map(|a| a.id.clone()))
+                .flatten()
+        })
+        .collect();
+
+    // 4. Partition Pending proposals: fail closed to AwaitingHuman when human
+    //    judgment, protected paths, missing paths, failed-scope overlaps,
+    //    pre-claim non-viability, primary-worktree target, or re-audit apply.
+    let next_round = controller.next_revision_number()?;
+    let mut known_ids = controller.tracked_assignment_ids();
+    let mut trigger_proposal_ids = Vec::new();
+    let mut synthesized_assignments = Vec::new();
+    let mut ordinal = 0usize;
+    for record in pending_records {
+        let proposal = &record.proposal;
+        if primary_worktree_target {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "dynamic O1 expansion for escalation '{}' cannot expand outside an explicit primary-worktree execution target without human approval",
+                    proposal.proposal_id
+                ),
+            )?;
+            continue;
+        }
+        if evidence_only_reaudit {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "dynamic O1 expansion for escalation '{}' is disabled during evidence-only re-audit without human approval",
+                    proposal.proposal_id
+                ),
+            )?;
+            continue;
+        }
+        if proposal.kind == super::escalation::EscalationProposalKind::HumanDecisionRequired {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "human decision required for escalation '{}': {}",
+                    proposal.proposal_id,
+                    proposal.summary.trim()
+                ),
+            )?;
+            continue;
+        }
+        if proposal.suggested_paths.is_empty() {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "escalation '{}' declared no suggested_paths; explicit human scope approval is required before dynamic O1 expansion",
+                    proposal.proposal_id
+                ),
+            )?;
+            continue;
+        }
+        ordinal = ordinal.saturating_add(1);
+        match super::dynamic_replan::synthesize_dynamic_o1_assignment(
+            next_round, ordinal, proposal, &known_ids,
+        ) {
+            Ok(assignment) => {
+                let failed_overlaps: Vec<String> = controller
+                    .overlapping_tracked_assignment_ids(&assignment)?
+                    .into_iter()
+                    .filter(|id| failed_assignment_ids.contains(id))
+                    .collect();
+                if !failed_overlaps.is_empty() {
+                    ledger.request_human_decision(
+                        &proposal.proposal_id,
+                        format!(
+                            "dynamic O1 candidate '{}' for escalation '{}' overlaps failed assignment(s) [{}]; explicit human approval is required before retrying overlapping scope",
+                            assignment.id,
+                            proposal.proposal_id,
+                            failed_overlaps.join(", ")
+                        ),
+                    )?;
+                    continue;
+                }
+                if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+                    let mut prospective_requested = Vec::with_capacity(
+                        requested_plan.assignments.len() + synthesized_assignments.len() + 1,
+                    );
+                    prospective_requested.extend(requested_plan.assignments.iter().cloned());
+                    prospective_requested.extend(synthesized_assignments.iter().cloned());
+                    prospective_requested.push(assignment.clone());
+                    let decision = evidence.evaluate(&assignment, &prospective_requested);
+                    if !decision.allows_path_claim() {
+                        ledger.request_human_decision(
+                            &proposal.proposal_id,
+                            format!(
+                                "dynamic O1 candidate '{}' for escalation '{}' failed pre-claim viability ({}); explicit human approval or narrower verifiable scope is required",
+                                assignment.id,
+                                proposal.proposal_id,
+                                decision.reason
+                            ),
+                        )?;
+                        continue;
+                    }
+                }
+                known_ids.insert(assignment.id.clone());
+                trigger_proposal_ids.push(proposal.proposal_id.clone());
+                synthesized_assignments.push(assignment);
+            }
+            Err(err) => {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    format!(
+                        "escalation '{}' suggested_paths could not be synthesized safely ({err}); human scope approval is required",
+                        proposal.proposal_id
+                    ),
+                )?;
+            }
+        }
+    }
+
+    if synthesized_assignments.is_empty() {
+        return Ok(evaluation);
+    }
+
+    // 5. Admit through the Single-O2 DynamicO1ExpansionController (enforcing policy,
+    //    max_replan_rounds, max_child_assignments, remaining budget headroom for
+    //    all synthesized candidates, and overlap edges).
+    let remaining_budget_ok = budget_headroom.allows_wave(synthesized_assignments.len());
+    let rationale = format!(
+        "O2 supervisor dynamically expanded {} O1 department(s) in revision {} for escalation proposal(s): {}",
+        synthesized_assignments.len(),
+        next_round,
+        trigger_proposal_ids.join(", ")
+    );
+    let admission = controller.admit_o1_expansion(
+        AgentRole::Supervisor,
+        trigger_proposal_ids,
+        synthesized_assignments,
+        rationale,
+        ledger,
+        remaining_budget_ok,
+        None,
+    )?;
+
+    if let super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+        revision,
+        admitted_assignments,
+    } = admission
+    {
+        let start_index = plan.assignments.len();
+        let added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry> = admitted_assignments
+            .iter()
+            .enumerate()
+            .map(|(offset, assignment)| DynamicAssignmentCheckpointEntry {
+                assignment_id: assignment.id.clone(),
+                index: start_index + offset,
+                claim_paths: assignment.assigned_paths.clone(),
+            })
+            .collect();
+        let cloned_for_requested = admitted_assignments.clone();
+        let applied = apply_admitted_o1_plan_revision(
+            plan,
+            assignment_schedule,
+            progress,
+            &mut evaluation.admitted_indices,
+            super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+                revision,
+                admitted_assignments,
+            },
+        )?;
+        requested_plan.assignments.extend(cloned_for_requested);
+        evaluation.admitted_revision = applied;
+        evaluation.added_checkpoint_entries = added_checkpoint_entries;
+    }
+
+    Ok(evaluation)
+}
+
+#[cfg(test)]
 pub(super) fn select_ready_nonoverlapping_assignment<I>(
     pending: &BTreeSet<usize>,
     assignment_schedule: &[AssignmentScheduleEntry],
@@ -1873,9 +2515,37 @@ pub(super) fn select_ready_nonoverlapping_assignment<I>(
 where
     I: Iterator<Item = usize> + Clone,
 {
+    select_ready_nonoverlapping_assignment_with_revisions(
+        pending,
+        assignment_schedule,
+        indexed_outcomes,
+        plan,
+        active_indices,
+        &[],
+    )
+}
+
+/// Selects the next ready, non-overlapping assignment while also enforcing
+/// explicit `(dependent_id, prerequisite_id)` serialization edges recorded in
+/// O2-authorized [`super::dynamic_replan::PlanRevision`]s.
+pub(super) fn select_ready_nonoverlapping_assignment_with_revisions<I>(
+    pending: &BTreeSet<usize>,
+    assignment_schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    active_indices: I,
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+) -> Result<Option<usize>>
+where
+    I: Iterator<Item = usize> + Clone,
+{
     for candidate in pending.iter().copied() {
-        if assignment_admission_state(candidate, assignment_schedule, indexed_outcomes)?
-            != AssignmentAdmissionState::Ready
+        if assignment_admission_state_with_revisions(
+            candidate,
+            assignment_schedule,
+            indexed_outcomes,
+            plan_revisions,
+        )? != AssignmentAdmissionState::Ready
         {
             continue;
         }
@@ -1979,6 +2649,7 @@ fn suppress_failed_schedule_descendants(
         &mut progress.indexed_outcomes,
         context.plan,
         context.assignment_schedule,
+        &progress.plan_revisions,
         context.budget_ledger,
         |assignment, parent_assignment_id| {
             record_shared_orchestration_event(
@@ -2002,12 +2673,19 @@ fn suppress_failed_descendants_and_retire_dispatch_owners(
     outcomes: &mut [Option<AssignmentExecutionOutcome>],
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
     ledger: &RunBudgetLedger,
     record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
     let pending_before_suppress = pending.clone();
-    let mut result =
-        suppress_failed_descendants(pending, outcomes, plan, schedule, record_suppression);
+    let mut result = suppress_failed_descendants_with_revisions(
+        pending,
+        outcomes,
+        plan,
+        schedule,
+        plan_revisions,
+        record_suppression,
+    );
     for &suppressed_index in pending_before_suppress.difference(pending) {
         let retirement =
             ledger.retire_planned_dispatch_owner(&plan.assignments[suppressed_index].id);
@@ -2029,11 +2707,28 @@ fn finish_serial_assignment(
     Ok(stored)
 }
 
+#[cfg(test)]
 fn run_serial_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+) -> Result<()> {
+    run_serial_assignment_schedule_for_pending(
+        context,
+        progress,
+        cancellation,
+        serial_semantic_warn_intents,
+        (0..context.plan.assignments.len()).collect(),
+    )
+}
+
+fn run_serial_assignment_schedule_for_pending(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress,
+    cancellation: &ProcessCancellation,
+    serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+    initial_pending: BTreeSet<usize>,
 ) -> Result<()> {
     let mut active_session = SchedulerActiveSessionGate::configured(context.artifacts);
     let result = run_serial_assignment_schedule_with_gate(
@@ -2041,6 +2736,7 @@ fn run_serial_assignment_schedule(
         progress,
         cancellation,
         serial_semantic_warn_intents,
+        initial_pending,
         active_session.as_mut(),
     );
     finish_active_session_schedule(active_session.as_ref(), result)
@@ -2051,13 +2747,13 @@ fn run_serial_assignment_schedule_with_gate(
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+    mut pending: BTreeSet<usize>,
     mut active_session: Option<&mut SchedulerActiveSessionGate<'_, '_>>,
 ) -> Result<()> {
     let fallback_preclaim_evidence = progress
         .prepared_preclaim_decisions
         .is_none()
         .then(|| scheduler_preclaim_evidence(context));
-    let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
     while !pending.is_empty() {
         suppress_failed_schedule_descendants(context, progress, &mut pending)?;
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
@@ -2084,12 +2780,13 @@ fn run_serial_assignment_schedule_with_gate(
             }
             break;
         }
-        let next = select_ready_nonoverlapping_assignment(
+        let next = select_ready_nonoverlapping_assignment_with_revisions(
             &pending,
             context.assignment_schedule,
             &progress.indexed_outcomes,
             context.plan,
             std::iter::empty(),
+            &progress.plan_revisions,
         )?;
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
@@ -2569,11 +3266,28 @@ fn poll_concurrent_admission_commit(
     Ok(())
 }
 
+#[cfg(test)]
 fn run_concurrent_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     semantic_block_gate: &SemanticBlockGate,
+) -> Result<()> {
+    run_concurrent_assignment_schedule_for_pending(
+        context,
+        progress,
+        cancellation,
+        semantic_block_gate,
+        (0..context.plan.assignments.len()).collect(),
+    )
+}
+
+fn run_concurrent_assignment_schedule_for_pending(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress,
+    cancellation: &ProcessCancellation,
+    semantic_block_gate: &SemanticBlockGate,
+    initial_pending: BTreeSet<usize>,
 ) -> Result<()> {
     let mut active_session = SchedulerActiveSessionGate::configured(context.artifacts);
     // This guard stays armed through the scope's implicit joins on unwind.
@@ -2594,7 +3308,7 @@ fn run_concurrent_assignment_schedule(
             .is_none()
             .then(|| scheduler_preclaim_evidence(context));
         let (completion_sender, completion_receiver) = mpsc::channel::<usize>();
-        let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
+        let mut pending = initial_pending;
         let mut active = BTreeMap::new();
         let mut selected_unspawned = None;
         let mut pending_admission = None;
@@ -2669,12 +3383,13 @@ fn run_concurrent_assignment_schedule(
                         stop_scheduling = true;
                         break;
                     }
-                    let next = select_ready_nonoverlapping_assignment(
+                    let next = select_ready_nonoverlapping_assignment_with_revisions(
                         &pending,
                         context.assignment_schedule,
                         &progress.indexed_outcomes,
                         context.plan,
                         active.keys().copied(),
+                        &progress.plan_revisions,
                     )?;
                     let Some(index) = next else {
                         break;
@@ -2764,6 +3479,7 @@ fn run_concurrent_assignment_schedule(
                     let concurrency = progress.concurrency.clone();
                     let (admission_commit, admission_receiver) = AdmissionCommitSignal::new();
                     let prior_binding = super::prior_input::captured_binding();
+                    let quota_binding = super::current_operator_quota_config_binding();
                     let routing_policy = crate::selection::routing_policy::current_routing_policy();
                     let selected_authorizations =
                         crate::selection::routing_policy::captured_selected_authorizations();
@@ -2785,6 +3501,8 @@ fn run_concurrent_assignment_schedule(
                         };
                         let _prior_binding_guard =
                             super::prior_input::install_captured(prior_binding);
+                        let _quota_binding_guard =
+                            super::install_operator_quota_config_binding(quota_binding);
                         let _routing_policy_guard =
                             crate::selection::routing_policy::bind_routing_policy(routing_policy)
                                 .expect("already validated frozen routing policy");
@@ -3431,29 +4149,146 @@ fn assignment_specific_worker_role_binding(
 ) -> Option<ResolvedRoleExecutionBinding> {
     // This is a final-report projection only. Launch authorization and runtime binding have
     // already completed before the scheduler constructs this evidence aggregate.
-    let observed = assignment_selection_ledger
+    let binding_from_event =
+        |event: &SupervisorSelectionEvent| -> Option<(String, String, String)> {
+            if event.provenance.status != crate::selection::DecisionStatus::Selected {
+                return None;
+            }
+            let choice = event.provenance.choice.as_ref()?;
+            Some((
+                choice.candidate.runtime.clone(),
+                choice.candidate.model.clone(),
+                super::selection_bridge::selector_effort_as_str(choice.candidate.effort)
+                    .to_string(),
+            ))
+        };
+    let mut observed = BTreeSet::new();
+    for entry in assignment_selection_ledger
         .iter()
         .filter(|entry| entry.role == AgentRole::Worker)
-        .filter(|entry| {
-            selection_decisions.iter().rev().any(|event| {
-                event.role == AgentRole::Worker
-                    && event
+    {
+        if let Some((parent_id, worker_id)) =
+            entry.assignment_id.split_once("::").filter(|(p, w)| {
+                plan.assignments.iter().any(|assignment| {
+                    assignment.id == *p
+                        && assignment
+                            .worker_assignments
+                            .iter()
+                            .any(|worker| worker.id == *w)
+                })
+            })
+        {
+            let latest_parent_cycle_start =
+                super::selection_bridge::latest_parent_cycle_start_for_worker(
+                    selection_decisions,
+                    parent_id,
+                );
+            let matching_sibling_event = selection_decisions.iter().rev().any(|event| {
+                if event.role != AgentRole::Worker
+                    || event.attempt != entry.attempt
+                    || event.provenance.status != crate::selection::DecisionStatus::Selected
+                    || event.provenance.choice.is_none()
+                {
+                    return false;
+                }
+                match event.parent_assignment_id.as_deref() {
+                    Some(event_parent) => {
+                        event_parent == parent_id
+                            && event.assignment_id.as_deref() == Some(worker_id)
+                            && latest_parent_cycle_start
+                                .is_none_or(|cycle_start| event.attempt >= cycle_start)
+                    }
+                    None => event
                         .assignment_id
                         .as_deref()
-                        .is_none_or(|assignment_id| assignment_id == entry.assignment_id)
-                    && event.attempt == entry.attempt
-                    && event.provenance.status == crate::selection::DecisionStatus::Selected
-                    && event.provenance.choice.is_some()
-            })
-        })
-        .filter_map(|entry| {
-            Some((
-                entry.selected_runtime.clone()?,
-                entry.selected_model.clone()?,
-                entry.selected_reasoning_effort.clone()?,
-            ))
-        })
-        .collect::<BTreeSet<_>>();
+                        .is_none_or(|id| id == parent_id),
+                }
+            });
+            if matching_sibling_event {
+                if let (Some(runtime), Some(model), Some(effort)) = (
+                    entry.selected_runtime.clone(),
+                    entry.selected_model.clone(),
+                    entry.selected_reasoning_effort.clone(),
+                ) {
+                    observed.insert((runtime, model, effort));
+                }
+            }
+            continue;
+        }
+        let latest_parent_cycle_start =
+            super::selection_bridge::latest_parent_cycle_start_for_worker(
+                selection_decisions,
+                &entry.assignment_id,
+            );
+        let matching_entry_exists = selection_decisions.iter().rev().any(|event| {
+            event.role == AgentRole::Worker
+                && super::selection_bridge::selection_event_matches_assignment_for_cycle(
+                    event,
+                    &entry.assignment_id,
+                    latest_parent_cycle_start,
+                )
+                && event.attempt == entry.attempt
+                && event.provenance.status == crate::selection::DecisionStatus::Selected
+                && event.provenance.choice.is_some()
+        });
+        if !matching_entry_exists {
+            continue;
+        }
+        let mut nested_worker_bindings = BTreeMap::<&str, (String, String, String)>::new();
+        for event in selection_decisions.iter().rev() {
+            if event.role == AgentRole::Worker
+                && event.parent_assignment_id.as_deref() == Some(entry.assignment_id.as_str())
+                && latest_parent_cycle_start.is_none_or(|cycle_start| event.attempt >= cycle_start)
+            {
+                if let (Some(worker_id), Some(binding)) =
+                    (event.assignment_id.as_deref(), binding_from_event(event))
+                {
+                    nested_worker_bindings.entry(worker_id).or_insert(binding);
+                }
+            }
+        }
+        if nested_worker_bindings.is_empty() {
+            if let (Some(runtime), Some(model), Some(effort)) = (
+                entry.selected_runtime.clone(),
+                entry.selected_model.clone(),
+                entry.selected_reasoning_effort.clone(),
+            ) {
+                observed.insert((runtime, model, effort));
+            }
+            continue;
+        }
+        observed.extend(nested_worker_bindings.values().cloned());
+        // If any authored sibling Worker in this delegating parent did not retry in the
+        // current cycle, it executed at the parent's baseline root Worker binding; include
+        // that baseline so mixed-effort siblings are never misreported as unanimous.
+        let has_unretried_sibling = plan
+            .assignments
+            .iter()
+            .find(|assignment| assignment.id == entry.assignment_id)
+            .is_some_and(|assignment| {
+                assignment.worker_assignments.iter().any(|worker| {
+                    worker.role == AgentRole::Worker
+                        && !nested_worker_bindings.contains_key(worker.id.as_str())
+                })
+            });
+        if has_unretried_sibling {
+            if let Some(baseline_binding) = selection_decisions
+                .iter()
+                .rev()
+                .filter(|event| {
+                    event.role == AgentRole::Worker
+                        && event.parent_assignment_id.is_none()
+                        && event
+                            .assignment_id
+                            .as_deref()
+                            .is_none_or(|id| id == entry.assignment_id)
+                })
+                .find_map(binding_from_event)
+            {
+                observed.insert(baseline_binding);
+            }
+        }
+    }
     let observed_count = observed.len();
     if observed_count == 0 {
         return None;
@@ -3734,6 +4569,26 @@ fn build_supervisor_final_report(
         .flat_map(|report| report.generated_follow_up_tasks.iter().cloned())
         .collect::<Vec<_>>();
     let generated_follow_up_task_count = generated_follow_up_tasks.len();
+    let escalation_records =
+        super::escalation::collect_escalation_records_from_orchestrator_reports(
+            &collected.orchestrator_reports,
+            Some(&collected.escalation_ledger),
+        );
+    let unresolved_escalations = super::escalation::unresolved_escalation_ids(&escalation_records);
+    let mut success = success;
+    let mut publishable = publishable;
+    if !unresolved_escalations.is_empty() {
+        success = false;
+        publishable = false;
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!(
+                "run-scoped closure invariant failed: unresolved escalation proposal(s) remain open ({})",
+                unresolved_escalations.join(", ")
+            ),
+            paths: Vec::new(),
+        });
+    }
     let role_usage = complete_role_usage_reports(role_usage);
     let mut role_economics_profile =
         execution_role_economics_profile(plan, runtime, runtime_model_catalog);
@@ -3952,6 +4807,8 @@ fn build_supervisor_final_report(
         bloated_file_flags,
         decomposition_candidates,
         generated_follow_up_tasks,
+        escalation_records,
+        plan_revisions: collected.plan_revisions,
         assignment_traceability,
         coverage_gaps: coverage_gaps.clone(),
         breaker_trip: supervisor_breaker_trip,
@@ -3996,6 +4853,12 @@ fn build_supervisor_final_report(
         } else if field_guide_mutation_failed {
             "field-guide mutation or strict journal provenance did not complete; planned evidence may require manual reconciliation"
                 .to_string()
+        } else if !unresolved_escalations.is_empty() {
+            format!(
+                "run-scoped closure blocked by {} unresolved escalation proposal(s) ({})",
+                unresolved_escalations.len(),
+                unresolved_escalations.join(", ")
+            )
         } else {
             "one or more child or worker reports failed, were rejected, or were missing".to_string()
         },
@@ -4027,6 +4890,9 @@ fn build_supervisor_final_report(
             BREAKER_RECOVERY_GUIDANCE.to_string()
         } else if field_guide_mutation_failed {
             "inspect strict field-guide planned/committed journal evidence and authenticated state before any manual retry"
+                .to_string()
+        } else if !unresolved_escalations.is_empty() {
+            "inspect unresolved escalation_records and resolve, reject, or replan every pending or awaiting-human proposal before closing the run"
                 .to_string()
         } else {
             "inspect run reports and rerun failed child scopes after correcting the issue"
@@ -4227,12 +5093,94 @@ fn require_live_supervisor_final_profile_and_scores(report: &SupervisorFinalRepo
 }
 
 fn persist_supervisor_final_report(
+    final_report: SupervisorFinalReport,
+    orchestration_journal: &mut Option<OrchestrationEventJournal>,
+    artifact_writer: ArtifactRunWriter,
+    checkpoint_writer: Option<&mut SupervisorCheckpointWriter>,
+    invocation_scratch_quiescence: Option<crate::artifacts::ArtifactScratchQuiescence>,
+    release_after_terminal_record: impl FnOnce() -> Result<()>,
+) -> Result<SupervisorFinalReport> {
+    persist_supervisor_final_report_with_post_retirement(
+        final_report,
+        orchestration_journal,
+        artifact_writer,
+        checkpoint_writer,
+        invocation_scratch_quiescence,
+        release_after_terminal_record,
+        None,
+    )
+}
+
+pub(super) fn retire_finalized_run_lanes_with_checkpoint(
+    repo: &Path,
+    final_report: &SupervisorFinalReport,
+    incarnations: &[ManagedWorktreeIncarnationBinding],
+    mut checkpoint: Option<&mut SupervisorCheckpointWriter>,
+) {
+    if !final_report.success
+        || !final_report.accepted
+        || final_report.rejected
+        || !final_report.generated_follow_up_tasks.is_empty()
+        || super::escalation::has_unresolved_escalations(&final_report.escalation_records)
+        || incarnations.is_empty()
+    {
+        return;
+    }
+    let manager = WorktreeManager::new(repo);
+    for incarnation in incarnations {
+        let request = RunLaneRetirementRequest {
+            incarnation: incarnation.clone(),
+            integration_ref: None,
+        };
+        let settled = match manager.retire_run_lane(request) {
+            Ok(outcome) => match outcome.status {
+                crate::worktree::RunLaneRetirementStatus::Retired => true,
+                crate::worktree::RunLaneRetirementStatus::Preserved => !matches!(
+                    outcome.reason,
+                    Some(
+                        crate::worktree::RunLanePreservationReason::ActiveClaim
+                            | crate::worktree::RunLanePreservationReason::ActiveLease
+                            | crate::worktree::RunLanePreservationReason::TargetLiveOrUnknown
+                            | crate::worktree::RunLanePreservationReason::ForeignWorktreeLock
+                    )
+                ),
+            },
+            Err(error) => {
+                tracing::warn!(
+                    lane = %incarnation.name,
+                    error = %error,
+                    "post-finalization run lane retirement failed; partial cleanup or pending durable recovery may remain"
+                );
+                false
+            }
+        };
+        // Only persist terminal (`settled == true`) dispositions in the
+        // checkpoint journal so repeated resumes of transiently deferred lanes
+        // never exhaust the fixed 4,096-record checkpoint journal capacity.
+        if settled {
+            if let Some(cp) = checkpoint.as_deref_mut() {
+                if let Err(record_err) =
+                    cp.record_run_lane_retirement_disposition(incarnation, true)
+                {
+                    tracing::warn!(
+                        lane = %incarnation.name,
+                        error = %record_err,
+                        "failed to record run lane retirement disposition in supervise checkpoint"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn persist_supervisor_final_report_with_post_retirement(
     mut final_report: SupervisorFinalReport,
     orchestration_journal: &mut Option<OrchestrationEventJournal>,
     mut artifact_writer: ArtifactRunWriter,
     checkpoint_writer: Option<&mut SupervisorCheckpointWriter>,
     invocation_scratch_quiescence: Option<crate::artifacts::ArtifactScratchQuiescence>,
     release_after_terminal_record: impl FnOnce() -> Result<()>,
+    post_retirement: Option<(&Path, &[ManagedWorktreeIncarnationBinding])>,
 ) -> Result<SupervisorFinalReport> {
     if let Some(quiescence) = invocation_scratch_quiescence {
         // Incoming/capture trees are identity-bound reservations counted by the
@@ -4304,8 +5252,16 @@ fn persist_supervisor_final_report(
         let artifact_binding = artifact_writer
             .resume_binding()
             .context("failed to establish a durable terminal supervisor report boundary")?;
+        let planned_retirements = post_retirement
+            .map(|(_, incarnations)| incarnations)
+            .unwrap_or(&[]);
         checkpoint
-            .final_report_planned(&final_report, &report_bytes, artifact_binding)
+            .final_report_planned_with_retirements(
+                &final_report,
+                &report_bytes,
+                artifact_binding,
+                planned_retirements,
+            )
             .context("failed to persist the terminal supervisor report plan")?;
     }
     release_after_terminal_record()
@@ -4330,8 +5286,21 @@ fn persist_supervisor_final_report(
         RunArtifactFamily::Supervise.final_report_relative_path(),
         final_report.publishable,
     )?;
-    if let Some(checkpoint) = checkpoint_writer {
+    let checkpoint_finalized = if let Some(checkpoint) = checkpoint_writer.as_deref_mut() {
         checkpoint.finalized(&final_report, &report_bytes)?;
+        true
+    } else {
+        false
+    };
+    if checkpoint_finalized {
+        if let Some((repo, incarnations)) = post_retirement {
+            retire_finalized_run_lanes_with_checkpoint(
+                repo,
+                &final_report,
+                incarnations,
+                checkpoint_writer,
+            );
+        }
     }
     Ok(final_report)
 }
@@ -4850,6 +5819,20 @@ fn prepare_supervisor_run(
         .map(|pricing| pricing.bind(options.run_id.as_str()))
         .transpose()?;
     plan_metadata.run_budget.limits = budget_ledger.effective_limits();
+    if plan_metadata
+        .dynamic_o1_expansion
+        .as_ref()
+        .is_some_and(|policy| policy.autonomous_within_budget)
+        && plan_metadata.run_budget.limits.has_any_ceiling()
+        && plan_metadata
+            .run_budget
+            .reservation_tokens(AgentRole::ChildOrchestrator)
+            .is_none()
+    {
+        bail!(
+            "dynamic_o1_expansion with autonomous_within_budget and effective run_budget ceilings requires a positive run_budget.role_token_reservations.child_orchestrator entry"
+        );
+    }
     super::grok_acp_qualification::archive_and_admit(
         &mut artifact_writer,
         &repo,
@@ -4886,7 +5869,8 @@ fn prepare_supervisor_run(
         &plan,
         &validated_scheduler_assignment_schedule(&plan, &plan_metadata)?,
         plan_metadata.resolved_routing_policy.as_ref(),
-    )?;
+    )?
+    .with_researcher_source_inputs(&assignment_metadata.source_inputs);
     let mut selector_plan = plan.clone();
     selector_plan.assignments = selector_plan
         .assignments
@@ -5049,7 +6033,10 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
         SupervisorRuntime::GeminiCli => Some("gemini-cli"),
         SupervisorRuntime::ClaudeCode => Some("claude-code"),
         SupervisorRuntime::Cursor => Some("cursor"),
-        SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
+        SupervisorRuntime::DeepSeek
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Fake => None,
     }
 }
 
@@ -7027,37 +8014,82 @@ pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) objective_profile: Option<&'a str>,
     /// Effective Codex CLI binding: --runtime-bin takes precedence over --codex-bin.
     pub(crate) codex_bin: &'a Path,
+    /// Explicit `--additional-runtime-bin` allowlist when supplied by the CLI.
+    /// `None` enables Linux non-CAM secondary auto-discovery during whole-plan intake.
+    pub(crate) explicit_additional_runtime_bins: Option<&'a [(SupervisorRuntime, PathBuf)]>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn qualify_normal_intake_runtime(
     repo: &Path,
     runtime: SupervisorRuntime,
     codex_bin: Option<&Path>,
 ) -> Result<PathBuf> {
-    crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
-    let program = match super::runtime_executables::catalog_program(repo, runtime)? {
-        Some(Some(program)) => program,
-        Some(None) => bail!("runtime has no frozen executable binding"),
-        None => super::assignment_execution::configured_runtime_program(runtime, codex_bin)?,
-    };
-    crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
+    qualify_normal_intake_runtime_with_explicit(repo, runtime, codex_bin, &[])
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn qualify_normal_intake_runtime_with_explicit(
+    repo: &Path,
+    runtime: SupervisorRuntime,
+    codex_bin: Option<&Path>,
+    explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
+) -> Result<PathBuf> {
+    crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+    let explicit_program = explicit_additional_runtime_bins
+        .iter()
+        .find(|(candidate, _)| *candidate == runtime)
+        .map(|(_, path)| path.clone());
+    match super::runtime_executables::catalog_program(repo, runtime)? {
+        Some(Some(program)) => {
+            crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
+        }
+        Some(None) => bail!("runtime has no frozen executable binding"),
+        None => match explicit_program {
+            Some(program) => {
+                super::runtime_executables::validate_executable(&program)?;
+                crate::external_agent::qualify_runtime_executable_for_selection(
+                    runtime, &program, repo,
+                )
+            }
+            None => crate::cli::qualify_ambient_cam_runtime_executable(repo, runtime, codex_bin),
+        },
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 fn discover_normal_intake_observations(
     repo: &Path,
     run_id: Option<&str>,
     codex_bin: Option<&Path>,
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    discover_normal_intake_observations_filtered(repo, run_id, codex_bin, false, &[])
+}
+
+#[cfg(target_os = "linux")]
+fn discover_normal_intake_observations_filtered(
+    repo: &Path,
+    run_id: Option<&str>,
+    codex_bin: Option<&Path>,
+    exclude_secondary_codex: bool,
+    explicit_additional_runtime_bins: &[(SupervisorRuntime, PathBuf)],
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
         .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
+        .filter(|runtime| !exclude_secondary_codex || *runtime != SupervisorRuntime::Codex)
         .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
         .collect::<Vec<_>>();
     normal_intake_observations(
         runtimes,
-        |runtime| qualify_normal_intake_runtime(repo, runtime, codex_bin),
+        |runtime| {
+            qualify_normal_intake_runtime_with_explicit(
+                repo,
+                runtime,
+                codex_bin,
+                explicit_additional_runtime_bins,
+            )
+        },
         |runtime| account_observation_for_launch_runtime(runtime, run_id),
     )
 }
@@ -7135,22 +8167,71 @@ pub(crate) fn select_normal_intake(
             "automatic task assessment is unassessed: adopt task_estimation in the loaded routing policy before normal intake",
         )?;
         assessment.validate_for_task(frozen, &plan.task)?;
+        let quota_context = live_quota_context_for_run(repo)?;
+        let quota_consumption = quota_context
+            .as_ref()
+            .map(|context| -> Result<crate::optimizer::quota_pools::ConsumptionLedger> {
+                let workspace = crate::budget_ledger::WorkspaceBudgetLedger::open_or_create(repo)
+                    .context(
+                        "failed to open authenticated workspace budget ledger for quota-aware normal intake",
+                    )?;
+                workspace
+                    .quota_consumption_ledger(&context.config, crate::budget_ledger::unix_now()?)
+                    .context("failed to project authenticated quota consumption for normal intake")
+            })
+            .transpose()?;
+        let (secondary_executables, explicit_secondary_allowlist) = if let Some(explicit) =
+            config.explicit_additional_runtime_bins
+        {
+            let mut seen = Vec::with_capacity(explicit.len());
+            for (runtime, _) in explicit {
+                if seen.contains(runtime) {
+                    bail!(
+                        "held-out additional runtime binding for '{}' is duplicated",
+                        runtime.as_str()
+                    );
+                }
+                seen.push(*runtime);
+            }
+            (explicit.to_vec(), true)
+        } else if super::runtime_executables::captured_binding().is_some() {
+            (
+                super::selection_bridge::bound_non_cam_secondary_executables(),
+                false,
+            )
+        } else {
+            let mut discovered =
+                crate::cli::discover_installed_non_cam_secondary_runtimes(repo, run_id.as_str());
+            if let Some(context) = quota_context.as_ref() {
+                let allowed: std::collections::BTreeSet<&str> = context
+                    .config
+                    .pools
+                    .iter()
+                    .map(|pool| pool.runtime.as_str())
+                    .collect();
+                discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
+            }
+            (discovered, false)
+        };
+        let explicit_bins = config.explicit_additional_runtime_bins.unwrap_or(&[]);
         let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
             repo,
             config.max_concurrent_children,
             SupervisorAdmissionConfig::default(),
             config.admission_overrides,
-            None,
+            quota_context.as_ref(),
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let (observations, runtime_reasons) = discover_normal_intake_observations(
+        let (observations, runtime_reasons) = discover_normal_intake_observations_filtered(
             repo,
             Some(run_id.as_str()),
             Some(config.codex_bin),
+            false,
+            explicit_bins,
         )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
-            super::selection_bridge::select_normal_account_intake_with_assessment(
+            super::selection_bridge::select_normal_account_intake_with_assessment_and_context(
                 plan,
                 frozen,
                 &observations,
@@ -7158,6 +8239,10 @@ pub(crate) fn select_normal_intake(
                 &objective,
                 Some(&history),
                 Some(assessment),
+                quota_context.as_ref(),
+                quota_consumption.as_ref(),
+                &secondary_executables,
+                explicit_secondary_allowlist,
             ).with_context(|| format!("normal intake selection refused before dispatch; runtime_reasons={runtime_reasons}"))?;
         let selected = selected.with_context(|| {
             format!(
@@ -7169,8 +8254,13 @@ pub(crate) fn select_normal_intake(
             )
         })?;
         let runtime = super::selection_bridge::runtime_from_name(&selected.candidate().runtime)?;
-        qualify_normal_intake_runtime(repo, runtime, Some(config.codex_bin))
-            .context("normal intake executable qualification changed before dispatch")?;
+        qualify_normal_intake_runtime_with_explicit(
+            repo,
+            runtime,
+            Some(config.codex_bin),
+            explicit_bins,
+        )
+        .context("normal intake executable qualification changed before dispatch")?;
         // Check the complete live tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
         let provider = &selected.account_binding().provider_id;
@@ -7465,6 +8555,12 @@ pub(crate) fn account_observations_for_selection(
             else {
                 continue;
             };
+            // Secondary Codex cannot launch under an adapter primary because
+            // `runtime_model_catalog_for_launch` requires an independently
+            // acquired `RuntimeModelCatalog::Codex`.
+            if runtime == SupervisorRuntime::Codex && primary_runtime != SupervisorRuntime::Codex {
+                continue;
+            }
             if !super::runtime_executables::runtime_allowed(runtime) {
                 continue;
             }
@@ -8065,10 +9161,12 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let account_observations = if plan_metadata.normal_intake_selection.is_some() {
                 #[cfg(target_os = "linux")]
                 {
-                    discover_normal_intake_observations(
+                    discover_normal_intake_observations_filtered(
                         repo,
                         current_run.map(RunId::as_str),
                         codex_bin,
+                        runtime != SupervisorRuntime::Codex,
+                        &[],
                     )?
                     .0
                 }
@@ -8187,7 +9285,14 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                                 unavailable_model_fallback: UnavailableModelFallback::FailClosed,
                             },
                         );
-                        auditor.assignment_id = Some("synthetic-resolved-auditor".to_string());
+                        auditor.assignment_id = Some(
+                            plan.assignments
+                                .iter()
+                                .find(|assignment| assignment.role != AgentRole::Auditor)
+                                .or_else(|| plan.assignments.first())
+                                .map(|assignment| assignment.id.clone())
+                                .unwrap_or_else(|| "synthetic-resolved-auditor".to_string()),
+                        );
                         auditor.provenance.normalized_input.signals.previous_choice = resolution
                             .decisions
                             .iter()
@@ -8481,11 +9586,11 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         super::plan_validation::refuse_writable_static_repository_conditions(&repo)?;
     }
     let PreparedSupervisorRun {
-        plan,
-        requested_plan,
+        mut plan,
+        mut requested_plan,
         consultant,
         assignment_metadata,
-        plan_metadata,
+        mut plan_metadata,
         max_concurrent_children,
         admission_policy_input,
         runtime_model_catalog,
@@ -8498,7 +9603,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         budget_ledger,
         runtime,
         repo,
-        assignment_schedule,
+        mut assignment_schedule,
         evidence_only_reaudit,
         mut artifact_writer,
         mut checkpoint_writer,
@@ -8628,11 +9733,17 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
+    let dynamic_expansion_eligible = plan_metadata
+        .dynamic_o1_expansion
+        .as_ref()
+        .is_some_and(|policy| policy.autonomous_within_budget)
+        && plan_metadata.execution_target.is_none()
+        && evidence_only_reaudit.is_none();
     let release_per_assignment = release_assignment_resources_after_completion(
         &plan,
         &assignment_schedule,
         max_concurrent_children,
-    );
+    ) || dynamic_expansion_eligible;
     let run_result = (|| -> Result<()> {
         initialize_scheduler_evidence(&mut SchedulerEvidenceInitialization {
             plan: &requested_plan,
@@ -8666,7 +9777,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             .into_iter()
             .map(|record| record.name)
             .collect::<BTreeSet<_>>();
-        let prepared_semantic_assignments = if max_concurrent_children > 1 {
+        let mut prepared_semantic_assignments = if max_concurrent_children > 1 {
             prepare_semantic_warn_assignments(semantic_store, &plan, &assignment_schedule)?
         } else {
             plan.assignments
@@ -8674,6 +9785,20 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .map(|_| PreparedSemanticAssignment::default())
                 .collect()
         };
+        let mut dynamic_controller = plan_metadata
+            .dynamic_o1_expansion
+            .clone()
+            .map(|policy| {
+                super::dynamic_replan::DynamicO1ExpansionController::new(
+                    policy,
+                    plan.max_child_assignments,
+                    plan.max_depth,
+                    &plan.assignments,
+                )
+            })
+            .transpose()?;
+        let mut live_escalation_ledger = super::escalation::RunEscalationLedger::new();
+        let mut dynamic_escalation_failed = false;
         let (scheduler_result, mut progress) = {
             let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
                 writer: &mut artifact_writer,
@@ -8696,48 +9821,195 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
-            let scheduler_context = AssignmentSchedulerContext {
-                plan: &plan,
-                requested_plan: &requested_plan,
-                budget_config,
-                consultant: &consultant,
-                assignment_metadata: &assignment_metadata,
-                evidence_only_reaudit: evidence_only_reaudit.as_ref(),
-                options: &options,
-                repo: &repo,
-                run_dir: &run_dir,
-                dirs: &dirs,
-                execution_runtime,
-                execution_target: plan_metadata.execution_target.as_ref(),
-                worktree_creation,
-                manager: &manager,
-                existing_ids: &existing_ids,
-                sync_store,
-                semantic_store,
-                prepared_semantic_assignments: &prepared_semantic_assignments,
-                assignment_schedule: &assignment_schedule,
-                field_guide,
-                artifacts: &shared_artifacts,
-                budget_ledger: &budget_ledger,
-                runtime_model_catalog: &runtime_model_catalog,
-                external_runner,
-                release_per_assignment,
-            };
-            let scheduler_result = if max_concurrent_children == 1 {
-                run_serial_assignment_schedule(
-                    &scheduler_context,
+            let mut wave_pending: BTreeSet<usize> = (0..plan.assignments.len()).collect();
+            let mut scheduler_result = Ok(());
+            loop {
+                let completed_wave_indices = wave_pending.clone();
+                let wave_result = {
+                    let scheduler_context = AssignmentSchedulerContext {
+                        plan: &plan,
+                        requested_plan: &requested_plan,
+                        budget_config,
+                        consultant: &consultant,
+                        assignment_metadata: &assignment_metadata,
+                        evidence_only_reaudit: evidence_only_reaudit.as_ref(),
+                        options: &options,
+                        repo: &repo,
+                        run_dir: &run_dir,
+                        dirs: &dirs,
+                        execution_runtime,
+                        execution_target: plan_metadata.execution_target.as_ref(),
+                        worktree_creation,
+                        manager: &manager,
+                        existing_ids: &existing_ids,
+                        sync_store,
+                        semantic_store,
+                        prepared_semantic_assignments: &prepared_semantic_assignments,
+                        assignment_schedule: &assignment_schedule,
+                        field_guide,
+                        artifacts: &shared_artifacts,
+                        budget_ledger: &budget_ledger,
+                        runtime_model_catalog: &runtime_model_catalog,
+                        external_runner,
+                        release_per_assignment,
+                    };
+                    if max_concurrent_children == 1 {
+                        run_serial_assignment_schedule_for_pending(
+                            &scheduler_context,
+                            &mut progress,
+                            &cancellation,
+                            &serial_semantic_warn_intents,
+                            wave_pending,
+                        )
+                    } else {
+                        run_concurrent_assignment_schedule_for_pending(
+                            &scheduler_context,
+                            &mut progress,
+                            &cancellation,
+                            &semantic_block_gate,
+                            wave_pending,
+                        )
+                    }
+                };
+                let Some(controller) = dynamic_controller.as_mut() else {
+                    scheduler_result = wave_result;
+                    break;
+                };
+                let wave_aborted = completed_wave_indices.iter().any(|idx| {
+                    progress
+                        .indexed_outcomes
+                        .get(*idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|outcome| outcome.requires_scheduler_abort())
+                });
+                let allow_new_expansion = wave_result.is_ok()
+                    && !wave_aborted
+                    && !progress.budget_prevented_dispatch
+                    && !progress.breaker_prevented_admission
+                    && !cancellation.is_cancelled();
+                let budget_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                    &budget_ledger,
+                    budget_config,
+                    plan.review_lenses.len(),
+                );
+                let wave_eval = match evaluate_live_o2_dynamic_replan_wave(
+                    &completed_wave_indices,
+                    &mut plan,
+                    &mut requested_plan,
+                    &mut assignment_schedule,
                     &mut progress,
-                    &cancellation,
-                    &serial_semantic_warn_intents,
-                )
-            } else {
-                run_concurrent_assignment_schedule(
-                    &scheduler_context,
-                    &mut progress,
-                    &cancellation,
-                    &semantic_block_gate,
-                )
-            };
+                    controller,
+                    &mut live_escalation_ledger,
+                    allow_new_expansion,
+                    budget_headroom,
+                    plan_metadata.execution_target.is_some(),
+                    evidence_only_reaudit.is_some(),
+                ) {
+                    Ok(eval) => eval,
+                    Err(err) => {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                };
+                dynamic_escalation_failed |= wave_eval.escalation_ingestion_failed;
+                if wave_result.is_err() {
+                    scheduler_result = wave_result;
+                    break;
+                }
+                let Some(revision) = wave_eval.admitted_revision else {
+                    break;
+                };
+                let start_index = prepared_semantic_assignments.len();
+                let admitted_guard_result: Result<()> = (|| {
+                    {
+                        let mut guard = shared_artifacts
+                            .lock()
+                            .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                            checkpoint.plan_revision_admitted(
+                                &revision,
+                                &wave_eval.added_checkpoint_entries,
+                            )?;
+                        }
+                    }
+                    super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                        &run_dir,
+                        revision.revision,
+                        &plan.assignments[start_index..],
+                    )?;
+                    record_shared_orchestration_event(
+                        &shared_artifacts,
+                        "supervisor",
+                        None,
+                        OrchestrationRole::Supervisor,
+                        OrchestrationEventKind::Status,
+                        json!({
+                            "status": "plan_revision_admitted",
+                            "revision": revision.revision,
+                            "trigger_proposal_ids": revision.trigger_proposal_ids,
+                            "added_o1_assignment_ids": revision.added_o1_assignment_ids,
+                            "added_dependency_edges": revision.added_dependency_edges,
+                        }),
+                    )?;
+                    if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+                        let mut new_decisions = Vec::new();
+                        for index in start_index..plan.assignments.len() {
+                            let decision = preclaim_assignment(
+                                &shared_artifacts,
+                                &plan.assignments[index],
+                                &requested_plan.assignments,
+                                evidence,
+                            )?;
+                            if !decision.allows_path_claim() {
+                                collected
+                                    .preclaim_parked_assignment_ids
+                                    .insert(decision.assignment_id.clone());
+                            }
+                            new_decisions.push(decision);
+                        }
+                        for decision in new_decisions {
+                            progress.push_preclaim_decision(decision);
+                        }
+                    }
+                    if max_concurrent_children > 1 {
+                        let new_semantic = prepare_semantic_warn_assignments_slice(
+                            semantic_store,
+                            &plan,
+                            &assignment_schedule,
+                            start_index,
+                        )?;
+                        prepared_semantic_assignments.extend(new_semantic);
+                    } else {
+                        for _ in start_index..plan.assignments.len() {
+                            prepared_semantic_assignments
+                                .push(PreparedSemanticAssignment::default());
+                        }
+                    }
+                    let planned_dispatches_enabled = execution_runtime
+                        == SupervisorExecutionRuntime::Verified
+                        && plan_metadata.execution_target.is_none()
+                        && evidence_only_reaudit.is_none()
+                        && max_concurrent_children > 1
+                        && budget_ledger.effective_limits().hard_tokens.is_some();
+                    append_dynamic_o1_planned_dispatches(
+                        &budget_ledger,
+                        budget_config,
+                        plan.assignments[start_index..].iter().filter(|assignment| {
+                            !collected
+                                .preclaim_parked_assignment_ids
+                                .contains(&assignment.id)
+                        }),
+                        plan.review_lenses.len(),
+                        planned_dispatches_enabled,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(err) = admitted_guard_result {
+                    scheduler_result = Err(err);
+                    break;
+                }
+                wave_pending = wave_eval.admitted_indices;
+            }
             (scheduler_result, progress)
         };
         achieved_concurrency = progress.concurrency.finish();
@@ -8758,6 +10030,13 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         breaker_prevented_admission = progress.breaker_prevented_admission;
         circuit_breaker_trip = progress.circuit_breaker_trip;
 
+        if dynamic_controller.is_some() {
+            collected.escalation_ledger = live_escalation_ledger;
+        }
+        collected.assignment_execution_failed |= dynamic_escalation_failed;
+        collected
+            .plan_revisions
+            .append(&mut progress.plan_revisions);
         let fatal_errors = collect_indexed_assignment_outcomes(
             progress.indexed_outcomes,
             release_per_assignment,
@@ -8769,6 +10048,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         }
         Ok(())
     })();
+    // Synchronize plan_metadata.assignment_schedule with any dynamically
+    // admitted O1 assignments so traceability and reporting include them.
+    plan_metadata.assignment_schedule = assignment_schedule.clone();
 
     if let Err(error) = &run_result {
         collected.findings.push(Finding {
@@ -9014,6 +10296,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     coverage_gaps.extend(runtime_coverage_gaps);
     let sandbox_denials = aggregate_sandbox_denials(&collected.command_records);
     let external_containment_failed = collected.external_containment_failed;
+    let created_worktree_incarnations =
+        std::mem::take(&mut collected.created_worktree_incarnations);
     let mut final_report = build_supervisor_final_report(SupervisorFinalReportConstruction {
         plan: &plan,
         runtime_model_catalog: Some(&runtime_model_catalog),
@@ -9102,7 +10386,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             return Err(error).context("failed to write normalized supervisor final report");
         }
     };
-    persist_supervisor_final_report(
+    persist_supervisor_final_report_with_post_retirement(
         final_report,
         &mut orchestration_journal,
         artifact_writer,
@@ -9118,6 +10402,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             }
             Ok(())
         },
+        Some((&repo, &created_worktree_incarnations)),
     )
 }
 
@@ -9131,6 +10416,7 @@ mod selection_policy_tests {
 
     fn accepted_review_report(assignment_id: &str) -> OrchestratorReviewReport {
         OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment_id.to_string(),
             role: AgentRole::Worker,
             assigned_paths: Vec::new(),
@@ -11002,6 +12288,7 @@ mod selection_policy_tests {
         choice.candidate.effort = effort;
         SupervisorSelectionEvent {
             assignment_id: Some(assignment_id.to_string()),
+            parent_assignment_id: None,
             attempt: 1,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -11917,6 +13204,7 @@ mod selection_policy_tests {
                 parent_result: Some(OutcomeResult::Accepted),
                 parent_cause: None,
                 failure_class: None,
+                quality_failure_mode: None,
                 costs: complete_attempt_costs(),
                 parent_phase_continuation: None,
             };
@@ -12074,6 +13362,7 @@ mod selection_policy_tests {
             parent_result: None,
             parent_cause: None,
             failure_class: None,
+            quality_failure_mode: None,
             costs: complete_attempt_costs(),
             parent_phase_continuation: None,
         };
@@ -12277,6 +13566,7 @@ mod selection_policy_tests {
             selection_decisions: vec![
                 SupervisorSelectionEvent {
                     assignment_id: Some("schedule-0".to_string()),
+                    parent_assignment_id: None,
                     attempt: 2,
                     role: AgentRole::Worker,
                     primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12284,6 +13574,7 @@ mod selection_policy_tests {
                 },
                 SupervisorSelectionEvent {
                     assignment_id: Some("schedule-0".to_string()),
+                    parent_assignment_id: None,
                     attempt: 1,
                     role: AgentRole::Worker,
                     primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12291,6 +13582,7 @@ mod selection_policy_tests {
                 },
                 SupervisorSelectionEvent {
                     assignment_id: Some("schedule-0".to_string()),
+                    parent_assignment_id: None,
                     attempt: 1,
                     role: AgentRole::ChildOrchestrator,
                     primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12302,6 +13594,7 @@ mod selection_policy_tests {
         let schedule_one = AssignmentExecutionOutcome {
             selection_decisions: vec![SupervisorSelectionEvent {
                 assignment_id: Some("schedule-1".to_string()),
+                parent_assignment_id: None,
                 attempt: 1,
                 role: AgentRole::Auditor,
                 primary_cause: SupervisorSelectionEventCause::Retry,
@@ -12335,9 +13628,823 @@ mod selection_policy_tests {
     }
 
     #[test]
+    fn sequential_legacy_delegating_parents_keep_execution_and_ledger_worker_aligned() -> Result<()>
+    {
+        let mut codex =
+            CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+        codex.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex);
+        let frozen = crate::selection::routing_policy::load_routing_policy(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Update two legacy modules sequentially",
+            "assignments": [
+                {
+                    "id": "legacy-parent-a",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Update module A",
+                    "assigned_paths": ["src/a.rs"],
+                    "worker_assignments": [
+                        {"id": "worker-a", "role": "worker", "assigned_paths": ["src/a.rs"]}
+                    ]
+                },
+                {
+                    "id": "legacy-parent-b",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Update module B",
+                    "assigned_paths": ["src/b.rs"],
+                    "worker_assignments": [
+                        {"id": "worker-b", "role": "worker", "assigned_paths": ["src/b.rs"]}
+                    ]
+                }
+            ]
+        }))?;
+        let schedule = plan
+            .assignments
+            .iter()
+            .enumerate()
+            .map(|(flattened_index, assignment)| AssignmentScheduleEntry {
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+                flattened_index,
+            })
+            .collect::<Vec<_>>();
+        let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
+            "fragments": [
+                {"id": "f1", "text": "Update module A"},
+                {"id": "f2", "text": "Update module B"}
+            ],
+            "assignments": [
+                {
+                    "id": "worker-a",
+                    "task": "Update module A",
+                    "fragment_ids": ["f1"],
+                    "assigned_paths": ["src/a.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "worker-b",
+                    "task": "Update module B",
+                    "fragment_ids": ["f2"],
+                    "assigned_paths": ["src/b.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                }
+            ],
+            "diagnostics": {"degraded": false, "notes": []},
+            "disjointness": {"disjoint": true, "conflicts": []}
+        }))?;
+        let assessment =
+            super::super::task_routing::assess_task_routing(&plan.task, &proposal, &frozen)?;
+        let admission = SupervisorAdmissionPolicyInput {
+            entrypoint_bound: 1,
+            plan: SupervisorAdmissionConfig::default(),
+            cli: SupervisorAdmissionConfig::default(),
+            effective: SupervisorAdmissionConfig::default(),
+            provider_inflight_bound: 1,
+            provider_inflight_source: AdmissionInputSource::ConservativeDefault,
+            quota_inflight_bound: None,
+            quota_inflight_source: None,
+            quota_config_path: None,
+            host: SupervisorHostResourcePolicyInput {
+                memory_available_mib: None,
+                memory_available_source: AdmissionInputSource::ConservativeDefault,
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                memory_bound: None,
+                fd_available: None,
+                fd_available_source: AdmissionInputSource::ConservativeDefault,
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                fd_bound: None,
+                disk_available_mib: None,
+                disk_available_source: AdmissionInputSource::ConservativeDefault,
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                disk_bound: None,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                resolved_bound: 1,
+            },
+            resolved_bound: 1,
+        };
+        let resolved_objective_profile = default_resolved_objective_profile()?;
+        let resolution =
+            super::super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &admission,
+                &AdvertisedCatalogSet::empty(),
+                Some(&resolved_objective_profile),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&assessment),
+                &shapes,
+            )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        let state = resolution
+            .automatic_state
+            .context("legacy automatic state")?;
+        let mut controller = BudgetDegradationController::new_with_selection_state(
+            1,
+            Some(state),
+            SupervisorRuntime::Codex,
+        )?;
+        let budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+        let requested_plan = plan.clone();
+        let assignment_metadata = AssignmentMetadata::default();
+
+        // 1. Dispatch legacy Parent A under Continue.
+        let mut policy_a = controller
+            .assignment_policy(AssignmentBudgetPolicyRequest {
+                assignment: &plan.assignments[0],
+                requested_reasoning_effort: None,
+                report: &budget_report,
+                plan: &plan,
+                requested_plan: &requested_plan,
+                assignment_metadata: &assignment_metadata,
+                catalog: &catalog,
+                runtime: SupervisorRuntime::Codex,
+            })?
+            .context("legacy parent A dispatch policy")?;
+        let initial_worker_a = policy_a
+            .selector_decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Worker)
+            .and_then(|event| event.provenance.choice.as_ref())
+            .context("legacy parent A initial worker decision")?
+            .candidate
+            .clone();
+
+        // 2. Parent A's nested Worker capacity-retries, genuinely changing candidate (Low -> Medium).
+        let retry_a = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut policy_a,
+            "legacy-parent-a",
+            "worker-a",
+            1,
+        )?;
+        let retried_worker_a = retry_a[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("legacy parent A retried worker choice")?
+            .candidate
+            .clone();
+        assert_ne!(
+            retried_worker_a, initial_worker_a,
+            "nested Worker retry must genuinely change candidate"
+        );
+        let mut parent_a_events = policy_a.selector_decisions.clone();
+        parent_a_events.extend(retry_a);
+
+        // 3. Commit Parent A via scheduler prefix commit, promoting changed Worker into manager state.
+        let mut indexed_outcomes = vec![
+            Some(AssignmentExecutionOutcome {
+                selection_decisions: parent_a_events.clone(),
+                ..AssignmentExecutionOutcome::default()
+            }),
+            None,
+        ];
+        controller.commit_completed_selection_prefix(
+            &indexed_outcomes,
+            SupervisorRuntime::Codex,
+            Path::new("/nonexistent-mars-cpo-refresh"),
+        )?;
+
+        // 4. Dispatch sequential legacy Parent B under Continue: Parent B must explicitly
+        //    reselect and record its effective Worker binding so execution and ledger match.
+        let policy_b = controller
+            .assignment_policy(AssignmentBudgetPolicyRequest {
+                assignment: &plan.assignments[1],
+                requested_reasoning_effort: None,
+                report: &budget_report,
+                plan: &plan,
+                requested_plan: &requested_plan,
+                assignment_metadata: &assignment_metadata,
+                catalog: &catalog,
+                runtime: SupervisorRuntime::Codex,
+            })?
+            .context("legacy parent B dispatch policy")?;
+        let parent_b_worker_event = policy_b
+            .selector_decisions
+            .iter()
+            .find(|event| {
+                event.role == AgentRole::Worker
+                    && event.assignment_id.as_deref() == Some("legacy-parent-b")
+            })
+            .context("legacy parent B must record its effective Worker selection event")?;
+        let parent_b_exec_plan = policy_b.apply(&plan);
+        let parent_b_exec_worker = parent_b_exec_plan
+            .role_models
+            .get(&AgentRole::Worker)
+            .context("parent B execution worker binding")?;
+        let parent_b_event_choice = parent_b_worker_event
+            .provenance
+            .choice
+            .as_ref()
+            .context("parent B worker event choice")?;
+        assert_eq!(
+            parent_b_exec_worker.model.as_deref(),
+            Some(parent_b_event_choice.candidate.model.as_str())
+        );
+        assert_eq!(
+            parent_b_exec_worker.reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                parent_b_event_choice.candidate.effort
+            ))
+        );
+
+        indexed_outcomes[1] = Some(AssignmentExecutionOutcome {
+            selection_decisions: policy_b.selector_decisions.clone(),
+            ..AssignmentExecutionOutcome::default()
+        });
+        controller.commit_completed_selection_prefix(
+            &indexed_outcomes,
+            SupervisorRuntime::Codex,
+            Path::new("/nonexistent-mars-cpo-refresh"),
+        )?;
+
+        let mut all_decisions = resolution.decisions;
+        all_decisions.extend(parent_a_events);
+        all_decisions.extend(policy_b.selector_decisions);
+        let ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &all_decisions,
+            SupervisorRuntime::Codex,
+        );
+        let ledger_a = ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "legacy-parent-a" && entry.role == AgentRole::Worker
+            })
+            .context("ledger row for legacy-parent-a Worker")?;
+        assert_eq!(ledger_a.selection_source, AssignmentSelectionSource::Retry);
+        assert_eq!(
+            ledger_a.selected_model.as_deref(),
+            Some(retried_worker_a.model.as_str())
+        );
+        assert_eq!(
+            ledger_a.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                retried_worker_a.effort
+            ))
+        );
+        let ledger_b = ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "legacy-parent-b" && entry.role == AgentRole::Worker
+            })
+            .context("ledger row for legacy-parent-b Worker")?;
+        assert_eq!(ledger_b.selected_model, parent_b_exec_worker.model);
+        assert_eq!(
+            ledger_b.selected_reasoning_effort,
+            parent_b_exec_worker.reasoning_effort
+        );
+
+        // Final role-binding aggregation must match parent-qualified nested Worker
+        // retry events just like the ledger does, so Parent A's retried Worker binding
+        // is retained rather than dropped in favor of Parent B alone.
+        let aggregate = assignment_specific_worker_role_binding(&plan, &ledger, &all_decisions)
+            .context("aggregate assignment-specific Worker binding")?;
+        assert_eq!(
+            aggregate.observation,
+            RoleBindingObservation::AssignmentSpecific
+        );
+        assert_eq!(
+            aggregate.resolved_model, None,
+            "aggregate Worker binding must not falsely report Parent B as the sole model"
+        );
+        assert_eq!(aggregate.resolved_reasoning_effort, None);
+        assert!(
+            aggregate
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2 distinct")),
+            "aggregate Worker binding must report both distinct Worker bindings: {:?}",
+            aggregate.unavailable_reason
+        );
+
+        // Single-parent contrast: Parent A's nested Worker retry alone must still be
+        // recognized by the aggregate binding projection.
+        let parent_a_only_ledger = vec![ledger_a.clone()];
+        let parent_a_aggregate =
+            assignment_specific_worker_role_binding(&plan, &parent_a_only_ledger, &all_decisions)
+                .context("Parent A single-binding aggregate Worker binding")?;
+        assert_eq!(
+            parent_a_aggregate.resolved_model.as_deref(),
+            Some(retried_worker_a.model.as_str())
+        );
+        assert_eq!(
+            parent_a_aggregate.resolved_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                retried_worker_a.effort
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrective_cycle_without_worker_retry_projects_current_cycle_worker_binding() -> Result<()> {
+        let mut codex =
+            CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+        codex.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex);
+        let frozen = crate::selection::routing_policy::load_routing_policy(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Update module A across corrective cycles",
+            "assignments": [
+                {
+                    "id": "parent-a",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Delegate worker-a and worker-b",
+                    "assigned_paths": ["src/a.rs", "src/b.rs"],
+                    "worker_assignments": [
+                        {
+                            "id": "worker-a",
+                            "role": "worker",
+                            "assigned_paths": ["src/a.rs"]
+                        },
+                        {
+                            "id": "worker-b",
+                            "role": "worker",
+                            "assigned_paths": ["src/b.rs"]
+                        }
+                    ]
+                }
+            ]
+        }))?;
+        let mut single_worker_plan = plan.clone();
+        single_worker_plan.assignments[0]
+            .worker_assignments
+            .truncate(1);
+        let schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "parent-a".to_string(),
+            parent_assignment_id: None,
+            depth: MIN_SUPERVISOR_DEPTH,
+            flattened_index: 0,
+        }];
+        let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
+            "fragments": [
+                {"id": "f1", "text": "Update module A"},
+                {"id": "f2", "text": "Update module B"}
+            ],
+            "assignments": [
+                {
+                    "id": "worker-a",
+                    "task": "Update module A",
+                    "fragment_ids": ["f1"],
+                    "assigned_paths": ["src/a.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "worker-b",
+                    "task": "Update module B",
+                    "fragment_ids": ["f2"],
+                    "assigned_paths": ["src/b.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                }
+            ],
+            "diagnostics": {"degraded": false, "notes": []},
+            "disjointness": {"disjoint": true, "conflicts": []}
+        }))?;
+        let assessment =
+            super::super::task_routing::assess_task_routing(&plan.task, &proposal, &frozen)?;
+        let admission = SupervisorAdmissionPolicyInput {
+            entrypoint_bound: 1,
+            plan: SupervisorAdmissionConfig::default(),
+            cli: SupervisorAdmissionConfig::default(),
+            effective: SupervisorAdmissionConfig::default(),
+            provider_inflight_bound: 1,
+            provider_inflight_source: AdmissionInputSource::ConservativeDefault,
+            quota_inflight_bound: None,
+            quota_inflight_source: None,
+            quota_config_path: None,
+            host: SupervisorHostResourcePolicyInput {
+                memory_available_mib: None,
+                memory_available_source: AdmissionInputSource::ConservativeDefault,
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                memory_bound: None,
+                fd_available: None,
+                fd_available_source: AdmissionInputSource::ConservativeDefault,
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                fd_bound: None,
+                disk_available_mib: None,
+                disk_available_source: AdmissionInputSource::ConservativeDefault,
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                disk_bound: None,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                resolved_bound: 1,
+            },
+            resolved_bound: 1,
+        };
+        let resolved_objective_profile = default_resolved_objective_profile()?;
+        let resolution =
+            super::super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &admission,
+                &AdvertisedCatalogSet::empty(),
+                Some(&resolved_objective_profile),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&assessment),
+                &shapes,
+            )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        let state = resolution
+            .automatic_state
+            .context("automatic selection state")?;
+        let initial_manager_state = state.clone();
+        let mut controller = BudgetDegradationController::new_with_selection_state(
+            1,
+            Some(state),
+            SupervisorRuntime::Codex,
+        )?;
+        let budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+        let requested_plan = plan.clone();
+        let assignment_metadata = AssignmentMetadata::default();
+
+        // Cycle 1 (attempt 0 initial dispatch): Parent A records baseline Worker (Low).
+        let mut parent_policy = controller
+            .assignment_policy(AssignmentBudgetPolicyRequest {
+                assignment: &plan.assignments[0],
+                requested_reasoning_effort: None,
+                report: &budget_report,
+                plan: &plan,
+                requested_plan: &requested_plan,
+                assignment_metadata: &assignment_metadata,
+                catalog: &catalog,
+                runtime: SupervisorRuntime::Codex,
+            })?
+            .context("parent A dispatch policy")?;
+        let baseline_worker = parent_policy
+            .selector_decisions
+            .iter()
+            .find(|event| event.role == AgentRole::Worker)
+            .and_then(|event| event.provenance.choice.as_ref())
+            .context("baseline Worker choice")?
+            .candidate
+            .clone();
+
+        // Cycle 1 isolated nested Worker capacity retry (attempt 1) escalates Low -> Medium.
+        let mut cycle1_worker_policy = parent_policy.clone();
+        let cycle1_worker_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut cycle1_worker_policy,
+            "parent-a",
+            "worker-a",
+            1,
+        )?;
+        let escalated_worker = cycle1_worker_retry[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("escalated Cycle 1 Worker choice")?
+            .candidate
+            .clone();
+        assert_ne!(
+            escalated_worker, baseline_worker,
+            "Cycle 1 Worker capacity retry must genuinely change effort"
+        );
+
+        // Same-cycle weekly continuation (attempt 2, even) stays inside Cycle 1, so Cycle 1's
+        // isolated Worker retry (attempt 1) remains the active Worker binding.
+        let mut cycle1_continuation_policy = parent_policy.clone();
+        let cycle1_continuation = cycle1_continuation_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 2,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: 1,
+                budget_signal: crate::selection::BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let mut cycle1_with_cont = resolution.decisions.clone();
+        cycle1_with_cont.extend(parent_policy.selector_decisions.clone());
+        cycle1_with_cont.extend(cycle1_worker_retry.clone());
+        cycle1_with_cont.extend(cycle1_continuation.clone());
+        let cycle1_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &single_worker_plan,
+            &cycle1_with_cont,
+            SupervisorRuntime::Codex,
+        );
+        let cycle1_worker_row = cycle1_ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "parent-a" && entry.role == AgentRole::Worker)
+            .context("Cycle 1 ledger Worker row")?;
+        assert_eq!(
+            cycle1_worker_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                escalated_worker.effort
+            )),
+            "same-cycle continuation (attempt 2) must keep Cycle 1's isolated Worker retry (attempt 1)"
+        );
+        let mut cycle1_commit_events = parent_policy.selector_decisions.clone();
+        cycle1_commit_events.extend(cycle1_worker_retry.clone());
+        cycle1_commit_events.extend(cycle1_continuation);
+        let mut manager_cycle1 = initial_manager_state.clone();
+        let cycle1_bindings = manager_cycle1.commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("parent-a"),
+            Some(&baseline_worker),
+            &cycle1_commit_events,
+        )?;
+        assert_eq!(
+            manager_cycle1.selected_candidate_for(AgentRole::Worker),
+            Some(escalated_worker.clone()),
+            "same-cycle continuation (attempt 2) must commit Cycle 1's Worker retry into manager state"
+        );
+        assert_eq!(
+            cycle1_bindings
+                .model_overrides
+                .get(&AgentRole::Worker)
+                .and_then(|selection| selection.reasoning_effort.as_deref()),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                escalated_worker.effort
+            ))
+        );
+
+        // Cycle 2 corrective retry (attempt 3, odd): Parent reselects ChildOrchestrator,
+        // and Cycle 2's nested Worker succeeds at baseline effort without a capacity retry.
+        let cycle2_parent_retry = parent_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 3,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: 1,
+                budget_signal: crate::selection::BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let mut cycle2_no_worker_retry = resolution.decisions.clone();
+        cycle2_no_worker_retry.extend(parent_policy.selector_decisions.clone());
+        cycle2_no_worker_retry.extend(cycle1_worker_retry.clone());
+        cycle2_no_worker_retry.extend(cycle2_parent_retry.clone());
+
+        let cycle2_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &cycle2_no_worker_retry,
+            SupervisorRuntime::Codex,
+        );
+        let cycle2_worker_row = cycle2_ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "parent-a" && entry.role == AgentRole::Worker)
+            .context("Cycle 2 ledger Worker row")?;
+        assert_eq!(
+            cycle2_worker_row.selected_model.as_deref(),
+            Some(baseline_worker.model.as_str()),
+            "Cycle 2 without a Worker retry must report baseline model, not stale Cycle 1 escalation"
+        );
+        assert_eq!(
+            cycle2_worker_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            )),
+            "Cycle 2 without a Worker retry must report baseline effort, not stale Cycle 1 escalation"
+        );
+        let cycle2_aggregate =
+            assignment_specific_worker_role_binding(&plan, &cycle2_ledger, &cycle2_no_worker_retry)
+                .context("Cycle 2 aggregate Worker binding")?;
+        assert_eq!(
+            cycle2_aggregate.resolved_model.as_deref(),
+            Some(baseline_worker.model.as_str())
+        );
+        assert_eq!(
+            cycle2_aggregate.resolved_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            ))
+        );
+        // Manager state replay must match the ledger: Cycle 1's superseded Worker
+        // retry (attempt 1) is still validated for chain integrity, but must NOT
+        // overwrite manager Worker state after Cycle 2's corrective parent start (attempt 3).
+        let mut cycle2_no_retry_commit_events = parent_policy.selector_decisions.clone();
+        cycle2_no_retry_commit_events.extend(cycle1_worker_retry.clone());
+        cycle2_no_retry_commit_events.extend(cycle2_parent_retry.clone());
+        let mut manager_cycle2_no_retry = initial_manager_state.clone();
+        let cycle2_no_retry_bindings = manager_cycle2_no_retry
+            .commit_completed_selection_events_for_assignment(
+                SupervisorRuntime::Codex,
+                Some("parent-a"),
+                Some(&baseline_worker),
+                &cycle2_no_retry_commit_events,
+            )?;
+        assert_eq!(
+            manager_cycle2_no_retry.selected_candidate_for(AgentRole::Worker),
+            Some(baseline_worker.clone()),
+            "manager state must not retain stale Cycle 1 Worker retry after Cycle 2 correction"
+        );
+        assert_eq!(
+            cycle2_no_retry_bindings
+                .model_overrides
+                .get(&AgentRole::Worker)
+                .and_then(|selection| selection.reasoning_effort.as_deref()),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            ))
+        );
+
+        // Contrast: if Cycle 2 itself performs a nested Worker retry (attempt 3), both ledger
+        // and aggregate must project Cycle 2's escalated Worker binding.
+        let mut cycle2_worker_policy = parent_policy.clone();
+        let cycle2_worker_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut cycle2_worker_policy,
+            "parent-a",
+            "worker-a",
+            3,
+        )?;
+        let cycle2_escalated = cycle2_worker_retry[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("Cycle 2 escalated Worker choice")?
+            .candidate
+            .clone();
+        let mut cycle2_retried_commit_events = cycle2_no_retry_commit_events;
+        cycle2_retried_commit_events.extend(cycle2_worker_retry.clone());
+        let mut manager_cycle2_retried = initial_manager_state;
+        let cycle2_retried_bindings = manager_cycle2_retried
+            .commit_completed_selection_events_for_assignment(
+                SupervisorRuntime::Codex,
+                Some("parent-a"),
+                Some(&baseline_worker),
+                &cycle2_retried_commit_events,
+            )?;
+        assert_eq!(
+            manager_cycle2_retried.selected_candidate_for(AgentRole::Worker),
+            Some(cycle2_escalated.clone()),
+            "Cycle 2 active Worker retry (attempt 3) must commit into manager state"
+        );
+        assert_eq!(
+            cycle2_retried_bindings
+                .model_overrides
+                .get(&AgentRole::Worker)
+                .and_then(|selection| selection.reasoning_effort.as_deref()),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+        let mut cycle2_with_worker_retry = cycle2_no_worker_retry;
+        cycle2_with_worker_retry.extend(cycle2_worker_retry);
+        let cycle2_retried_ledger =
+            super::super::selection_bridge::build_assignment_selection_ledger(
+                &single_worker_plan,
+                &cycle2_with_worker_retry,
+                SupervisorRuntime::Codex,
+            );
+        let cycle2_retried_row = cycle2_retried_ledger
+            .iter()
+            .find(|entry| entry.assignment_id == "parent-a" && entry.role == AgentRole::Worker)
+            .context("Cycle 2 retried ledger Worker row")?;
+        assert_eq!(
+            cycle2_retried_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+        let cycle2_retried_aggregate = assignment_specific_worker_role_binding(
+            &single_worker_plan,
+            &cycle2_retried_ledger,
+            &cycle2_with_worker_retry,
+        )
+        .context("Cycle 2 single-worker retried aggregate Worker binding")?;
+        assert_eq!(
+            cycle2_retried_aggregate
+                .resolved_reasoning_effort
+                .as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+
+        // Same-cycle mixed-effort sibling contrast: when a delegating parent has two
+        // authored Workers (worker-a and worker-b) and only worker-a escalates while
+        // worker-b succeeds at baseline, the aggregate must report 2 distinct bindings
+        // rather than misreporting worker-a's escalation as unanimous.
+        let mixed_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
+            &plan,
+            &cycle2_with_worker_retry,
+            SupervisorRuntime::Codex,
+        );
+        let worker_a_row = mixed_ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "parent-a::worker-a" && entry.role == AgentRole::Worker
+            })
+            .context("mixed-effort ledger must retain sibling worker-a row")?;
+        assert_eq!(
+            worker_a_row.selection_source,
+            AssignmentSelectionSource::Retry
+        );
+        assert_eq!(
+            worker_a_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+        let worker_b_row = mixed_ledger
+            .iter()
+            .find(|entry| {
+                entry.assignment_id == "parent-a::worker-b" && entry.role == AgentRole::Worker
+            })
+            .context("mixed-effort ledger must retain sibling worker-b baseline row")?;
+        assert_eq!(
+            worker_b_row.selection_source,
+            AssignmentSelectionSource::Automatic
+        );
+        assert_eq!(
+            worker_b_row.selected_reasoning_effort.as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            ))
+        );
+        let mixed_aggregate = assignment_specific_worker_role_binding(
+            &plan,
+            &mixed_ledger,
+            &cycle2_with_worker_retry,
+        )
+        .context("mixed-effort sibling aggregate Worker binding")?;
+        assert_eq!(
+            mixed_aggregate.resolved_model, None,
+            "mixed-effort siblings in the same cycle must not claim a unanimous Worker model"
+        );
+        assert_eq!(mixed_aggregate.resolved_reasoning_effort, None);
+        assert!(
+            mixed_aggregate
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("2 distinct")),
+            "expected 2 distinct bindings for mixed-effort siblings: {:?}",
+            mixed_aggregate.unavailable_reason
+        );
+
+        // If worker-b ALSO escalates to the same effort in Cycle 2, all authored siblings
+        // share that effort, so the aggregate truthfully reports it as unanimous.
+        let mut worker_b_policy = parent_policy.clone();
+        let worker_b_retry = super::super::vibe_worker::reselect_capacity_worker_with_policy(
+            SupervisorRuntime::Codex,
+            &catalog,
+            &mut worker_b_policy,
+            "parent-a",
+            "worker-b",
+            3,
+        )?;
+        let mut both_escalated_events = cycle2_with_worker_retry;
+        both_escalated_events.extend(worker_b_retry);
+        let both_escalated_ledger =
+            super::super::selection_bridge::build_assignment_selection_ledger(
+                &plan,
+                &both_escalated_events,
+                SupervisorRuntime::Codex,
+            );
+        let both_escalated_aggregate = assignment_specific_worker_role_binding(
+            &plan,
+            &both_escalated_ledger,
+            &both_escalated_events,
+        )
+        .context("unanimous sibling escalation aggregate Worker binding")?;
+        assert_eq!(
+            both_escalated_aggregate
+                .resolved_reasoning_effort
+                .as_deref(),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn selection_event_serialization_is_strict_and_retains_execution_context() -> Result<()> {
         let event = SupervisorSelectionEvent {
             assignment_id: Some("assignment-a".to_string()),
+            parent_assignment_id: None,
             attempt: 2,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Retry,
@@ -14656,6 +16763,1148 @@ mod selection_policy_tests {
             admit_grok_run_account_binding("issue-601-scheduler-observe", None);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod run_scoped_replan_scheduler_tests {
+    use super::*;
+    use crate::supervise::dynamic_replan::{
+        DynamicO1ExpansionController, DynamicO1ExpansionPolicy,
+    };
+    use crate::supervise::escalation::{
+        EscalationProposal, EscalationProposalKind, RunEscalationLedger,
+    };
+
+    fn minimal_assignment(id: &str, paths: &[&str]) -> OrchestratorAssignment {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "phase": "execution",
+            "task": format!("Execute {id}"),
+            "assigned_paths": paths,
+        }))
+        .expect("valid minimal OrchestratorAssignment")
+    }
+
+    fn succeeded_outcome(id: &str) -> AssignmentExecutionOutcome {
+        AssignmentExecutionOutcome {
+            report: Some(OrchestratorReviewReport {
+                id: id.to_string(),
+                role: AgentRole::ChildOrchestrator,
+                assigned_paths: Vec::new(),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: Vec::new(),
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                escalation_proposals: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: Vec::new(),
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            }),
+            ..AssignmentExecutionOutcome::default()
+        }
+    }
+
+    #[test]
+    fn dynamic_o1_plan_revision_edges_serialize_overlapping_dispatch_and_block_on_prereq_failure(
+    ) -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Run-scoped dynamic O1 dispatch test",
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial domain",
+                    "assigned_paths": ["src/auth/token.rs"]
+                }
+            ]
+        }))?;
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut pending: BTreeSet<usize> = [0].into_iter().collect();
+
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 2,
+                autonomous_within_budget: true,
+            },
+            4,
+            2,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+        ledger.submit(EscalationProposal {
+            proposal_id: "esc-sec".to_string(),
+            origin_assignment_id: "o1-initial".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::NewDomainNeeded,
+            summary: "Need security audit department on auth".to_string(),
+            evidence: vec!["src/auth/token.rs".to_string()],
+            suggested_paths: vec![PathBuf::from("src/auth")],
+            blocking: true,
+        })?;
+        let admission = controller.admit_o1_expansion(
+            AgentRole::Supervisor,
+            vec!["esc-sec".to_string()],
+            vec![minimal_assignment("o1-security", &["src/auth"])],
+            "Add overlapping security O1".to_string(),
+            &mut ledger,
+            true,
+            None,
+        )?;
+        let revision = apply_admitted_o1_plan_revision(
+            &mut plan,
+            &mut schedule,
+            &mut progress,
+            &mut pending,
+            admission,
+        )?
+        .expect("expected admitted revision");
+        assert_eq!(
+            revision.added_dependency_edges,
+            vec![("o1-security".to_string(), "o1-initial".to_string())]
+        );
+
+        // Even if only `o1-security` (index 1) is in the candidate set while
+        // `o1-initial` (index 0) has not completed, the scheduler MUST NOT admit it.
+        let only_security: BTreeSet<usize> = [1].into_iter().collect();
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_security,
+                &schedule,
+                &progress.indexed_outcomes,
+                &plan,
+                std::iter::empty(),
+                &progress.plan_revisions,
+            )?,
+            None
+        );
+
+        // If `o1-initial` finishes with a rejected report (even with assignment_failed=false),
+        // `assignment_outcome_succeeded` is false so `o1-security` MUST stay blocked.
+        let mut rejected_prereq = succeeded_outcome("o1-initial");
+        if let Some(report) = rejected_prereq.report.as_mut() {
+            report.accepted = false;
+            report.rejected = true;
+            report.status = ReviewStatus::Rejected;
+        }
+        progress.indexed_outcomes[0] = Some(rejected_prereq);
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_security,
+                &schedule,
+                &progress.indexed_outcomes,
+                &plan,
+                std::iter::empty(),
+                &progress.plan_revisions,
+            )?,
+            None
+        );
+
+        // Once `o1-initial` succeeds, `o1-security` becomes ready.
+        progress.indexed_outcomes[0] = Some(succeeded_outcome("o1-initial"));
+        assert_eq!(
+            select_ready_nonoverlapping_assignment_with_revisions(
+                &only_security,
+                &schedule,
+                &progress.indexed_outcomes,
+                &plan,
+                std::iter::empty(),
+                &progress.plan_revisions,
+            )?,
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_preserved_escalation_survives_passing_retry_and_enters_ledger() -> Result<()> {
+        let mut outcome = succeeded_outcome("o1-retry");
+        // Attempt 1 emitted an escalation, Attempt 2 passed without repeating it.
+        outcome.escalation_proposals.push(EscalationProposal {
+            proposal_id: "esc-from-attempt-1".to_string(),
+            origin_assignment_id: "o1-retry".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ArchitectureConflict,
+            summary: "Attempt 1 uncovered schema conflict".to_string(),
+            evidence: vec!["src/db.rs:10".to_string()],
+            suggested_paths: vec![PathBuf::from("src/db.rs")],
+            blocking: true,
+        });
+        let mut collected = CollectedAssignmentOutcomes::default();
+        let fatal = collect_indexed_assignment_outcomes(vec![Some(outcome)], false, &mut collected);
+        assert!(fatal.is_empty());
+        assert!(collected.escalation_ledger.has_unresolved());
+        assert_eq!(
+            collected.escalation_ledger.unresolved_proposal_ids(),
+            vec!["esc-from-attempt-1"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_plan_revision_prerequisite_suppresses_dependents_transitively_without_deadlock(
+    ) -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Run-scoped revision suppression test",
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial domain",
+                    "assigned_paths": ["src/auth/token.rs"]
+                }
+            ]
+        }))?;
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut pending: BTreeSet<usize> = [0].into_iter().collect();
+
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 3,
+                autonomous_within_budget: true,
+            },
+            4,
+            2,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+        ledger.submit(EscalationProposal {
+            proposal_id: "esc-1".to_string(),
+            origin_assignment_id: "o1-initial".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::NewDomainNeeded,
+            summary: "Add security department".to_string(),
+            evidence: vec!["src/auth/token.rs".to_string()],
+            suggested_paths: vec![PathBuf::from("src/auth")],
+            blocking: true,
+        })?;
+        let admission1 = controller.admit_o1_expansion(
+            AgentRole::Supervisor,
+            vec!["esc-1".to_string()],
+            vec![minimal_assignment("o1-security", &["src/auth"])],
+            "Add overlapping security O1".to_string(),
+            &mut ledger,
+            true,
+            None,
+        )?;
+        apply_admitted_o1_plan_revision(
+            &mut plan,
+            &mut schedule,
+            &mut progress,
+            &mut pending,
+            admission1,
+        )?;
+        ledger.submit(EscalationProposal {
+            proposal_id: "esc-2".to_string(),
+            origin_assignment_id: "o1-security".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ScopeExpansion,
+            summary: "Add follow-up audit department".to_string(),
+            evidence: vec!["src/auth/audit.rs".to_string()],
+            suggested_paths: vec![PathBuf::from("src/auth/audit.rs")],
+            blocking: true,
+        })?;
+        let admission2 = controller.admit_o1_expansion(
+            AgentRole::Supervisor,
+            vec!["esc-2".to_string()],
+            vec![minimal_assignment("o1-audit", &["src/auth/audit.rs"])],
+            "Add transitive overlapping O1".to_string(),
+            &mut ledger,
+            true,
+            None,
+        )?;
+        apply_admitted_o1_plan_revision(
+            &mut plan,
+            &mut schedule,
+            &mut progress,
+            &mut pending,
+            admission2,
+        )?;
+
+        // Fail `o1-initial` and remove it from pending.
+        pending.remove(&0);
+        let mut failed_initial = succeeded_outcome("o1-initial");
+        failed_initial.assignment_failed = true;
+        progress.indexed_outcomes[0] = Some(failed_initial);
+
+        let mut suppressed_pairs = Vec::new();
+        suppress_failed_descendants_with_revisions(
+            &mut pending,
+            &mut progress.indexed_outcomes,
+            &plan,
+            &schedule,
+            &progress.plan_revisions,
+            |assignment, prereq| {
+                suppressed_pairs.push((assignment.id.clone(), prereq.to_string()));
+                Ok(())
+            },
+        )?;
+        assert!(
+            pending.is_empty(),
+            "all revision-blocked dependents must be suppressed rather than left pending to deadlock"
+        );
+        assert_eq!(
+            suppressed_pairs,
+            vec![
+                ("o1-security".to_string(), "o1-initial".to_string()),
+                ("o1-audit".to_string(), "o1-security".to_string()),
+            ]
+        );
+        assert!(progress.indexed_outcomes[1]
+            .as_ref()
+            .is_some_and(|o| o.assignment_failed));
+        assert!(progress.indexed_outcomes[2]
+            .as_ref()
+            .is_some_and(|o| o.assignment_failed));
+
+        // Dangling revision prerequisite must fail closed with an error.
+        let dangling_revisions = vec![crate::supervise::dynamic_replan::PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-1".to_string()],
+            added_o1_assignment_ids: vec!["o1-security".to_string()],
+            added_dependency_edges: vec![("o1-security".to_string(), "o1-missing".to_string())],
+            rationale: "dangling edge".to_string(),
+        }];
+        let err = assignment_admission_state_with_revisions(
+            1,
+            &schedule,
+            &progress.indexed_outcomes,
+            &dangling_revisions,
+        )
+        .expect_err("missing plan-revision prerequisite must fail closed");
+        assert!(format!("{err:#}").contains("missing plan-revision prerequisite"));
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_loop_admits_serializes_executes_and_resolves_escalations() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Live O2 dynamic O1 expansion wave test",
+            "max_child_assignments": 4,
+            "max_depth": 2,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Implement core auth",
+                    "assigned_paths": ["src/auth/token.rs"]
+                }
+            ]
+        }))?;
+        let mut requested_plan = plan.clone();
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 1,
+                autonomous_within_budget: true,
+            },
+            plan.max_child_assignments,
+            plan.max_depth,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+
+        // Wave 0 completes with a passing outcome emitting an overlapping escalation.
+        let mut wave0_outcome = succeeded_outcome("o1-initial");
+        if let Some(report) = wave0_outcome.report.as_mut() {
+            report.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-auth-audit".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Add dedicated auth security review department".to_string(),
+                evidence: vec!["src/auth/token.rs:42".to_string()],
+                suggested_paths: vec![PathBuf::from("src/auth")],
+                blocking: true,
+            });
+        }
+        progress.indexed_outcomes[0] = Some(wave0_outcome);
+
+        let wave0_indices: BTreeSet<usize> = [0].into_iter().collect();
+        let eval1 = evaluate_live_o2_dynamic_replan_wave(
+            &wave0_indices,
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(!eval1.escalation_ingestion_failed);
+        let rev1 = eval1
+            .admitted_revision
+            .expect("Wave 0 escalation must admit PlanRevision 1");
+        assert_eq!(rev1.revision, 1);
+        assert_eq!(rev1.trigger_proposal_ids, vec!["esc-auth-audit"]);
+        assert_eq!(rev1.added_o1_assignment_ids.len(), 1);
+        let dynamic_id = rev1.added_o1_assignment_ids[0].clone();
+        assert_eq!(
+            rev1.added_dependency_edges,
+            vec![(dynamic_id.clone(), "o1-initial".to_string())]
+        );
+        assert_eq!(eval1.admitted_indices, BTreeSet::from([1]));
+        assert_eq!(eval1.added_checkpoint_entries.len(), 1);
+        assert_eq!(eval1.added_checkpoint_entries[0].assignment_id, dynamic_id);
+        assert_eq!(eval1.added_checkpoint_entries[0].index, 1);
+        assert_eq!(
+            eval1.added_checkpoint_entries[0].claim_paths,
+            vec![PathBuf::from("src/auth")]
+        );
+        assert_eq!(plan.assignments.len(), 2);
+        assert_eq!(requested_plan.assignments.len(), 2);
+        assert_eq!(schedule.len(), 2);
+        assert!(ledger.has_unresolved());
+
+        // Wave 1 dynamic O1 succeeds and emits a second escalation that hits max_replan_rounds=1.
+        let mut wave1_outcome = succeeded_outcome(&dynamic_id);
+        if let Some(report) = wave1_outcome.report.as_mut() {
+            report.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-round-2".to_string(),
+                origin_assignment_id: dynamic_id.clone(),
+                origin_role: AgentRole::Worker,
+                kind: EscalationProposalKind::ScopeExpansion,
+                summary: "Needs another round beyond ceiling".to_string(),
+                evidence: vec!["src/crypto.rs:1".to_string()],
+                suggested_paths: vec![PathBuf::from("src/crypto.rs")],
+                blocking: true,
+            });
+        }
+        progress.indexed_outcomes[1] = Some(wave1_outcome);
+        let eval2 = evaluate_live_o2_dynamic_replan_wave(
+            &eval1.admitted_indices,
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(eval2.admitted_revision.is_none());
+        assert!(eval2.admitted_indices.is_empty());
+        // First escalation auto-resolved; second escalation paused in AwaitingHuman.
+        assert!(matches!(
+            ledger.get("esc-auth-audit").map(|r| &r.state),
+            Some(crate::supervise::escalation::EscalationDispositionState::Resolved { .. })
+        ));
+        assert!(matches!(
+            ledger.get("esc-round-2").map(|r| &r.state),
+            Some(crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. })
+        ));
+        assert!(ledger.has_awaiting_human());
+        assert!(ledger.has_unresolved());
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_loop_fails_closed_to_awaiting_human_on_guarded_proposals() -> Result<()> {
+        let cases = [
+            (
+                "human_decision_required",
+                EscalationProposalKind::HumanDecisionRequired,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "empty_suggested_paths",
+                EscalationProposalKind::NewDomainNeeded,
+                Vec::new(),
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "protected_git_path",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from(".git/config")],
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "primary_worktree_target",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                true,
+                true,
+                false,
+            ),
+            (
+                "evidence_only_reaudit",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                true,
+                false,
+                true,
+            ),
+            (
+                "budget_exhausted",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                "non_autonomous_policy",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                false,
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        for (
+            case_name,
+            kind,
+            suggested_paths,
+            autonomous_within_budget,
+            remaining_budget_ok,
+            primary_worktree_target,
+            evidence_only_reaudit,
+        ) in cases
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": format!("Fail-closed case {case_name}"),
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut outcome = succeeded_outcome("o1-initial");
+            outcome.escalation_proposals.push(EscalationProposal {
+                proposal_id: format!("esc-{case_name}"),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::Worker,
+                kind,
+                summary: format!("Escalation for {case_name}"),
+                evidence: vec!["src/core.rs:1".to_string()],
+                suggested_paths,
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(outcome);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(remaining_budget_ok),
+                primary_worktree_target,
+                evidence_only_reaudit,
+            )?;
+            assert!(
+                eval.admitted_revision.is_none(),
+                "case {case_name} must not admit a dynamic O1 assignment"
+            );
+            assert_eq!(plan.assignments.len(), 1, "case {case_name} mutated plan");
+            assert!(
+                ledger.has_awaiting_human(),
+                "case {case_name} must transition proposal to AwaitingHuman"
+            );
+            assert!(
+                ledger.has_unresolved(),
+                "case {case_name} must remain unresolved for fail-closed completion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_loop_keeps_escalation_unresolved_when_spawned_o1_fails() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Failed dynamic O1 stays unresolved",
+            "max_child_assignments": 4,
+            "max_depth": 2,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let mut requested_plan = plan.clone();
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 2,
+                autonomous_within_budget: true,
+            },
+            4,
+            2,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+        let mut wave0 = succeeded_outcome("o1-initial");
+        wave0.escalation_proposals.push(EscalationProposal {
+            proposal_id: "esc-db".to_string(),
+            origin_assignment_id: "o1-initial".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::NewDomainNeeded,
+            summary: "Add database migration department".to_string(),
+            evidence: vec!["src/db.rs:1".to_string()],
+            suggested_paths: vec![PathBuf::from("src/db")],
+            blocking: true,
+        });
+        progress.indexed_outcomes[0] = Some(wave0);
+
+        let eval1 = evaluate_live_o2_dynamic_replan_wave(
+            &BTreeSet::from([0]),
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(eval1.admitted_revision.is_some());
+        let dynamic_id = plan.assignments[1].id.clone();
+
+        // Spawned dynamic O1 fails.
+        let mut failed_wave1 = succeeded_outcome(&dynamic_id);
+        failed_wave1.assignment_failed = true;
+        progress.indexed_outcomes[1] = Some(failed_wave1);
+        let eval2 = evaluate_live_o2_dynamic_replan_wave(
+            &eval1.admitted_indices,
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(eval2.admitted_revision.is_none());
+        assert!(matches!(
+            ledger.get("esc-db").map(|r| &r.state),
+            Some(crate::supervise::escalation::EscalationDispositionState::ApprovedReplan { .. })
+        ));
+        assert!(ledger.has_unresolved());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_o1_registers_selection_shapes_planned_dispatches_and_traceability() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Dynamic O1 selection, budget, and traceability integration",
+            "max_child_assignments": 4,
+            "max_depth": 2,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial domain",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut shapes =
+            crate::supervise::AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let dyn1 = minimal_assignment("o1-replan-r1-1-sec", &["src/auth"]);
+        let dyn2 = minimal_assignment("o1-replan-r1-2-db", &["src/db"]);
+        let entry1 = AssignmentScheduleEntry {
+            assignment_id: dyn1.id.clone(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 1,
+        };
+        let entry2 = AssignmentScheduleEntry {
+            assignment_id: dyn2.id.clone(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 2,
+        };
+        shapes.register_dynamic_assignment(&dyn1, entry1.clone())?;
+        shapes.register_dynamic_assignment(&dyn2, entry2.clone())?;
+        assert!(shapes.has_top_level_assignment("o1-replan-r1-1-sec"));
+        assert_eq!(
+            shapes.top_level_assignment_id_at(1),
+            Some("o1-replan-r1-1-sec")
+        );
+        assert_eq!(
+            shapes.top_level_assignment_id_at(2),
+            Some("o1-replan-r1-2-db")
+        );
+        // Duplicate dynamic registration must fail closed.
+        assert!(shapes
+            .register_dynamic_assignment(&dyn1, entry1.clone())
+            .is_err());
+
+        plan.assignments.push(dyn1);
+        plan.assignments.push(dyn2);
+        schedule.push(entry1);
+        schedule.push(entry2);
+
+        // Concurrent hard-token budget registers planned dispatches for multi-O1 dynamic waves.
+        let mut budget_cfg = SupervisorBudgetConfig::default();
+        budget_cfg.limits.hard_tokens = Some(100_000);
+        budget_cfg
+            .role_token_reservations
+            .insert(AgentRole::ChildOrchestrator, 2_000);
+        budget_cfg
+            .role_token_reservations
+            .insert(AgentRole::Auditor, 1_000);
+        let ledger = RunBudgetLedger::new(budget_cfg.limits)?;
+        assert!(!ledger.has_planned_dispatches()?);
+        append_dynamic_o1_planned_dispatches(
+            &ledger,
+            &budget_cfg,
+            plan.assignments[1..].iter(),
+            1,
+            true,
+        )?;
+        assert!(ledger.has_planned_dispatches()?);
+        // Protect concurrent dynamic O1 owners so headroom accounting applies to Wave 1.
+        protect_concurrent_coordinator_dispatches_with_revisions(
+            &ledger,
+            &plan,
+            &schedule,
+            &[Some(succeeded_outcome("o1-initial")), None, None],
+            BTreeSet::from([1, 2]),
+            Vec::new(),
+            2,
+            &[],
+        )?;
+
+        // Traceability includes dynamically admitted assignments once schedule is synchronized.
+        let metadata = SupervisorPlanMetadata {
+            assignment_schedule: schedule,
+            ..SupervisorPlanMetadata::default()
+        };
+        let reports = vec![
+            succeeded_outcome("o1-initial").report.expect("report"),
+            succeeded_outcome("o1-replan-r1-1-sec")
+                .report
+                .expect("report"),
+            succeeded_outcome("o1-replan-r1-2-db")
+                .report
+                .expect("report"),
+        ];
+        let (traceability, _) =
+            supervisor_assignment_traceability(&plan, &metadata, &reports, &BTreeMap::new());
+        let ids: Vec<&str> = traceability
+            .iter()
+            .map(|t| t.assignment_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["o1-initial", "o1-replan-r1-1-sec", "o1-replan-r1-2-db"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_blocks_expansion_on_quarantine_abort_failed_overlap_preclaim_and_headroom(
+    ) -> Result<()> {
+        // 1. P1-1: Quarantined / containment-failed or fatal outcome must NEVER admit expansion
+        //    or ingest its proposals into live dynamic planning.
+        for abort_kind in ["containment", "quiescence", "fatal"] {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": format!("Abort case {abort_kind}"),
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut aborted = succeeded_outcome("o1-initial");
+            match abort_kind {
+                "containment" => aborted.external_containment_failed = true,
+                "quiescence" => aborted.nested_quiescence_unknown = true,
+                "fatal" => aborted.fatal_error = Some("fatal scheduler error".to_string()),
+                _ => unreachable!(),
+            }
+            aborted.escalation_proposals.push(EscalationProposal {
+                proposal_id: format!("esc-{abort_kind}"),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Should not trigger expansion".to_string(),
+                evidence: vec!["src/core.rs:1".to_string()],
+                suggested_paths: vec![PathBuf::from("src/other.rs")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(aborted);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none(), "{abort_kind}");
+            assert_eq!(plan.assignments.len(), 1, "{abort_kind}");
+            assert_eq!(controller.replan_rounds_used(), 0, "{abort_kind}");
+            assert!(
+                ledger.records().is_empty(),
+                "aborted/quarantined outcome proposals must not enter live expansion ledger: {abort_kind}"
+            );
+        }
+
+        // 2. P1-3(b): Overlapping a failed tracked assignment transitions cleanly to AwaitingHuman
+        //    without burning a replan round or stranding in ApprovedReplan.
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Failed overlap pauses in AwaitingHuman",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/auth/token.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut failed_origin = succeeded_outcome("o1-initial");
+            failed_origin.assignment_failed = true;
+            failed_origin.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-overlap-failed".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::ScopeExpansion,
+                summary: "Retry overlapping failed auth scope".to_string(),
+                evidence: vec!["src/auth/token.rs:10".to_string()],
+                suggested_paths: vec![PathBuf::from("src/auth/token.rs")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(failed_origin);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            assert!(matches!(
+                ledger.get("esc-overlap-failed").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+        }
+
+        // 3. P1-3(a): Verified pre-claim rejection (e.g., Directory or unverifiable scope)
+        //    transitions cleanly to AwaitingHuman without burning a replan round.
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Verified pre-claim parks candidate into AwaitingHuman",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            progress.prepared_preclaim_evidence = Some(PreclaimRunEvidence::missing());
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            wave0.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-dir-scope".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::Worker,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Add broad directory department".to_string(),
+                evidence: vec!["src/auth".to_string()],
+                suggested_paths: vec![PathBuf::from("src/auth")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            match ledger.get("esc-dir-scope").map(|r| &r.state) {
+                Some(crate::supervise::escalation::EscalationDispositionState::AwaitingHuman {
+                    question,
+                    ..
+                }) => {
+                    assert!(question.contains("pre-claim viability"), "{question}");
+                }
+                other => panic!("expected AwaitingHuman for pre-claim failure, got {other:?}"),
+            }
+        }
+
+        // 4. P2-4: Remaining hard_tokens headroom must cover N * (child_orchestrator + lenses * auditor).
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Budget headroom covers N dynamic O1s",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            for (id, path) in [("esc-1", "src/a.rs"), ("esc-2", "src/b.rs")] {
+                wave0.escalation_proposals.push(EscalationProposal {
+                    proposal_id: id.to_string(),
+                    origin_assignment_id: "o1-initial".to_string(),
+                    origin_role: AgentRole::Worker,
+                    kind: EscalationProposalKind::NewDomainNeeded,
+                    summary: format!("Add {id}"),
+                    evidence: vec![path.to_string()],
+                    suggested_paths: vec![PathBuf::from(path)],
+                    blocking: true,
+                });
+            }
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            // 5,000 tokens remaining is enough for 1 O1 (3,000), NOT 2 O1s (6,000).
+            let tight_headroom = DynamicBudgetHeadroom {
+                new_dispatch_allowed: true,
+                has_any_ceiling: true,
+                remaining_hard_tokens: Some(5_000),
+                per_o1_estimated_tokens: Some(3_000),
+            };
+            assert!(tight_headroom.allows_wave(1));
+            assert!(!tight_headroom.allows_wave(2));
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                tight_headroom,
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            assert!(ledger.has_awaiting_human());
+            assert!(matches!(
+                ledger.get("esc-1").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+            assert!(matches!(
+                ledger.get("esc-2").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+        }
+
+        Ok(())
     }
 }
 

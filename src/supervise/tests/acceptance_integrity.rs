@@ -4586,6 +4586,7 @@ fn collect_child_report_rejects_direct_worker_self_asserted_grok_acp_parent_evid
         Duration::from_secs(1),
     );
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,
@@ -4637,6 +4638,7 @@ fn collect_child_report_rejects_direct_worker_self_asserted_grok_stream_usage_ev
         Duration::from_secs(1),
     );
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,
@@ -5019,6 +5021,7 @@ fn collect_child_report_rejects_direct_worker_self_asserted_fixed_version_probe_
         Duration::from_secs(1),
     );
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,
@@ -5404,6 +5407,7 @@ fn collect_child_report_rejects_direct_worker_self_asserted_codex_parent_evidenc
         Duration::from_secs(1),
     );
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,

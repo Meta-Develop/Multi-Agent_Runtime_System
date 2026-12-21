@@ -142,6 +142,7 @@ export default function Accounts() {
       pending.accountId,
       accountName,
       pending.authKind ?? account?.authKind,
+      pending.expectedIncarnation,
     )
   }
 
@@ -213,14 +214,19 @@ export default function Accounts() {
                 runMutation('add', provider, accountId, accountId, authKind)
               }
               onLaunch={(account) => {
-                void runLaunch(provider, accountDisplayName(account))
+                void runLaunch(
+                  provider,
+                  accountDisplayName(account),
+                  account.accountIncarnation ?? undefined,
+                )
               }}
-              onRequest={(accountId, kind, authKind) =>
+              onRequest={(accountId, kind, authKind, expectedIncarnation) =>
                 requestPending({
                   providerId: provider.id,
                   accountId,
                   kind,
                   ...(authKind === undefined ? {} : { authKind }),
+                  ...(expectedIncarnation ? { expectedIncarnation } : {}),
                 })
               }
               onCancelPending={cancelPending}
@@ -263,7 +269,12 @@ function ProviderAccounts({
   pending: PendingConfirmation | null
   onAdd: (accountId: string, authKind?: AuthKind) => Promise<boolean>
   onLaunch: (account: Account) => void
-  onRequest: (accountId: string, kind: PendingKind, authKind?: AuthKind) => void
+  onRequest: (
+    accountId: string,
+    kind: PendingKind,
+    authKind?: AuthKind,
+    expectedIncarnation?: string | null,
+  ) => void
   onCancelPending: () => void
   onConfirmPending: () => void
 }) {
@@ -362,7 +373,12 @@ function listingBody({
   canSwitch: boolean
   canLaunch: boolean
   canDelete: boolean
-  onRequest: (accountId: string, kind: PendingKind, authKind?: AuthKind) => void
+  onRequest: (
+    accountId: string,
+    kind: PendingKind,
+    authKind?: AuthKind,
+    expectedIncarnation?: string | null,
+  ) => void
   onLaunch: (account: Account) => void
   onCancelPending: () => void
   onConfirmPending: () => void
@@ -516,7 +532,12 @@ function AccountTable({
   canSwitch: boolean
   canLaunch: boolean
   canDelete: boolean
-  onRequest: (accountId: string, kind: PendingKind, authKind?: AuthKind) => void
+  onRequest: (
+    accountId: string,
+    kind: PendingKind,
+    authKind?: AuthKind,
+    expectedIncarnation?: string | null,
+  ) => void
   onLaunch: (account: Account) => void
   onCancelPending: () => void
   onConfirmPending: () => void
@@ -640,6 +661,7 @@ function AccountTable({
                     <td className="py-2 pr-3">
                       <AccountWindow
                         accountId={account.id}
+                        accountIncarnation={account.accountIncarnation}
                         result={quota}
                         state={quotaState}
                       />
@@ -680,7 +702,12 @@ function AccountTable({
                             )}
                             disabled={busy}
                             onRequest={(kind) =>
-                              onRequest(account.id, kind, account.authKind)
+                              onRequest(
+                                account.id,
+                                kind,
+                                account.authKind,
+                                account.accountIncarnation,
+                              )
                             }
                             onLaunch={() => onLaunch(account)}
                           />

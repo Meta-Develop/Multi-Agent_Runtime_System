@@ -635,27 +635,35 @@ function SessionsPage({
             Discover routes
           </button>
         </div>
-        {routes?.routes.find((choice) => choice.route.handle === route)
-          ?.setup_available && (
-          <SessionsSetup
-            key={route}
-            route={{ handle: route }}
-            label={routeLabel ?? ''}
-            disabled={busy || !!pending || !!storageError || unresolvedAction}
-            perform={perform}
-            onPrepared={async (result) => {
-              if (!validSessionBinding(result.binding))
-                throw new Error('missing setup binding')
-              const response = await send(
-                { command: 'list', limit: 100 },
-                result.binding,
-              )
-              accept(response, true)
-              setNextAfter(response.next_after ?? null)
-              setLoadedPages(1)
-            }}
-          />
-        )}
+        {(() => {
+          const selectedChoice = routes?.routes.find(
+            (choice) => choice.route.handle === route,
+          )
+          if (!selectedChoice?.setup_available) return null
+          return (
+            <SessionsSetup
+              key={route}
+              route={{ handle: route }}
+              label={routeLabel ?? ''}
+              {...(selectedChoice.route_kind !== undefined && {
+                routeKind: selectedChoice.route_kind,
+              })}
+              disabled={busy || !!pending || !!storageError || unresolvedAction}
+              perform={perform}
+              onPrepared={async (result) => {
+                if (!validSessionBinding(result.binding))
+                  throw new Error('missing setup binding')
+                const response = await send(
+                  { command: 'list', limit: 100 },
+                  result.binding,
+                )
+                accept(response, true)
+                setNextAfter(response.next_after ?? null)
+                setLoadedPages(1)
+              }}
+            />
+          )
+        })()}
         <p className="mt-3 text-sm" role="status">
           {connected
             ? 'Connected'
@@ -665,18 +673,33 @@ function SessionsPage({
         </p>
         {routes && (
           <p className="mt-2 text-sm">
-            Local WSL: {routes.local.replace('_', ' ')}. Remote SSH:{' '}
+            {routes.routes.some((choice) => choice.route_kind === 'lima')
+              ? 'Local Lima'
+              : 'Local WSL'}
+            : {routes.local.replace('_', ' ')}. Remote SSH:{' '}
             {routes.remote.replace('_', ' ')}. Availability does not verify a
             workbench installation.
           </p>
         )}
         <p className="mt-2 text-sm">
-          Connecting may start the selected WSL distribution. The operator must
-          already have a compatible MARS installation and Linux prerequisites.
-          Use project setup below the route controls to preview and confirm an
-          existing project. For recovery through the original route, connect its
-          verified operator installation, repository, and state directory.
-          Pending starts cannot be replayed through another route.
+          {(() => {
+            const selectedKind = routes?.routes.find(
+              (choice) => choice.route.handle === route,
+            )?.route_kind
+            if (selectedKind === 'lima') {
+              return 'Connecting uses the verified running Lima VM.'
+            }
+            if (selectedKind === 'ssh') {
+              return 'Connecting uses the configured Remote SSH workbench alias.'
+            }
+            return 'Connecting may start the selected WSL distribution.'
+          })()}{' '}
+          The operator must already have a compatible MARS installation and
+          Linux prerequisites. Use project setup below the route controls to
+          preview and confirm an existing project. For recovery through the
+          original route, connect its verified operator installation,
+          repository, and state directory. Pending starts cannot be replayed
+          through another route.
         </p>
         <p className="mt-2 text-sm">
           Setup:{' '}
@@ -794,7 +817,9 @@ function SessionsPage({
               Original route:{' '}
               {pendingRoute.route.kind === 'ssh'
                 ? 'Remote SSH · mars-workbench'
-                : `Local WSL · ${pendingRoute.route.distribution}`}
+                : pendingRoute.route.kind === 'lima'
+                  ? `Local Lima · ${pendingRoute.route.instance}`
+                  : `Local WSL · ${pendingRoute.route.distribution}`}
               . Reconnect this route to its original verified workbench.
             </p>
           )}

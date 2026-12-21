@@ -42,6 +42,7 @@ fn rule(pattern: &str, provider: &str, target: &str) -> RouteRule {
         provider_id: provider.to_owned(),
         target_model: target.to_owned(),
         max_utilization: None,
+        reasoning_budget: None,
     }
 }
 
@@ -73,6 +74,7 @@ fn snapshot(
         resets_at: resets_at.map(str::to_owned),
         captured_at: "2029-12-31T23:59:00Z".to_owned(),
         source: QuotaSource::Header,
+        account_incarnation: None,
     }
 }
 
@@ -80,6 +82,8 @@ fn available(provider: &str, snapshots: Vec<QuotaSnapshot>) -> ProviderQuotaList
     ProviderQuotaList {
         provider_id: provider.to_owned(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots,
         outcome: QuotaListOutcome::Available,
     }
@@ -89,6 +93,8 @@ fn no_signal(provider: &str) -> ProviderQuotaList {
     ProviderQuotaList {
         provider_id: provider.to_owned(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots: Vec::new(),
         outcome: QuotaListOutcome::NoSignal,
     }
@@ -98,6 +104,8 @@ fn failed(provider: &str) -> ProviderQuotaList {
     ProviderQuotaList {
         provider_id: provider.to_owned(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots: Vec::new(),
         outcome: QuotaListOutcome::Failed {
             error: QuotaListError {
@@ -305,6 +313,35 @@ fn ungated_rule_is_eligible_without_a_quota_signal() {
         .expect("ungated rule");
     assert_eq!(selection.account_id, "account-a");
     assert_eq!(selection.quota_resets_at, None);
+}
+
+#[test]
+fn expired_quota_snapshot_is_excluded_from_routing_ceiling() {
+    let rules = vec![
+        gated_rule("model", "provider-a", "upstream-a", 0.8),
+        rule("model", "provider-b", "upstream-b"),
+    ];
+    let accounts = vec![
+        account("provider-a", "account-a"),
+        account("provider-b", "account-b"),
+    ];
+    let expired = snapshot(
+        "account-a",
+        Some("upstream-a"),
+        0.95,
+        Some("2029-12-31T23:59:00Z"),
+    );
+    let fresh = snapshot(
+        "account-a",
+        Some("upstream-a"),
+        0.30,
+        Some("2030-01-01T01:00:00Z"),
+    );
+    let quotas = vec![available("provider-a", vec![expired, fresh])];
+    let selection = RouterState::default()
+        .select_next(&rules, &accounts, &quotas, "model", 0, now())
+        .expect("fresh snapshot under ceiling must win over expired high utilization");
+    assert_eq!(selection.provider_id, "provider-a");
 }
 
 #[test]
@@ -980,4 +1017,362 @@ async fn routed_missing_or_ambiguous_target_catalog_is_rejected_before_bind() {
     assert!(order.lock().expect("request order").is_empty());
 
     available.stop().await;
+}
+
+#[test]
+fn stale_resetless_quota_snapshot_older_than_fifteen_minutes_is_ineligible() {
+    let mut router = RouterState::default();
+    let rules = vec![gated_rule("claude-*", "claude-code", "claude-sonnet", 0.8)];
+    let accounts = vec![account("claude-code", "acct-1")];
+    let mut stale = snapshot("acct-1", Some("claude-sonnet"), 0.25, None);
+    stale.captured_at = "2030-01-01T00:00:00Z".to_owned();
+    let quotas = vec![available("claude-code", vec![stale])];
+
+    let fresh_now = OffsetDateTime::parse(
+        "2030-01-01T00:15:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("fresh ts");
+    assert!(
+        router
+            .select_next(&rules, &accounts, &quotas, "claude-sonnet", 0, fresh_now)
+            .is_ok(),
+        "reset-less snapshot within 15 minutes remains eligible"
+    );
+
+    let stale_now = OffsetDateTime::parse(
+        "2030-01-01T00:15:01Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("stale ts");
+    assert_eq!(
+        router.select_next(&rules, &accounts, &quotas, "claude-sonnet", 0, stale_now),
+        Err(RouteError::NoEligibleRoute),
+        "reset-less snapshot older than 15 minutes must be treated as expired/ineligible"
+    );
+}
+
+#[test]
+fn malformed_reset_header_cannot_satisfy_quota_gated_route() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use coding_agent_manager_lib::quota_cache::parse_rate_limit_headers;
+
+    let observed_at = OffsetDateTime::parse(
+        "2030-01-01T00:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("ts");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "anthropic-ratelimit-unified-5h-utilization",
+        HeaderValue::from_static("0.15"),
+    );
+    headers.insert(
+        "anthropic-ratelimit-unified-5h-reset",
+        HeaderValue::from_static("invalid-reset"),
+    );
+    let parsed = parse_rate_limit_headers(
+        &headers,
+        "acct-1",
+        Some("claude-sonnet"),
+        StatusCode::OK,
+        observed_at,
+    );
+    assert!(parsed.is_empty());
+
+    let mut router = RouterState::default();
+    let rules = vec![gated_rule("claude-*", "claude-code", "claude-sonnet", 0.8)];
+    let accounts = vec![account("claude-code", "acct-1")];
+    let quotas = vec![available("claude-code", parsed)];
+    assert_eq!(
+        router.select_next(&rules, &accounts, &quotas, "claude-sonnet", 0, observed_at),
+        Err(RouteError::NoEligibleRoute)
+    );
+}
+
+#[test]
+fn duplicate_numeric_quota_headers_cannot_admit_quota_gated_route() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use coding_agent_manager_lib::quota_cache::parse_rate_limit_headers;
+
+    let observed_at = OffsetDateTime::parse(
+        "2030-01-01T00:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("ts");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-ratelimit-limit-requests",
+        HeaderValue::from_static("100"),
+    );
+    headers.append(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("90"),
+    );
+    headers.append(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("0"),
+    );
+    let parsed = parse_rate_limit_headers(
+        &headers,
+        "acct-1",
+        Some("gpt-5"),
+        StatusCode::OK,
+        observed_at,
+    );
+    assert!(parsed.is_empty());
+
+    let mut router = RouterState::default();
+    let rules = vec![gated_rule("gpt-*", "codex-cli", "gpt-5", 0.8)];
+    let accounts = vec![account("codex-cli", "acct-1")];
+    let quotas = vec![available("codex-cli", parsed)];
+    assert_eq!(
+        router.select_next(&rules, &accounts, &quotas, "gpt-5", 0, observed_at),
+        Err(RouteError::NoEligibleRoute)
+    );
+
+    // Conflicting cross-family headers (Anthropic 100% + OpenAI 10%) on the same
+    // response must reject the entire response's rate-limit header set even when a
+    // sibling `tokens` window is otherwise valid at 10%, preventing an 80% gated route
+    // from being admitted on contradictory evidence (ARCHITECTURE.md).
+    let mut cross_family = HeaderMap::new();
+    cross_family.insert(
+        "anthropic-ratelimit-requests-limit",
+        HeaderValue::from_static("100"),
+    );
+    cross_family.insert(
+        "anthropic-ratelimit-requests-remaining",
+        HeaderValue::from_static("0"),
+    );
+    cross_family.insert(
+        "x-ratelimit-limit-requests",
+        HeaderValue::from_static("100"),
+    );
+    cross_family.insert(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("90"),
+    );
+    cross_family.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("1000"));
+    cross_family.insert(
+        "x-ratelimit-remaining-tokens",
+        HeaderValue::from_static("900"),
+    );
+    let parsed_cross = parse_rate_limit_headers(
+        &cross_family,
+        "acct-1",
+        Some("gpt-5"),
+        StatusCode::OK,
+        observed_at,
+    );
+    assert!(parsed_cross.is_empty());
+    assert_eq!(
+        router.select_next(
+            &rules,
+            &accounts,
+            &[available("codex-cli", parsed_cross)],
+            "gpt-5",
+            0,
+            observed_at,
+        ),
+        Err(RouteError::NoEligibleRoute)
+    );
+}
+
+#[tokio::test]
+async fn routed_429_with_duplicate_retry_after_falls_back_to_sixty_second_cooldown() {
+    use axum::body::Body;
+    use axum::http::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Response::builder()
+                .status(429)
+                .header("content-type", "application/json")
+                .header("retry-after", "86400")
+                .header("retry-after", "10")
+                .body(Body::from(r#"{"error":{"message":"rate limited"}}"#))
+                .expect("429 response")
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let rules = vec![rule("gpt-*", "codex-cli", "gpt-5")];
+    let relay_target = RelayTarget::new(
+        &format!("http://{addr}/"),
+        WireFormat::OpenAiChatCompletions,
+    )
+    .expect("relay target")
+    .with_auth(RelayUpstreamAuth::bearer(Secret::new(
+        b"FAKE-dup-key".to_vec(),
+    )))
+    .expect("relay auth");
+    let target = RoutedRelayTarget::new("codex-cli", "acct-dup", relay_target).expect("target");
+    let relay = RelayServer::start_routed_with_settings(
+        ephemeral_relay(),
+        rules,
+        coding_agent_manager_lib::model::RelaySettings::default(),
+        vec![target],
+        quota_source(),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start routed relay");
+
+    let before = OffsetDateTime::now_utc();
+    let resp = routed_request(relay.status().port, "gpt-5").await;
+    let after = OffsetDateTime::now_utc();
+
+    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().get("retry-after").is_none());
+    let deadline = cache
+        .throttle_until_at("codex-cli", "acct-dup", before)
+        .expect("fallback cooldown recorded");
+    assert!(
+        deadline >= before + time::Duration::seconds(55)
+            && deadline <= after + time::Duration::seconds(65),
+        "expected ~60s fallback cooldown rather than 86400s first header, got {deadline}"
+    );
+
+    relay.stop().await.expect("stop relay");
+    let _ = shutdown_tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn routed_malformed_quota_headers_invalidate_previously_cached_low_utilization() {
+    use axum::body::Body;
+    use axum::http::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use coding_agent_manager_lib::quota_cache::ObservedQuotaCache;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_handler = Arc::clone(&calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_handler);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Response 1: clean 10% utilization (eligible for 80% gate).
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .header("x-ratelimit-limit-requests", "100")
+                        .header("x-ratelimit-remaining-requests", "90")
+                        .header("x-ratelimit-reset-requests", "300s")
+                        .body(Body::from(
+                            r#"{"id":"1","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                        ))
+                        .expect("ok response 1")
+                } else {
+                    // Response 2: contradictory Anthropic 100% + OpenAI 10% headers.
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .header("anthropic-ratelimit-requests-limit", "100")
+                        .header("anthropic-ratelimit-requests-remaining", "0")
+                        .header("x-ratelimit-limit-requests", "100")
+                        .header("x-ratelimit-remaining-requests", "90")
+                        .body(Body::from(
+                            r#"{"id":"2","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                        ))
+                        .expect("ok response 2")
+                }
+            }
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let rules = vec![
+        gated_rule("gpt-gated", "codex-cli", "gpt-5", 0.8),
+        rule("gpt-seed", "codex-cli", "gpt-5"),
+    ];
+    let relay_target = RelayTarget::new(
+        &format!("http://{addr}/"),
+        WireFormat::OpenAiChatCompletions,
+    )
+    .expect("relay target")
+    .with_auth(RelayUpstreamAuth::bearer(Secret::new(
+        b"FAKE-malformed-key".to_vec(),
+    )))
+    .expect("relay auth");
+    let target = RoutedRelayTarget::new("codex-cli", "acct-m", relay_target).expect("target");
+    let quota_source = Arc::new(coding_agent_manager_lib::relay::AdapterQuotaSource::new(
+        Arc::clone(&cache),
+    ));
+    let relay = RelayServer::start_routed_with_settings(
+        ephemeral_relay(),
+        rules,
+        coding_agent_manager_lib::model::RelaySettings::default(),
+        vec![target],
+        quota_source,
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .expect("start routed relay");
+
+    // 1. Seed 10% utilization via ungated request -> cached -> gated request succeeds.
+    assert_eq!(
+        routed_request(relay.status().port, "gpt-seed")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        cache.snapshots_for_provider("codex-cli").len(),
+        1,
+        "clean 10% observation must be cached"
+    );
+
+    // 2. Malformed contradictory headers on the next request must invalidate the
+    // cached 10% observation so the gated route is no longer eligible.
+    assert_eq!(
+        routed_request(relay.status().port, "gpt-gated")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert!(
+        cache.snapshots_for_provider("codex-cli").is_empty(),
+        "malformed contradictory headers must invalidate previously cached snapshots"
+    );
+    let blocked = routed_request(relay.status().port, "gpt-gated").await;
+    assert_eq!(blocked.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    relay.stop().await.expect("stop relay");
+    let _ = shutdown_tx.send(());
+    let _ = task.await;
 }

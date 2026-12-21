@@ -295,7 +295,22 @@ export interface SessionRun {
       | 'inspect_authenticated_checkpoint'
       | 'reconcile_external_side_effect'
       | 'inspect_final_report'
+    telemetry?: MarsTelemetry | null
   }
+}
+export interface RoleTelemetry {
+  models: string[]
+  cost_usd: number | null
+  total_tokens: string | null
+}
+export interface MarsTelemetry {
+  models: string[]
+  roles: Record<string, RoleTelemetry>
+  total_cost_usd: number | null
+  total_tokens: string | null
+  input_tokens: string | null
+  output_tokens: string | null
+  usage_complete: boolean | null
 }
 export interface Capabilities {
   start: boolean
@@ -309,10 +324,15 @@ export interface Capabilities {
   preview?: boolean
   apply?: boolean
 }
+export type RouteKind = 'ssh' | 'wsl' | 'lima'
 export type SessionBinding = {
-  route: { kind: 'ssh' } | { kind: 'wsl'; distribution: string }
+  route:
+    | { kind: 'ssh' }
+    | { kind: 'wsl'; distribution: string }
+    | { kind: 'lima'; instance: string }
   service_id: string
 }
+const LIMA_INSTANCE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
 export function validSessionBinding(value: unknown): value is SessionBinding {
   if (!value || typeof value !== 'object') return false
   const b = value as SessionBinding
@@ -324,7 +344,10 @@ export function validSessionBinding(value: unknown): value is SessionBinding {
       (b.route.kind === 'wsl' &&
         typeof b.route.distribution === 'string' &&
         b.route.distribution.length > 0 &&
-        b.route.distribution.length <= 256))
+        b.route.distribution.length <= 256) ||
+      (b.route.kind === 'lima' &&
+        typeof b.route.instance === 'string' &&
+        LIMA_INSTANCE_RE.test(b.route.instance)))
   )
 }
 export function sameSessionBinding(
@@ -337,7 +360,12 @@ export function sameSessionBinding(
     a.service_id === b.service_id &&
     a.route.kind === b.route.kind &&
     (a.route.kind === 'ssh' ||
-      (b.route.kind === 'wsl' && a.route.distribution === b.route.distribution))
+      (a.route.kind === 'wsl' &&
+        b.route.kind === 'wsl' &&
+        a.route.distribution === b.route.distribution) ||
+      (a.route.kind === 'lima' &&
+        b.route.kind === 'lima' &&
+        a.route.instance === b.route.instance))
   )
 }
 export interface SessionResponse {
@@ -361,7 +389,12 @@ export interface RouteHandle {
   handle: string
 }
 export interface RouteDiscovery {
-  routes: { route: RouteHandle; label: string; setup_available?: boolean }[]
+  routes: {
+    route: RouteHandle
+    label: string
+    route_kind?: RouteKind
+    setup_available?: boolean
+  }[]
   selected: RouteHandle | null
   local: 'available' | 'unavailable' | 'not_configured'
   remote: 'available' | 'unavailable' | 'not_configured'

@@ -315,6 +315,8 @@ pub struct MarsStatus {
     pub resume_gate_denial: Option<CheckpointDenial>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_next_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<MarsTelemetry>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRun {
@@ -812,6 +814,7 @@ pub(crate) fn exchange(
 ) -> Result<SessionResponse, SessionError> {
     let mut bytes = request.encode()?;
     let execution = state.resolve(route.as_ref())?;
+    execution.verify_before_exec()?;
     // A raw renderer route handle is not durable recovery authority. Require
     // the original verified domain on every operation except initial discovery.
     if !matches!(
@@ -852,9 +855,9 @@ pub(crate) fn exchange(
     if response.binding.is_none() {
         response.capabilities.start = false;
     }
-    response.route_preference_saved = state
-        .remember(route.as_ref().expect("resolved route"))
-        .is_ok();
+    response.route_preference_saved = route
+        .as_ref()
+        .is_some_and(|resolved| state.remember(resolved).is_ok());
     Ok(response)
 }
 
@@ -1092,6 +1095,249 @@ mod operator_tests {
             serde_json::to_value(native).unwrap()["runs"][0]["mars"]["operator_evidence"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn telemetry_accepts_finalized_non_fake_runs_and_rejects_ineligible_or_invalid_payloads() {
+        let f = operator_fixture();
+        let mut template = f["denied"].clone();
+        let run_id = template["result"]["run_id"].as_str().unwrap().to_string();
+        let request = SessionRequest::Status {
+            run_id: run_id.clone(),
+        };
+        for key in ["snapshot_generation", "correction", "correction_target"] {
+            template["result"].as_object_mut().unwrap().remove(key);
+        }
+        let valid_telemetry = json!({
+            "models": ["gpt-6.3-astra"],
+            "roles": {
+                "worker": {
+                    "models": ["gpt-6.3-astra"],
+                    "cost_usd": 0.25,
+                    "total_tokens": 1200
+                }
+            },
+            "total_cost_usd": 0.25,
+            "total_tokens": 1200,
+            "input_tokens": 900,
+            "output_tokens": 300,
+            "usage_complete": true
+        });
+        let base_envelope = |mars: serde_json::Value| {
+            let mut raw = template.clone();
+            raw["result"]["mars"] = mars;
+            raw
+        };
+
+        let ok = decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": valid_telemetry
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .unwrap();
+        let ok_json = serde_json::to_value(ok).unwrap();
+        assert_eq!(
+            ok_json["runs"][0]["mars"]["telemetry"]["total_cost_usd"],
+            json!(0.25)
+        );
+        assert_eq!(
+            ok_json["runs"][0]["mars"]["telemetry"]["total_tokens"],
+            json!("1200")
+        );
+        assert_eq!(
+            ok_json["runs"][0]["mars"]["telemetry"]["roles"]["worker"]["total_tokens"],
+            json!("1200")
+        );
+
+        // Large u64 token counts serialize as exact decimal strings across IPC
+        let large_u64 = decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": {
+                    "models": ["gpt-6.3-astra"],
+                    "roles": {
+                        "worker": {
+                            "models": ["gpt-6.3-astra"],
+                            "cost_usd": 0.0000004,
+                            "total_tokens": 9007199254740993u64
+                        }
+                    },
+                    "total_cost_usd": 0.0000004,
+                    "total_tokens": u64::MAX,
+                    "input_tokens": 9007199254740993u64,
+                    "output_tokens": 0u64,
+                    "usage_complete": true
+                }
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .unwrap();
+        let large_json = serde_json::to_value(large_u64).unwrap();
+        assert_eq!(
+            large_json["runs"][0]["mars"]["telemetry"]["total_tokens"],
+            json!("18446744073709551615")
+        );
+        assert_eq!(
+            large_json["runs"][0]["mars"]["telemetry"]["input_tokens"],
+            json!("9007199254740993")
+        );
+        assert_eq!(
+            large_json["runs"][0]["mars"]["telemetry"]["roles"]["worker"]["total_tokens"],
+            json!("9007199254740993")
+        );
+
+        // 256-byte model slug accepted; 257-byte model slug rejected
+        let slug_256 = format!("m{}", "a".repeat(255));
+        let slug_257 = format!("m{}", "a".repeat(256));
+        assert!(decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": {
+                    "models": [slug_256],
+                    "roles": {
+                        "worker": {
+                            "models": [slug_256],
+                            "cost_usd": 0.1,
+                            "total_tokens": 10
+                        }
+                    },
+                    "total_cost_usd": 0.1,
+                    "total_tokens": 10,
+                    "input_tokens": 5,
+                    "output_tokens": 5,
+                    "usage_complete": true
+                }
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .is_ok());
+        assert!(decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex",
+                "telemetry": {
+                    "models": [slug_257],
+                    "roles": {
+                        "worker": {
+                            "models": [slug_257],
+                            "cost_usd": 0.1,
+                            "total_tokens": 10
+                        }
+                    },
+                    "total_cost_usd": 0.1,
+                    "total_tokens": 10,
+                    "input_tokens": 5,
+                    "output_tokens": 5,
+                    "usage_complete": true
+                }
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .is_err());
+
+        // Omitted telemetry remains backward-compatible
+        let without = decode(
+            &serde_json::to_vec(&base_envelope(json!({
+                "available": true,
+                "lifecycle": "finalized",
+                "final_report_exists": true,
+                "source_report_success": true,
+                "runtime": "codex"
+            })))
+            .unwrap(),
+            Some(0),
+            &request,
+        )
+        .unwrap();
+        assert!(serde_json::to_value(without).unwrap()["runs"][0]["mars"]
+            .get("telemetry")
+            .is_none());
+
+        // Reject missing runtime, fake runtime, non-finalized lifecycle, missing final_report_exists
+        for ineligible in [
+            json!({"available": true, "lifecycle": "finalized", "final_report_exists": true, "runtime": null, "telemetry": valid_telemetry}),
+            json!({"available": true, "lifecycle": "finalized", "final_report_exists": true, "runtime": "fake", "telemetry": valid_telemetry}),
+            json!({"available": true, "lifecycle": "active", "final_report_exists": false, "runtime": "codex", "telemetry": valid_telemetry}),
+            json!({"available": true, "lifecycle": "finalized", "final_report_exists": false, "runtime": "codex", "telemetry": valid_telemetry}),
+        ] {
+            assert!(decode(
+                &serde_json::to_vec(&base_envelope(ineligible)).unwrap(),
+                Some(0),
+                &request,
+            )
+            .is_err());
+        }
+
+        // Reject negative cost, malformed model slug, unknown role, >32 union models, and top-level/role mismatch
+        let worker_17: Vec<String> = (0..17).map(|i| format!("model-w-{i}")).collect();
+        let auditor_17: Vec<String> = (0..17).map(|i| format!("model-a-{i}")).collect();
+        for bad_tel in [
+            json!({"models": [], "roles": {}, "total_cost_usd": -0.01, "total_tokens": null, "input_tokens": null, "output_tokens": null, "usage_complete": null}),
+            json!({"models": ["bad model\n"], "roles": {}, "total_cost_usd": null, "total_tokens": null, "input_tokens": null, "output_tokens": null, "usage_complete": null}),
+            json!({"models": [], "roles": {"unknown_role": {"models": [], "cost_usd": null, "total_tokens": null}}, "total_cost_usd": null, "total_tokens": null, "input_tokens": null, "output_tokens": null, "usage_complete": null}),
+            json!({
+                "models": [],
+                "roles": {
+                    "worker": {"models": worker_17, "cost_usd": null, "total_tokens": null},
+                    "auditor": {"models": auditor_17, "cost_usd": null, "total_tokens": null}
+                },
+                "total_cost_usd": null,
+                "total_tokens": null,
+                "input_tokens": null,
+                "output_tokens": null,
+                "usage_complete": null
+            }),
+            json!({
+                "models": ["gpt-5.4-mini"],
+                "roles": {
+                    "worker": {"models": ["gpt-6.3-astra"], "cost_usd": null, "total_tokens": null}
+                },
+                "total_cost_usd": null,
+                "total_tokens": null,
+                "input_tokens": null,
+                "output_tokens": null,
+                "usage_complete": null
+            }),
+        ] {
+            assert!(decode(
+                &serde_json::to_vec(&base_envelope(json!({
+                    "available": true,
+                    "lifecycle": "finalized",
+                    "final_report_exists": true,
+                    "runtime": "codex",
+                    "telemetry": bad_tel
+                })))
+                .unwrap(),
+                Some(0),
+                &request,
+            )
+            .is_err());
+        }
     }
 
     #[test]

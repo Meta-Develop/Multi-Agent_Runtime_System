@@ -45,6 +45,7 @@ pub mod live_claim;
 pub mod llm;
 pub mod loop_guard;
 pub mod machine_global;
+pub mod macos_vm_bridge;
 pub mod megafile;
 pub mod merge;
 pub mod messaging;

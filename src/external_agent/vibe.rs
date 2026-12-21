@@ -190,6 +190,11 @@ const CREDENTIAL_FILE_LIMIT_BYTES: usize = 64 * 1024;
 const VIBE_EXPORT_LIMIT_BYTES: usize = 1024 * 1024;
 /// Name of the export leaf Vibe writes inside the private export directory.
 const EXPORT_LEAF_NAME: &str = "export.json";
+/// Vibe OAuth/OIDC token file stored under `$HOME/.vibe/`.
+const OIDC_TOKENS_FILE: &str = "oidc_tokens.json";
+/// Vibe authentication mechanism metadata stored under `$HOME/.vibe/`.
+#[cfg(unix)]
+const AUTH_MECHANISM_FILE: &str = "auth_mechanism.json";
 
 /// Parent-owned token counts captured from the held export leaf. The served model
 /// remains UNKNOWN; only the requested model is recorded. Cost is never derived.
@@ -259,10 +264,20 @@ pub(crate) struct VibeStaging {
     pub(crate) export: SecureOutputRoot,
     /// Private shell HOME/TMPDIR and XDG directories.
     pub(crate) shell_directories: Vec<SecureOutputRoot>,
+    /// Whether an authenticated OAuth/OIDC session was staged into `VIBE_HOME`.
+    pub(super) oidc_staged: bool,
+    /// Bounded secret token values from a staged OIDC session, registered with
+    /// [`CredentialRedactor`] before launch.
+    pub(super) oidc_redaction_tokens: Vec<String>,
     pub(crate) evidence: VibeLaunchEvidence,
 }
 
 impl VibeStaging {
+    /// Returns staged OIDC token values for prelaunch credential redaction.
+    pub(super) fn oidc_redaction_tokens(&self) -> &[String] {
+        &self.oidc_redaction_tokens
+    }
+
     /// Remove held leaves and directories only after target quiescence. XDG
     /// directories are removed before their containing VIBE_HOME.
     pub(super) fn cleanup(self) -> Result<()> {
@@ -480,6 +495,212 @@ fn read_credential_source(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
+/// Bounded OAuth/OIDC session files read from the operator's `~/.vibe/` directory.
+#[cfg(unix)]
+pub(super) struct VibeOidcSession {
+    tokens: Vec<u8>,
+    auth_mechanism: Option<Vec<u8>>,
+    pub(super) redaction_tokens: Vec<String>,
+}
+
+#[cfg(unix)]
+fn collect_and_validate_oidc_token_object(
+    object: &serde_json::Map<String, serde_json::Value>,
+    redaction_tokens: &mut Vec<String>,
+) -> Result<bool> {
+    let mut has_usable_token = false;
+    for field in ["access_token", "refresh_token", "id_token"] {
+        match object.get(field) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(raw)) => {
+                let value = raw.trim();
+                if !value.is_empty() {
+                    if !(MIN_CREDENTIAL_BYTES..=MAX_CREDENTIAL_BYTES).contains(&value.len()) {
+                        bail!("Vibe OIDC session token length is outside bounded redaction limits");
+                    }
+                    if !redaction_tokens.iter().any(|existing| existing == value) {
+                        redaction_tokens.push(value.to_string());
+                    }
+                    if matches!(field, "access_token" | "refresh_token") {
+                        has_usable_token = true;
+                    }
+                }
+            }
+            Some(_) => {
+                bail!("Vibe OIDC session {field} must be a string or null");
+            }
+        }
+    }
+    Ok(has_usable_token)
+}
+
+/// Validates and reads an owner-only `0600` Vibe OIDC session from `vibe_dir`.
+/// Supports both top-level token objects and Vibe 3.2+ `entries` envelopes
+/// (`{"version": 1, "entries": { "<key>": "<json>" }}`).
+/// Returns `Ok(None)` when `oidc_tokens.json` does not exist.
+#[cfg(unix)]
+pub(super) fn load_oidc_session_from_dir(vibe_dir: &Path) -> Result<Option<VibeOidcSession>> {
+    let tokens_path = vibe_dir.join(OIDC_TOKENS_FILE);
+    match fs::symlink_metadata(&tokens_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect Vibe OIDC session at {}",
+                    tokens_path.display()
+                )
+            });
+        }
+    }
+    let tokens = read_credential_source(&tokens_path)?;
+    let mut parsed: serde_json::Value =
+        serde_json::from_slice(&tokens).context("Vibe OIDC session file is not valid JSON")?;
+    let object = parsed
+        .as_object_mut()
+        .context("Vibe OIDC session file must be a JSON object")?;
+    let mut redaction_tokens = Vec::new();
+    let mut has_token = collect_and_validate_oidc_token_object(object, &mut redaction_tokens)?;
+    if let Some(entries_value) = object.get_mut("entries") {
+        let entries = entries_value
+            .as_object_mut()
+            .context("Vibe OIDC session entries field must be a JSON object")?;
+        for entry_value in entries.values_mut() {
+            match entry_value {
+                serde_json::Value::String(raw_inner) => {
+                    let inner_parsed: serde_json::Value = serde_json::from_str(raw_inner)
+                        .context("Vibe OIDC session entry string is not valid JSON")?;
+                    let inner_object = inner_parsed
+                        .as_object()
+                        .context("Vibe OIDC session entry JSON must be an object")?;
+                    if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
+                    {
+                        has_token = true;
+                    }
+                    *raw_inner = serde_json::to_string(&inner_parsed)
+                        .context("failed to canonicalize Vibe OIDC session entry")?;
+                }
+                serde_json::Value::Object(inner_object) => {
+                    if collect_and_validate_oidc_token_object(inner_object, &mut redaction_tokens)?
+                    {
+                        has_token = true;
+                    }
+                }
+                _ => {
+                    bail!("Vibe OIDC session entry must be a JSON object or JSON-encoded string");
+                }
+            }
+        }
+    }
+    if !has_token {
+        bail!("Vibe OIDC session file has no usable access_token or refresh_token");
+    }
+    let mechanism_path = vibe_dir.join(AUTH_MECHANISM_FILE);
+    let auth_mechanism = match fs::symlink_metadata(&mechanism_path) {
+        Ok(_) => Some(read_non_secret_vibe_file(&mechanism_path)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect Vibe auth mechanism at {}",
+                    mechanism_path.display()
+                )
+            });
+        }
+    };
+    let canonical_tokens =
+        serde_json::to_vec(&parsed).context("failed to serialize validated Vibe OIDC session")?;
+    Ok(Some(VibeOidcSession {
+        tokens: canonical_tokens,
+        auth_mechanism,
+        redaction_tokens,
+    }))
+}
+
+#[cfg(unix)]
+fn read_non_secret_vibe_file(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Vibe auth metadata is unavailable: {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("Vibe auth metadata is not a regular file");
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o002 != 0 {
+        bail!("Vibe auth metadata must not be world-writable");
+    }
+    if metadata.uid() != unsafe { libc::getuid() } {
+        bail!("Vibe auth metadata must be owned by the current user");
+    }
+    let mut bytes = Vec::new();
+    file.take(CREDENTIAL_FILE_LIMIT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > CREDENTIAL_FILE_LIMIT_BYTES {
+        bail!("Vibe auth metadata exceeds the bounded read limit");
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn load_oidc_session() -> Result<Option<VibeOidcSession>> {
+    if std::env::var_os(CREDENTIAL_FILE_ENV).is_some() {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    {
+        Ok(None)
+    }
+    #[cfg(not(test))]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Ok(None);
+        };
+        if !home.is_absolute() {
+            return Ok(None);
+        }
+        load_oidc_session_from_dir(&home.join(".vibe"))
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn write_staged_oidc_session(
+    home: &SecureOutputRoot,
+    session: &VibeOidcSession,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    home.verify_path_identity()?;
+    let write_private = |name: &str, bytes: &[u8]| -> Result<()> {
+        let target = home.path().join(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&target)
+            .with_context(|| format!("failed to stage private Vibe {name}"))?;
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&target);
+            return Err(error).with_context(|| format!("failed to persist private Vibe {name}"));
+        }
+        Ok(())
+    };
+    write_private(OIDC_TOKENS_FILE, &session.tokens)?;
+    if let Some(mechanism) = &session.auth_mechanism {
+        if let Err(error) = write_private(AUTH_MECHANISM_FILE, mechanism) {
+            let _ = fs::remove_file(home.path().join(OIDC_TOKENS_FILE));
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// Stages the per-attempt private Vibe directories below the output staging root
 /// and returns the held capability set. The export directory is created fresh
 /// before launch so its inode identity is established prelaunch.
@@ -517,7 +738,7 @@ pub(super) fn stage(
             .with_context(|| format!("failed to stage the private Vibe {name} directory"))?;
         shell_directories.push(directory);
     }
-    Ok(VibeStaging {
+    let staging = VibeStaging {
         evidence: VibeLaunchEvidence {
             model: model.to_string(),
             config_sha256: sha256_hex(document.as_bytes()),
@@ -534,7 +755,27 @@ pub(super) fn stage(
         journal_shell: None,
         export,
         shell_directories,
-    })
+        oidc_staged: false,
+        oidc_redaction_tokens: Vec::new(),
+    };
+    #[cfg(unix)]
+    let mut staging = staging;
+    #[cfg(unix)]
+    if let Some(session) = match load_oidc_session() {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = staging.cleanup();
+            return Err(error);
+        }
+    } {
+        if let Err(error) = write_staged_oidc_session(&staging.home, &session) {
+            let _ = staging.cleanup();
+            return Err(error);
+        }
+        staging.oidc_staged = true;
+        staging.oidc_redaction_tokens = session.redaction_tokens;
+    }
+    Ok(staging)
 }
 
 /// Executable control leaf retained by descriptor and digest for the attempt.
@@ -748,34 +989,58 @@ pub(super) fn prepare_journal_shell(
     Ok(())
 }
 
-/// Recheck held controls immediately before target release.
+/// Recheck held controls immediately before target release for BOTH writable
+/// and read-only Vibe launches (blocking project `.vibe/config.toml` /
+/// `.vibe/agents` overrides and verifying staged config integrity).
 #[cfg(target_os = "linux")]
 pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
+    staging.home.verify_path_identity()?;
+    reject_project_config(&staging.evidence.cwd, staging.home.path())?;
     if let Some(shell) = &staging.journal_shell {
-        staging.home.verify_path_identity()?;
-        reject_project_config(&staging.evidence.cwd, staging.home.path())?;
         shell.verify()?;
-        let document = staging.config.read_bounded(MAX_PROMPT_BYTES)?;
-        if sha256_hex(&document) != staging.evidence.config_sha256 {
-            bail!("Vibe journal config bytes changed");
-        }
+    }
+    let document = staging.config.read_bounded(MAX_PROMPT_BYTES)?;
+    if sha256_hex(&document) != staging.evidence.config_sha256 {
+        bail!("Vibe staged config bytes changed before release");
     }
     Ok(())
 }
 
+/// Returns `true` when either `MARS_VIBE_CREDENTIAL_FILE` or the operator's
+/// owner-only `~/.vibe/oidc_tokens.json` OAuth/OIDC session is usable for Vibe launch.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_usable_credential() -> bool {
+    load_credential().ok().flatten().is_some() || load_oidc_session().ok().flatten().is_some()
+}
+
 /// Applies the private Vibe environment to the sanitized child environment map.
-/// The credential travels only as `MISTRAL_API_KEY`; it never reaches argv,
-/// the prompt, or public evidence. Production requires the operator credential
-/// source: a missing `MARS_VIBE_CREDENTIAL_FILE` fails closed instead of
-/// launching an unauthenticated child.
+/// When `MARS_VIBE_CREDENTIAL_FILE` is configured, the API key travels only as
+/// `MISTRAL_API_KEY`. Otherwise, a staged owner-only OAuth/OIDC session in
+/// `VIBE_HOME` authenticates the child. When neither is present, launch fails closed.
 pub(super) fn apply_environment(
     staging: &VibeStaging,
     environment: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let credential = load_credential()?.with_context(|| {
-        format!("{CREDENTIAL_FILE_ENV} must name an operator credential source for the Vibe launch")
-    })?;
-    apply_environment_with_credential(staging, environment, &credential)
+    let credential = load_credential()?;
+    apply_environment_with_optional_credential(staging, environment, credential.as_deref())
+}
+
+/// Pure credential-selection variant of [`apply_environment`] so tests never
+/// read ambient `MARS_VIBE_CREDENTIAL_FILE`.
+pub(super) fn apply_environment_with_optional_credential(
+    staging: &VibeStaging,
+    environment: &mut BTreeMap<String, String>,
+    credential: Option<&str>,
+) -> Result<()> {
+    if let Some(credential) = credential {
+        return apply_environment_with_credential(staging, environment, credential);
+    }
+    if staging.oidc_staged {
+        return apply_base_environment(staging, environment);
+    }
+    bail!(
+        "{CREDENTIAL_FILE_ENV} or an authenticated Vibe OIDC session (~/.vibe/{OIDC_TOKENS_FILE}) is required for the Vibe launch"
+    );
 }
 
 /// Pure credential-injected variant of [`apply_environment`]. Tests use a
@@ -784,6 +1049,15 @@ pub(super) fn apply_environment_with_credential(
     staging: &VibeStaging,
     environment: &mut BTreeMap<String, String>,
     credential: &str,
+) -> Result<()> {
+    apply_base_environment(staging, environment)?;
+    environment.insert(CREDENTIAL_ENV.to_string(), credential.to_string());
+    Ok(())
+}
+
+fn apply_base_environment(
+    staging: &VibeStaging,
+    environment: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let home = staging
         .home
@@ -819,7 +1093,6 @@ pub(super) fn apply_environment_with_credential(
     for (key, value) in privacy_environment(&staging.evidence.model) {
         environment.insert(key, value);
     }
-    environment.insert(CREDENTIAL_ENV.to_string(), credential.to_string());
     Ok(())
 }
 

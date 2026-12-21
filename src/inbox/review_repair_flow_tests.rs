@@ -10,7 +10,7 @@ use super::super::review_loop::{
 #[cfg(unix)]
 use super::super::review_loop_entry::{
     compact_independent_auditor_selection, independent_auditor_stable_id,
-    select_critical_independent_auditor,
+    select_critical_independent_auditor_with_cli_version,
 };
 use super::super::review_policy_input::BoundReviewPolicy;
 #[cfg(unix)]
@@ -592,6 +592,8 @@ fn accepted_auditor_output(
 #[cfg(unix)]
 fn supervisor_report(run_id: &RunId, repo: &Path) -> SupervisorFinalReport {
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: 1,
         run_id: run_id.clone(),
         role: AgentRole::Supervisor,
@@ -999,7 +1001,8 @@ fn complete_abc_fixture() -> CompleteRepairFixture {
     .expect("build audit task independently");
     let catalog_models = ["gpt-6.1-sol".to_string()].into_iter().collect();
     let selection = compact_independent_auditor_selection(
-        &select_critical_independent_auditor(&catalog_models).expect("select"),
+        &select_critical_independent_auditor_with_cli_version(&catalog_models, Some("0.169.1"))
+            .expect("select"),
     )
     .expect("compact selection");
     let captured_audit = serde_json::to_vec(&accepted_auditor_output(&task, &selection.model))

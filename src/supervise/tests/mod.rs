@@ -6,6 +6,8 @@ mod decomposition_acceptance;
 mod environment_controls;
 mod licensed_breakage;
 #[cfg(target_os = "linux")]
+mod live_o2_dynamic_replan;
+#[cfg(target_os = "linux")]
 mod mixed_runtime;
 mod plan_runtime;
 mod primary_worktree;
@@ -1248,6 +1250,8 @@ fn injected_options(repo: &Path, root: &Path, run_id: &str) -> SupervisorRunOpti
 
 pub(super) fn artifact_test_final_report(run_id: &RunId) -> SupervisorFinalReport {
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id: run_id.clone(),
         role: AgentRole::Supervisor,
@@ -1311,6 +1315,7 @@ fn injected_child_report(assignment: &OrchestratorAssignment) -> OrchestratorRev
         .worker_assignments
         .iter()
         .map(|worker| WorkerReport {
+            escalation_proposals: Vec::new(),
             id: worker.id.clone(),
             role: AgentRole::Worker,
             assignment_kind: AssignmentKind::Ordinary,
@@ -1342,6 +1347,7 @@ fn injected_child_report(assignment: &OrchestratorAssignment) -> OrchestratorRev
         })
         .collect();
     OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: assignment.assigned_paths.clone(),
@@ -1381,6 +1387,7 @@ fn injected_auditor_report(
     child: &OrchestratorReviewReport,
 ) -> AuditorReport {
     AuditorReport {
+        escalation_proposals: Vec::new(),
         id: review_lens_auditor_id(assignment, 0),
         role: AgentRole::Auditor,
         reviewed_worker_ids: required_auditor_prompt_subject_ids(assignment, child),

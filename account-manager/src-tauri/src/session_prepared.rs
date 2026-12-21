@@ -16,6 +16,20 @@ pub(crate) fn wsl_command(command: &mut Command, distribution: &str) {
     ]);
 }
 
+pub(crate) fn lima_command(command: &mut Command, instance: &str) {
+    command.args([
+        "shell",
+        "--workdir",
+        "/",
+        instance,
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        DISPATCH,
+    ]);
+}
+
 use crate::session_client::{capture, failure, SessionError};
 use crate::session_routes::{Execution, Identity, RouteHandle, SessionBinding, SessionState};
 use serde::{Deserialize, Serialize};
@@ -249,11 +263,52 @@ pub(crate) fn exchange(
         return Err(failure("invalid_setup", "Enter an absolute Linux or local Windows drive project path, exact GitHub owner/repository and valid optional installed paths, workbench branch or Windows Inbox coordinate, then preview setup.", false));
     }
     let execution = state.resolve(Some(&route))?;
+    let is_lima = matches!(execution.identity, Identity::Lima { .. });
+    if is_lima && (request.mars.is_some() || request.inbox_project_root.is_some()) {
+        return Err(failure(
+            "invalid_setup",
+            "Lima VM setup derives MARS from native guest readiness and does not accept renderer executable overrides or Windows Inbox coordinates.",
+            false,
+        ));
+    }
+    let verified_machine_id = execution.verify_before_exec()?;
     let coord = crate::wsl_path::resolve_repo_path_in_wsl(&execution, &request.repo)?;
     let mut translated_request = request;
     translated_request.repo = coord.linux_path;
+    let final_execution = if is_lima {
+        let probe_result = run_lima_readiness(&execution, Some(&translated_request.repo))?;
+        let native_mars = probe_result.recommended_mars.ok_or_else(|| {
+            failure(
+                "mars_unavailable",
+                "No compatible installed MARS binary was verified inside the selected Lima VM.",
+                false,
+            )
+        })?;
+        translated_request.mars = Some(native_mars);
+        // Re-resolve route and revalidate live VM identity & isolation immediately
+        // before launching setup so a 25s readiness window cannot mask VM replacement.
+        let refreshed = state.resolve(Some(&route))?;
+        if refreshed != execution {
+            return Err(failure(
+                "stale_route",
+                "The Lima VM route changed during readiness verification. Re-check readiness before retrying setup.",
+                false,
+            ));
+        }
+        let refreshed_machine_id = refreshed.verify_before_exec()?;
+        if refreshed_machine_id != verified_machine_id {
+            return Err(failure(
+                "lima_isolation_failed",
+                "The Lima VM machine identity changed between readiness and setup.",
+                false,
+            ));
+        }
+        refreshed
+    } else {
+        execution
+    };
     let bytes = input(&translated_request)?;
-    let command = execution.setup_command()?;
+    let command = final_execution.setup_command()?;
     let output = capture(command, bytes, Duration::from_secs(90))?;
     // Setup never changes or remembers the active route. The first real list
     // verifies the confirmed service domain through normal session exchange.
@@ -261,7 +316,7 @@ pub(crate) fn exchange(
         &output.stdout,
         output.exit,
         &translated_request,
-        execution.identity,
+        final_execution.identity,
     )?;
     result.windows_repo = coord.windows_path;
     Ok(result)
@@ -645,7 +700,20 @@ pub(crate) fn readiness_command(command: &mut Command, distribution: &str) {
         READINESS_PROBE,
     ]);
 }
-/// Local WSL only: the same verified system executable and distribution as
+pub(crate) fn lima_readiness_command(command: &mut Command, instance: &str) {
+    command.args([
+        "shell",
+        "--workdir",
+        "/",
+        instance,
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        READINESS_PROBE,
+    ]);
+}
+/// Local WSL or Lima only: the same verified system executable and guest as
 /// the resolved route, with the fixed embedded probe and no shell.
 pub(crate) fn wsl_readiness_command(execution: &Execution) -> Result<Command, SessionError> {
     match &execution.identity {
@@ -654,9 +722,14 @@ pub(crate) fn wsl_readiness_command(execution: &Execution) -> Result<Command, Se
             readiness_command(&mut command, distribution);
             Ok(command)
         }
+        Identity::Lima { instance } => {
+            let mut command = Command::new(execution.command().get_program());
+            lima_readiness_command(&mut command, instance);
+            Ok(command)
+        }
         Identity::Ssh => Err(failure(
             "setup_route_required",
-            "Choose an installed local WSL distribution to check readiness.",
+            "Choose an installed local WSL distribution or Lima VM to check readiness.",
             false,
         )),
     }
@@ -718,22 +791,43 @@ fn decode_vhd(bytes: &[u8], distribution: &str) -> Option<VhdFootprint> {
     }
     Some(value)
 }
+fn run_lima_readiness(
+    execution: &Execution,
+    linux_repo: Option<&str>,
+) -> Result<WslReadinessResult, SessionError> {
+    let command = wsl_readiness_command(execution)?;
+    let input = serde_json::to_vec(&serde_json::json!({
+        "repo": linux_repo,
+        "guest_kind": "lima",
+    }))
+    .map_err(|_| readiness_invalid())?;
+    let output = capture(command, input, Duration::from_secs(25)).map_err(|error| {
+        if error.code == "timeout" {
+            failure(
+                "readiness_timeout",
+                "The read-only readiness check timed out. Nothing was changed; retry after the Lima VM has started.",
+                false,
+            )
+        } else {
+            error
+        }
+    })?;
+    let mut result = decode_readiness(&output.stdout, output.exit, execution.identity.clone())?;
+    result.storage_repo_windows = None;
+    result.wsl_vhd_footprint = None;
+    result.running_state_guard = Some(
+        "Verified running Lima VM with ownership record, live machine-id, mount isolation, and disabled SSH agent forwarding."
+            .into(),
+    );
+    Ok(result)
+}
+
 pub(crate) fn readiness(
     route: RouteHandle,
     state: &SessionState,
     repo: Option<String>,
 ) -> Result<WslReadinessResult, SessionError> {
     let execution = state.resolve(Some(&route))?;
-    let distribution = match &execution.identity {
-        Identity::Wsl { distribution } => distribution,
-        Identity::Ssh => {
-            return Err(failure(
-                "setup_route_required",
-                "Choose an installed local WSL distribution to check readiness.",
-                false,
-            ))
-        }
-    };
     if let Some(raw) = repo.as_deref() {
         crate::wsl_path::parse_declared_repo_input(raw).map_err(|error| {
             if error.code == "unsupported_network_path" {
@@ -743,38 +837,60 @@ pub(crate) fn readiness(
             }
         })?;
     }
-    let command = wsl_readiness_command(&execution)?;
-    let mut listing = Command::new(execution.command().get_program());
-    listing.args(["--list", "--running", "--quiet"]);
-    let running = capture(listing, Vec::new(), Duration::from_secs(5))?;
-    if running.exit != Some(0) || !running_distribution(&running.stdout, distribution) {
-        return Err(failure("distribution_not_running", "The selected WSL distribution is stopped or its running state is unknown. Nothing was started; start it explicitly before checking guest readiness.", false));
-    }
-    // This single guard precedes both the optional translator and readiness exec.
-    let coord = repo
-        .as_deref()
-        .map(|raw| crate::wsl_path::resolve_repo_path_in_wsl(&execution, raw))
-        .transpose()?;
-    let input = serde_json::to_vec(&serde_json::json!({
-        "repo": coord.as_ref().map(|coordinate| &coordinate.linux_path)
-    }))
-    .map_err(|_| readiness_invalid())?;
-    // wsl.exe has no kernel attach-only flag. This immediate pre-exec guard
-    // holds no attach lock: a concurrent stop can still race the guest launch.
-    // Keep the slow, independent registry/disk probe after the guest check.
-    let output = capture(command, input, Duration::from_secs(25)).map_err(|error| {
-        if error.code == "timeout" {
-            failure("readiness_timeout", "The read-only readiness check timed out. Nothing was changed; retry after the distribution has started.", false)
-        } else {
-            error
+    match &execution.identity {
+        Identity::Ssh => Err(failure(
+            "setup_route_required",
+            "Choose an installed local WSL distribution or Lima VM to check readiness.",
+            false,
+        )),
+        Identity::Lima { .. } => {
+            execution.verify_before_exec()?;
+            let coord = repo
+                .as_deref()
+                .map(|raw| crate::wsl_path::resolve_repo_path_in_wsl(&execution, raw))
+                .transpose()?;
+            run_lima_readiness(
+                &execution,
+                coord
+                    .as_ref()
+                    .map(|coordinate| coordinate.linux_path.as_str()),
+            )
         }
-    })?;
-    let footprint = vhd_footprint(distribution);
-    let mut result = decode_readiness(&output.stdout, output.exit, execution.identity)?;
-    result.storage_repo_windows = coord.and_then(|coordinate| coordinate.windows_path);
-    result.wsl_vhd_footprint = Some(footprint);
-    result.running_state_guard = Some("Immediate pre-exec --list --running guard; wsl.exe has no kernel attach-only flag and no attach lock is held; a concurrent stop can still race guest launch.".into());
-    Ok(result)
+        Identity::Wsl { distribution } => {
+            let command = wsl_readiness_command(&execution)?;
+            let mut listing = Command::new(execution.command().get_program());
+            listing.args(["--list", "--running", "--quiet"]);
+            let running = capture(listing, Vec::new(), Duration::from_secs(5))?;
+            if running.exit != Some(0) || !running_distribution(&running.stdout, distribution) {
+                return Err(failure("distribution_not_running", "The selected WSL distribution is stopped or its running state is unknown. Nothing was started; start it explicitly before checking guest readiness.", false));
+            }
+            // This single guard precedes both the optional translator and readiness exec.
+            let coord = repo
+                .as_deref()
+                .map(|raw| crate::wsl_path::resolve_repo_path_in_wsl(&execution, raw))
+                .transpose()?;
+            let input = serde_json::to_vec(&serde_json::json!({
+                "repo": coord.as_ref().map(|coordinate| &coordinate.linux_path)
+            }))
+            .map_err(|_| readiness_invalid())?;
+            // wsl.exe has no kernel attach-only flag. This immediate pre-exec guard
+            // holds no attach lock: a concurrent stop can still race the guest launch.
+            // Keep the slow, independent registry/disk probe after the guest check.
+            let output = capture(command, input, Duration::from_secs(25)).map_err(|error| {
+                if error.code == "timeout" {
+                    failure("readiness_timeout", "The read-only readiness check timed out. Nothing was changed; retry after the distribution has started.", false)
+                } else {
+                    error
+                }
+            })?;
+            let footprint = vhd_footprint(distribution);
+            let mut result = decode_readiness(&output.stdout, output.exit, execution.identity)?;
+            result.storage_repo_windows = coord.and_then(|coordinate| coordinate.windows_path);
+            result.wsl_vhd_footprint = Some(footprint);
+            result.running_state_guard = Some("Immediate pre-exec --list --running guard; wsl.exe has no kernel attach-only flag and no attach lock is held; a concurrent stop can still race guest launch.".into());
+            Ok(result)
+        }
+    }
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -1317,7 +1433,7 @@ mod setup_tests {
                 READINESS_PROBE
             ]
         );
-        assert!(READINESS_PROBE.contains("def probe(host, repo=None):"));
+        assert!(READINESS_PROBE.contains("def probe(host, repo=None, guest_kind=\"wsl\"):"));
         assert_ne!(READINESS_PROBE, DISPATCH);
         // One CreateProcess argument must fit with quoting headroom.
         assert!(READINESS_PROBE.len() < 24_000);
@@ -1485,5 +1601,59 @@ mod setup_tests {
         let result = decode_vhd(&output.stdout, "Distro-日本").unwrap();
         assert_eq!(result.distribution, "Distro-日本");
         assert_eq!(result.reason, "証拠");
+    }
+
+    #[test]
+    fn lima_readiness_command_uses_limactl_shell_and_embedded_probe() {
+        let exec = crate::session_routes::Execution {
+            identity: Identity::Lima {
+                instance: "mars-linux".into(),
+            },
+            executable: std::path::PathBuf::from("/opt/homebrew/bin/limactl"),
+        };
+        let cmd = wsl_readiness_command(&exec).unwrap();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..7],
+            &[
+                "shell",
+                "--workdir",
+                "/",
+                "mars-linux",
+                "--",
+                "/usr/bin/python3",
+                "-I"
+            ]
+        );
+        assert_eq!(args[7], "-c");
+        assert!(args[8].contains("guest_kind"));
+    }
+
+    #[test]
+    fn lima_setup_rejects_renderer_mars_and_inbox_project_root() {
+        let state =
+            crate::session_routes::SessionState::for_test(vec![crate::session_routes::Execution {
+                identity: Identity::Lima {
+                    instance: "mars-linux".into(),
+                },
+                executable: std::path::PathBuf::from("/opt/homebrew/bin/limactl"),
+            }]);
+        let discovered = state.discover().unwrap();
+        let handle = discovered.routes[0].route.clone();
+
+        let mut with_mars = request();
+        with_mars.repo = "/home/operator/project".into();
+        with_mars.mars = Some("/usr/local/bin/mars".into());
+        let err_mars = exchange(with_mars, handle.clone(), &state).unwrap_err();
+        assert_eq!(err_mars.code, "invalid_setup");
+
+        let mut with_inbox = request();
+        with_inbox.repo = "/home/operator/project".into();
+        with_inbox.inbox_project_root = Some(r"C:\Projects\Project".into());
+        let err_inbox = exchange(with_inbox, handle, &state).unwrap_err();
+        assert_eq!(err_inbox.code, "invalid_setup");
     }
 }
