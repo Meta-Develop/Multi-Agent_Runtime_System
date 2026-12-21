@@ -190,6 +190,22 @@ fn e2e_run_supervisor_plan_live_o2_multi_wave_admits_dispatches_and_resolves() -
 
     // Orchestration event journal must contain the plan_revision_admitted Status event.
     let reader = ArtifactRunReader::open(&repo_path, RunArtifactFamily::Supervise, &run_id)?;
+    let saved_initial_plan: Value =
+        serde_json::from_slice(&reader.read("assignments/supervisor-plan.json")?)?;
+    assert_eq!(
+        saved_initial_plan["assignments"].as_array().map(Vec::len),
+        Some(1),
+        "initial assignments/supervisor-plan.json must remain immutable"
+    );
+    let initial_ids = BTreeSet::from(["o1-initial".to_string()]);
+    let indexed_dynamic =
+        crate::supervise::dynamic_replan::load_authenticated_plan_revision_assignments(
+            &reader,
+            &initial_ids,
+            Some(&report.plan_revisions),
+        )?;
+    let indexed_ids: Vec<String> = indexed_dynamic.iter().map(|a| a.id.clone()).collect();
+    assert_eq!(indexed_ids, revision.added_o1_assignment_ids);
     let journal_bytes = reader.read(ORCHESTRATION_EVENT_PATH)?;
     let has_revision_event = std::str::from_utf8(&journal_bytes)?
         .lines()
@@ -767,6 +783,29 @@ fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly
             && matches!(r.state, EscalationDispositionState::Rejected { .. })
     }));
     assert!(SyncStore::open(&repo_path)?.snapshot()?.is_empty());
+    let reader = ArtifactRunReader::open(&repo_path, RunArtifactFamily::Supervise, &run_id)?;
+    let saved_initial_plan: Value =
+        serde_json::from_slice(&reader.read("assignments/supervisor-plan.json")?)?;
+    assert_eq!(
+        saved_initial_plan["assignments"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "initial assignments/supervisor-plan.json must remain immutable across human-approved resume"
+    );
+    let indexed_dynamic =
+        crate::supervise::dynamic_replan::load_authenticated_plan_revision_assignments(
+            &reader,
+            &BTreeSet::from(["o1-initial".to_string()]),
+            Some(&final_report.plan_revisions),
+        )?;
+    assert_eq!(
+        indexed_dynamic
+            .iter()
+            .map(|a| a.id.clone())
+            .collect::<Vec<_>>(),
+        final_report.plan_revisions[0].added_o1_assignment_ids
+    );
     let final_status = crate::supervise::supervisor_status(&repo_path, run_id)?;
     assert_eq!(final_status.lifecycle, SupervisorRunLifecycle::Finalized);
     Ok(())

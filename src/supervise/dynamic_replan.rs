@@ -17,11 +17,20 @@ use super::escalation::{
     OperatorEscalationAction, OperatorEscalationDecision, RunEscalationLedger,
 };
 use super::{AgentRole, AssignmentPhase, OrchestratorAssignment, RoleCategory};
+use crate::artifacts::{ArtifactFileDisposition, ArtifactRunReader, ArtifactRunWriter};
 use crate::sync::{normalize_repo_relative_path, paths_overlap};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// Schema version for authenticated `assignments/plan-revision-<N>.json` artifacts.
+pub const PLAN_REVISION_ARTIFACT_SCHEMA_VERSION: u32 = 1;
+
+const PLAN_REVISION_ARTIFACT_DIR: &str = "assignments";
+const PLAN_REVISION_ARTIFACT_PREFIX: &str = "plan-revision-";
+const PLAN_REVISION_ARTIFACT_SUFFIX: &str = ".json";
+const MAX_PLAN_REVISION_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default maximum number of dynamic O1 re-plan rounds per Run.
 pub const DEFAULT_MAX_REPLAN_ROUNDS: u32 = 3;
@@ -64,6 +73,398 @@ pub struct PlanRevision {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_dependency_edges: Vec<(String, String)>,
     pub rationale: String,
+}
+
+/// Authenticated per-revision artifact written to
+/// `assignments/plan-revision-<N>.json` when O2 admits a dynamic O1 wave.
+///
+/// Keeping dynamic plan revisions in separate append-only authenticated files
+/// preserves the immutability and digest bindings of the initial
+/// `assignments/supervisor-plan.json` while enabling verified post-run indexing
+/// of dynamically admitted O1 assignments (for example in
+/// `merge --source-run-id` and `evidence_only_reaudit`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRevisionArtifact {
+    pub schema_version: u32,
+    pub revision: PlanRevision,
+    pub admitted_assignments: Vec<OrchestratorAssignment>,
+}
+
+/// Canonical run-relative artifact path for authenticated dynamic O1 revision `N`.
+pub fn plan_revision_artifact_relative_path(revision: u32) -> Result<String> {
+    if revision == 0 {
+        bail!("plan revision artifact requires revision >= 1");
+    }
+    Ok(format!(
+        "{PLAN_REVISION_ARTIFACT_DIR}/{PLAN_REVISION_ARTIFACT_PREFIX}{revision}{PLAN_REVISION_ARTIFACT_SUFFIX}"
+    ))
+}
+
+fn parse_plan_revision_artifact_path(path: &Path) -> Result<Option<u32>> {
+    let mut components = path.components();
+    let Some(Component::Normal(first)) = components.next() else {
+        return Ok(None);
+    };
+    if first != PLAN_REVISION_ARTIFACT_DIR {
+        return Ok(None);
+    }
+    let Some(Component::Normal(second)) = components.next() else {
+        return Ok(None);
+    };
+    if components.next().is_some() {
+        let rendered = path.to_string_lossy().to_ascii_lowercase();
+        if rendered.contains(PLAN_REVISION_ARTIFACT_PREFIX) {
+            bail!(
+                "nested plan revision artifact path '{}' is malformed",
+                path.display()
+            );
+        }
+        return Ok(None);
+    }
+    let Some(file_name) = second.to_str() else {
+        return Ok(None);
+    };
+    if !file_name
+        .to_ascii_lowercase()
+        .starts_with(PLAN_REVISION_ARTIFACT_PREFIX)
+    {
+        return Ok(None);
+    }
+    let Some(rest) = file_name.strip_prefix(PLAN_REVISION_ARTIFACT_PREFIX) else {
+        bail!(
+            "plan revision artifact path '{}' must use lowercase '{PLAN_REVISION_ARTIFACT_PREFIX}' prefix",
+            path.display()
+        );
+    };
+    let Some(raw_number) = rest.strip_suffix(PLAN_REVISION_ARTIFACT_SUFFIX) else {
+        bail!(
+            "plan revision artifact path '{}' must end with '{PLAN_REVISION_ARTIFACT_SUFFIX}'",
+            path.display()
+        );
+    };
+    if raw_number.is_empty() || !raw_number.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "plan revision artifact path '{}' has non-numeric revision suffix",
+            path.display()
+        );
+    }
+    let revision = raw_number.parse::<u32>().with_context(|| {
+        format!(
+            "plan revision artifact path '{}' has out-of-range revision number",
+            path.display()
+        )
+    })?;
+    if revision == 0 || revision.to_string() != raw_number {
+        bail!(
+            "plan revision artifact path '{}' must use canonical base-10 revision >= 1 without leading zeros",
+            path.display()
+        );
+    }
+    Ok(Some(revision))
+}
+
+fn validate_canonical_dynamic_o1_assignment(assignment: &OrchestratorAssignment) -> Result<()> {
+    let normalized_id = super::util::normalize_agent_id(&assignment.id)
+        .with_context(|| format!("dynamic O1 assignment ID '{}' is invalid", assignment.id))?;
+    if normalized_id != assignment.id {
+        bail!(
+            "dynamic O1 assignment ID '{}' is not normalized (expected '{normalized_id}')",
+            assignment.id
+        );
+    }
+    if assignment.role != AgentRole::ChildOrchestrator {
+        bail!(
+            "dynamic O1 assignment '{}' must have role ChildOrchestrator (got {:?})",
+            assignment.id,
+            assignment.role
+        );
+    }
+    let normalized_paths = super::util::normalize_paths(assignment.assigned_paths.clone())
+        .with_context(|| {
+            format!(
+                "dynamic O1 assignment '{}' has invalid paths",
+                assignment.id
+            )
+        })?;
+    if normalized_paths != assignment.assigned_paths {
+        bail!(
+            "dynamic O1 assignment '{}' assigned_paths are not canonically normalized",
+            assignment.id
+        );
+    }
+    for path in &assignment.assigned_paths {
+        ensure_dynamic_o1_path_allowed(path)?;
+    }
+    for worker in &assignment.worker_assignments {
+        for path in &worker.assigned_paths {
+            let normalized = normalize_repo_relative_path(path)?;
+            ensure_dynamic_o1_path_allowed(&normalized)?;
+        }
+    }
+    let normalized_symbols = super::util::normalize_semantic_symbols(&assignment.semantic_symbols);
+    if normalized_symbols != assignment.semantic_symbols {
+        bail!(
+            "dynamic O1 assignment '{}' semantic_symbols are not canonically normalized",
+            assignment.id
+        );
+    }
+    let normalized_modules = super::util::normalize_semantic_modules(&assignment.semantic_modules);
+    if normalized_modules != assignment.semantic_modules {
+        bail!(
+            "dynamic O1 assignment '{}' semantic_modules are not canonically normalized",
+            assignment.id
+        );
+    }
+    super::validate_environment_requirements(&assignment.environment_requirements).with_context(
+        || {
+            format!(
+                "dynamic O1 assignment '{}' has invalid environment requirements",
+                assignment.id
+            )
+        },
+    )?;
+    super::plan_validation::canonical_environment_requirements(assignment)?;
+    let mut worker_check = assignment.clone();
+    super::plan_validation::validate_worker_assignments(&mut worker_check)?;
+    if worker_check != *assignment {
+        bail!(
+            "dynamic O1 assignment '{}' worker_assignments are not canonically normalized",
+            assignment.id
+        );
+    }
+    Ok(())
+}
+
+fn validate_plan_revision_artifact(
+    artifact: &PlanRevisionArtifact,
+    expected_revision: u32,
+    seen_ids: &mut BTreeSet<String>,
+) -> Result<()> {
+    if artifact.schema_version != PLAN_REVISION_ARTIFACT_SCHEMA_VERSION {
+        bail!(
+            "unsupported plan revision artifact schema_version {} (expected {PLAN_REVISION_ARTIFACT_SCHEMA_VERSION})",
+            artifact.schema_version
+        );
+    }
+    if expected_revision == 0 || artifact.revision.revision != expected_revision {
+        bail!(
+            "plan revision artifact carries revision {} (expected {expected_revision})",
+            artifact.revision.revision
+        );
+    }
+    if artifact.revision.trigger_proposal_ids.is_empty() {
+        bail!(
+            "plan revision {} must record at least one trigger escalation proposal ID",
+            artifact.revision.revision
+        );
+    }
+    let mut unique_triggers = BTreeSet::new();
+    for proposal_id in &artifact.revision.trigger_proposal_ids {
+        if proposal_id.trim().is_empty() || proposal_id.trim() != proposal_id {
+            bail!(
+                "plan revision {} contains malformed trigger proposal ID '{proposal_id}'",
+                artifact.revision.revision
+            );
+        }
+        if !unique_triggers.insert(proposal_id.as_str()) {
+            bail!(
+                "plan revision {} contains duplicate trigger proposal ID '{proposal_id}'",
+                artifact.revision.revision
+            );
+        }
+    }
+    if artifact.revision.rationale.trim().is_empty() {
+        bail!(
+            "plan revision {} must record a non-empty rationale",
+            artifact.revision.revision
+        );
+    }
+    if artifact.admitted_assignments.is_empty() {
+        bail!(
+            "plan revision {} must record at least one admitted O1 assignment",
+            artifact.revision.revision
+        );
+    }
+    if artifact.admitted_assignments.len() != artifact.revision.added_o1_assignment_ids.len() {
+        bail!(
+            "plan revision {} admitted_assignments count ({}) does not match added_o1_assignment_ids count ({})",
+            artifact.revision.revision,
+            artifact.admitted_assignments.len(),
+            artifact.revision.added_o1_assignment_ids.len()
+        );
+    }
+    let mut allowed_prerequisites_by_dependent: BTreeMap<String, BTreeSet<String>> =
+        BTreeMap::new();
+    for (assignment, expected_id) in artifact
+        .admitted_assignments
+        .iter()
+        .zip(&artifact.revision.added_o1_assignment_ids)
+    {
+        if assignment.id != *expected_id {
+            bail!(
+                "plan revision {} admitted assignment '{}' does not match added_o1_assignment_ids entry '{expected_id}'",
+                artifact.revision.revision,
+                assignment.id
+            );
+        }
+        validate_canonical_dynamic_o1_assignment(assignment)?;
+        if seen_ids.contains(&assignment.id) {
+            bail!(
+                "plan revision {} assignment ID '{}' collides with an earlier assignment in this run",
+                artifact.revision.revision,
+                assignment.id
+            );
+        }
+        allowed_prerequisites_by_dependent.insert(assignment.id.clone(), seen_ids.clone());
+        seen_ids.insert(assignment.id.clone());
+    }
+    let mut seen_edges = BTreeSet::new();
+    for (dependent, prerequisite) in &artifact.revision.added_dependency_edges {
+        let Some(allowed_prerequisites) = allowed_prerequisites_by_dependent.get(dependent) else {
+            bail!(
+                "plan revision {} dependency edge ({dependent}, {prerequisite}) references unknown dependent assignment",
+                artifact.revision.revision
+            );
+        };
+        if !allowed_prerequisites.contains(prerequisite) {
+            bail!(
+                "plan revision {} dependency edge ({dependent}, {prerequisite}) references invalid prerequisite assignment",
+                artifact.revision.revision
+            );
+        }
+        if !seen_edges.insert((dependent.as_str(), prerequisite.as_str())) {
+            bail!(
+                "plan revision {} contains duplicate dependency edge ({dependent}, {prerequisite})",
+                artifact.revision.revision
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Persists an authenticated, write-once `assignments/plan-revision-<N>.json`
+/// artifact for a newly admitted dynamic O1 wave without modifying the initial
+/// `assignments/supervisor-plan.json`.
+pub(super) fn persist_plan_revision_artifact(
+    writer: &mut ArtifactRunWriter,
+    revision: &PlanRevision,
+    admitted_assignments: &[OrchestratorAssignment],
+    existing_assignment_ids: &BTreeSet<String>,
+) -> Result<()> {
+    let relative_path = plan_revision_artifact_relative_path(revision.revision)?;
+    let artifact = PlanRevisionArtifact {
+        schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+        revision: revision.clone(),
+        admitted_assignments: admitted_assignments.to_vec(),
+    };
+    let mut seen_ids = existing_assignment_ids.clone();
+    validate_plan_revision_artifact(&artifact, revision.revision, &mut seen_ids)?;
+    if writer
+        .read_optional_authenticated(Path::new(&relative_path), MAX_PLAN_REVISION_ARTIFACT_BYTES)?
+        .is_some()
+    {
+        bail!("authenticated plan revision artifact '{relative_path}' already exists");
+    }
+    let bytes = serde_json::to_vec_pretty(&artifact)
+        .context("failed to serialize plan revision artifact")?;
+    if bytes.len() > MAX_PLAN_REVISION_ARTIFACT_BYTES {
+        bail!(
+            "plan revision artifact '{relative_path}' exceeds {} byte limit",
+            MAX_PLAN_REVISION_ARTIFACT_BYTES
+        );
+    }
+    writer
+        .write_bytes(
+            &relative_path,
+            &bytes,
+            ArtifactFileDisposition::PrivateEvidence,
+        )
+        .with_context(|| format!("failed to write authenticated artifact '{relative_path}'"))?;
+    Ok(())
+}
+
+/// Loads and verifies all authenticated `assignments/plan-revision-<N>.json`
+/// artifacts from a finalized supervise run in strict contiguous `1..=K` order.
+///
+/// Fails closed on malformed revision filenames, revision gaps, duplicate or
+/// colliding assignment IDs, non-canonical assignments, invalid dependency
+/// edges, or any mismatch with `expected_revisions` when provided.
+pub(crate) fn load_authenticated_plan_revision_assignments(
+    reader: &ArtifactRunReader,
+    initial_assignment_ids: &BTreeSet<String>,
+    expected_revisions: Option<&[PlanRevision]>,
+) -> Result<Vec<OrchestratorAssignment>> {
+    let mut discovered: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    for record in &reader.finalization().files {
+        let Some(revision_num) = parse_plan_revision_artifact_path(&record.path)? else {
+            continue;
+        };
+        if discovered
+            .insert(revision_num, record.path.clone())
+            .is_some()
+        {
+            bail!("duplicate authenticated plan revision artifact for revision {revision_num}");
+        }
+    }
+    if let Some(expected) = expected_revisions {
+        if discovered.len() != expected.len() {
+            bail!(
+                "authenticated source run records {} plan revision(s) in report but contains {} plan revision artifact(s)",
+                expected.len(),
+                discovered.len()
+            );
+        }
+    }
+    let mut seen_ids = initial_assignment_ids.clone();
+    let mut all_dynamic_assignments = Vec::new();
+    for (idx, (revision_num, path)) in discovered.into_iter().enumerate() {
+        let expected_num = u32::try_from(idx + 1)
+            .map_err(|_| anyhow::anyhow!("plan revision index overflowed"))?;
+        if revision_num != expected_num {
+            bail!(
+                "authenticated plan revision artifacts have a gap or invalid start: expected revision {expected_num}, found {revision_num}"
+            );
+        }
+        let bytes = reader.read(&path).with_context(|| {
+            format!(
+                "failed to read authenticated plan revision artifact '{}'",
+                path.display()
+            )
+        })?;
+        if bytes.len() > MAX_PLAN_REVISION_ARTIFACT_BYTES {
+            bail!(
+                "authenticated plan revision artifact '{}' exceeds {} byte limit",
+                path.display(),
+                MAX_PLAN_REVISION_ARTIFACT_BYTES
+            );
+        }
+        let artifact: PlanRevisionArtifact = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "authenticated plan revision artifact '{}' is unparseable",
+                path.display()
+            )
+        })?;
+        validate_plan_revision_artifact(&artifact, expected_num, &mut seen_ids).with_context(
+            || {
+                format!(
+                    "authenticated plan revision artifact '{}' failed validation",
+                    path.display()
+                )
+            },
+        )?;
+        if let Some(expected) = expected_revisions {
+            let expected_revision = &expected[idx];
+            if &artifact.revision != expected_revision {
+                bail!(
+                    "authenticated plan revision artifact '{}' does not match finalized report revision {expected_num}",
+                    path.display()
+                );
+            }
+        }
+        all_dynamic_assignments.extend(artifact.admitted_assignments);
+    }
+    Ok(all_dynamic_assignments)
 }
 
 /// Outcome of an O2 dynamic O1 expansion admission check.
@@ -550,7 +951,7 @@ pub(super) fn synthesize_dynamic_o1_assignment(
         ensure_dynamic_o1_path_allowed(&normalized)?;
         normalized_paths.insert(normalized);
     }
-    let assigned_paths: Vec<PathBuf> = normalized_paths.into_iter().collect();
+    let assigned_paths = super::util::collapse_covered_paths(normalized_paths);
     let id =
         build_unique_dynamic_o1_id(replan_round, ordinal, &proposal.proposal_id, existing_ids)?;
     let mut task_lines = vec![
@@ -651,7 +1052,7 @@ pub(super) fn synthesize_human_approved_o1_assignment(
         ensure_dynamic_o1_path_allowed(&normalized)?;
         normalized_paths.insert(normalized);
     }
-    let assigned_paths: Vec<PathBuf> = normalized_paths.into_iter().collect();
+    let assigned_paths = super::util::collapse_covered_paths(normalized_paths);
     let id =
         build_unique_dynamic_o1_id(replan_round, ordinal, &proposal.proposal_id, existing_ids)?;
     let mut task_lines = vec![
@@ -1205,6 +1606,354 @@ mod tests {
         )?;
         assert!(matches!(second, DynamicO1AdmissionOutcome::Admitted { .. }));
         assert_eq!(controller.replan_rounds_used(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn synthesize_dynamic_o1_collapses_covered_paths_and_blocks_protected_children() -> Result<()> {
+        let existing = BTreeSet::new();
+        let mut proposal = make_proposal("esc-collapse");
+        proposal.suggested_paths = vec![PathBuf::from("src"), PathBuf::from("src/auth.rs")];
+        let synthesized = synthesize_dynamic_o1_assignment(1, 1, &proposal, &existing)?;
+        assert_eq!(synthesized.assigned_paths, vec![PathBuf::from("src")]);
+
+        // A protected child under an allowed parent must still fail closed before collapsing.
+        let mut bad_proposal = make_proposal("esc-protected-child");
+        bad_proposal.suggested_paths = vec![PathBuf::from("src"), PathBuf::from("src/.git")];
+        assert!(synthesize_dynamic_o1_assignment(1, 1, &bad_proposal, &existing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_revision_artifact_validation_and_path_parsing_fail_closed() -> Result<()> {
+        // Canonical path parsing accepts only assignments/plan-revision-<N>.json (N >= 1).
+        assert_eq!(
+            parse_plan_revision_artifact_path(Path::new("assignments/plan-revision-1.json"))?,
+            Some(1)
+        );
+        assert_eq!(
+            parse_plan_revision_artifact_path(Path::new("assignments/plan-revision-12.json"))?,
+            Some(12)
+        );
+        assert_eq!(
+            parse_plan_revision_artifact_path(Path::new("assignments/supervisor-plan.json"))?,
+            None
+        );
+        assert_eq!(
+            parse_plan_revision_artifact_path(Path::new("reports/supervisor-final.json"))?,
+            None
+        );
+        for bad_path in [
+            "assignments/plan-revision-0.json",
+            "assignments/plan-revision-01.json",
+            "assignments/Plan-Revision-1.json",
+            "assignments/plan-revision-1.JSON",
+            "assignments/plan-revision-abc.json",
+            "assignments/sub/plan-revision-1.json",
+        ] {
+            assert!(
+                parse_plan_revision_artifact_path(Path::new(bad_path)).is_err(),
+                "malformed revision path '{bad_path}' must fail closed"
+            );
+        }
+
+        let initial_ids = BTreeSet::from(["o1-initial".to_string()]);
+        let dyn1 = make_assignment("o1-replan-r1-1-auth", &["src/auth.rs"]);
+        let rev1 = PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-auth".to_string()],
+            added_o1_assignment_ids: vec![dyn1.id.clone()],
+            added_dependency_edges: vec![(dyn1.id.clone(), "o1-initial".to_string())],
+            rationale: "Admit auth department".to_string(),
+        };
+
+        // Valid revision passes.
+        let mut seen = initial_ids.clone();
+        validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: rev1.clone(),
+                admitted_assignments: vec![dyn1.clone()],
+            },
+            1,
+            &mut seen,
+        )?;
+        assert!(seen.contains(&dyn1.id));
+
+        // Colliding ID, protected path, non-canonical paths, and invalid dependency edges fail closed.
+        let mut colliding_rev = rev1.clone();
+        colliding_rev.added_o1_assignment_ids = vec!["o1-initial".to_string()];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: colliding_rev,
+                admitted_assignments: vec![make_assignment("o1-initial", &["src/auth.rs"])],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut protected_assignment = dyn1.clone();
+        protected_assignment.assigned_paths = vec![PathBuf::from(".github/workflows/ci.yml")];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: rev1.clone(),
+                admitted_assignments: vec![protected_assignment],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut uncollapsed = dyn1.clone();
+        uncollapsed.assigned_paths = vec![PathBuf::from("src"), PathBuf::from("src/auth.rs")];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: rev1.clone(),
+                admitted_assignments: vec![uncollapsed],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut self_loop_rev = rev1;
+        self_loop_rev.added_dependency_edges = vec![(dyn1.id.clone(), dyn1.id.clone())];
+        let mut seen = initial_ids;
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: self_loop_rev,
+                admitted_assignments: vec![dyn1],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_revision_artifacts_round_trip_and_fail_closed_on_tampering() -> Result<()> {
+        use crate::artifacts::RunArtifactFamily;
+        use crate::orchestrator::RunId;
+
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let initial_ids = BTreeSet::from(["o1-initial".to_string()]);
+        let dyn1 = make_assignment("o1-replan-r1-1-auth", &["src/auth.rs"]);
+        let dyn2 = make_assignment("o1-replan-r2-1-audit", &["src/audit.rs"]);
+        let rev1 = PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-auth".to_string()],
+            added_o1_assignment_ids: vec![dyn1.id.clone()],
+            added_dependency_edges: vec![(dyn1.id.clone(), "o1-initial".to_string())],
+            rationale: "Admit auth department".to_string(),
+        };
+        let rev2 = PlanRevision {
+            revision: 2,
+            trigger_proposal_ids: vec!["esc-audit".to_string()],
+            added_o1_assignment_ids: vec![dyn2.id.clone()],
+            added_dependency_edges: vec![(dyn2.id.clone(), dyn1.id.clone())],
+            rationale: "Admit audit department".to_string(),
+        };
+
+        // 1. Valid multi-revision write-once persistence and authenticated reload.
+        let run_ok = RunId::new("plan-rev-ok")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            temp.path(),
+            RunArtifactFamily::Supervise,
+            run_ok.clone(),
+            "plan-revision-artifact-test",
+        )?;
+        persist_plan_revision_artifact(
+            &mut writer,
+            &rev1,
+            std::slice::from_ref(&dyn1),
+            &initial_ids,
+        )?;
+        // Write-once refusal on duplicate revision 1.
+        let dup_err = persist_plan_revision_artifact(
+            &mut writer,
+            &rev1,
+            std::slice::from_ref(&dyn1),
+            &initial_ids,
+        )
+        .expect_err("persisting revision 1 twice must fail closed");
+        assert!(format!("{dup_err:#}").contains("already exists"));
+        let after_rev1 = BTreeSet::from(["o1-initial".to_string(), dyn1.id.clone()]);
+        persist_plan_revision_artifact(
+            &mut writer,
+            &rev2,
+            std::slice::from_ref(&dyn2),
+            &after_rev1,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            br#"{"ok":true}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+
+        let reader = ArtifactRunReader::open(temp.path(), RunArtifactFamily::Supervise, &run_ok)?;
+        let loaded = load_authenticated_plan_revision_assignments(
+            &reader,
+            &initial_ids,
+            Some(&[rev1.clone(), rev2.clone()]),
+        )?;
+        assert_eq!(loaded, vec![dyn1.clone(), dyn2.clone()]);
+
+        // Report count mismatch fails closed.
+        assert!(load_authenticated_plan_revision_assignments(
+            &reader,
+            &initial_ids,
+            Some(std::slice::from_ref(&rev1))
+        )
+        .is_err());
+        // Report content mismatch fails closed.
+        let mut wrong_rev2 = rev2.clone();
+        wrong_rev2.rationale = "Tampered rationale".to_string();
+        assert!(load_authenticated_plan_revision_assignments(
+            &reader,
+            &initial_ids,
+            Some(&[rev1.clone(), wrong_rev2]),
+        )
+        .is_err());
+
+        // 2. Revision gap (plan-revision-2.json without plan-revision-1.json) fails closed.
+        let run_gap = RunId::new("plan-rev-gap")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            temp.path(),
+            RunArtifactFamily::Supervise,
+            run_gap.clone(),
+            "plan-revision-gap-test",
+        )?;
+        let gap_artifact = PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: rev2.clone(),
+            admitted_assignments: vec![dyn2.clone()],
+        };
+        writer.write_bytes(
+            plan_revision_artifact_relative_path(2)?,
+            &serde_json::to_vec(&gap_artifact)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            br#"{"ok":true}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+        let reader = ArtifactRunReader::open(temp.path(), RunArtifactFamily::Supervise, &run_gap)?;
+        let gap_err = load_authenticated_plan_revision_assignments(&reader, &initial_ids, None)
+            .expect_err("revision gap must fail closed");
+        assert!(format!("{gap_err:#}").contains("gap"));
+
+        // 3. Malformed filenames (leading zero, zero, uppercase, nested) fail closed.
+        for (idx, bad_path) in [
+            "assignments/plan-revision-0.json",
+            "assignments/plan-revision-01.json",
+            "assignments/Plan-Revision-1.json",
+            "assignments/plan-revision-abc.json",
+            "assignments/sub/plan-revision-1.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let run_bad = RunId::new(format!("plan-rev-bad-name-{idx}"))?;
+            let mut writer = ArtifactRunWriter::reserve(
+                temp.path(),
+                RunArtifactFamily::Supervise,
+                run_bad.clone(),
+                "plan-revision-bad-name-test",
+            )?;
+            writer.write_bytes(bad_path, br#"{}"#, ArtifactFileDisposition::PrivateEvidence)?;
+            writer.write_bytes(
+                RunArtifactFamily::Supervise.final_report_relative_path(),
+                br#"{"ok":true}"#,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            writer.finalize(
+                RunArtifactFamily::Supervise.final_report_relative_path(),
+                false,
+            )?;
+            let reader =
+                ArtifactRunReader::open(temp.path(), RunArtifactFamily::Supervise, &run_bad)?;
+            assert!(
+                load_authenticated_plan_revision_assignments(&reader, &initial_ids, None).is_err(),
+                "malformed revision artifact path '{bad_path}' must fail closed"
+            );
+        }
+
+        // 4. Colliding ID, protected path, non-canonical paths, and invalid dependency edges fail closed.
+        let mut colliding_rev = rev1.clone();
+        colliding_rev.added_o1_assignment_ids = vec!["o1-initial".to_string()];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: colliding_rev,
+                admitted_assignments: vec![make_assignment("o1-initial", &["src/auth.rs"])],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut protected_assignment = dyn1.clone();
+        protected_assignment.assigned_paths = vec![PathBuf::from(".github/workflows/ci.yml")];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: rev1.clone(),
+                admitted_assignments: vec![protected_assignment],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut uncollapsed = dyn1.clone();
+        uncollapsed.assigned_paths = vec![PathBuf::from("src"), PathBuf::from("src/auth.rs")];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: rev1.clone(),
+                admitted_assignments: vec![uncollapsed],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut self_loop_rev = rev1.clone();
+        self_loop_rev.added_dependency_edges = vec![(dyn1.id.clone(), dyn1.id.clone())];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: self_loop_rev,
+                admitted_assignments: vec![dyn1],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
         Ok(())
     }
 }
