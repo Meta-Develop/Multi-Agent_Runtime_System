@@ -26,8 +26,8 @@ $env:MARS_WSL_DISTRO = $distro
 
 & $windowsMars doctor --repo $fixture --json
 $route = @('--distro', $distro, '--repo', $fixture, '--windows-mars', $windowsMars, '--wsl-mars', $guestMars)
-python -B scripts/mars-wsl-run.py @route --plan -- doctor --repo . --json
-python -B scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
+python -B scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
+python -B scripts/wsl/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ~~~
 
 - In the native doctor JSON, inspect `storage.observations.wsl_route`.

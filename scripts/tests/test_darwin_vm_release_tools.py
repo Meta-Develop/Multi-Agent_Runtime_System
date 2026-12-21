@@ -9,8 +9,8 @@ import tempfile
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-SIGN_SCRIPT = REPO_ROOT / "scripts" / "sign-darwin-vm-manifest.sh"
-IMAGE_NIX = REPO_ROOT / "nix" / "darwin-vm-image.nix"
+SIGN_SCRIPT = REPO_ROOT / "scripts" / "darwin-vm" / "sign-darwin-vm-manifest.sh"
+IMAGE_NIX = REPO_ROOT / "packaging" / "darwin-vm" / "image.nix"
 
 
 def _canonical(obj: object) -> bytes:

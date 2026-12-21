@@ -118,7 +118,7 @@ case "$SIGNING_MODE" in
 esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
 
 # Run the entire ancestor validation, private staging, Swift compile, codesign,
 # receipt generation, exclusive atomic publish, and post-publish verification

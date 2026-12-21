@@ -14,8 +14,8 @@ tests/fixtures/issue33/legacy-claims-v1.json text eol=lf
 
 # Mixed-run examples and embedded shell fixtures must survive Windows checkout.
 examples/supervise/mixed-codex-grok-plan.json text eol=lf
-scripts/run-mixed-codex-grok.sh text eol=lf
-scripts/diagnose-grok-launch.sh text eol=lf
+scripts/operator/run-mixed-codex-grok.sh text eol=lf
+scripts/operator/diagnose-grok-launch.sh text eol=lf
 
 # Cursor synthetic CLI fixtures require exact LF bytes for pinned source verification.
 src/runtime_adapter/cursor/fixtures/index.js text eol=lf

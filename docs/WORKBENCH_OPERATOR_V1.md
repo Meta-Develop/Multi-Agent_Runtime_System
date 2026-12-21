@@ -91,7 +91,7 @@ Saved attempt records are capped at 128 KiB to accommodate all bounded evidence
 arrays; the existing 1 MiB response and 512 KiB list-page budgets still apply.
 The producer allowlists fields; raw tasks, reviewer prose, logs, commands,
 credentials and configuration do not enter this contract. The JSON Schema is
-[workbench-operator-v1.schema.json](workbench-operator-v1.schema.json).
+[workbench-operator-v1.schema.json](../schemas/workbench-operator-v1.schema.json).
 
 Native `mars status` uses the existing authenticated finalized artifact
 reader. Its Rust projector reads unfinished progress only from the existing

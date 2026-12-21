@@ -29,7 +29,7 @@ function safePowerShellDistro(distribution: string) {
 
 function hostSetupCommand(route: WslReadinessResult['route']) {
   if (route.kind === 'lima') {
-    return `python3 scripts/mars-macos-setup.py --apply --vm ${route.instance}`
+    return `python3 scripts/macos/mars-macos-setup.py --apply --vm ${route.instance}`
   }
   if (
     route.kind === 'wsl' &&

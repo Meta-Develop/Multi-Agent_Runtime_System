@@ -1616,13 +1616,8 @@ fn run_linux_offline(
         ("PATH".into(), "/nonexistent".into()),
         ("LANG".into(), "C.UTF-8".into()),
     ]);
-    let sealed = seal_assignment_process_launch_grant(
-        spec,
-        &pins.node,
-        &argv,
-        staging.path()?,
-        &spec.cwd,
-    )?;
+    let sealed =
+        seal_assignment_process_launch_grant(spec, &pins.node, &argv, staging.path()?, &spec.cwd)?;
     let mut process = ProcessSpec::direct(
         "Gemini managed bootstrap",
         &pins.node,
@@ -1974,13 +1969,8 @@ fn run_linux_online(
             bail!("managed Gemini launch spec removed a required private environment binding");
         }
     }
-    let sealed = seal_assignment_process_launch_grant(
-        spec,
-        &pins.node,
-        &argv,
-        staging.path()?,
-        &spec.cwd,
-    )?;
+    let sealed =
+        seal_assignment_process_launch_grant(spec, &pins.node, &argv, staging.path()?, &spec.cwd)?;
     let mut process = ProcessSpec::direct(
         "Gemini managed bootstrap",
         &pins.node,

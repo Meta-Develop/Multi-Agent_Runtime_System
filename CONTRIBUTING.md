@@ -22,7 +22,7 @@ nix develop . -c rustc --version --verbose
 nix develop . -c cargo --version --verbose
 nix develop . -c cargo clippy --version
 nix develop . -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-nix develop . -c python3 scripts/check_repository_portability.py
+nix develop . -c python3 scripts/ci/check_repository_portability.py
 nix develop . -c cargo fmt --all -- --check
 nix develop . -c cargo check --locked --all-targets
 nix develop . -c cargo clippy --locked --all-targets -- -D warnings

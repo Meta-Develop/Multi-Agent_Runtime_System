@@ -41,7 +41,7 @@ fn documented_grok_diagnostic_preserves_confinement_and_reports_observed_startup
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = std::process::Command::new("python3")
         .arg(root.join("tests/fixtures/runtime_adapter/r38_diagnostic.py"))
-        .arg(root.join("scripts/diagnose-grok-launch.sh"))
+        .arg(root.join("scripts/operator/diagnose-grok-launch.sh"))
         .output()
         .expect("Python diagnostic regression harness");
     assert!(
@@ -62,15 +62,21 @@ fn documented_mixed_script_checks_binary_compatibility_before_launch_and_preserv
         .tempdir()
         .unwrap();
     let root = owner.path();
-    for directory in ["bin", "base", "repo", "scripts", "examples/supervise"] {
+    for directory in [
+        "bin",
+        "base",
+        "repo",
+        "scripts/operator",
+        "examples/supervise",
+    ] {
         fs::create_dir_all(root.join(directory)).unwrap();
     }
     fs::write(root.join("base/machine-global.json"), "{}").unwrap();
     fs::write(
-        root.join("scripts/run-mixed-codex-grok.sh"),
+        root.join("scripts/operator/run-mixed-codex-grok.sh"),
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/scripts/run-mixed-codex-grok.sh"
+            "/scripts/operator/run-mixed-codex-grok.sh"
         )),
     )
     .unwrap();
@@ -236,7 +242,7 @@ sys.exit(7)
         let launch = out.join("launch.json");
         let calls = root.join(format!("{mode}-calls.jsonl"));
         let output = std::process::Command::new("bash")
-            .arg(root.join("scripts/run-mixed-codex-grok.sh"))
+            .arg(root.join("scripts/operator/run-mixed-codex-grok.sh"))
             .env("PATH", &path)
             .env("MODE", mode)
             .env("CALLS", &calls)

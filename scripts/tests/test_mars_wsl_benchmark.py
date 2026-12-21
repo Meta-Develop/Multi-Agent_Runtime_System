@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 
 SPEC = importlib.util.spec_from_file_location(
-    "mars_wsl_benchmark", Path(__file__).resolve().parents[1] / "mars-wsl-benchmark.py")
+    "mars_wsl_benchmark", Path(__file__).resolve().parents[1] / "wsl" / "mars-wsl-benchmark.py")
 BENCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BENCH)
 

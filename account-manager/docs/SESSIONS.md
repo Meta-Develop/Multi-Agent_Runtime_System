@@ -93,7 +93,7 @@ or network service. Every origin URL must match your entered scope.
 The setup form and readiness check also accept local Windows drive repository
 paths (`I:\projects\project` or `\\?\I:\projects\project`). The native host
 translates these read-only inside the selected WSL distribution using
-`scripts/workbench-wsl-path.py`, then uses the canonical Linux path. UNC/network
+`scripts/workbench/workbench-wsl-path.py`, then uses the canonical Linux path. UNC/network
 paths and junctions that resolve to a different drive are refused. Same-drive
 junctions are resolved, and the preview shows both repository coordinates.
 
@@ -117,7 +117,7 @@ explicit operator package workflow in [the service guide](../../docs/WORKBENCH_S
 ### Read-only WSL readiness check
 
 Before previewing, **Check WSL readiness** runs a fixed embedded probe
-(`scripts/workbench-wsl-readiness.py`) in the selected local WSL distribution as
+(`scripts/workbench/workbench-wsl-readiness.py`) in the selected local WSL distribution as
 `wsl.exe --distribution <name> --exec /usr/bin/python3 -I -c <probe>`, with
 closed stdin, no shell and a 25-second bound. It runs only when you click it,
 never on mount. The probe writes, installs, enables and starts nothing, contacts
@@ -180,7 +180,7 @@ example (paths are examples for an already prepared installation):
 
 ```sh
 #!/bin/sh
-exec /usr/bin/python3 /opt/mars/scripts/workbench-session.py \
+exec /usr/bin/python3 /opt/mars/scripts/workbench/workbench-session.py \
   --repo /srv/operator/project \
   --github-repo Example/Project \
   --mars /opt/mars/bin/mars \
@@ -229,8 +229,8 @@ with a native-issued route handle and this request allowlist:
 Operator evidence v1 service, schema and documentation were read using `git show`
 at immutable producer commit `e1110ca4b3c59f5027d0bb85bafa38b4746bed06` in the local
 parent repository. This includes `docs/WORKBENCH_OPERATOR_V1.md`,
-`docs/workbench-operator-v1.schema.json`, `src/supervise/operator_evidence.rs`, and
-`scripts/workbench-session.py`, `scripts/tests/test_workbench_session.py`,
+`schemas/workbench-operator-v1.schema.json`, `src/supervise/operator_evidence.rs`, and
+`scripts/workbench/workbench-session.py`, `scripts/tests/test_workbench_session.py`,
 `test_workbench_actions.py`, `test_workbench_questions.py`,
 `test_workbench_issues.py`, and `docs/WORKBENCH_SESSIONS.md`. Unknown capability
 strings remain disabled. The route-binding extension checks `expected_service_id` before service admission

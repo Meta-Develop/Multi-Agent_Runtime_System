@@ -119,5 +119,5 @@ Repository script checks (also required when changing partition ownership):
 ```sh
 nix develop . -c python3 -m unittest discover -s scripts/tests -p "test_*.py"
 nix develop . -c python3 -m unittest discover -s .github/scripts -p "test_*.py"
-nix develop . -c python3 scripts/check_repository_portability.py
+nix develop . -c python3 scripts/ci/check_repository_portability.py
 ```
