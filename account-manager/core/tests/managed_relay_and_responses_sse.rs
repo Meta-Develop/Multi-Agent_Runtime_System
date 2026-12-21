@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -30,6 +31,7 @@ use coding_agent_manager_lib::relay::{
     SourceEvent, StreamTranslator, WireFormat,
 };
 use coding_agent_manager_lib::storage::{CredentialStore, Secret, SecretRef};
+use futures_util::stream;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
@@ -849,22 +851,11 @@ fn resolve_routed_targets_preferring_environment_respects_env_managed_and_partia
     assert!(partial_err.to_string().contains("partial"), "{partial_err}");
 }
 
-#[derive(Clone)]
-struct FakeResponsesSse {
-    sse_payload: String,
-}
-
-async fn fake_openai_responses_sse(State(state): State<FakeResponsesSse>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        [("content-type", "text/event-stream; charset=utf-8")],
-        state.sse_payload,
-    )
-}
-
 #[tokio::test]
 async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gemini() {
-    let sse_payload = concat!(
+    // Realistic OpenAI Responses SSE ends by closing the stream right after `response.completed`
+    // without a trailing `data: [DONE]` frame.
+    let sse_payload_no_done = concat!(
         "event: response.created\n",
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_live_1\",\"model\":\"gpt-5\",\"created_at\":1700000001,\"status\":\"in_progress\",\"usage\":{\"input_tokens\":7,\"output_tokens\":0,\"total_tokens\":7}}}\n\n",
         "event: response.in_progress\n",
@@ -878,14 +869,50 @@ async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gem
         "event: response.output_text.done\n",
         "data: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0,\"text\":\"Hello world\"}\n\n",
         "event: response.completed\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":4,\"total_tokens\":11}}}\n\n",
-        "data: [DONE]\n\n"
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_live_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":4,\"total_tokens\":11}}}\n\n"
     )
     .to_owned();
 
-    let app = Router::new()
-        .route("/v1/responses", post(fake_openai_responses_sse))
-        .with_state(FakeResponsesSse { sse_payload });
+    let sse_payload_with_done = format!("{sse_payload_no_done}data: [DONE]\n\n");
+
+    let sse_payload_truncated = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_trunc_1\",\"model\":\"gpt-5\",\"created_at\":1700000001,\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial\"}\n\n"
+    )
+    .to_owned();
+
+    let mode = Arc::new(Mutex::new((sse_payload_no_done, false)));
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let mode = Arc::clone(&mode);
+            move || {
+                let (payload, delay_eof) = mode.lock().unwrap().clone();
+                async move {
+                    let body = if delay_eof {
+                        Body::from_stream(stream::unfold(Some(payload), |state| async move {
+                            match state {
+                                Some(chunk) => Some((Ok::<_, std::io::Error>(chunk), None)),
+                                None => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                    None
+                                }
+                            }
+                        }))
+                    } else {
+                        Body::from(payload)
+                    };
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream; charset=utf-8")],
+                        body,
+                    )
+                }
+            }
+        }),
+    );
     let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let upstream_addr = upstream_listener.local_addr().unwrap();
     let upstream_task = tokio::spawn(async move {
@@ -924,7 +951,7 @@ async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gem
     let status = relay.status();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Chat Completions client streaming from OpenAI Responses upstream (zero duplicate [DONE]).
+    // 1. Realistic Responses upstream closing cleanly right after `response.completed` (no `[DONE]`).
     let chat_resp = client
         .post(format!(
             "http://{}:{}/v1/chat/completions",
@@ -949,10 +976,9 @@ async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gem
     assert_eq!(
         chat_sse.matches("data: [DONE]").count(),
         1,
-        "trailing [DONE] after response.completed must not emit duplicate [DONE]: {chat_sse}"
+        "EOF after response.completed must emit exactly one [DONE]: {chat_sse}"
     );
 
-    // 2. Anthropic Messages client streaming from OpenAI Responses upstream (zero duplicate message_stop).
     let anth_resp = client
         .post(format!(
             "http://{}:{}/v1/messages",
@@ -982,7 +1008,6 @@ async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gem
         "must emit exactly one message_stop: {anth_sse}"
     );
 
-    // 3. Gemini client streaming from OpenAI Responses upstream.
     let gem_resp = client
         .post(format!(
             "http://{}:{}/v1beta/models/gemini-2.5-pro:streamGenerateContent",
@@ -998,6 +1023,93 @@ async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gem
     let gem_sse = gem_resp.text().await.unwrap();
     assert!(gem_sse.contains("\"text\":\"Hello \""), "{gem_sse}");
     assert!(gem_sse.contains("\"finishReason\":\"STOP\""), "{gem_sse}");
+
+    // 2. Responses upstream WITH trailing `data: [DONE]` after `response.completed` still emits zero duplicate terminals.
+    *mode.lock().unwrap() = (sse_payload_with_done, false);
+    let chat_with_done = client
+        .post(format!(
+            "http://{}:{}/v1/chat/completions",
+            status.bind_address, status.port
+        ))
+        .json(&json!({
+            "model": "gpt-5",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        chat_with_done.matches("data: [DONE]").count(),
+        1,
+        "trailing [DONE] after response.completed must not duplicate [DONE]: {chat_with_done}"
+    );
+    let anth_with_done = client
+        .post(format!(
+            "http://{}:{}/v1/messages",
+            status.bind_address, status.port
+        ))
+        .json(&json!({
+            "model": "claude-sonnet",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        anth_with_done.matches("event: message_stop").count(),
+        1,
+        "trailing [DONE] after response.completed must not duplicate message_stop: {anth_with_done}"
+    );
+
+    // 3. Truncated Responses upstream closing cleanly mid-stream WITHOUT `response.completed` or `[DONE]`
+    // MUST abort the downstream stream with an error instead of presenting a cut-off reply as complete
+    // (tested both when EOF arrives immediately and when EOF arrives after headers + initial chunk flush).
+    for delay_eof in [false, true] {
+        *mode.lock().unwrap() = (sse_payload_truncated.clone(), delay_eof);
+        for (url, payload) in [
+            (
+                format!(
+                    "http://{}:{}/v1/chat/completions",
+                    status.bind_address, status.port
+                ),
+                json!({
+                    "model": "gpt-5",
+                    "stream": true,
+                    "messages": [{ "role": "user", "content": "trunc" }]
+                }),
+            ),
+            (
+                format!("http://{}:{}/v1/messages", status.bind_address, status.port),
+                json!({
+                    "model": "claude-sonnet",
+                    "max_tokens": 128,
+                    "stream": true,
+                    "messages": [{ "role": "user", "content": "trunc" }]
+                }),
+            ),
+        ] {
+            let outcome = match client.post(url).json(&payload).send().await {
+                Err(err) => Err(err),
+                Ok(resp) => {
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    resp.text().await
+                }
+            };
+            assert!(
+                outcome.is_err(),
+                "truncated OpenAI Responses upstream EOF without response.completed (delay_eof={delay_eof}) must abort downstream stream, got: {outcome:?}"
+            );
+        }
+    }
 
     relay.stop().await.unwrap();
     upstream_task.abort();

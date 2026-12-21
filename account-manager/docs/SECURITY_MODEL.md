@@ -49,7 +49,8 @@ document is therefore a design constraint, not a formality.
   resolution (`resolve_managed_account_relay_targets`) reads only `Complete`,
   selected `CredentialStore`-backed `ApiKey` secrets, retains a cross-process
   `SelectedUseLease`, injects the secret solely into upstream requests pinned to
-  that provider's official HTTPS vendor host (or a loopback test listener), and
+  that provider's official HTTPS vendor host (or a loopback listener explicitly
+  chosen by the trusted native caller, such as hermetic local tests), and
   strictly refuses vendor-written OAuth homes.
 
 ## 3. Threats and controls
@@ -69,7 +70,7 @@ document is therefore a design constraint, not a formality.
 | T11 | Local malware reads a stored vendor account home                 | Codex homes live at `{data_dir}/accounts/codex-cli/{account_id}` and Grok homes at `{data_dir}/accounts/grok-cli/{account_id}`. They are weaker than `CredentialStore` and rely on filesystem permissions. The manager may move opaque Codex bytes under ADR 0008. For Grok it may perform transient, zeroized structure validation, but it never interprets, extracts, logs, copies, backs up, rewrites, or deletes the home or its credential values under ADR 0009. |
 | T12 | A child launch exposes credentials through output or environment | Child stdio is inherited and never captured. Core resolves a credential only at spawn and applies it to the exact adapter-declared child variable; it never mutates process-global environment or includes a value in IPC, metadata, logs, errors, or results. Same-user operating-system inspection of the child environment remains possible.                                                                                                                        |
 | T13 | External provider state changes after validation                 | Environment-selected adapters validate current and target state before selection and validate again before launch. Known lock, session, settings, or path conflicts fail closed. External-process time-of-check/time-of-use races cannot be eliminated and remain a documented residual risk.                                                                                                                                                                          |
-| T14 | Opt-in managed relay leaks an API key or extracts a vendor home  | Opt-in managed relay target resolution accepts only `Complete`, selected `CredentialStore`-backed `ApiKey` accounts, refuses vendor-written OAuth homes without reading them, enforces pinned official HTTPS vendor hosts (allowing loopback overrides only for hermetic tests), holds a `SelectedUseLease` for the relay lifetime, strips client auth headers, and never echoes secret material in logs or errors.                                                    |
+| T14 | Opt-in managed relay leaks an API key or extracts a vendor home  | Opt-in managed relay target resolution accepts only `Complete`, selected `CredentialStore`-backed `ApiKey` accounts, refuses vendor-written OAuth homes without reading them, enforces pinned official HTTPS vendor hosts (allowing loopback overrides only when explicitly chosen by the trusted native caller, e.g. hermetic tests), holds a `SelectedUseLease` for the relay lifetime, strips client auth headers, and never echoes secret material in logs or errors. |
 
 ## 4. What this project will never do
 
@@ -82,8 +83,9 @@ document is therefore a design constraint, not a formality.
 - Send a credential through webview IPC, or anywhere except to the vendor it
   belongs to through the managed tool's local config, exact child environment,
   or (for opt-in `CredentialStore`-backed API-key relay targets) direct HTTPS
-  requests pinned to that vendor's official host (with loopback overrides
-  permitted only for hermetic local testing).
+  requests pinned to that vendor's official host (or a loopback listener
+  explicitly chosen by the trusted native caller, such as hermetic local
+  tests).
 - Collect telemetry, analytics, or usage statistics.
 - Bind the relay to a non-loopback interface without an explicit opt-in and an
   authentication token.
