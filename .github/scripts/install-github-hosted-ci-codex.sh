@@ -26,7 +26,7 @@ readonly INSTALL_BIN_DIR=/usr/bin
 readonly CODEX_INSTALL_PATH=/usr/bin/codex
 readonly CODEX_RESOURCES_DIR=/usr/bin/codex-resources
 readonly BWRAP_INSTALL_PATH=/usr/bin/codex-resources/bwrap
-readonly VALIDATE_PY=scripts/install_github_hosted_ci_codex_validate.py
+readonly VALIDATE_PY=scripts/ci/install_github_hosted_ci_codex_validate.py
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"

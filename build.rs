@@ -25,7 +25,6 @@ const PACKAGE_INPUTS: &[&str] = &[
     "src",
     "tests",
     "benches",
-    "assets",
     "schemas",
     "docs",
     "scripts",

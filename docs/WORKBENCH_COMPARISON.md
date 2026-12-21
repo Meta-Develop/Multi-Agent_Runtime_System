@@ -7,7 +7,7 @@ comparison has been measured by adding this tool. A single workflow, fixture,
 or three-task pilot cannot establish superiority, production economics or a
 named default. Reports always retain those restrictions, including for real runs.
 
-The contract follows [the evaluation guidance in README](../README.md#provisional-model-mix-evaluation-fixtures),
+The contract follows [the evaluation guidance](reference/DEVELOPMENT_AND_EVALUATION.md#provisional-model-mix-evaluation-fixtures),
 [`src/evaluation.rs`](../src/evaluation.rs), the
 [operator quickstart](OPERATOR_QUICKSTART.md),
 [pricing guidance](OPERATOR_PRICING.md) and
@@ -81,17 +81,22 @@ calls, credit purchases, launch, integration, deployment or publication.
 
 ## Offline CLI
 
-From the repository root, with an evidence directory outside evaluated checkouts:
+From the repository root, pointing `--repo` at a local Git object repository
+containing the pinned `repository_base_snapshot` commit
+(`eb65786a6810091869b180829ca11b4044ce8857`) and with an evidence directory
+outside evaluated checkouts:
 
 ```bash
-python3 scripts/workbench-evaluation.py --help
-python3 scripts/workbench-evaluation.py validate \
-  examples/workbench-evaluation-plan.json --repo .
+python3 scripts/workbench/workbench-evaluation.py --help
+python3 scripts/workbench/workbench-evaluation.py validate \
+  examples/workbench-evaluation-plan.json \
+  --repo /path/to/repo-containing-base-snapshot
 python3 -m unittest scripts.tests.test_workbench_evaluation -v
 
 # With no run indices this deliberately returns 1: all six cells are missing.
-python3 scripts/workbench-evaluation.py report \
-  examples/workbench-evaluation-plan.json --repo .
+python3 scripts/workbench/workbench-evaluation.py report \
+  examples/workbench-evaluation-plan.json \
+  --repo /path/to/repo-containing-base-snapshot
 ```
 
 `--repo` is a local Git object repository containing the registered base and
@@ -145,12 +150,13 @@ Before any task activity, capture the clean starting state for each arm. Use
 absolute paths for your own evidence location and evaluated checkout:
 
 ```bash
-python3 scripts/workbench-evaluation.py snapshot \
+python3 scripts/workbench/workbench-evaluation.py snapshot \
   examples/workbench-evaluation-plan.json --repo /path/to/mars-checkout \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-start.json
-python3 scripts/workbench-evaluation.py template \
-  examples/workbench-evaluation-plan.json --repo . \
+python3 scripts/workbench/workbench-evaluation.py template \
+  examples/workbench-evaluation-plan.json \
+  --repo /path/to/repo-containing-base-snapshot \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-run.json
 ```
@@ -212,8 +218,8 @@ assertion count, LOC or a worker's self-review cannot replace acceptance.
 Create references without executing or sending the artifact:
 
 ```bash
-python3 scripts/workbench-evaluation.py hash /path/to/evidence/mars-start.json
-python3 scripts/workbench-evaluation.py hash /path/to/evidence/native-run.json
+python3 scripts/workbench/workbench-evaluation.py hash /path/to/evidence/mars-start.json
+python3 scripts/workbench/workbench-evaluation.py hash /path/to/evidence/native-run.json
 ```
 
 Copy the returned reference objects into the form. Relative reference paths are
@@ -235,10 +241,10 @@ manually authored snapshots; a hash is integrity evidence, not a signature.
 Seal a completed normalized form and report all indices, including failed ones:
 
 ```bash
-python3 scripts/workbench-evaluation.py record \
+python3 scripts/workbench/workbench-evaluation.py record \
   examples/workbench-evaluation-plan.json /path/to/evidence/mars-run.json \
   --repo /path/to/local-object-repository --output /path/to/evidence/mars-index.json
-python3 scripts/workbench-evaluation.py report \
+python3 scripts/workbench/workbench-evaluation.py report \
   examples/workbench-evaluation-plan.json /path/to/evidence/mars-index.json \
   /path/to/evidence/orca-index.json --repo /path/to/local-object-repository
 ```

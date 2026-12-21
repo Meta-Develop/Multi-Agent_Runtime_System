@@ -30,9 +30,9 @@ describe('onboarding helpers', () => {
     const mac = HOST_SETUP_GUIDES.macos
     expect(mac.steps.map((s) => s.command)).toEqual([
       'brew install lima',
-      'python3 scripts/mars-macos-setup.py --plan',
+      'python3 scripts/macos/mars-macos-setup.py --plan',
       null,
-      'python3 scripts/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
+      'python3 scripts/macos/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
       'limactl shell --workdir / mars-linux -- codex login',
     ])
     expect(mac.steps[1]?.detail).toMatch(/--apply/)
@@ -48,7 +48,7 @@ describe('onboarding helpers', () => {
 
     const win = HOST_SETUP_GUIDES.windows
     expect(win.steps.map((s) => s.command)).toEqual([
-      String.raw`.\scripts\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
+      String.raw`.\scripts\wsl\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
       null,
       'wsl -d Ubuntu -- mars doctor --repo <linux-repo>',
     ])

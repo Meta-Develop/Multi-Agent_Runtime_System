@@ -1501,6 +1501,7 @@ mod tests {
 
         let script_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("scripts")
+            .join("darwin-vm")
             .join("sign-darwin-vm-manifest.sh");
         assert!(script_path.is_file(), "missing {}", script_path.display());
 

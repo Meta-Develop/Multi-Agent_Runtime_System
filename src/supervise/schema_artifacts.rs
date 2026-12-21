@@ -5308,7 +5308,7 @@ mod selection_schema_tests {
     #[test]
     fn generated_supervisor_contract_accepts_published_valid_fixture() -> Result<()> {
         let instance: serde_json::Value = serde_json::from_str(include_str!(
-            "../../fixtures/schemas/supervisor-final-report-v1.valid.json"
+            "../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
         ))?;
         let schema = supervisor_final_report_schema_value();
         assert!(

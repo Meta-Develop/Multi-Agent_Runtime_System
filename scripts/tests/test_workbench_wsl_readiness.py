@@ -21,7 +21,7 @@ import unittest
 from unittest import mock
 
 
-SCRIPTS = Path(__file__).absolute().parents[1]
+SCRIPTS = Path(__file__).absolute().parents[1] / "workbench"
 SOURCE = SCRIPTS / "workbench-wsl-readiness.py"
 
 

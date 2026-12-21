@@ -1,5 +1,5 @@
 # Desktop policy: all targets and dev/build dependencies remain in scope.
-# scripts/check_desktop_supply_chain.py enforces version-exact advisory scope.
+# scripts/ci/check_desktop_supply_chain.py enforces version-exact advisory scope.
 # Keep the root policy exception-free; changes here do not apply to headless CAM.
 
 [graph]

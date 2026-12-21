@@ -2,7 +2,7 @@
 //! Distribution is resolved by session_routes; no renderer executable/flags.
 use std::process::Command;
 
-const DISPATCH: &str = include_str!("../../../scripts/workbench-wsl.py");
+const DISPATCH: &str = include_str!("../../../scripts/workbench/workbench-wsl.py");
 
 pub(crate) fn wsl_command(command: &mut Command, distribution: &str) {
     command.args([
@@ -147,10 +147,10 @@ fn input(request: &SetupRequest) -> Result<Vec<u8>, SessionError> {
     // Renderer input can supply only SetupRequest. All executable sources and
     // provenance are compiled into the portable application, outside its control.
     serde_json::to_vec(&serde_json::json!({"request": request, "sources": {
-        "workbench-package.py": include_str!("../../../scripts/workbench-package.py"),
-        "workbench-prepare.py": include_str!("../../../scripts/workbench-prepare.py"),
-        "workbench-session.py": include_str!("../../../scripts/workbench-session.py"),
-        "workbench-SOURCE.json": include_str!("../../../scripts/workbench-SOURCE.json")
+        "workbench-package.py": include_str!("../../../scripts/workbench/workbench-package.py"),
+        "workbench-prepare.py": include_str!("../../../scripts/workbench/workbench-prepare.py"),
+        "workbench-session.py": include_str!("../../../scripts/workbench/workbench-session.py"),
+        "workbench-SOURCE.json": include_str!("../../../scripts/workbench/workbench-SOURCE.json")
     }}))
     .map_err(|_| invalid())
 }
@@ -335,7 +335,7 @@ pub async fn session_setup(
 
 // Read-only readiness probe. It writes, installs and contacts nothing; the
 // renderer supplies only an opaque route handle, never source, flags or paths.
-const READINESS_PROBE: &str = include_str!("../../../scripts/workbench-wsl-readiness.py");
+const READINESS_PROBE: &str = include_str!("../../../scripts/workbench/workbench-wsl-readiness.py");
 const MAX_CANDIDATES: usize = 64;
 const MAX_MISSING: usize = 32;
 
@@ -764,7 +764,7 @@ fn vhd_footprint(distribution: &str) -> VhdFootprint {
         let mut command = Command::new(shell);
         command.args(["-NoProfile", "-NonInteractive", "-Command", VHD_PROBE]);
         let input = serde_json::to_vec(&serde_json::json!({
-            "distribution": distribution, "source": include_str!("../../../scripts/mars-wsl-setup.ps1")
+            "distribution": distribution, "source": include_str!("../../../scripts/wsl/mars-wsl-setup.ps1")
         })).ok()?;
         let output = capture(command, input, Duration::from_secs(10)).ok()?;
         if output.exit != Some(0) {

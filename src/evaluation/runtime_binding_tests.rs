@@ -251,7 +251,7 @@ fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
     no_reserved_runs(&artifact_repo);
 
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../fixtures/schemas/operator-pricing-plan-v1.valid.json"
+        "../../tests/fixtures/schemas/operator-pricing-plan-v1.valid.json"
     ))
     .unwrap();
     let rate: ModelPricing =

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'mars-macos-setup.py'
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'macos' / 'mars-macos-setup.py'
 SPEC = importlib.util.spec_from_file_location('mars_macos_setup', SCRIPT_PATH)
 MOD = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None

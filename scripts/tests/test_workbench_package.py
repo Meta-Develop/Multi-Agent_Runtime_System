@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-SCRIPTS = Path(__file__).absolute().parents[1]
+SCRIPTS = Path(__file__).absolute().parents[1] / "workbench"
 spec = importlib.util.spec_from_file_location("workbench_package_portable", SCRIPTS / "workbench-package.py")
 PACKAGE = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(PACKAGE)

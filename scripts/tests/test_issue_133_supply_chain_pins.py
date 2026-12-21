@@ -5,7 +5,7 @@ import unittest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PINS = ROOT / "scripts" / "supply_chain_pins.toml"
+PINS = ROOT / "scripts" / "ci" / "supply_chain_pins.toml"
 WORKFLOW = ROOT / ".github" / "workflows" / "supply-chain.yml"
 FLAKE = ROOT / "flake.nix"
 CONTRIBUTING = ROOT / "CONTRIBUTING.md"
@@ -28,7 +28,7 @@ class SupplyChainPinContractTests(unittest.TestCase):
         source = WORKFLOW.read_text(encoding="utf-8")
         active = self._active_text(source)
 
-        self.assertIn('pathlib.Path("scripts/supply_chain_pins.toml")', active)
+        self.assertIn('pathlib.Path("scripts/ci/supply_chain_pins.toml")', active)
         self.assertIn(
             'cargo install --locked --version "${CARGO_AUDIT}" cargo-audit',
             active,
@@ -59,7 +59,7 @@ class SupplyChainPinContractTests(unittest.TestCase):
         active = self._active_text(source)
 
         self.assertIn(
-            "builtins.fromTOML (builtins.readFile ./scripts/supply_chain_pins.toml)",
+            "builtins.fromTOML (builtins.readFile ./scripts/ci/supply_chain_pins.toml)",
             active,
         )
         self.assertIn("version = supplyChainPins.cargo_audit;", active)
@@ -99,13 +99,13 @@ class SupplyChainPinContractTests(unittest.TestCase):
     def test_commented_pin_reads_are_rejected(self) -> None:
         source = WORKFLOW.read_text(encoding="utf-8")
         commented = source.replace(
-            'pathlib.Path("scripts/supply_chain_pins.toml")',
-            '# pathlib.Path("scripts/supply_chain_pins.toml")',
+            'pathlib.Path("scripts/ci/supply_chain_pins.toml")',
+            '# pathlib.Path("scripts/ci/supply_chain_pins.toml")',
             1,
         )
         self.assertNotEqual(commented, source)
         active = self._active_text(commented)
-        self.assertNotIn('pathlib.Path("scripts/supply_chain_pins.toml")', active)
+        self.assertNotIn('pathlib.Path("scripts/ci/supply_chain_pins.toml")', active)
 
     def _pins(self) -> dict[str, object]:
         with PINS.open("rb") as pin_file:
