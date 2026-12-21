@@ -1784,6 +1784,35 @@ fn evaluate_loaded_policy_candidate(
             ],
             "loaded-policy total cost-proxy adjustment",
         )?;
+        let quality_for_pressure = quality.unwrap_or(10_000);
+        let pool_pressure_cost_microunits = normalize_cost_per_accepted(
+            scale_basis_points(
+                profile.pool_pressure_full_cost_microunits,
+                effective_pool_pressure_bp(pool),
+                "loaded-policy pool-pressure score",
+            )?,
+            quality_for_pressure,
+            "loaded-policy pool-pressure cost per accepted task",
+        )?;
+        let entitlement_scarcity_bp = effective_entitlement_scarcity_bp(pool)?;
+        let entitlement_scarcity_cost_microunits = normalize_cost_per_accepted(
+            scale_basis_points(
+                profile.entitlement_scarcity_full_cost_microunits,
+                entitlement_scarcity_bp,
+                "loaded-policy entitlement-scarcity score",
+            )?,
+            quality_for_pressure,
+            "loaded-policy entitlement-scarcity cost per accepted task",
+        )?;
+        let observed_consumption_cost_microunits = normalize_cost_per_accepted(
+            u128_to_u64(
+                u128::from(pool.observed_consumption_units)
+                    * u128::from(profile.observed_consumption_unit_cost_microunits),
+                "loaded-policy observed-consumption score",
+            )?,
+            quality_for_pressure,
+            "loaded-policy observed-consumption cost per accepted task",
+        )?;
         let trait_risk_cost_microunits = behavioral_trait_risk_cost_microunits(
             profile,
             &input.task,
@@ -1791,7 +1820,7 @@ fn evaluate_loaded_policy_candidate(
             prior,
             &candidate,
             &input.outcomes,
-            quality.unwrap_or(10_000),
+            quality_for_pressure,
         )?;
         let cross_family_audit_discount_microunits =
             cross_family_audit_discount(profile, &input.task, &candidate, &input.signals);
@@ -1801,6 +1830,9 @@ fn evaluate_loaded_policy_candidate(
                 rejection_penalty,
                 effort_penalty,
                 evidence_penalty,
+                pool_pressure_cost_microunits,
+                entitlement_scarcity_cost_microunits,
+                observed_consumption_cost_microunits,
                 pool.marginal_cost_microunits,
                 applied_switch_cost,
                 retry_cost_microunits,
@@ -1823,9 +1855,9 @@ fn evaluate_loaded_policy_candidate(
             authority_quality_basis_points: authority_evidence
                 .map(|evidence| evidence.quality_basis_points),
             expected_total_cost_per_accepted_task_microunits: expected_cost.unwrap_or(0),
-            pool_pressure_cost_microunits: 0,
-            entitlement_scarcity_cost_microunits: 0,
-            observed_consumption_cost_microunits: 0,
+            pool_pressure_cost_microunits,
+            entitlement_scarcity_cost_microunits,
+            observed_consumption_cost_microunits,
             marginal_cost_microunits: pool.marginal_cost_microunits,
             retry_cost_microunits,
             degrade_cost_microunits: effort_penalty,
