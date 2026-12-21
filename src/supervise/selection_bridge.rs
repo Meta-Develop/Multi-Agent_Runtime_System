@@ -16291,7 +16291,7 @@ pub(super) mod tests {
             .context("fresh observed quota snapshots")?;
         // 80% used with ~90% of 7d left (~72% effective) must beat 90% used with ~10% of 5h left (~9% effective).
         assert_eq!(raw_bp, 8_000);
-        assert!(reset_bp.is_some_and(|bp| bp >= 8_500 && bp <= 9_500));
+        assert!(reset_bp.is_some_and(|bp| (8_500..=9_500).contains(&bp)));
         Ok(())
     }
 
@@ -18489,6 +18489,17 @@ pub(super) mod tests {
         no_auditor_claude
             .prohibited_authority_roles
             .insert(AuthorityRole::ReviewAuditor);
+        if let Some(mut low_fit) = no_auditor_claude
+            .class_fit
+            .iter()
+            .find(|fit| {
+                fit.task_class == "localized_code_change" && fit.effort == SelectorEffort::High
+            })
+            .cloned()
+        {
+            low_fit.effort = SelectorEffort::Low;
+            no_auditor_claude.class_fit.push(low_fit);
+        }
         for fit in &mut no_auditor_claude.class_fit {
             fit.execution_cost_microunits = 1_000;
             fit.review_cost_microunits = 1_000;
