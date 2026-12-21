@@ -1336,11 +1336,8 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
         ],
         &as_refs(&envs),
     );
-    assert_failure(
-        &refused,
-        1,
-        "cam-relay: a route rule sets maxUtilization without a reachable ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n",
-    );
+    const QUOTA_GATED_ERR: &str = "cam-relay: a route rule sets maxUtilization but is shadowed or lacks a reachable ungated seed route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n";
+    assert_failure(&refused, 1, QUOTA_GATED_ERR);
     assert_clean(&refused, &sandbox);
 
     // An ungated seed rule shadowed by an earlier catch-all ungated rule for
@@ -1359,18 +1356,33 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
         ],
         &as_refs(&envs),
     );
-    assert_failure(
-        &shadowed,
-        1,
-        "cam-relay: a route rule sets maxUtilization without a reachable ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n",
-    );
+    assert_failure(&shadowed, 1, QUOTA_GATED_ERR);
     assert_clean(&shadowed, &sandbox);
 
-    // Surrounding whitespace in `targetModel` is rejected so rule lookup and
-    // trimmed header observations cannot silently disagree.
+    // Placing the ungated rule BEFORE the quota-gated rule for the same
+    // provider and covering pattern shadows the gated rule permanently.
+    let shadowed_gated = sandbox.file(
+        "shadowed-gated.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8}]}"#,
+    );
+    let gated_shadowed = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            shadowed_gated.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert_failure(&gated_shadowed, 1, QUOTA_GATED_ERR);
+    assert_clean(&gated_shadowed, &sandbox);
+
+    // Existing v1 documents with padded `targetModel` remain backward-compatible
+    // and match trimmed quota observations using one normalized representation.
     let padded_model = sandbox.file(
         "padded-model.json",
-        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model ","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model "}]}"#,
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model ","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
     );
     let padded = sandbox.run(
         &[
@@ -1382,11 +1394,7 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
         ],
         &as_refs(&envs),
     );
-    assert_failure(
-        &padded,
-        1,
-        "cam-relay: configuration for `router` could not be read: rule 1: invalid target model\n",
-    );
+    assert!(padded.status.success(), "{padded:?}");
     assert_clean(&padded, &sandbox);
 
     let gated_with_seed = sandbox.file(
@@ -1987,9 +1995,11 @@ mod live_tests {
         });
 
         let sandbox = Sandbox::new();
+        // Also verify a legacy padded `targetModel` rule unlocks from trimmed
+        // response-header quota observations.
         let seeded_rules = sandbox.file(
             "seeded-rules.json",
-            r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8,"reasoningBudget":{"kind":"effort","effort":"high"}},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","reasoningBudget":{"kind":"effort","effort":"low"}}]}"#,
+            r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model ","maxUtilization":0.8,"reasoningBudget":{"kind":"effort","effort":"high"}},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","reasoningBudget":{"kind":"effort","effort":"low"}}]}"#,
         );
         let (_, empty_settings) = sandbox.empty_documents();
         let envs = routed_envs(&format!("http://{upstream}/"));

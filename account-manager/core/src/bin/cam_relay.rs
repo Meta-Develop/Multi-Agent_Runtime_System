@@ -415,15 +415,16 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                     rule.max_utilization.is_none()
                         && !is_shadowed_by_earlier_same_provider_ungated(&rules, *index)
                 })
-                .map(|(_, rule)| (rule.provider_id.as_str(), rule.target_model.as_str()))
+                .map(|(_, rule)| (rule.provider_id.as_str(), rule.target_model.trim()))
                 .collect();
-            if rules.iter().any(|rule| {
+            if rules.iter().enumerate().any(|(index, rule)| {
                 rule.max_utilization.is_some()
-                    && !reachable_ungated_pairs
-                        .contains(&(rule.provider_id.as_str(), rule.target_model.as_str()))
+                    && (is_shadowed_by_earlier_same_provider_ungated(&rules, index)
+                        || !reachable_ungated_pairs
+                            .contains(&(rule.provider_id.as_str(), rule.target_model.trim())))
             }) {
                 return Err(fail(
-                    "a route rule sets maxUtilization without a reachable ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers",
+                    "a route rule sets maxUtilization but is shadowed or lacks a reachable ungated seed route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers",
                 ));
             }
             Ok(Plan::Routed {
