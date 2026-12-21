@@ -13121,6 +13121,7 @@ mod selection_policy_tests {
         let state = resolution
             .automatic_state
             .context("automatic selection state")?;
+        let initial_manager_state = state.clone();
         let mut controller = BudgetDegradationController::new_with_selection_state(
             1,
             Some(state),
@@ -13193,7 +13194,7 @@ mod selection_policy_tests {
         let mut cycle1_with_cont = resolution.decisions.clone();
         cycle1_with_cont.extend(parent_policy.selector_decisions.clone());
         cycle1_with_cont.extend(cycle1_worker_retry.clone());
-        cycle1_with_cont.extend(cycle1_continuation);
+        cycle1_with_cont.extend(cycle1_continuation.clone());
         let cycle1_ledger = super::super::selection_bridge::build_assignment_selection_ledger(
             &single_worker_plan,
             &cycle1_with_cont,
@@ -13209,6 +13210,30 @@ mod selection_policy_tests {
                 escalated_worker.effort
             )),
             "same-cycle continuation (attempt 2) must keep Cycle 1's isolated Worker retry (attempt 1)"
+        );
+        let mut cycle1_commit_events = parent_policy.selector_decisions.clone();
+        cycle1_commit_events.extend(cycle1_worker_retry.clone());
+        cycle1_commit_events.extend(cycle1_continuation);
+        let mut manager_cycle1 = initial_manager_state.clone();
+        let cycle1_bindings = manager_cycle1.commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("parent-a"),
+            Some(&baseline_worker),
+            &cycle1_commit_events,
+        )?;
+        assert_eq!(
+            manager_cycle1.selected_candidate_for(AgentRole::Worker),
+            Some(escalated_worker.clone()),
+            "same-cycle continuation (attempt 2) must commit Cycle 1's Worker retry into manager state"
+        );
+        assert_eq!(
+            cycle1_bindings
+                .model_overrides
+                .get(&AgentRole::Worker)
+                .and_then(|selection| selection.reasoning_effort.as_deref()),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                escalated_worker.effort
+            ))
         );
 
         // Cycle 2 corrective retry (attempt 3, odd): Parent reselects ChildOrchestrator,
@@ -13265,6 +13290,34 @@ mod selection_policy_tests {
                 baseline_worker.effort
             ))
         );
+        // Manager state replay must match the ledger: Cycle 1's superseded Worker
+        // retry (attempt 1) is still validated for chain integrity, but must NOT
+        // overwrite manager Worker state after Cycle 2's corrective parent start (attempt 3).
+        let mut cycle2_no_retry_commit_events = parent_policy.selector_decisions.clone();
+        cycle2_no_retry_commit_events.extend(cycle1_worker_retry.clone());
+        cycle2_no_retry_commit_events.extend(cycle2_parent_retry.clone());
+        let mut manager_cycle2_no_retry = initial_manager_state.clone();
+        let cycle2_no_retry_bindings = manager_cycle2_no_retry
+            .commit_completed_selection_events_for_assignment(
+                SupervisorRuntime::Codex,
+                Some("parent-a"),
+                Some(&baseline_worker),
+                &cycle2_no_retry_commit_events,
+            )?;
+        assert_eq!(
+            manager_cycle2_no_retry.selected_candidate_for(AgentRole::Worker),
+            Some(baseline_worker.clone()),
+            "manager state must not retain stale Cycle 1 Worker retry after Cycle 2 correction"
+        );
+        assert_eq!(
+            cycle2_no_retry_bindings
+                .model_overrides
+                .get(&AgentRole::Worker)
+                .and_then(|selection| selection.reasoning_effort.as_deref()),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                baseline_worker.effort
+            ))
+        );
 
         // Contrast: if Cycle 2 itself performs a nested Worker retry (attempt 3), both ledger
         // and aggregate must project Cycle 2's escalated Worker binding.
@@ -13284,6 +13337,30 @@ mod selection_policy_tests {
             .context("Cycle 2 escalated Worker choice")?
             .candidate
             .clone();
+        let mut cycle2_retried_commit_events = cycle2_no_retry_commit_events;
+        cycle2_retried_commit_events.extend(cycle2_worker_retry.clone());
+        let mut manager_cycle2_retried = initial_manager_state;
+        let cycle2_retried_bindings = manager_cycle2_retried
+            .commit_completed_selection_events_for_assignment(
+                SupervisorRuntime::Codex,
+                Some("parent-a"),
+                Some(&baseline_worker),
+                &cycle2_retried_commit_events,
+            )?;
+        assert_eq!(
+            manager_cycle2_retried.selected_candidate_for(AgentRole::Worker),
+            Some(cycle2_escalated.clone()),
+            "Cycle 2 active Worker retry (attempt 3) must commit into manager state"
+        );
+        assert_eq!(
+            cycle2_retried_bindings
+                .model_overrides
+                .get(&AgentRole::Worker)
+                .and_then(|selection| selection.reasoning_effort.as_deref()),
+            Some(super::super::selection_bridge::selector_effort_as_str(
+                cycle2_escalated.effort
+            ))
+        );
         let mut cycle2_with_worker_retry = cycle2_no_worker_retry;
         cycle2_with_worker_retry.extend(cycle2_worker_retry);
         let cycle2_retried_ledger =

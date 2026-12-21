@@ -1962,6 +1962,13 @@ impl SupervisorAutomaticSelectionState {
             next_decisions.insert(event.role, event.provenance.clone());
         }
 
+        let latest_parent_cycle_start =
+            latest_parent_cycle_start_for_worker(events, root_assignment_id);
+        let latest_root_worker_attempt = root_worker_by_attempt
+            .iter()
+            .map(|(attempt, _)| *attempt)
+            .max();
+        let mut latest_applied_child_worker_attempt: Option<usize> = None;
         let fallback_manager_worker = self
             .decisions
             .get(&AgentRole::Worker)
@@ -2062,19 +2069,33 @@ impl SupervisorAutomaticSelectionState {
                     }
                 };
                 child_previous = Some(choice.candidate.clone());
-                bindings
-                    .model_overrides
-                    .insert(event.role, role_selection_from_choice(choice));
-                bindings.runtime_overrides.insert(
-                    event.role,
-                    runtime_from_name(&choice.candidate.runtime).with_context(|| {
-                        format!(
-                            "completed automatic-selection event chose an invalid runtime for role '{}'",
-                            event.role.as_str()
-                        )
-                    })?,
-                );
-                next_decisions.insert(event.role, event.provenance.clone());
+                // Retain full replay validation for historical cycles above,
+                // but only project active-cycle nested Worker retries into
+                // manager state and executable bindings so retries superseded
+                // by a later corrective parent cycle never leak stale Worker
+                // selections into subsequent dispatches.
+                let applies_to_current_cycle = latest_parent_cycle_start
+                    .is_none_or(|cycle_start| event.attempt >= cycle_start)
+                    && latest_root_worker_attempt
+                        .is_none_or(|root_attempt| event.attempt >= root_attempt)
+                    && latest_applied_child_worker_attempt
+                        .is_none_or(|applied_attempt| event.attempt >= applied_attempt);
+                if applies_to_current_cycle {
+                    latest_applied_child_worker_attempt = Some(event.attempt);
+                    bindings
+                        .model_overrides
+                        .insert(event.role, role_selection_from_choice(choice));
+                    bindings.runtime_overrides.insert(
+                        event.role,
+                        runtime_from_name(&choice.candidate.runtime).with_context(|| {
+                            format!(
+                                "completed automatic-selection event chose an invalid runtime for role '{}'",
+                                event.role.as_str()
+                            )
+                        })?,
+                    );
+                    next_decisions.insert(event.role, event.provenance.clone());
+                }
             }
         }
 
