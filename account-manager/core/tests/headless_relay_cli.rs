@@ -526,6 +526,40 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
     assert!(allowed.status.success(), "{allowed:?}");
     assert_clean(&allowed, &sandbox);
 
+    // Explicitly empty `CODEX_HOME=""` resolves `<cwd>/auth.json` and
+    // `<cwd>/config.toml`: refuse both while allowing `<cwd>/cwd-rules.json`.
+    let cwd_codex_auth = sandbox.file("auth.json", r#"{"schemaVersion":1,"rules":[]}"#);
+    let cwd_codex_config = sandbox.file("config.toml", r#"{"schemaVersion":1,"rules":[]}"#);
+    for (label, target) in [
+        ("empty-codex-auth", &cwd_codex_auth),
+        ("empty-codex-config", &cwd_codex_config),
+    ] {
+        let mut cmd = sandbox.command(&[
+            "--check-config",
+            "--route-rules",
+            target.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ]);
+        cmd.current_dir(sandbox.home.path()).env("CODEX_HOME", "");
+        let output = cmd.output().expect("run cam-relay");
+        assert_failure_for(&output, 1, FORBIDDEN_DOC_ERR, label);
+        assert_clean(&output, &sandbox);
+    }
+    let mut cmd_codex_allowed = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        cwd_rules.to_str().expect("utf8"),
+        "--relay-settings",
+        settings_arg,
+    ]);
+    cmd_codex_allowed
+        .current_dir(sandbox.home.path())
+        .env("CODEX_HOME", "");
+    let codex_allowed = cmd_codex_allowed.output().expect("run cam-relay");
+    assert!(codex_allowed.status.success(), "{codex_allowed:?}");
+    assert_clean(&codex_allowed, &sandbox);
+
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
     // directories cleanly inside the sandbox.
     #[cfg(unix)]

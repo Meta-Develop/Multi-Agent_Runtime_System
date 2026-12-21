@@ -150,9 +150,12 @@ no credentials or configuration.
 
 Routed mode is the default and uses `route-rules.json`, optional
 `relay-settings.json`, and the `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*`
-groups above. `--mode fixed` instead uses only the legacy
-`CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` variables. There is never an implicit
-fallback between the two. Command-line flags take precedence over variables.
+groups above (stripping inbound vendor auth headers). `--mode fixed` instead
+uses only the legacy `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` variables (ignoring
+routed document environment variables, while retaining the library relay's
+same-dialect inbound auth header passthrough when neither relay auth nor
+upstream auth is configured). There is never an implicit fallback between the
+two. Command-line flags take precedence over variables.
 
 | Flag                      | Variable (`CODING_AGENT_MANAGER_RELAY_` prefix) | Default       |
 | ------------------------- | ----------------------------------------------- | ------------- |

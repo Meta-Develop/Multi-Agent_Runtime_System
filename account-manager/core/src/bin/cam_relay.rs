@@ -4,9 +4,14 @@
 //! library relay's. This binary only resolves configuration from flags and
 //! environment variables (flags win), enforces the exposure policy, and owns
 //! process lifecycle. It never reads `CredentialStore` or any managed vendor
-//! account home: upstream credentials come only from explicit environment
-//! groups, and the relay's own bearer token is read from an environment
-//! variable so it never appears on a command line.
+//! account home, and the relay's own bearer token is read from an environment
+//! variable so it never appears on a command line. In routed mode, upstream
+//! credentials come exclusively from `CODING_AGENT_MANAGER_RELAY_TARGET_*`
+//! environment groups (all inbound vendor auth headers are stripped). In legacy
+//! `--mode fixed`, upstream credentials come from
+//! `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` when configured; when neither relay
+//! auth nor upstream auth is set and inbound and upstream dialects match, the
+//! library relay retains its same-dialect inbound auth header passthrough.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
