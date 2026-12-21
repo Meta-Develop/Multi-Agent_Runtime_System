@@ -424,7 +424,7 @@
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 10,
-          "execution_cost_microunits": 42000,
+          "execution_cost_microunits": 72000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 5000,
           "rereview_cost_microunits": 3000
@@ -434,7 +434,7 @@
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 10,
-          "execution_cost_microunits": 65000,
+          "execution_cost_microunits": 90000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 4000,
           "rereview_cost_microunits": 2000
@@ -444,7 +444,7 @@
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 10,
-          "execution_cost_microunits": 95000,
+          "execution_cost_microunits": 110000,
           "review_cost_microunits": 12000,
           "rework_cost_microunits": 3000,
           "rereview_cost_microunits": 2000
@@ -454,7 +454,7 @@
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 10,
-          "execution_cost_microunits": 135000,
+          "execution_cost_microunits": 145000,
           "review_cost_microunits": 10000,
           "rework_cost_microunits": 2000,
           "rereview_cost_microunits": 1000
@@ -464,7 +464,7 @@
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 45000,
+          "execution_cost_microunits": 75000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 5000,
           "rereview_cost_microunits": 3000
@@ -474,7 +474,7 @@
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 68000,
+          "execution_cost_microunits": 93000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 4000,
           "rereview_cost_microunits": 2000
@@ -484,13 +484,53 @@
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 105000,
+          "execution_cost_microunits": 115000,
           "review_cost_microunits": 12000,
           "rework_cost_microunits": 3000,
           "rereview_cost_microunits": 2000
         },
         {
           "task_class": "review_gate",
+          "effort": "xhigh",
+          "quality_basis_points": 9900,
+          "sample_size": 1,
+          "execution_cost_microunits": 150000,
+          "review_cost_microunits": 10000,
+          "rework_cost_microunits": 2000,
+          "rereview_cost_microunits": 1000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "low",
+          "quality_basis_points": 9300,
+          "sample_size": 1,
+          "execution_cost_microunits": 72000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 5000,
+          "rereview_cost_microunits": 3000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "medium",
+          "quality_basis_points": 9600,
+          "sample_size": 1,
+          "execution_cost_microunits": 90000,
+          "review_cost_microunits": 15000,
+          "rework_cost_microunits": 4000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9800,
+          "sample_size": 1,
+          "execution_cost_microunits": 110000,
+          "review_cost_microunits": 12000,
+          "rework_cost_microunits": 3000,
+          "rereview_cost_microunits": 2000
+        },
+        {
+          "task_class": "architecture_planning",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
@@ -500,51 +540,11 @@
           "rereview_cost_microunits": 1000
         },
         {
-          "task_class": "architecture_planning",
-          "effort": "low",
-          "quality_basis_points": 9300,
-          "sample_size": 1,
-          "execution_cost_microunits": 42000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
-        },
-        {
-          "task_class": "architecture_planning",
-          "effort": "medium",
-          "quality_basis_points": 9600,
-          "sample_size": 1,
-          "execution_cost_microunits": 65000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
-        },
-        {
-          "task_class": "architecture_planning",
-          "effort": "high",
-          "quality_basis_points": 9800,
-          "sample_size": 1,
-          "execution_cost_microunits": 95000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
-        },
-        {
-          "task_class": "architecture_planning",
-          "effort": "xhigh",
-          "quality_basis_points": 9900,
-          "sample_size": 1,
-          "execution_cost_microunits": 135000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
-        },
-        {
           "task_class": "precision_implementation",
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 42000,
+          "execution_cost_microunits": 72000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 5000,
           "rereview_cost_microunits": 3000
@@ -554,7 +554,7 @@
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
+          "execution_cost_microunits": 90000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 4000,
           "rereview_cost_microunits": 2000
@@ -564,7 +564,7 @@
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
+          "execution_cost_microunits": 110000,
           "review_cost_microunits": 12000,
           "rework_cost_microunits": 3000,
           "rereview_cost_microunits": 2000
@@ -574,7 +574,7 @@
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 135000,
+          "execution_cost_microunits": 145000,
           "review_cost_microunits": 10000,
           "rework_cost_microunits": 2000,
           "rereview_cost_microunits": 1000
@@ -584,7 +584,7 @@
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 42000,
+          "execution_cost_microunits": 72000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 5000,
           "rereview_cost_microunits": 3000
@@ -594,7 +594,7 @@
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
+          "execution_cost_microunits": 90000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 4000,
           "rereview_cost_microunits": 2000
@@ -604,7 +604,7 @@
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
+          "execution_cost_microunits": 110000,
           "review_cost_microunits": 12000,
           "rework_cost_microunits": 3000,
           "rereview_cost_microunits": 2000
@@ -614,7 +614,7 @@
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 135000,
+          "execution_cost_microunits": 145000,
           "review_cost_microunits": 10000,
           "rework_cost_microunits": 2000,
           "rereview_cost_microunits": 1000
@@ -624,7 +624,7 @@
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 42000,
+          "execution_cost_microunits": 72000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 5000,
           "rereview_cost_microunits": 3000
@@ -634,7 +634,7 @@
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
+          "execution_cost_microunits": 90000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 4000,
           "rereview_cost_microunits": 2000
@@ -644,7 +644,7 @@
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
+          "execution_cost_microunits": 110000,
           "review_cost_microunits": 12000,
           "rework_cost_microunits": 3000,
           "rereview_cost_microunits": 2000
@@ -654,7 +654,7 @@
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 135000,
+          "execution_cost_microunits": 145000,
           "review_cost_microunits": 10000,
           "rework_cost_microunits": 2000,
           "rereview_cost_microunits": 1000
@@ -664,7 +664,7 @@
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 45000,
+          "execution_cost_microunits": 75000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 5000,
           "rereview_cost_microunits": 3000
@@ -674,7 +674,7 @@
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 68000,
+          "execution_cost_microunits": 93000,
           "review_cost_microunits": 15000,
           "rework_cost_microunits": 4000,
           "rereview_cost_microunits": 2000
@@ -684,7 +684,7 @@
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 105000,
+          "execution_cost_microunits": 115000,
           "review_cost_microunits": 12000,
           "rework_cost_microunits": 3000,
           "rereview_cost_microunits": 2000
@@ -694,7 +694,7 @@
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 145000,
+          "execution_cost_microunits": 150000,
           "review_cost_microunits": 10000,
           "rework_cost_microunits": 2000,
           "rereview_cost_microunits": 1000

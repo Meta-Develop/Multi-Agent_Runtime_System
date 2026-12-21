@@ -6289,3 +6289,163 @@ fn degraded_retry_without_previous_choice_still_caps_cross_model_candidates() ->
     }
     Ok(())
 }
+
+#[test]
+fn loaded_routing_policy_applies_pool_pressure_and_entitlement_scarcity_to_steer_off_codex(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        ),
+        catalog(
+            "claude-code",
+            "claude-2.0.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "claude-sonnet-4-6",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            )],
+        ),
+    ];
+    // Make codex artificially cheaper than claude-code so only quota pressure can steer away.
+    for prior in &mut input.priors.models {
+        if prior.runtime == "codex" && prior.model == "gpt-6.3-astra" {
+            for fit in &mut prior.class_fit {
+                fit.execution_cost_microunits = 10_000;
+            }
+        }
+    }
+    let mut pressured_codex = pool("codex", 8_500);
+    pressured_codex.entitlement_bounded = true;
+    pressured_codex.entitlement_capacity_units = 1_000;
+    pressured_codex.entitlement_remaining_units = 100;
+    pressured_codex.observed_consumption_units = 200;
+    input.pools = vec![pressured_codex, pool("claude-code", 0)];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let codex_eval = decision
+        .candidate_set
+        .iter()
+        .find(|eval| {
+            eval.candidate.runtime == "codex"
+                && eval.candidate.model == "gpt-6.3-astra"
+                && eval.candidate.effort == ReasoningEffort::Low
+        })
+        .expect("codex gpt-6.3-astra/low evaluation");
+    let codex_score = codex_eval.score.as_ref().expect("codex score");
+    assert_eq!(
+        codex_score.routing_score_semantics,
+        RoutingScoreSemantics::LoadedPolicyEvidencePenaltyV2
+    );
+    assert!(
+        codex_score.pool_pressure_cost_microunits > 0,
+        "loaded routing policy must include pool pressure cost"
+    );
+    assert!(
+        codex_score.entitlement_scarcity_cost_microunits > 0,
+        "loaded routing policy must include entitlement scarcity cost"
+    );
+    assert!(
+        codex_score.observed_consumption_cost_microunits > 0,
+        "loaded routing policy must include observed consumption cost"
+    );
+    let chosen = decision.choice.as_ref().expect("choice");
+    assert_eq!(
+        chosen.candidate.runtime, "claude-code",
+        "pressured codex pool must steer to spare non-codex runtime"
+    );
+    assert_eq!(chosen.candidate.model, "claude-sonnet-4-6");
+    Ok(())
+}
+
+#[test]
+fn routine_task_prefers_lower_cost_non_codex_models_over_gpt_6_3_astra() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        ),
+        catalog(
+            "antigravity",
+            "agy-1.0.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gemini-4-carbon-medium",
+                &[ReasoningEffort::Medium, ReasoningEffort::High],
+                true,
+            )],
+        ),
+        catalog(
+            "claude-code",
+            "claude-2.0.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "claude-sonnet-4-6",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            )],
+        ),
+    ];
+    input.pools = vec![
+        pool("codex", 0),
+        pool("antigravity", 0),
+        pool("claude-code", 0),
+    ];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision.choice.as_ref().expect("choice");
+    assert_eq!(chosen.candidate.runtime, "antigravity");
+    assert_eq!(chosen.candidate.model, "gemini-4-carbon-medium");
+
+    // Even when only codex and claude-code are available, routine work should not burn Astra.
+    input
+        .catalogs
+        .retain(|entry| entry.runtime != "antigravity");
+    input.pools.retain(|entry| entry.runtime != "antigravity");
+    let claude_vs_codex = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let claude_choice = claude_vs_codex.choice.as_ref().expect("choice");
+    assert_eq!(claude_choice.candidate.runtime, "claude-code");
+    assert_eq!(claude_choice.candidate.model, "claude-sonnet-4-6");
+    Ok(())
+}
