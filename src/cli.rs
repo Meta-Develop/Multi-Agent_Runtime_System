@@ -3200,15 +3200,37 @@ fn run_supervise_command(
                     None
                 }
             } else {
-                let primary = supplied_runtime_bin
-                    .as_deref()
-                    .context("--additional-runtime-bin requires an explicit --runtime-bin")?;
+                let (primary, effective_additional) = plan_explicit_runtime_executable_binding(
+                    args.runtime,
+                    options.runtime,
+                    normal_document.is_some(),
+                    args.runtime_bin.as_deref(),
+                    &additional_runtime_bins,
+                    || {
+                        #[cfg(target_os = "linux")]
+                        {
+                            resolve_primary_runtime_executable(
+                                &options.repo,
+                                options.runtime,
+                                None,
+                                &options.codex_bin,
+                            )
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            None
+                        }
+                    },
+                )?;
+                if supplied_runtime_bin.is_none() {
+                    options.codex_bin = primary.clone();
+                }
                 Some(supervise::bind_explicit_runtime_executables(
                     &options.repo,
                     &options.run_id,
                     options.runtime,
-                    primary,
-                    &additional_runtime_bins,
+                    &primary,
+                    &effective_additional,
                 )?)
             };
             if let Some(runtime) = args.only_runtime {
@@ -4228,8 +4250,68 @@ fn resolve_resume_primary_runtime_bin(
 /// - Fail closed if primary qualification failed when automatic normal intake
 ///   selected the primary, an explicit adapter `--runtime-bin` override was
 ///   supplied, or secondary runtimes were discovered.
-#[cfg(any(target_os = "linux", test))]
 type DiscoveredRuntimeBindingPlan = (PathBuf, Vec<(supervise::SupervisorRuntime, PathBuf)>);
+
+/// Resolve the primary and secondary executables for explicit `--additional-runtime-bin`
+/// / `--only-runtime` runs. When automatic normal intake omits `--runtime`, passes
+/// `--runtime-bin` (for Codex) alongside `--additional-runtime-bin`, and selects a
+/// non-Codex primary, do not misbind the Codex binary to the winning non-Codex runtime
+/// and do not fail closed merely because the Codex override was discarded: promote an
+/// explicit matching entry from `--additional-runtime-bin` if supplied, or qualify the
+/// winning non-Codex primary's own executable.
+fn plan_explicit_runtime_executable_binding(
+    explicit_runtime: Option<supervise::SupervisorRuntime>,
+    resolved_runtime: supervise::SupervisorRuntime,
+    normal_intake_selected: bool,
+    raw_runtime_bin: Option<&Path>,
+    additional_runtime_bins: &[(supervise::SupervisorRuntime, PathBuf)],
+    resolve_non_codex_primary: impl FnOnce() -> Option<PathBuf>,
+) -> Result<DiscoveredRuntimeBindingPlan> {
+    let mut seen = Vec::with_capacity(additional_runtime_bins.len());
+    for (runtime, _) in additional_runtime_bins {
+        if seen.contains(runtime) {
+            bail!(
+                "held-out additional runtime binding for '{}' is duplicated",
+                runtime.as_str()
+            );
+        }
+        seen.push(*runtime);
+    }
+    if let Some(primary) = effective_primary_runtime_bin_override(
+        explicit_runtime,
+        resolved_runtime,
+        normal_intake_selected,
+        raw_runtime_bin,
+    ) {
+        return Ok((primary.to_path_buf(), additional_runtime_bins.to_vec()));
+    }
+    if explicit_runtime.is_none()
+        && normal_intake_selected
+        && resolved_runtime != supervise::SupervisorRuntime::Codex
+    {
+        if let Some((_, explicit_primary)) = additional_runtime_bins
+            .iter()
+            .find(|(runtime, _)| *runtime == resolved_runtime)
+        {
+            let remaining = additional_runtime_bins
+                .iter()
+                .filter(|(runtime, _)| *runtime != resolved_runtime)
+                .cloned()
+                .collect();
+            return Ok((explicit_primary.clone(), remaining));
+        }
+        if raw_runtime_bin.is_some() {
+            let primary = resolve_non_codex_primary().with_context(|| {
+                format!(
+                    "failed to qualify primary '{}' executable for runtime binding",
+                    resolved_runtime.as_str()
+                )
+            })?;
+            return Ok((primary, additional_runtime_bins.to_vec()));
+        }
+    }
+    bail!("--additional-runtime-bin requires an explicit --runtime-bin")
+}
 
 #[cfg(any(target_os = "linux", test))]
 fn plan_discovered_runtime_executable_binding(
@@ -8957,6 +9039,115 @@ mod cli_integration_tests {
             LAUNCH_RETENTION[3],
         ])
         .is_err());
+    }
+
+    #[test]
+    fn explicit_additional_runtime_binding_preserves_non_codex_normal_intake_primary() -> Result<()>
+    {
+        use supervise::SupervisorRuntime;
+
+        let codex = PathBuf::from("/opt/codex");
+        let claude = PathBuf::from("/opt/claude");
+        let agy = PathBuf::from("/opt/agy");
+
+        // Automatic normal intake with `--runtime-bin <codex>` and
+        // `--additional-runtime-bin antigravity=<agy>` selecting Claude Code
+        // must qualify Claude Code rather than failing because the Codex
+        // override was discarded.
+        let (primary, additional) = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || Some(claude.clone()),
+        )?;
+        assert_eq!(primary, claude);
+        assert_eq!(
+            additional,
+            vec![(SupervisorRuntime::Antigravity, agy.clone())]
+        );
+
+        // If the winning non-Codex primary was itself supplied via
+        // `--additional-runtime-bin`, promote it to primary and remove it from
+        // the secondary allowlist so freeze_supervise_runtime_allowlist does
+        // not reject a duplicate primary runtime.
+        let (promoted_primary, remaining) = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[
+                (SupervisorRuntime::ClaudeCode, claude.clone()),
+                (SupervisorRuntime::Antigravity, agy.clone()),
+            ],
+            || panic!("explicit matching additional binding must not fall back to ambient lookup"),
+        )?;
+        assert_eq!(promoted_primary, claude);
+        assert_eq!(
+            remaining,
+            vec![(SupervisorRuntime::Antigravity, agy.clone())]
+        );
+
+        // If Codex wins normal intake, the explicit `--runtime-bin` remains the primary.
+        let (codex_primary, codex_additional) = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::Codex,
+            true,
+            Some(&codex),
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || panic!("Codex primary must use explicit --runtime-bin"),
+        )?;
+        assert_eq!(codex_primary, codex);
+        assert_eq!(
+            codex_additional,
+            vec![(SupervisorRuntime::Antigravity, agy.clone())]
+        );
+
+        // Failing to qualify the winning non-Codex primary fails closed.
+        let qualify_err = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || None,
+        )
+        .expect_err("unqualified non-Codex primary must fail closed");
+        assert!(qualify_err
+            .to_string()
+            .contains("failed to qualify primary 'claude-code'"));
+
+        // Explicit `--runtime` without `--runtime-bin` still refuses
+        // `--additional-runtime-bin` with the original contract error.
+        let missing_bin_err = plan_explicit_runtime_executable_binding(
+            Some(SupervisorRuntime::Codex),
+            SupervisorRuntime::Codex,
+            false,
+            None,
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || Some(claude.clone()),
+        )
+        .expect_err("explicit --runtime without --runtime-bin must fail");
+        assert!(missing_bin_err
+            .to_string()
+            .contains("--additional-runtime-bin requires an explicit --runtime-bin"));
+
+        // Duplicate entries in `--additional-runtime-bin` fail closed.
+        let dup_err = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[
+                (SupervisorRuntime::ClaudeCode, claude.clone()),
+                (SupervisorRuntime::ClaudeCode, agy),
+            ],
+            || None,
+        )
+        .expect_err("duplicate additional runtime entries must fail closed");
+        assert!(dup_err.to_string().contains("is duplicated"));
+        Ok(())
     }
 
     #[test]

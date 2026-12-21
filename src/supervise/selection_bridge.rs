@@ -3478,7 +3478,7 @@ fn finalize_normal_intake_feasibility(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn select_normal_account_intake_with_assessment(
     plan: &SupervisorPlan,
     frozen: &crate::selection::routing_policy::FrozenRoutingPolicy,
@@ -3676,6 +3676,7 @@ fn evaluate_whole_plan_normal_intake_feasibility(
     if remaining.is_empty()
         || (remaining.len() == 1
             && forbidden.is_empty()
+            && assessment.is_none()
             && quota_context.is_none()
             && non_cam_secondaries.is_empty())
     {
@@ -18157,6 +18158,34 @@ pub(super) mod tests {
             .forbidden_runtimes
             .contains("claude-code"));
 
+        // Case 2b (P2-3 single-runtime mandatory judgment feasibility): retain
+        // ONLY the low-effort Claude Code observation with an assessed plan,
+        // no quota config, and no non-CAM secondaries. Even though Worker
+        // accepts `low`, mandatory judgment roles (`Supervisor`,
+        // `GateClassifier`, `Auditor`) require at least `high`, so assessed
+        // single-runtime intake must fail closed rather than admitting a
+        // primary that preflight will reject.
+        let (selected_single_low, single_low_decision) =
+            select_normal_account_intake_with_assessment(
+                &worker_plan,
+                &frozen,
+                &observations_judgment_gap[1..],
+                &test_admission(),
+                &default_resolved_profile(),
+                None,
+                Some(&worker_assessment),
+            )?;
+        assert!(
+            selected_single_low.is_none(),
+            "assessed single-runtime intake must fail closed when the sole runtime cannot satisfy high judgment roles"
+        );
+        assert_eq!(single_low_decision.status, DecisionStatus::FailClosed);
+        assert!(single_low_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
+
         // Case 3 (P2-1): Single execution Worker where BOTH Codex and Claude
         // Code offer `low`/`high`/`xhigh` (so economics favor Claude Code), AND
         // an operator quota config declares pools for both `codex` and
@@ -19593,6 +19622,63 @@ pub(super) mod tests {
             Some(&agy_quota_ledger),
         )?;
         assert!(codex_present_agy.feasible);
+        drop(_agy_quota_guard);
+
+        // 4. P2-3 single-runtime mandatory judgment feasibility: a single
+        //    low-effort-only Claude Code candidate with no quota config and no
+        //    non-CAM secondaries satisfies Worker (`low`) but fails mandatory
+        //    `high` judgment roles (`Supervisor`, `GateClassifier`, `Auditor`)
+        //    and must be marked infeasible and forbidden.
+        let low_only_ctx = WholePlanCandidateContext {
+            plan: &worker_plan,
+            candidate_primary: SupervisorRuntime::ClaudeCode,
+            secondary_executables: &[],
+            quota_context: None,
+            quota_consumption: None,
+        };
+        let mut low_only_feasible = true;
+        for &req_role in &required_roles {
+            let receipt = RoutingPolicyReceipt {
+                frozen: frozen.clone(),
+                role: req_role.as_str().to_string(),
+                features: routing_features_with_assessment(
+                    &worker_plan,
+                    Some(&worker_assessment),
+                    Some(&frozen),
+                )?,
+            };
+            let mut input =
+                build_combined_input(&[SupervisorRuntime::ClaudeCode], req_role, &receipt)?;
+            for cat in &mut input.catalogs {
+                for model in &mut cat.models {
+                    model.supported_efforts = vec![SelectorEffort::Low];
+                }
+            }
+            let (role_ok, _) = evaluate_whole_plan_role_input_with_secondaries_and_quota(
+                &mut input,
+                req_role,
+                &low_only_ctx,
+                &receipt,
+            )?;
+            if !role_ok {
+                low_only_feasible = false;
+                break;
+            }
+        }
+        assert!(
+            !low_only_feasible,
+            "single low-effort-only Claude Code candidate must fail whole-plan judgment feasibility"
+        );
+        let single_low_final = finalize_normal_intake_feasibility(
+            BTreeSet::new(),
+            vec![CandidatePrimaryFeasibility {
+                runtime: SupervisorRuntime::ClaudeCode,
+                feasible: low_only_feasible,
+                source_exhausted: false,
+            }],
+        );
+        assert!(single_low_final.feasible_primaries.is_empty());
+        assert!(single_low_final.forbidden_primaries.contains("claude-code"));
         Ok(())
     }
 }
