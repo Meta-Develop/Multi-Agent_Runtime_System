@@ -188,11 +188,11 @@ a secret-free summary. Standalone `cam-relay` starts with an empty in-memory
 quota cache and records quota observations only from forwarded upstream response
 headers (model-scoped for standard rate-limit headers, and account-wide for
 unified subscription headers such as `anthropic-ratelimit-unified-*`).
-Validation therefore rejects any `maxUtilization` rule that is permanently
-shadowed by an earlier ungated rule or belongs to a provider with no reachable,
-forwardable ungated route (for example, an `openai-images-generations` route
-carrying a per-route or default reasoning budget cannot forward requests and
-cannot seed the cache); for upstreams that emit only model-scoped headers,
+Validation therefore rejects any `maxUtilization` rule that is statically
+unforwardable (for example, an `openai-images-generations` route with a
+per-route or default reasoning budget), is permanently shadowed by an earlier
+ungated rule, or belongs to a provider with no reachable, forwardable ungated
+route from cold start; for upstreams that emit only model-scoped headers,
 include a reachable ungated route for that target model as well. The process
 stops gracefully on `SIGINT` and `SIGTERM` (and `Ctrl+C` / `Ctrl+Break` on
 Windows).
