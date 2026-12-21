@@ -105,7 +105,7 @@ pub use documents::{
 };
 pub use managed_targets::{
     resolve_managed_account_relay_targets, resolve_routed_targets_preferring_environment,
-    ManagedRelayEndpointPolicy, GEMINI_OFFICIAL_API_BASE_URL,
+    ManagedRelayEndpointPolicy, ANTHROPIC_OFFICIAL_API_BASE_URL, GEMINI_OFFICIAL_API_BASE_URL,
 };
 pub use server::routed_targets_from_environment;
 pub use server::{
