@@ -1004,15 +1004,15 @@ Limitations and release rules for script-created VMs:
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-16:
+State as of 2026-12-22:
 
 | Item | State |
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
-| Embedded Darwin VM Phase 5v-a contracts (manifest, permits, policy verifier, offline doctor observation, Swift helper compile/preflight, Linux Nix image derivation) | Implemented in 5v-a; portable Rust tests and Swift helper ad-hoc compile/no-boot preflight configured in CI; no live VM boot or physical Mac qualification yet |
+| Embedded Darwin VM Phase 5v-a & 5v-b contracts (reproducible `mkfs.ext4` + `debugfs` image derivation, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, `Helper.swift` `--boot-config` + `SIGPIPE`-safe scoped shredding) | Implemented in 5v-a and 5v-b; portable Rust tests, cross-language Python/Rust signature verification, reproducible ext4 tests, and physical Apple Silicon Swift helper ad-hoc compile/preflight/shredding tests pass; live guest VM boot, vsock/guest confinement, and signed physical Mac qualification remain open |
 | VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open (5v-b through 5v-e physical qualification required) |
+| Linux guest containment on a Mac (arm64 or x86_64) | Open (5v-c through 5v-e guest runtime and physical signed qualification required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
 

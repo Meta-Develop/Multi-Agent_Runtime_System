@@ -33,16 +33,21 @@ struct ConnectionPermit(Arc<AtomicUsize>);
 #[cfg(unix)]
 impl ConnectionPermit {
     fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                if count < MAX_ACTIVE_CONNECTIONS {
-                    Some(count + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .map(|_| Self(Arc::clone(active)))
+        let mut count = active.load(Ordering::Acquire);
+        loop {
+            if count >= MAX_ACTIVE_CONNECTIONS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(active))),
+                Err(observed) => count = observed,
+            }
+        }
     }
 }
 
