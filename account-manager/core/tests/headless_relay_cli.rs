@@ -929,23 +929,69 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             "win-junction-direct",
         );
         assert_clean(&junction_refused, &sandbox);
-    }
 
-    // Trailing slash on a regular file (and `<file>/..` on POSIX) must fail
-    // rather than silently opening the regular file.
-    #[cfg(unix)]
-    {
-        let trailing_slash = format!("{}/", cwd_rules.to_str().expect("utf8"));
-        let through_file = cwd_rules.join("..").join("cwd-rules.json");
+        // Windows verbatim (`\\?\`) paths containing `.` or `..` segments must
+        // be rejected rather than rewritten.
+        let canon_win = std::fs::canonicalize(&win_tree).expect("canon win_tree");
+        let verbatim_dot = format!(r"{}\allowed-sibling\.\rules.json", canon_win.display());
+        let verbatim_dotdot = format!(
+            r"{}\safe-sibling\..\allowed-sibling\rules.json",
+            canon_win.display()
+        );
         for (label, arg) in [
-            ("trailing-slash-file", trailing_slash.as_str()),
-            ("dotdot-through-file", through_file.to_str().expect("utf8")),
+            ("win-verbatim-dot", verbatim_dot.as_str()),
+            ("win-verbatim-dotdot", verbatim_dotdot.as_str()),
         ] {
             let output = sandbox.run(
                 &[
                     "--check-config",
                     "--route-rules",
                     arg,
+                    "--relay-settings",
+                    settings_arg,
+                ],
+                &[],
+            );
+            assert_failure_for(
+                &output,
+                1,
+                "cam-relay: configuration for `router` could not be read: the file could not be read\n",
+                label,
+            );
+            assert_clean(&output, &sandbox);
+        }
+    }
+
+    // Trailing separators and `<file>/.` must fail on all platforms rather than
+    // silently opening a regular file.
+    {
+        let trailing_slash = format!("{}/", cwd_rules.to_str().expect("utf8"));
+        let trailing_dot = format!("{}/.", cwd_rules.to_str().expect("utf8"));
+        let mut dir_indicator_cases = vec![
+            ("trailing-slash-file", trailing_slash),
+            ("trailing-dot-file", trailing_dot),
+        ];
+        #[cfg(windows)]
+        {
+            let trailing_backslash = format!(r"{}\", cwd_rules.to_str().expect("utf8"));
+            let trailing_backslash_dot = format!(r"{}\.", cwd_rules.to_str().expect("utf8"));
+            dir_indicator_cases.push(("trailing-backslash-file", trailing_backslash));
+            dir_indicator_cases.push(("trailing-backslash-dot-file", trailing_backslash_dot));
+        }
+        #[cfg(unix)]
+        {
+            let through_file = cwd_rules.join("..").join("cwd-rules.json");
+            dir_indicator_cases.push((
+                "dotdot-through-file",
+                through_file.to_str().expect("utf8").to_owned(),
+            ));
+        }
+        for (label, arg) in dir_indicator_cases {
+            let output = sandbox.run(
+                &[
+                    "--check-config",
+                    "--route-rules",
+                    &arg,
                     "--relay-settings",
                     settings_arg,
                 ],
@@ -1680,5 +1726,71 @@ mod live_tests {
         let (status, log) = relay_ref.terminate("INT");
         assert!(status.success(), "{status:?}\n{log}");
         assert!(!log.contains(RELAY_TOKEN) && !log.contains(UPSTREAM_TOKEN));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_loopback_http_upstream_bypasses_inherited_http_proxy() {
+        let (upstream, seen) = mock_upstream().await;
+        // Bind a decoy HTTP proxy listener that records any unexpected request.
+        let proxy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_inner = Arc::clone(&proxy_hits);
+        let proxy_app = Router::new().fallback(axum::routing::any(move || {
+            let hits = Arc::clone(&proxy_hits_inner);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                StatusCode::FORBIDDEN
+            }
+        }));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let sandbox = Sandbox::new();
+        let (rules, settings) = write_documents(&sandbox);
+        let mut envs = routed_envs(&format!("http://{upstream}/"));
+        let proxy_url = format!("http://{proxy_addr}");
+        envs.push(("HTTP_PROXY".into(), proxy_url.clone()));
+        envs.push(("http_proxy".into(), proxy_url.clone()));
+        envs.push(("ALL_PROXY".into(), proxy_url));
+        let rules_arg = path_str(&rules).to_owned();
+        let settings_arg = path_str(&settings).to_owned();
+        let mut relay = start_in_background(
+            sandbox,
+            vec![
+                "--port".into(),
+                "0".into(),
+                "--route-rules".into(),
+                rules_arg,
+                "--relay-settings".into(),
+                settings_arg,
+            ],
+            envs,
+        )
+        .await;
+        let relay_ref = &mut relay.0;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let response = client
+            .post(relay_ref.url())
+            .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "loopback HTTP upstream must never traverse an inherited proxy"
+        );
+
+        let (status, log) = relay_ref.terminate("TERM");
+        assert!(status.success(), "{status:?}\n{log}");
+        assert!(!log.contains(UPSTREAM_TOKEN));
     }
 }
