@@ -2604,6 +2604,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
             max_concurrent_children: 1,
             objective_profile: None,
             codex_bin: Path::new("codex"),
+            explicit_additional_runtime_bins: None,
         },
     ) {
         Ok(_) => panic!("unassessed gap document must refuse normal intake"),

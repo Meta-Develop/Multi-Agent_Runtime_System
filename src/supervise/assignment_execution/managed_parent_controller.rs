@@ -29,6 +29,16 @@ use crate::supervise::messaging_bridge::worker_requests::frozen::{
 use crate::supervise::messaging_bridge::worker_requests::WorkerRequestInbox;
 use crate::supervise::FindingSeverity;
 
+pub(super) fn adopt_prepared_continuation_policy(
+    budget_policy: &mut AssignmentBudgetPolicy,
+    updated: Option<AssignmentBudgetPolicy>,
+) {
+    if let Some(updated) = updated {
+        *budget_policy = updated;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
     context: &AssignmentExecutionContext<'budget, '_>,
@@ -37,7 +47,39 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
     journal_parent_id: &str,
     source_attempt: usize,
     prepared: Box<PreparedChildAttempt<'budget>>,
-    budget_policy: &AssignmentBudgetPolicy,
+    budget_policy: &mut AssignmentBudgetPolicy,
+    max_attempts: usize,
+    schema_path: &Path,
+    worker_schema_path: &Path,
+    auditor_schema_path: &Path,
+) -> Result<CollectedChildAttempt<'budget>> {
+    let mut settled_continuation = None;
+    dispatch_and_collect_managed_parent_attempt_with_settled_identity(
+        context,
+        outcome,
+        preflight,
+        journal_parent_id,
+        source_attempt,
+        prepared,
+        budget_policy,
+        &mut settled_continuation,
+        max_attempts,
+        schema_path,
+        worker_schema_path,
+        auditor_schema_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_and_collect_managed_parent_attempt_with_settled_identity<'budget>(
+    context: &AssignmentExecutionContext<'budget, '_>,
+    outcome: &mut AssignmentExecutionOutcome,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    journal_parent_id: &str,
+    source_attempt: usize,
+    prepared: Box<PreparedChildAttempt<'budget>>,
+    budget_policy: &mut AssignmentBudgetPolicy,
+    settled_continuation: &mut Option<super::SettledContinuationAttemptIdentity<'budget>>,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -125,6 +167,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
             bound,
             &turn,
             budget_policy,
+            settled_continuation,
             max_attempts,
             schema_path,
             worker_schema_path,
@@ -144,6 +187,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
         bound,
         &turn,
         budget_policy,
+        settled_continuation,
         max_attempts,
         schema_path,
         worker_schema_path,
@@ -215,7 +259,8 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
     source_runtime: super::SupervisorRuntime,
     bound: BoundParentTurnYield<'inbox, 'parent>,
     turn: &WorkerInboxTurn<'_>,
-    budget_policy: &AssignmentBudgetPolicy,
+    budget_policy: &mut AssignmentBudgetPolicy,
+    settled_continuation: &mut Option<super::SettledContinuationAttemptIdentity<'budget>>,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -230,6 +275,8 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
         budget_policy,
     )?;
     let release_state = std::sync::atomic::AtomicU8::new(0);
+    let mut continuation_policy = None;
+    let mut settled_continuation_local = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let continuation = ParentContinuationLaunch::from_bound_completed_workers(
             context,
@@ -246,7 +293,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
         let mut final_prepared = match prepare_child_attempt(
             context,
             outcome,
-            budget_policy,
+            &*budget_policy,
             preflight,
             journal_parent_id,
             next_attempt,
@@ -262,6 +309,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
                 bail!("managed parent continuation stopped before final parent dispatch")
             }
         };
+        continuation_policy = final_prepared.updated_budget_policy.take();
         require_read_only_native_off(&final_prepared, "managed parent continuation")?;
         final_prepared.command_admission = Some(admit_read_only(
             context,
@@ -278,6 +326,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             next_attempt,
             final_prepared,
             Some(&release_state),
+            Some(&mut settled_continuation_local),
         )?;
         if !captured.external_run.scratch_quiescence_verified()
             || release_state.load(std::sync::atomic::Ordering::Acquire) != 1
@@ -307,6 +356,10 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             Err(anyhow::anyhow!("serial final parent continuation panicked"))
         }
     };
+    adopt_prepared_continuation_policy(budget_policy, continuation_policy);
+    if let Some(settled) = settled_continuation_local {
+        *settled_continuation = Some(settled);
+    }
     if release_state.load(std::sync::atomic::Ordering::Acquire) == 2 {
         outcome.nested_quiescence_unknown = true;
     }
@@ -330,7 +383,8 @@ fn collect_isolated_parent_cycle<'budget>(
     source_runtime: super::SupervisorRuntime,
     bound: BoundParentTurnYield<'_, '_>,
     turn: &WorkerInboxTurn<'_>,
-    budget_policy: &AssignmentBudgetPolicy,
+    budget_policy: &mut AssignmentBudgetPolicy,
+    settled_continuation: &mut Option<super::SettledContinuationAttemptIdentity<'budget>>,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -352,6 +406,8 @@ fn collect_isolated_parent_cycle<'budget>(
     let release_state = std::sync::atomic::AtomicU8::new(0);
     let mut verified_final_capture = false;
     let mut final_panicked = false;
+    let mut continuation_policy = None;
+    let mut settled_continuation_local = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         completed.materialize_review_candidate(context, preflight, source_attempt, turn)?;
         let continuation = ParentContinuationLaunch::from_bound_isolated_workers(
@@ -373,7 +429,7 @@ fn collect_isolated_parent_cycle<'budget>(
         let mut prepared = match super::prepare_child_attempt_with_purpose(
             context,
             outcome,
-            budget_policy,
+            &*budget_policy,
             preflight,
             journal_parent_id,
             next_attempt,
@@ -394,6 +450,7 @@ fn collect_isolated_parent_cycle<'budget>(
             context.budget_ledger,
             &mut prepared,
         );
+        continuation_policy = prepared.updated_budget_policy.take();
         let weekly_fallback = prepared.weekly_continuation_fallback;
         let admission = require_read_only_native_off(&prepared, "isolated parent continuation")
             .and_then(|()| admit_read_only(context, preflight, next_attempt, &prepared.command));
@@ -420,6 +477,7 @@ fn collect_isolated_parent_cycle<'budget>(
             next_attempt,
             prepared,
             Some(&release_state),
+            Some(&mut settled_continuation_local),
         )
         .map_err(|error| {
             if release_state.load(std::sync::atomic::Ordering::Acquire) == 0
@@ -515,6 +573,10 @@ fn collect_isolated_parent_cycle<'budget>(
             "isolated final continuation panicked; held resources require supervisor recovery"
         ))
     });
+    adopt_prepared_continuation_policy(budget_policy, continuation_policy);
+    if let Some(settled) = settled_continuation_local {
+        *settled_continuation = Some(settled);
+    }
     if result
         .as_ref()
         .is_ok_and(|collected| !super::report_failed(&collected.attempt_report))

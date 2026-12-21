@@ -468,6 +468,7 @@ fn dynamic_signals() -> Value {
         "previous_catalog_digest" => nullable(json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})),
         "environment_rejections" => array(environment_rejection_state()),
     );
+    schema["properties"]["prior_failed_choices"] = array(candidate_key());
     schema["properties"]["review_author_runtime"] = nullable(json!({
         "type": "string",
         "minLength": 1,
@@ -992,7 +993,7 @@ pub(crate) fn accepted_task_cost_lane_schema_value(role: Value) -> Value {
 }
 
 pub(crate) fn selection_event_schema_value() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "assignment_id" => nullable(nonempty_string()),
         "attempt" => nonnegative_integer(),
         "role" => enum_schema(&[
@@ -1000,7 +1001,9 @@ pub(crate) fn selection_event_schema_value() -> Value {
         ]),
         "primary_cause" => enum_schema(&["initial", "debug_override", "budget_degrade", "retry"]),
         "provenance" => selection_provenance_schema_value(),
-    )
+    );
+    schema["properties"]["parent_assignment_id"] = nullable(nonempty_string());
+    schema
 }
 
 #[cfg(test)]
@@ -1028,7 +1031,9 @@ mod tests {
                         let properties =
                             object["properties"].as_object().expect("object properties");
                         let required = object["required"].as_array().expect("object required");
-                        let optional = if path == "$/properties/provenance" {
+                        let optional = if path == "$" {
+                            &["parent_assignment_id"][..]
+                        } else if path == "$/properties/provenance" {
                         &["outcome_history", "operator_prior_data", "routing_policy"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input" {
                         &["assignment_shape_identity"][..]
@@ -1043,7 +1048,7 @@ mod tests {
                     } else if path == "$/properties/provenance/properties/candidate_set/items/properties/score/oneOf/0" {
                         &["trait_risk_cost_microunits", "cross_family_audit_discount_microunits"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
-                        &["review_author_runtime"][..]
+                        &["prior_failed_choices", "review_author_runtime"][..]
                     } else if path == priors_path {
                         &["public_benchmarks", "public_benchmarks_evaluated_on"][..]
                     } else if path == format!("{priors_path}/properties/objective_profiles/items") {

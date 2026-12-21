@@ -424,6 +424,7 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
                     review_author_runtime: None,
@@ -480,7 +481,8 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
         assert_eq!(choice.candidate.model, "gemini-4-neon-high");
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
     }
-    let unknown_decision = selection::select(&make_judgment_input(AuthorityRole::UnknownJudgment, false)?)?;
+    let unknown_decision =
+        selection::select(&make_judgment_input(AuthorityRole::UnknownJudgment, false)?)?;
     assert!(
         unknown_decision.choice.is_none(),
         "UnknownJudgment must always fail closed"
