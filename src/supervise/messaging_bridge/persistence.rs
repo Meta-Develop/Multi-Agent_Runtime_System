@@ -1746,7 +1746,15 @@ mod tests {
                 let delivered = broker
                     .receive_next(&worker)?
                     .context("migrated dynamic-O1 message must survive migration")?;
-                assert_eq!(delivered.id, sent.id);
+                assert_ne!(
+                    delivered.id, sent.id,
+                    "migrated message id must re-bind to the target external store path"
+                );
+                assert!(
+                    delivered.id.as_str().ends_with("-00000000000000000001"),
+                    "migrated message must preserve its sequence number: {}",
+                    delivered.id
+                );
                 assert_eq!(delivered.sender_id, "dyn-o1");
                 assert_eq!(
                     delivered.payload,
