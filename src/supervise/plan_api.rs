@@ -8277,6 +8277,63 @@ pub fn resume_supervisor_run(
     // Without Unix safe-root handles, let checkpoint opening produce the typed refusal.
     #[cfg(unix)]
     if let Some(report) = read_finalized_supervisor_report(&repo, &run_id)? {
+        let mut retirement_diagnostic = None;
+        match open_supervisor_checkpoint_for_resume(&repo, &run_id) {
+            Ok((mut checkpoint, snapshot)) => {
+                if let Some(plan) = snapshot.final_report.as_ref() {
+                    if plan.report == report {
+                        let checkpoint_finalized = if snapshot.finalized {
+                            true
+                        } else if snapshot.finalization_started {
+                            // Recover the crash window between `artifact_writer.finalize()`
+                            // and `checkpoint.finalized()` before replaying retirement.
+                            checkpoint.finalized(&plan.report, &plan.report_bytes)?;
+                            true
+                        } else {
+                            false
+                        };
+                        if checkpoint_finalized && !plan.retirement_incarnations.is_empty() {
+                            let outstanding: Vec<_> = plan
+                                .retirement_incarnations
+                                .iter()
+                                .filter(|inc| {
+                                    !snapshot.settled_retirement_incarnations.contains(&(
+                                        inc.name.clone(),
+                                        inc.generation,
+                                        inc.nonce.clone(),
+                                    ))
+                                })
+                                .cloned()
+                                .collect();
+                            if !outstanding.is_empty() {
+                                super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                                    &repo,
+                                    &report,
+                                    &outstanding,
+                                    Some(&mut checkpoint),
+                                );
+                            }
+                        }
+                    } else {
+                        retirement_diagnostic = Some(
+                            "authenticated checkpoint planned report differs from finalized report; skipped post-finalization lane retirement replay"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let is_absent = message.contains("No such file or directory")
+                    || message.contains("not found")
+                    || message.contains("does not exist");
+                if !is_absent {
+                    retirement_diagnostic = Some(format!(
+                        "could not open supervise checkpoint for post-finalization lane retirement replay: {message}"
+                    ));
+                }
+            }
+        }
         return Ok(SupervisorResumeReport {
             run_id,
             repo: PathBuf::from("."),
@@ -8293,7 +8350,7 @@ pub fn resume_supervisor_run(
             pending_assignments: Vec::new(),
             uncertain_assignments: Vec::new(),
             gate_denial: None,
-            diagnostic: None,
+            diagnostic: retirement_diagnostic,
             final_report: Some(report),
         });
     }
@@ -8486,6 +8543,28 @@ pub fn resume_supervisor_run(
         .context("resumed supervise finalization did not publish a verified final report")?;
     if report != plan.report {
         bail!("resumed finalized report differs from its authenticated checkpoint plan");
+    }
+    if !plan.retirement_incarnations.is_empty() {
+        let outstanding: Vec<_> = plan
+            .retirement_incarnations
+            .iter()
+            .filter(|inc| {
+                !snapshot.settled_retirement_incarnations.contains(&(
+                    inc.name.clone(),
+                    inc.generation,
+                    inc.nonce.clone(),
+                ))
+            })
+            .cloned()
+            .collect();
+        if !outstanding.is_empty() {
+            super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                &repo,
+                &report,
+                &outstanding,
+                Some(&mut checkpoint),
+            );
+        }
     }
     Ok(SupervisorResumeReport {
         run_id,
@@ -8919,6 +8998,8 @@ fn supervisor_collect_lifecycle_snapshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| RunArtifactFamily::Supervise.final_report_relative_path());
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id,
         role: AgentRole::Supervisor,

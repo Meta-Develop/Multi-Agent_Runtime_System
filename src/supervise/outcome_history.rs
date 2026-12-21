@@ -3245,6 +3245,7 @@ mod tests {
             environment_failures: Vec::new(),
             validation_results: Vec::new(),
             findings,
+            escalation_proposals: Vec::new(),
             rejection_kind: None,
             no_further_delegation: None,
             read_only: true,
