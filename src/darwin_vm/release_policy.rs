@@ -188,12 +188,9 @@ pub struct SignedPolicyRevocationV1 {
 
 impl SignedPolicyRevocationV1 {
     /// Verifies a signed revocation under the production-only trust root and
-    /// returns the raised monotonic generation floor.
-    pub fn verify_and_raise_floor(
-        &self,
-        trusted_keys: &[TrustedEd25519Key],
-        current_floor: u64,
-    ) -> Result<u64> {
+    /// returns the effective monotonic generation floor (`max(base_floor,
+    /// revocation.generation_floor)`), suitable for offline boot/doctor loads.
+    pub fn verify_floor(&self, trusted_keys: &[TrustedEd25519Key], base_floor: u64) -> Result<u64> {
         self.revocation.validate()?;
         let canonical = self.revocation.canonical_bytes()?;
         verify_domain_signature(
@@ -203,13 +200,24 @@ impl SignedPolicyRevocationV1 {
             trusted_keys,
             TrustRootPurpose::Production,
         )?;
+        Ok(base_floor.max(self.revocation.generation_floor))
+    }
+
+    /// Verifies a signed revocation under the production-only trust root and
+    /// returns the strictly raised monotonic generation floor.
+    pub fn verify_and_raise_floor(
+        &self,
+        trusted_keys: &[TrustedEd25519Key],
+        current_floor: u64,
+    ) -> Result<u64> {
+        let effective = self.verify_floor(trusted_keys, current_floor)?;
         ensure!(
             self.revocation.generation_floor > current_floor,
             "revocation generation_floor {} must strictly exceed current floor {}",
             self.revocation.generation_floor,
             current_floor
         );
-        Ok(self.revocation.generation_floor)
+        Ok(effective)
     }
 }
 

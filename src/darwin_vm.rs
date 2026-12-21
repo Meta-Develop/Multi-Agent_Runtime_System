@@ -5,6 +5,7 @@
 //! VM, adding Cargo binary targets, or relaxing `MacOsHasNoReviewedProfile` on
 //! native Darwin paths.
 
+pub mod lifecycle;
 pub mod manifest;
 pub mod permit;
 pub mod preflight;
@@ -33,6 +34,10 @@ pub const DARWIN_VM_INSTALL_ROOT: &str = "/Library/Application Support/MARS/VM";
 
 /// Subdirectory holding immutable `<manifest-sha256>` generation directories.
 pub const DARWIN_VM_GENERATIONS_SUBDIR: &str = "generations";
+
+/// Filename of the optional offline-signed monotonic policy revocation file
+/// stored directly under [`DARWIN_VM_INSTALL_ROOT`].
+pub const DARWIN_VM_REVOCATION_FILENAME: &str = "revocation.json";
 
 /// Required macOS entitlement for `Virtualization.framework` helper execution.
 pub const DARWIN_VM_HELPER_ENTITLEMENT: &str = "com.apple.security.virtualization";
