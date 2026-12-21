@@ -424,6 +424,7 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
                     retry_count: 0,
                     budget_signal: BudgetSignal::Continue,
                     previous_choice: None,
+                    prior_failed_choices: Vec::new(),
                     previous_catalog_digest: None,
                     environment_rejections: Vec::new(),
                     review_author_runtime: None,
@@ -480,7 +481,8 @@ fn antigravity_selects_worker_and_all_authority_roles_via_fallback() -> Result<(
         assert_eq!(choice.candidate.model, "gemini-4-neon-high");
         assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
     }
-    let unknown_decision = selection::select(&make_judgment_input(AuthorityRole::UnknownJudgment, false)?)?;
+    let unknown_decision =
+        selection::select(&make_judgment_input(AuthorityRole::UnknownJudgment, false)?)?;
     assert!(
         unknown_decision.choice.is_none(),
         "UnknownJudgment must always fail closed"
@@ -716,9 +718,11 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         &[SupervisorRuntime::Vibe, SupervisorRuntime::Antigravity],
     )?;
 
-    // 1. Lower one Codex candidate's initial cost (with sample_size=1) so Codex wins
-    //    initially as candidate A with fully attested parent evidence, while Vibe and
-    //    Antigravity remain eligible alternatives to shift to after failures and rework.
+    // 1. Lower one Codex candidate's initial cost (with sample_size=1) and keep it
+    //    as the sole TerminalLeaf Codex candidate so Codex wins initially as
+    //    candidate A with fully attested parent evidence, while Vibe and Antigravity
+    //    remain eligible alternatives to shift to across runtimes once candidate A
+    //    degrades on failures and rework.
     let mut prior_models = selection::built_in_prior_dataset()?.models;
     let codex_prior = prior_models
         .iter_mut()
@@ -732,6 +736,10 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
         })
         .context("built-in codex prior offered by codex cli")?;
     let codex_prior_model = codex_prior.model.clone();
+    codex_prior.class_fit.retain(|fit| {
+        fit.task_class != "localized_code_change" || fit.effort == selection::ReasoningEffort::High
+    });
+    codex_prior.strong_gate_fallback_efforts.clear();
     for fit in &mut codex_prior.class_fit {
         if fit.task_class == "localized_code_change"
             && fit.effort == selection::ReasoningEffort::High
@@ -741,6 +749,13 @@ fn outcome_ledger_calibration_shifts_selection_across_runtimes_on_failures_and_r
             fit.review_cost_microunits = 2_000;
             fit.rework_cost_microunits = 1_000;
             fit.rereview_cost_microunits = 1_000;
+        }
+    }
+    for model in &mut prior_models {
+        if model.runtime == "codex" && model.model != codex_prior_model {
+            model
+                .prohibited_authority_roles
+                .insert(AuthorityRole::TerminalLeaf);
         }
     }
     let _priors = bind_custom_prior_models(&repo, prior_models)?;

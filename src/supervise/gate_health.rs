@@ -505,34 +505,73 @@ pub(super) fn assignment_outcome_succeeded(outcome: &AssignmentExecutionOutcome)
             .is_some_and(|report| !report_failed(report))
 }
 
+#[cfg(test)]
 pub(super) fn assignment_admission_state(
     index: usize,
     schedule: &[AssignmentScheduleEntry],
     indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
 ) -> Result<AssignmentAdmissionState> {
+    assignment_admission_state_with_revisions(index, schedule, indexed_outcomes, &[])
+}
+
+pub(super) fn assignment_admission_state_with_revisions(
+    index: usize,
+    schedule: &[AssignmentScheduleEntry],
+    indexed_outcomes: &[Option<AssignmentExecutionOutcome>],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
+) -> Result<AssignmentAdmissionState> {
     let entry = schedule
         .get(index)
         .context("assignment admission referenced an index outside the validated schedule")?;
-    let Some(parent_assignment_id) = entry.parent_assignment_id.as_deref() else {
-        return Ok(AssignmentAdmissionState::Ready);
-    };
-    let parent_index = schedule
-        .iter()
-        .position(|candidate| candidate.assignment_id == parent_assignment_id)
-        .with_context(|| {
-            format!(
-                "assignment '{}' references missing parent '{}'",
-                entry.assignment_id, parent_assignment_id
-            )
-        })?;
-    match indexed_outcomes.get(parent_index).and_then(Option::as_ref) {
-        None => Ok(AssignmentAdmissionState::Waiting),
-        Some(outcome) if assignment_outcome_succeeded(outcome) => {
-            Ok(AssignmentAdmissionState::Ready)
+    let mut waiting = false;
+    if let Some(parent_assignment_id) = entry.parent_assignment_id.as_deref() {
+        let parent_index = schedule
+            .iter()
+            .position(|candidate| candidate.assignment_id == parent_assignment_id)
+            .with_context(|| {
+                format!(
+                    "assignment '{}' references missing parent '{}'",
+                    entry.assignment_id, parent_assignment_id
+                )
+            })?;
+        match indexed_outcomes.get(parent_index).and_then(Option::as_ref) {
+            None => waiting = true,
+            Some(outcome) if assignment_outcome_succeeded(outcome) => {}
+            Some(_) => {
+                return Ok(AssignmentAdmissionState::Suppressed {
+                    parent_assignment_id: parent_assignment_id.to_string(),
+                });
+            }
         }
-        Some(_) => Ok(AssignmentAdmissionState::Suppressed {
-            parent_assignment_id: parent_assignment_id.to_string(),
-        }),
+    }
+    for (_, prereq_id) in plan_revisions
+        .iter()
+        .flat_map(|rev| rev.added_dependency_edges.iter())
+        .filter(|(dep, _)| dep == &entry.assignment_id)
+    {
+        let prereq_index = schedule
+            .iter()
+            .position(|candidate| candidate.assignment_id == *prereq_id)
+            .with_context(|| {
+                format!(
+                    "assignment '{}' references missing plan-revision prerequisite '{}'",
+                    entry.assignment_id, prereq_id
+                )
+            })?;
+        match indexed_outcomes.get(prereq_index).and_then(Option::as_ref) {
+            None => waiting = true,
+            Some(outcome) if assignment_outcome_succeeded(outcome) => {}
+            Some(_) => {
+                return Ok(AssignmentAdmissionState::Suppressed {
+                    parent_assignment_id: prereq_id.clone(),
+                });
+            }
+        }
+    }
+    if waiting {
+        Ok(AssignmentAdmissionState::Waiting)
+    } else {
+        Ok(AssignmentAdmissionState::Ready)
     }
 }
 
@@ -554,11 +593,12 @@ pub(super) fn suppressed_descendant_outcome(
     }
 }
 
-pub(super) fn suppress_failed_descendants(
+pub(super) fn suppress_failed_descendants_with_revisions(
     pending: &mut BTreeSet<usize>,
     indexed_outcomes: &mut [Option<AssignmentExecutionOutcome>],
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
     mut record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
     loop {
@@ -566,8 +606,12 @@ pub(super) fn suppress_failed_descendants(
         for index in pending.iter().copied() {
             if let AssignmentAdmissionState::Suppressed {
                 parent_assignment_id,
-            } = assignment_admission_state(index, schedule, indexed_outcomes)?
-            {
+            } = assignment_admission_state_with_revisions(
+                index,
+                schedule,
+                indexed_outcomes,
+                plan_revisions,
+            )? {
                 suppressed = Some((index, parent_assignment_id));
                 break;
             }

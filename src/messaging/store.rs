@@ -87,6 +87,12 @@ pub(crate) enum StoreEvent {
         authority_binding: BTreeMap<String, RoleCategory>,
         limits: MessagingLimits,
     },
+    /// Append-only authority extension admitted by top-level O2 dynamic O1
+    /// re-planning. Existing identities are immutable and monotonic.
+    AuthorityExtended {
+        revision: u32,
+        added_identities: BTreeMap<String, RoleCategory>,
+    },
     ChannelCreated {
         channel: GovernedChannel,
     },
@@ -1021,6 +1027,8 @@ fn validate_unix_regular_single_link(stat: &libc::stat, path: &Path) -> Result<(
 
 #[derive(Default)]
 struct ReplayedState {
+    effective_authority: BTreeMap<String, RoleCategory>,
+    next_authority_revision: u32,
     channels: BTreeMap<String, GovernedChannel>,
     messages: BTreeMap<MessageId, ReplayedMessageState>,
     next_message_sequence: u64,
@@ -1031,8 +1039,10 @@ struct ReplayedMessageState {
 }
 
 impl ReplayedState {
-    fn new() -> Self {
+    fn from_header(header: &StoreHeader) -> Self {
         Self {
+            effective_authority: header.authority_binding.clone(),
+            next_authority_revision: 1,
             next_message_sequence: 1,
             ..Self::default()
         }
@@ -1043,10 +1053,37 @@ impl ReplayedState {
         event: &StoreEvent,
         header: &StoreHeader,
     ) -> Result<(), StoreError> {
-        validate_event_shape(event, header)?;
+        validate_event_shape(event, header, &self.effective_authority)?;
         match event {
             StoreEvent::Created { .. } => {
                 return Err(StoreError::DuplicateCreated { record_index: 0 })
+            }
+            StoreEvent::AuthorityExtended {
+                revision,
+                added_identities,
+            } => {
+                if *revision != self.next_authority_revision {
+                    return Err(StoreError::InvalidStateTransition {
+                        detail:
+                            "authority extension revision is missing, duplicated, or out of order",
+                    });
+                }
+                let projected = self
+                    .effective_authority
+                    .len()
+                    .checked_add(added_identities.len())
+                    .ok_or(StoreError::InvalidAuthorityBinding)?;
+                if projected > MAX_AUTHORITY_IDENTITIES || projected > header.limits.max_credentials
+                {
+                    return Err(StoreError::InvalidAuthorityBinding);
+                }
+                for agent_id in added_identities.keys() {
+                    if self.effective_authority.contains_key(agent_id) {
+                        return Err(StoreError::InvalidStateTransition {
+                            detail: "authority extension cannot overwrite an existing principal",
+                        });
+                    }
+                }
             }
             StoreEvent::ChannelCreated { channel } => {
                 if self.channels.contains_key(&channel.channel_id) {
@@ -1060,7 +1097,7 @@ impl ReplayedState {
                     });
                 }
                 if !channel.publishers.iter().any(|publisher| {
-                    header.authority_binding.get(publisher)
+                    self.effective_authority.get(publisher)
                         == Some(&RoleCategory::DelegatingCoordinator)
                 }) {
                     return Err(StoreError::InvalidStateTransition {
@@ -1190,6 +1227,16 @@ impl ReplayedState {
             StoreEvent::Created { .. } => {
                 return Err(StoreError::DuplicateCreated { record_index: 0 })
             }
+            StoreEvent::AuthorityExtended {
+                added_identities, ..
+            } => {
+                self.next_authority_revision = self
+                    .next_authority_revision
+                    .checked_add(1)
+                    .ok_or(StoreError::SequenceExhausted)?;
+                self.effective_authority
+                    .extend(added_identities.iter().map(|(k, v)| (k.clone(), *v)));
+            }
             StoreEvent::ChannelCreated { channel } => {
                 self.channels
                     .insert(channel.channel_id.clone(), channel.clone());
@@ -1264,7 +1311,7 @@ impl MessagingStore {
         if events.len() > header.limits.max_journal_records {
             anyhow::bail!("messaging migration exceeds its record bound");
         }
-        let mut replayed = ReplayedState::new();
+        let mut replayed = ReplayedState::from_header(&header);
         let mut bytes = Vec::new();
         let mut checksum = GENESIS_CHECKSUM.to_string();
         for (index, event) in events.iter().enumerate() {
@@ -1453,6 +1500,7 @@ impl MessagingStore {
         validate_named_file_identity(&binding, &binding.data_name, &path, &file, &data_identity)?;
 
         let journal_bytes = initial_bytes.len();
+        let replayed = ReplayedState::from_header(&header);
         let mut store = Self {
             binding,
             path,
@@ -1470,7 +1518,7 @@ impl MessagingStore {
             authenticated_journal_bytes: initial_bytes,
             journal_bytes,
             poisoned: false,
-            replayed: ReplayedState::new(),
+            replayed,
         };
         store.binding.sync_parent()?;
         store.validate_journal_checkpoint(journal_bytes, None)?;
@@ -1665,7 +1713,7 @@ impl MessagingStore {
         let mut header = None;
         let mut previous_checksum = GENESIS_CHECKSUM.to_string();
         let mut last_sequence = 0;
-        let mut replayed = ReplayedState::new();
+        let mut replayed = ReplayedState::default();
         let mut checkpoints = Vec::with_capacity(newline_count);
         let mut journal_offset = 0_usize;
         for (record_index, line) in bytes[..bytes.len() - 1]
@@ -1768,6 +1816,7 @@ impl MessagingStore {
                 if recovered_header.limits != *expected_limits {
                     return Err(StoreError::LimitsMismatch);
                 }
+                replayed = ReplayedState::from_header(&recovered_header);
                 header = Some(recovered_header);
             } else {
                 if matches!(record.event, StoreEvent::Created { .. }) {
@@ -1892,6 +1941,26 @@ impl MessagingStore {
 
     pub(crate) fn header(&self) -> &StoreHeader {
         &self.header
+    }
+
+    /// Returns the effective authority binding after applying the initial
+    /// creation header and any append-only `AuthorityExtended` revisions.
+    pub(crate) fn effective_authority_binding(&self) -> &BTreeMap<String, RoleCategory> {
+        &self.replayed.effective_authority
+    }
+
+    /// Returns all replayed append-only authority extension revisions in order.
+    pub(crate) fn authority_extensions(&self) -> Vec<super::AuthorityExtensionRecord> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                StoreEvent::AuthorityExtended {
+                    revision,
+                    added_identities,
+                } => Some((*revision, added_identities.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Includes the initial `Created` event at index/sequence zero.
@@ -2526,17 +2595,32 @@ fn validate_limits(limits: &MessagingLimits) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_event_shape(event: &StoreEvent, header: &StoreHeader) -> Result<(), StoreError> {
+fn validate_event_shape(
+    event: &StoreEvent,
+    header: &StoreHeader,
+    effective_authority: &BTreeMap<String, RoleCategory>,
+) -> Result<(), StoreError> {
     let limits = &header.limits;
     match event {
         StoreEvent::Created { .. } => Err(StoreError::DuplicateCreated { record_index: 0 }),
+        StoreEvent::AuthorityExtended {
+            revision,
+            added_identities,
+        } => {
+            if *revision == 0 {
+                return Err(StoreError::InvalidEvent {
+                    detail: "authority extension revision must be >= 1".to_string(),
+                });
+            }
+            validate_authority_binding(added_identities, limits.max_identifier_bytes)
+        }
         StoreEvent::ChannelCreated { channel } => {
             channel
                 .validate(limits)
                 .map_err(|error| StoreError::InvalidEvent {
                     detail: error.to_string(),
                 })?;
-            validate_known_identities(channel.members.iter(), &header.authority_binding)
+            validate_known_identities(channel.members.iter(), effective_authority)
         }
         StoreEvent::MessageSent { envelope } => {
             envelope
@@ -2544,7 +2628,7 @@ fn validate_event_shape(event: &StoreEvent, header: &StoreHeader) -> Result<(), 
                 .map_err(|error| StoreError::InvalidEvent {
                     detail: error.to_string(),
                 })?;
-            let Some(effective_role) = header.authority_binding.get(&envelope.sender_id) else {
+            let Some(effective_role) = effective_authority.get(&envelope.sender_id) else {
                 return Err(StoreError::UnknownEventIdentity {
                     agent_id: envelope.sender_id.clone(),
                 });
@@ -2554,7 +2638,7 @@ fn validate_event_shape(event: &StoreEvent, header: &StoreHeader) -> Result<(), 
                     sender_id: envelope.sender_id.clone(),
                 });
             }
-            validate_known_identities(envelope.recipients.keys(), &header.authority_binding)
+            validate_known_identities(envelope.recipients.keys(), effective_authority)
         }
         StoreEvent::DeliveryAttempted {
             message_id,
@@ -2562,7 +2646,7 @@ fn validate_event_shape(event: &StoreEvent, header: &StoreHeader) -> Result<(), 
             attempt,
         } => {
             validate_message_and_recipient(message_id, recipient_id, limits)?;
-            validate_known_identity(recipient_id, &header.authority_binding)?;
+            validate_known_identity(recipient_id, effective_authority)?;
             if *attempt == 0
                 || !usize::try_from(*attempt)
                     .is_ok_and(|value| value <= limits.max_delivery_attempts)
@@ -2578,7 +2662,7 @@ fn validate_event_shape(event: &StoreEvent, header: &StoreHeader) -> Result<(), 
             recipient_id,
         } => {
             validate_message_and_recipient(message_id, recipient_id, limits)?;
-            validate_known_identity(recipient_id, &header.authority_binding)
+            validate_known_identity(recipient_id, effective_authority)
         }
     }
 }

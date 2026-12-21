@@ -90,7 +90,8 @@ use crate::{
     sync::{normalize_repo_relative_path, paths_overlap, ClaimToken, PathClaim},
     sync_store::SyncStore,
     worktree::{
-        ManagedWorktreeWriteLease, RepositoryCleanlinessCapability, WorktreeCreateOptions,
+        ManagedWorktreeIncarnationBinding, ManagedWorktreeWriteLease,
+        RepositoryCleanlinessCapability, RunLaneRetirementRequest, WorktreeCreateOptions,
         WorktreeManager, WorktreeRecord,
     },
 };
@@ -202,6 +203,14 @@ pub fn bind_operator_quota_config(
 
 pub(crate) fn current_operator_quota_config_binding() -> Option<OperatorQuotaConfigBinding> {
     OPERATOR_QUOTA_CONFIG_BINDING.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn install_operator_quota_config_binding(
+    binding: Option<OperatorQuotaConfigBinding>,
+) -> OperatorQuotaConfigBindGuard {
+    OPERATOR_QUOTA_CONFIG_BINDING.with(|slot| OperatorQuotaConfigBindGuard {
+        previous: std::mem::replace(&mut *slot.borrow_mut(), binding),
+    })
 }
 
 pub(crate) fn live_quota_context_for_run(repo: &Path) -> Result<Option<LiveQuotaSelectionContext>> {
@@ -453,9 +462,19 @@ mod vibe_worker_tests;
 
 pub mod account_quota;
 mod dispatch;
+pub mod dynamic_replan;
+pub mod escalation;
 pub(crate) mod operator_pricing;
 mod pricing_provenance;
 use dispatch::*;
+pub use dynamic_replan::{
+    DynamicO1AdmissionOutcome, DynamicO1ExpansionController, DynamicO1ExpansionPolicy,
+    PlanRevision, DEFAULT_MAX_REPLAN_ROUNDS, MAX_RUN_SCOPED_HIERARCHY_DEPTH,
+};
+pub use escalation::{
+    has_unresolved_escalations, unresolved_escalation_ids, EscalationDispositionState,
+    EscalationProposal, EscalationProposalKind, EscalationRecord, RunEscalationLedger,
+};
 pub(crate) use pricing_provenance::outcome_charge_schema_value;
 pub use pricing_provenance::{
     ChargePricing, ChargePricingBasis, OutcomeChargePricing, OutcomeCostPhase,
@@ -1895,6 +1914,8 @@ pub enum SupervisorSelectionEventCause {
 #[serde(deny_unknown_fields)]
 pub struct SupervisorSelectionEvent {
     pub assignment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_assignment_id: Option<String>,
     pub attempt: usize,
     pub role: AgentRole,
     pub primary_cause: SupervisorSelectionEventCause,
@@ -2303,6 +2324,7 @@ struct SupervisorPlanMetadata {
     execution_target: Option<SupervisorExecutionTarget>,
     path_proposal: planning::TaskPathProposalDiagnostics,
     router: SupervisorRouterConfig,
+    dynamic_o1_expansion: Option<DynamicO1ExpansionPolicy>,
 }
 
 #[derive(Debug, Clone)]
@@ -3034,6 +3056,8 @@ pub struct WorkerReport {
     #[serde(default)]
     pub findings: Vec<Finding>,
     #[serde(default)]
+    pub escalation_proposals: Vec<EscalationProposal>,
+    #[serde(default)]
     pub field_guide_entries: Vec<FieldGuideEntrySuggestion>,
     #[serde(default)]
     pub bloated_file_flags: Vec<BloatedFileFlag>,
@@ -3066,6 +3090,8 @@ pub struct AuditorReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub rejection_kind: Option<AuditorRejectionKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3105,6 +3131,8 @@ pub struct OrchestratorReviewReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub field_guide_entries: Vec<FieldGuideEntrySuggestion>,
     #[serde(default)]
@@ -3215,6 +3243,10 @@ pub struct SupervisorFinalReport {
     pub decomposition_candidates: Vec<DecompositionCompletion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_follow_up_tasks: Vec<GeneratedFollowUpTaskRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalation_records: Vec<EscalationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_revisions: Vec<PlanRevision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignment_traceability: Vec<AssignmentTraceability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4216,6 +4248,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         journal_record: None,
     };
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: worker_id.to_string(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::MegafileDecomposition,
@@ -4241,6 +4274,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         next_safe_action: "merge preview".to_string(),
     };
     let audit = AuditorReport {
+        escalation_proposals: Vec::new(),
         id: format!("{orchestrator_id}-review-auditor"),
         role: AgentRole::Auditor,
         reviewed_worker_ids: vec![worker_id.to_string()],
@@ -4259,6 +4293,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         next_safe_action: "merge preview".to_string(),
     };
     let child = OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: orchestrator_id.to_string(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: files_changed.clone(),
@@ -4287,6 +4322,8 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         next_safe_action: "merge preview".to_string(),
     };
     let report = SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id: run_id.clone(),
         role: AgentRole::Supervisor,
@@ -4876,6 +4913,8 @@ struct AssignmentExecutionOutcome {
     claimed_paths: Vec<PathBuf>,
     semantic_tokens: Vec<crate::semantic_coord::SemanticIntentToken>,
     quarantined_authority: QuarantinedAssignmentAuthority,
+    created_worktree_incarnations: Vec<ManagedWorktreeIncarnationBinding>,
+    escalation_proposals: Vec<EscalationProposal>,
     released_claims: Vec<PathClaim>,
     release_errors: Vec<String>,
     released_semantic_intents: Vec<SemanticIntent>,
