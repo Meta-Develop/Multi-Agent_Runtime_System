@@ -648,11 +648,17 @@ fn ensure_dynamic_o1_path_allowed(normalized: &std::path::Path) -> Result<()> {
                         | ".codex"
                         | ".claude"
                         | ".cursor"
+                        | ".cursorrules"
                         | ".gemini"
                         | ".grok"
                         | ".github"
+                        | ".vscode"
+                        | ".clinerules"
+                        | ".windsurf"
+                        | ".windsurfrules"
                         | "agents.md"
                         | "claude.md"
+                        | "claude.local.md"
                         | "gemini.md"
                 ) {
                     bail!(
@@ -908,11 +914,17 @@ mod tests {
             ".codex/config.toml",
             ".claude/settings.json",
             ".cursor/rules.md",
+            ".cursorrules",
             ".gemini/settings.json",
             ".grok/config.json",
             ".github/workflows/ci.yml",
+            ".vscode/tasks.json",
+            ".clinerules",
+            ".windsurf/rules.md",
+            ".windsurfrules",
             "AGENTS.md",
             "docs/CLAUDE.md",
+            "CLAUDE.local.md",
             "sub/Gemini.md",
         ] {
             let mut guarded = make_proposal("esc-protected");

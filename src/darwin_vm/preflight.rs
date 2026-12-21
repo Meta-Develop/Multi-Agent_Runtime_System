@@ -1458,6 +1458,29 @@ pub fn check_manifest_host_compatibility(
     Ok(())
 }
 
+/// Verifies a static Mach-O binary on disk against an explicit Apple code
+/// signing requirement string strictly offline (`kSecCSNoNetworkAccess` |
+/// `kSecCSStrictValidate` | `kSecCSCheckAllArchitectures`).
+///
+/// # Security Note (Path-Based Inspection)
+/// `SecStaticCodeCreateWithPath` resolves `path` at call time and follows
+/// symlinks, so a path-only check cannot prevent TOCTOU substitution before
+/// execution. Production or qualification launch paths MUST NOT gate execution
+/// on this helper alone: pair it with `O_NOFOLLOW` descriptor-verified
+/// `(dev, ino)` + manifest/cdhash checks (`verify_installed_generation` /
+/// `BoundHelperFileIdentity`) and post-spawn running-process identity checks.
+#[cfg(target_os = "macos")]
+pub fn verify_static_code_requirement_offline(path: &Path, requirement: &str) -> Result<()> {
+    macos_native::verify_static_code_requirement_offline(path, requirement)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn verify_static_code_requirement_offline(_path: &Path, _requirement: &str) -> Result<()> {
+    anyhow::bail!(
+        "native macOS Security.framework requirement verification is only available on macOS"
+    )
+}
+
 #[cfg(target_os = "macos")]
 mod macos_native {
     use super::{
@@ -1467,6 +1490,7 @@ mod macos_native {
     use crate::darwin_vm::{
         hex_encode, DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT, DARWIN_VM_HELPER_ENTITLEMENT,
     };
+    use anyhow::{bail, ensure, Result};
     use std::collections::BTreeMap;
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -1476,8 +1500,10 @@ mod macos_native {
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     const K_SEC_CS_DEFAULT_FLAGS: u32 = 0;
+    const K_SEC_CS_CHECK_ALL_ARCHITECTURES: u32 = 1 << 0;
     const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
     const K_SEC_CS_REQUIREMENT_INFORMATION: u32 = 1 << 2;
+    const K_SEC_CS_STRICT_VALIDATE: u32 = 1 << 4;
     const ERR_SEC_SUCCESS: i32 = 0;
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -1538,6 +1564,11 @@ mod macos_native {
             code: *const c_void,
             flags: u32,
             information: *mut *const c_void,
+        ) -> i32;
+        fn SecRequirementCreateWithString(
+            text: *const c_void,
+            flags: u32,
+            requirement: *mut *const c_void,
         ) -> i32;
         fn SecRequirementCopyString(
             requirement: *const c_void,
@@ -1795,11 +1826,14 @@ mod macos_native {
             return info;
         }
 
-        // Prohibit all network access (OCSP/CRL/notarization lookups) explicitly.
+        // Prohibit all network access (OCSP/CRL/notarization lookups) explicitly
+        // and enforce strict multi-architecture static validation.
         let validity = unsafe {
             SecStaticCodeCheckValidity(
                 static_code.as_ptr(),
-                SEC_CS_NO_NETWORK_ACCESS_FLAG,
+                SEC_CS_NO_NETWORK_ACCESS_FLAG
+                    | K_SEC_CS_STRICT_VALIDATE
+                    | K_SEC_CS_CHECK_ALL_ARCHITECTURES,
                 ptr::null(),
             )
         };
@@ -1874,13 +1908,89 @@ mod macos_native {
         }
         info
     }
+
+    pub(super) fn verify_static_code_requirement_offline(
+        path: &Path,
+        requirement_str: &str,
+    ) -> Result<()> {
+        ensure!(
+            !requirement_str.trim().is_empty(),
+            "code signing requirement string must not be empty"
+        );
+        let raw_bytes = path.as_os_str().as_bytes();
+        let byte_len = isize::try_from(raw_bytes.len())
+            .map_err(|_| anyhow::anyhow!("path length overflow"))?;
+        let url = CfOwned::new(unsafe {
+            CFURLCreateFromFileSystemRepresentation(ptr::null(), raw_bytes.as_ptr(), byte_len, 0)
+        })
+        .ok_or_else(|| anyhow::anyhow!("failed to construct CFURL for {}", path.display()))?;
+
+        let mut static_code_raw: *const c_void = ptr::null();
+        let status = unsafe {
+            SecStaticCodeCreateWithPath(url.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut static_code_raw)
+        };
+        let static_code = CfOwned::new(static_code_raw).ok_or_else(|| {
+            anyhow::anyhow!("SecStaticCodeCreateWithPath failed (OSStatus {status})")
+        })?;
+        ensure!(
+            status == ERR_SEC_SUCCESS,
+            "SecStaticCodeCreateWithPath failed (OSStatus {status})"
+        );
+
+        let req_bytes = requirement_str.as_bytes();
+        let req_len = isize::try_from(req_bytes.len())
+            .map_err(|_| anyhow::anyhow!("requirement string length overflow"))?;
+        let cf_req_str = CfOwned::new(unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                req_bytes.as_ptr(),
+                req_len,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        })
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate CFString for requirement"))?;
+
+        let mut req_raw: *const c_void = ptr::null();
+        let req_status = unsafe {
+            SecRequirementCreateWithString(
+                cf_req_str.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                &mut req_raw,
+            )
+        };
+        let req = CfOwned::new(req_raw).ok_or_else(|| {
+            anyhow::anyhow!("SecRequirementCreateWithString failed (OSStatus {req_status})")
+        })?;
+        ensure!(
+            req_status == ERR_SEC_SUCCESS,
+            "SecRequirementCreateWithString failed (OSStatus {req_status})"
+        );
+
+        let validity = unsafe {
+            SecStaticCodeCheckValidity(
+                static_code.as_ptr(),
+                SEC_CS_NO_NETWORK_ACCESS_FLAG
+                    | K_SEC_CS_STRICT_VALIDATE
+                    | K_SEC_CS_CHECK_ALL_ARCHITECTURES,
+                req.as_ptr(),
+            )
+        };
+        if validity != ERR_SEC_SUCCESS {
+            bail!(
+                "SecStaticCodeCheckValidity failed offline requirement check for {} (OSStatus {validity})",
+                path.display()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::darwin_vm::manifest::tests::{
-        harden_temp_root, harden_test_tree, sample_manifest, sha, sign_manifest, CLEAN_REV,
+        harden_test_tree, sample_manifest, sha, sign_manifest, CLEAN_REV,
     };
     use crate::darwin_vm::permit::tests::{sample_context, sample_permit, sign_permit};
     use crate::darwin_vm::permit::ConsumedPermitStore;
@@ -1951,6 +2061,20 @@ mod tests {
         let sig = macos_native::inspect_static_code_signature_offline(Path::new("/bin/sh"));
         assert!(sig.valid, "expected /bin/sh valid offline: {:?}", sig.error);
         assert!(sig.cdhash_hex.is_some());
+        let dr = sig
+            .designated_requirement
+            .as_deref()
+            .expect("/bin/sh must carry a designated requirement");
+        verify_static_code_requirement_offline(Path::new("/bin/sh"), dr)
+            .expect("/bin/sh must satisfy its own designated requirement offline");
+        assert!(
+            verify_static_code_requirement_offline(
+                Path::new("/bin/sh"),
+                "identifier \"com.example.definitely-not-sh\" and anchor apple generic"
+            )
+            .is_err(),
+            "mismatched designated requirement must fail closed offline"
+        );
     }
 
     #[test]
@@ -1959,9 +2083,8 @@ mod tests {
             TestSigningKey::from_seed_byte("qual-1", TrustRootPurpose::Qualification, 0x61);
         let prod_key = TestSigningKey::from_seed_byte("prod-1", TrustRootPurpose::Production, 0x62);
 
-        let temp = tempfile::tempdir().unwrap();
-        harden_temp_root(temp.path());
-        let store = ConsumedPermitStore::init(temp.path().join("permits"), [0x88; 32]).unwrap();
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
+        let store = ConsumedPermitStore::init(temp_root.join("permits"), [0x88; 32]).unwrap();
         let verified_adhoc = sign_permit(
             sample_permit("permit-adhoc", HelperSigningMode::AdHoc),
             &qual_key,
@@ -2201,14 +2324,13 @@ mod tests {
         );
 
         // 4. Empty trust-root list NEVER passes manifest-supplied helper path to Security.framework.
-        let temp = tempfile::tempdir().unwrap();
-        harden_temp_root(temp.path());
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
         let m_key =
             TestSigningKey::from_seed_byte("manifest-1", TrustRootPurpose::ReleaseManifest, 0x71);
         let manifest = sample_manifest(DarwinArch::Aarch64, HelperSigningMode::DeveloperId);
         let signed = sign_manifest(manifest.clone(), &m_key);
         let m_sha = manifest.manifest_sha256().unwrap();
-        let pop_root = temp.path().join("vm-root");
+        let pop_root = temp_root.join("vm-root");
         let gen_dir = generation_directory(&pop_root, &m_sha).unwrap();
         fs::create_dir_all(gen_dir.join("libexec")).unwrap();
         fs::write(gen_dir.join("libexec/mars-darwin-vm"), b"helper-binary").unwrap();
@@ -2317,7 +2439,7 @@ mod tests {
         {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;
-            let fifo_root = temp.path().join("fifo-root");
+            let fifo_root = temp_root.join("fifo-root");
             fs::create_dir(&fifo_root).unwrap();
             harden_test_tree(&fifo_root);
             let fifo_path = fifo_root.join("current-generation");

@@ -1554,6 +1554,7 @@ async fn handle_routed_request(
         let headers = match routed_outbound_headers(
             &parts.headers,
             parts.version,
+            inbound.dialect,
             target,
             &state.via_pseudonym,
         ) {
@@ -1819,6 +1820,7 @@ fn outbound_headers(
 fn routed_outbound_headers(
     inbound: &HeaderMap,
     inbound_version: Version,
+    inbound_dialect: WireFormat,
     target: &RelayTarget,
     via_pseudonym: &str,
 ) -> Result<HeaderMap> {
@@ -1826,7 +1828,7 @@ fn routed_outbound_headers(
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
         if !connection_scoped.contains(name)
-            && is_permitted_routed_inbound_header(name, target.dialect)
+            && is_permitted_routed_inbound_header(name, inbound_dialect, target.dialect)
         {
             outbound.append(name.clone(), value.clone());
         }
@@ -2136,18 +2138,30 @@ fn connection_scoped_headers(headers: &HeaderMap) -> HashSet<HeaderName> {
 /// organization headers) that would authenticate an unconfigured account while
 /// quota observations are attributed to the configured `RoutedRelayTarget`.
 /// Non-credential dialect feature flags (`anthropic-version`, `anthropic-beta`,
-/// `openai-beta`) are forwarded only when targeting the matching dialect so
-/// same-dialect clients keep beta capability parity.
-fn is_permitted_routed_inbound_header(name: &HeaderName, target_dialect: WireFormat) -> bool {
+/// `openai-beta`) are forwarded only when both the inbound request and the
+/// chosen target belong to the matching dialect family so same-dialect clients
+/// keep beta capability parity while cross-dialect translations strip them.
+fn is_permitted_routed_inbound_header(
+    name: &HeaderName,
+    inbound_dialect: WireFormat,
+    target_dialect: WireFormat,
+) -> bool {
     if name == ACCEPT {
         return true;
     }
-    match target_dialect {
-        WireFormat::AnthropicMessages => name == "anthropic-version" || name == "anthropic-beta",
-        WireFormat::OpenAiChatCompletions
-        | WireFormat::OpenAiResponses
-        | WireFormat::OpenAiImagesGenerations => name == "openai-beta",
-        WireFormat::GeminiGenerateContent => false,
+    match (inbound_dialect, target_dialect) {
+        (WireFormat::AnthropicMessages, WireFormat::AnthropicMessages) => {
+            name == "anthropic-version" || name == "anthropic-beta"
+        }
+        (
+            WireFormat::OpenAiChatCompletions
+            | WireFormat::OpenAiResponses
+            | WireFormat::OpenAiImagesGenerations,
+            WireFormat::OpenAiChatCompletions
+            | WireFormat::OpenAiResponses
+            | WireFormat::OpenAiImagesGenerations,
+        ) => name == "openai-beta",
+        _ => false,
     }
 }
 
@@ -3415,6 +3429,8 @@ mod tests {
             "expect",
             "via",
             "anthropic-version",
+            "anthropic-beta",
+            "openai-beta",
             "connection",
             "proxy-connection",
             "proxy-authentication-info",
@@ -3489,8 +3505,14 @@ mod tests {
                 )
                 .expect("with auth");
 
-        let out = routed_outbound_headers(&inbound, Version::HTTP_11, &anthropic_target, pseudonym)
-            .expect("routed");
+        let out = routed_outbound_headers(
+            &inbound,
+            Version::HTTP_11,
+            WireFormat::AnthropicMessages,
+            &anthropic_target,
+            pseudonym,
+        )
+        .expect("routed");
         assert!(
             out.get(ACCEPT).is_none(),
             "connection-scoped Accept must be stripped: {out:?}"
@@ -3514,6 +3536,7 @@ mod tests {
         let out_http10 = routed_outbound_headers(
             &HeaderMap::new(),
             Version::HTTP_10,
+            WireFormat::AnthropicMessages,
             &anthropic_target,
             pseudonym,
         )
@@ -3563,6 +3586,7 @@ mod tests {
         let propagated_routed = routed_outbound_headers(
             &obs_text_peer,
             Version::HTTP_11,
+            WireFormat::AnthropicMessages,
             &anthropic_target,
             pseudonym,
         )
@@ -4219,9 +4243,14 @@ mod tests {
                     .expect("header auth"),
                 )
                 .expect("with auth");
-        let openai_out =
-            routed_outbound_headers(&inbound, Version::HTTP_11, &openai_target, pseudonym)
-                .expect("openai headers");
+        let openai_out = routed_outbound_headers(
+            &inbound,
+            Version::HTTP_11,
+            WireFormat::OpenAiChatCompletions,
+            &openai_target,
+            pseudonym,
+        )
+        .expect("openai headers");
         assert_eq!(
             openai_out.get(ACCEPT).and_then(|v| v.to_str().ok()),
             Some("text/event-stream")
@@ -4257,9 +4286,14 @@ mod tests {
                     .expect("header auth"),
                 )
                 .expect("with auth");
-        let anthropic_out =
-            routed_outbound_headers(&inbound, Version::HTTP_11, &anthropic_target, pseudonym)
-                .expect("anthropic headers");
+        let anthropic_out = routed_outbound_headers(
+            &inbound,
+            Version::HTTP_11,
+            WireFormat::AnthropicMessages,
+            &anthropic_target,
+            pseudonym,
+        )
+        .expect("anthropic headers");
         assert_eq!(
             anthropic_out
                 .get("anthropic-version")
@@ -4288,12 +4322,45 @@ mod tests {
             "unexpected headers: {anthropic_out:?}"
         );
 
+        // Cross-dialect routing strips vendor beta headers and resets anthropic-version to default.
+        let cross_to_anthropic = routed_outbound_headers(
+            &inbound,
+            Version::HTTP_11,
+            WireFormat::OpenAiChatCompletions,
+            &anthropic_target,
+            pseudonym,
+        )
+        .expect("cross-dialect anthropic headers");
+        assert!(cross_to_anthropic.get("anthropic-beta").is_none());
+        assert!(cross_to_anthropic.get("openai-beta").is_none());
+        assert_eq!(
+            cross_to_anthropic
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(ANTHROPIC_VERSION)
+        );
+        let cross_to_openai = routed_outbound_headers(
+            &inbound,
+            Version::HTTP_11,
+            WireFormat::AnthropicMessages,
+            &openai_target,
+            pseudonym,
+        )
+        .expect("cross-dialect openai headers");
+        assert!(cross_to_openai.get("openai-beta").is_none());
+        assert!(cross_to_openai.get("anthropic-beta").is_none());
+
         let gemini_target =
             RelayTarget::new("http://127.0.0.1:8080/", WireFormat::GeminiGenerateContent)
                 .expect("gemini target");
-        let gemini_out =
-            routed_outbound_headers(&inbound, Version::HTTP_11, &gemini_target, pseudonym)
-                .expect("gemini headers");
+        let gemini_out = routed_outbound_headers(
+            &inbound,
+            Version::HTTP_11,
+            WireFormat::GeminiGenerateContent,
+            &gemini_target,
+            pseudonym,
+        )
+        .expect("gemini headers");
         assert!(gemini_out.get("anthropic-beta").is_none());
         assert!(gemini_out.get("anthropic-version").is_none());
         assert!(gemini_out.get("openai-beta").is_none());
@@ -4302,6 +4369,7 @@ mod tests {
         let default_version_out = routed_outbound_headers(
             &HeaderMap::new(),
             Version::HTTP_11,
+            WireFormat::AnthropicMessages,
             &anthropic_target,
             pseudonym,
         )
