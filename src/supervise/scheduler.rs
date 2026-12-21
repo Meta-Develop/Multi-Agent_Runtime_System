@@ -2190,12 +2190,44 @@ struct DynamicBudgetHeadroom {
     per_o1_estimated_cost_usd: Option<f64>,
 }
 
+fn resolve_role_model_for_budget_projection<'a>(
+    role: AgentRole,
+    plan: &'a SupervisorPlan,
+    selector_decisions: &'a [SupervisorSelectionEvent],
+    initial_selector_decisions: &'a [SupervisorSelectionEvent],
+) -> Option<&'a str> {
+    if let Some(explicit) = plan
+        .role_models
+        .get(&role)
+        .and_then(|selection| selection.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
+    {
+        return Some(explicit);
+    }
+    selector_decisions
+        .iter()
+        .rev()
+        .chain(initial_selector_decisions.iter().rev())
+        .filter(|event| event.role == role)
+        .find_map(|event| {
+            event
+                .provenance
+                .choice
+                .as_ref()
+                .map(|choice| choice.candidate.model.trim())
+                .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
+        })
+}
+
 impl DynamicBudgetHeadroom {
     fn from_ledger_and_config(
         budget_ledger: &RunBudgetLedger,
         budget_config: &SupervisorBudgetConfig,
         plan: &SupervisorPlan,
         runtime: SupervisorRuntime,
+        selector_decisions: &[SupervisorSelectionEvent],
+        initial_selector_decisions: &[SupervisorSelectionEvent],
     ) -> Self {
         let effective_limits = budget_ledger.effective_limits();
         let has_any_ceiling = effective_limits.has_any_ceiling();
@@ -2214,18 +2246,22 @@ impl DynamicBudgetHeadroom {
             });
         let per_o1_estimated_cost_usd = (|| -> Option<f64> {
             let o1_tokens = budget_config.reservation_tokens(AgentRole::ChildOrchestrator)?;
-            let o1_model = plan
-                .role_models
-                .get(&AgentRole::ChildOrchestrator)
-                .and_then(|selection| selection.model.as_deref())?;
+            let o1_model = resolve_role_model_for_budget_projection(
+                AgentRole::ChildOrchestrator,
+                plan,
+                selector_decisions,
+                initial_selector_decisions,
+            )?;
             let mut total =
                 conservative_model_cost_usd(o1_tokens, o1_model, plan, runtime, budget_ledger)?;
             if !plan.review_lenses.is_empty() {
                 let auditor_tokens = budget_config.reservation_tokens(AgentRole::Auditor)?;
-                let default_auditor_model = plan
-                    .role_models
-                    .get(&AgentRole::Auditor)
-                    .and_then(|selection| selection.model.as_deref());
+                let default_auditor_model = resolve_role_model_for_budget_projection(
+                    AgentRole::Auditor,
+                    plan,
+                    selector_decisions,
+                    initial_selector_decisions,
+                );
                 for lens in &plan.review_lenses {
                     match &lens.backend {
                         ReviewLensBackendConfig::Model { model, .. } => {
@@ -9879,10 +9915,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
-    let dynamic_expansion_eligible = plan_metadata
-        .dynamic_o1_expansion
-        .as_ref()
-        .is_some_and(|policy| policy.autonomous_within_budget)
+    let dynamic_expansion_eligible = plan_metadata.dynamic_o1_expansion.is_some()
         && plan_metadata.execution_target.is_none()
         && evidence_only_reaudit.is_none();
     let release_per_assignment = release_assignment_resources_after_completion(
@@ -10038,6 +10071,11 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     budget_config,
                     &plan,
                     options.runtime,
+                    &progress.budget_degradation.policy.selector_decisions,
+                    &progress
+                        .budget_degradation
+                        .policy
+                        .initial_selector_decisions,
                 );
                 let remaining_messaging_capacity = if allow_new_expansion {
                     match super::messaging_bridge::remaining_messaging_credential_capacity(&run_dir)
@@ -10427,6 +10465,19 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let (report_plan_file, report_run_dir) =
         supervisor_report_paths(&repo, &options.plan_file, &run_dir, &options.run_id);
     let usage_complete = !collected.usage_incomplete;
+    let pause_eligible = !failed && collected.escalation_ledger.has_awaiting_human();
+    let pause_snapshot_inputs = pause_eligible.then(|| {
+        (
+            collected.usage_samples.clone(),
+            collected.candidate_inspections.clone(),
+            collected.command_records.clone(),
+            collected.selection_decisions.clone(),
+            collected.preclaim_parked_assignment_ids.clone(),
+            budget_degradations.clone(),
+            assignment_effort_bindings.clone(),
+            admission_policy_input.clone(),
+        )
+    });
     let RoleUsageAggregation {
         reports: mut role_usage,
         lens_reports: review_lens_usage,
@@ -10519,6 +10570,107 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     } else {
         resume_binding
     };
+    if pause_eligible
+        && super::escalation::has_awaiting_human(&final_report.escalation_records)
+        && resume_binding.is_ok()
+    {
+        if let Some((
+            paused_usage_samples,
+            paused_candidate_inspections,
+            paused_command_records,
+            paused_selection_decisions,
+            paused_preclaim_parked_assignment_ids,
+            paused_budget_degradations,
+            paused_assignment_effort_bindings,
+            paused_admission_policy_input,
+        )) = pause_snapshot_inputs
+        {
+            let released = resource_cleanup.release();
+            if released != planned_scheduler_resources {
+                bail!(
+                    "awaiting-human pause resource cleanup differed from its durable plan: planned={planned_scheduler_resources:?}, observed={released:?}"
+                );
+            }
+            let awaiting_ids =
+                super::escalation::awaiting_human_proposal_ids(&final_report.escalation_records);
+            final_report.run_lifecycle = SupervisorRunLifecycle::Resumable;
+            final_report.next_safe_action = format!(
+                "record authenticated human decisions for awaiting-human escalation(s) [{}] with `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` and then resume the same run",
+                awaiting_ids.join(", "),
+                final_report.run_id.as_str(),
+            );
+            let paused_state = PausedAwaitingHumanRunState {
+                schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
+                run_id: final_report.run_id.as_str().to_string(),
+                plan: plan.clone(),
+                requested_plan: requested_plan.clone(),
+                dynamic_o1_expansion: plan_metadata
+                    .dynamic_o1_expansion
+                    .clone()
+                    .unwrap_or_default(),
+                run_budget_config: plan_metadata.run_budget.clone(),
+                run_budget_max_duration_seconds: plan_metadata.run_budget_max_duration_seconds,
+                assignment_schedule: assignment_schedule.clone(),
+                runtime,
+                max_concurrent_children,
+                admission_policy_input: paused_admission_policy_input,
+                resolved_routing_policy: plan_metadata.resolved_routing_policy.clone(),
+                paused_report: final_report.clone(),
+                usage_samples: paused_usage_samples,
+                candidate_inspections: paused_candidate_inspections,
+                command_records: paused_command_records,
+                selection_decisions: paused_selection_decisions,
+                budget_degradations: paused_budget_degradations,
+                assignment_effort_bindings: paused_assignment_effort_bindings,
+                created_worktree_incarnations: created_worktree_incarnations.clone(),
+                preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
+            };
+            let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
+            let mut paused_bytes = serde_json::to_vec_pretty(&paused_state)
+                .context("serialize paused awaiting-human run state")?;
+            paused_bytes.push(b'\n');
+            if paused_bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
+                bail!(
+                    "paused awaiting-human state {} exceeds {} byte limit",
+                    rel_path.display(),
+                    MAX_SUPERVISOR_REPORT_BYTES
+                );
+            }
+            let paused_state_sha256 = crate::artifacts::state_auth::sha256_hex(&paused_bytes);
+            artifact_writer.write_bytes(
+                &rel_path,
+                &paused_bytes,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            if let Some(journal) = orchestration_journal.as_mut() {
+                let _ = journal.append(
+                    &mut artifact_writer,
+                    "supervisor",
+                    None,
+                    OrchestrationRole::Supervisor,
+                    OrchestrationEventKind::Status,
+                    json!({
+                        "status": "awaiting_human",
+                        "awaiting_human_proposal_ids": awaiting_ids,
+                        "paused_state_sha256": paused_state_sha256,
+                    }),
+                );
+            }
+            let post_pause_binding = artifact_writer.resume_binding()?;
+            checkpoint_writer.awaiting_human_paused(
+                post_pause_binding,
+                final_report
+                    .run_budget
+                    .clone()
+                    .context("run budget accounting missing for awaiting-human pause checkpoint")?,
+                &final_report.escalation_records,
+                paused_state_sha256,
+            )?;
+            // Leave `artifact_writer` unfinalized so the same Run can be resumed and finalized
+            // once authenticated human decisions are recorded for every AwaitingHuman proposal.
+            return Ok(final_report);
+        }
+    }
     let checkpoint_finalization = match resume_binding {
         Ok(binding) => {
             // Bind the same snapshot already sealed into the final report.
@@ -10558,6 +10710,1048 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             if released != planned_scheduler_resources {
                 bail!(
                     "terminal scheduler cleanup differed from its durable final-report plan: planned={planned_scheduler_resources:?}, observed={released:?}"
+                );
+            }
+            Ok(())
+        },
+        Some((&repo, &created_worktree_incarnations)),
+    )
+}
+
+const PAUSED_AWAITING_HUMAN_STATE_VERSION: u32 = 1;
+
+pub(super) fn paused_awaiting_human_state_path(revisions_count: usize) -> PathBuf {
+    PathBuf::from(format!(
+        "pause/awaiting-human-state-r{revisions_count}.json"
+    ))
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PausedAwaitingHumanRunState {
+    pub(super) schema_version: u32,
+    pub(super) run_id: String,
+    pub(super) plan: SupervisorPlan,
+    pub(super) requested_plan: SupervisorPlan,
+    pub(super) dynamic_o1_expansion: super::dynamic_replan::DynamicO1ExpansionPolicy,
+    pub(super) run_budget_config: SupervisorBudgetConfig,
+    pub(super) run_budget_max_duration_seconds: Option<u64>,
+    pub(super) assignment_schedule: Vec<AssignmentScheduleEntry>,
+    pub(super) runtime: SupervisorRuntime,
+    pub(super) max_concurrent_children: usize,
+    pub(super) admission_policy_input: SupervisorAdmissionPolicyInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resolved_routing_policy:
+        Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
+    pub(super) paused_report: SupervisorFinalReport,
+    pub(super) usage_samples: Vec<RoleUsageSample>,
+    pub(super) candidate_inspections: BTreeMap<String, SupervisorCandidateInspection>,
+    pub(super) command_records: Vec<CommandRunRecord>,
+    pub(super) selection_decisions: Vec<SupervisorSelectionEvent>,
+    pub(super) budget_degradations: Vec<BudgetDegradationRecord>,
+    pub(super) assignment_effort_bindings: Vec<AssignmentEffortBinding>,
+    pub(super) created_worktree_incarnations:
+        Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
+    pub(super) preclaim_parked_assignment_ids: BTreeSet<String>,
+}
+
+fn load_verified_paused_awaiting_human_state(
+    artifact_writer: &ArtifactRunWriter,
+    run_id: &RunId,
+    pause: &AwaitingHumanPauseSnapshot,
+    revisions_count: usize,
+) -> Result<PausedAwaitingHumanRunState> {
+    let rel_path = paused_awaiting_human_state_path(revisions_count);
+    let raw = artifact_writer
+        .read_optional_authenticated(&rel_path, MAX_SUPERVISOR_REPORT_BYTES)?
+        .with_context(|| {
+            format!(
+                "authenticated paused awaiting-human state {} is missing for run '{}'",
+                rel_path.display(),
+                run_id.as_str()
+            )
+        })?;
+    let observed_sha = crate::artifacts::state_auth::sha256_hex(&raw);
+    if observed_sha != pause.paused_state_sha256 {
+        bail!(
+            "paused awaiting-human state {} SHA-256 mismatch (expected {}, observed {})",
+            rel_path.display(),
+            pause.paused_state_sha256,
+            observed_sha
+        );
+    }
+    let state: PausedAwaitingHumanRunState =
+        serde_json::from_slice(&raw).context("parse paused awaiting-human run state")?;
+    if state.schema_version != PAUSED_AWAITING_HUMAN_STATE_VERSION {
+        bail!(
+            "unsupported paused awaiting-human state schema_version {}",
+            state.schema_version
+        );
+    }
+    if state.run_id != run_id.as_str() {
+        bail!(
+            "paused awaiting-human state run_id '{}' does not match target run '{}'",
+            state.run_id,
+            run_id.as_str()
+        );
+    }
+    if state.paused_report.escalation_records != pause.escalation_records {
+        bail!(
+            "paused awaiting-human state escalation_records disagree with authenticated checkpoint"
+        );
+    }
+    Ok(state)
+}
+
+/// Finalizes a paused `AwaitingHuman` Run when every awaiting-human escalation
+/// proposal has an authenticated `Reject` decision and no new O1 dispatch is needed.
+pub(super) fn finalize_paused_run_from_rejections(
+    repo: &Path,
+    run_id: &RunId,
+    checkpoint: &mut SupervisorCheckpointWriter,
+    snapshot: &SupervisorCheckpointSnapshot,
+) -> Result<SupervisorFinalReport> {
+    let pause = snapshot
+        .awaiting_human_pause
+        .as_ref()
+        .context("run is not paused in AwaitingHuman")?;
+    let awaiting_ids = super::escalation::awaiting_human_proposal_ids(&pause.escalation_records);
+    let missing: Vec<String> = awaiting_ids
+        .iter()
+        .filter(|id| !pause.recorded_decisions.contains_key(*id))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "cannot finalize paused run '{}': awaiting-human escalation(s) still lack recorded operator decisions: {}",
+            run_id.as_str(),
+            missing.join(", ")
+        );
+    }
+    let mut artifact_writer = ArtifactRunWriter::reopen_unfinalized(repo, &pause.artifact)?;
+    let paused_state = load_verified_paused_awaiting_human_state(
+        &artifact_writer,
+        run_id,
+        pause,
+        snapshot.plan_revisions.len(),
+    )?;
+    let mut ledger =
+        super::escalation::RunEscalationLedger::from_records(pause.escalation_records.clone())?;
+    for proposal_id in &awaiting_ids {
+        let decision = pause
+            .recorded_decisions
+            .get(proposal_id)
+            .with_context(|| format!("missing decision for '{proposal_id}'"))?;
+        match &decision.action {
+            super::escalation::OperatorEscalationAction::Reject { rationale } => {
+                ledger.reject(proposal_id, rationale.clone())?;
+            }
+            super::escalation::OperatorEscalationAction::ApproveReplan { .. } => {
+                bail!(
+                    "proposal '{proposal_id}' has an ApproveReplan decision and requires runner-backed same-run continuation"
+                );
+            }
+        }
+    }
+    if ledger.has_unresolved() {
+        bail!(
+            "cannot finalize paused run '{}': unresolved escalation(s) remain ({})",
+            run_id.as_str(),
+            ledger.unresolved_proposal_ids().join(", ")
+        );
+    }
+
+    let mut report = paused_state.paused_report;
+    report.escalation_records = ledger.records();
+    report.findings.retain(|finding| {
+        !finding
+            .message
+            .starts_with("run-scoped closure invariant failed: unresolved escalation proposal(s)")
+    });
+    let publishable = report.runtime != SupervisorRuntime::Fake
+        && report.release_errors.is_empty()
+        && report.semantic_release_errors.is_empty()
+        && report.environment_failures.is_empty()
+        && report.breaker_trip.is_none()
+        && report
+            .orchestrator_reports
+            .iter()
+            .all(|r| !report_failed(r));
+    report.success = true;
+    report.publishable = publishable;
+    report.accepted = publishable;
+    report.rejected = false;
+    report.status = ReviewStatus::Succeeded;
+    report.run_lifecycle = SupervisorRunLifecycle::Finalized;
+    report.remaining_risk = if publishable {
+        "none".to_string()
+    } else {
+        nonpublishable_success_guidance(report.runtime)
+            .0
+            .to_string()
+    };
+    report.next_safe_action = if publishable {
+        "review the finalized run report and merge approved worktrees".to_string()
+    } else {
+        nonpublishable_success_guidance(report.runtime)
+            .1
+            .to_string()
+    };
+
+    let mut orchestration_journal = initialize_orchestration_event_journal(repo, run_id, None);
+    if let Some(journal) = orchestration_journal.as_mut() {
+        let _ = journal.append(
+            &mut artifact_writer,
+            "supervisor",
+            None,
+            OrchestrationRole::Supervisor,
+            OrchestrationEventKind::Status,
+            json!({
+                "status": "awaiting_human_resolved",
+                "resolved_via": "operator_rejections",
+                "rejected_proposal_ids": awaiting_ids,
+            }),
+        );
+    }
+    let binding = artifact_writer.resume_binding()?;
+    checkpoint.scheduler_closed(
+        binding,
+        report
+            .run_budget
+            .clone()
+            .unwrap_or_else(|| snapshot.run_budget.clone()),
+    )?;
+    persist_supervisor_final_report_with_post_retirement(
+        report,
+        &mut orchestration_journal,
+        artifact_writer,
+        Some(checkpoint),
+        Some(crate::artifacts::ArtifactScratchQuiescence::Verified),
+        || Ok(()),
+        Some((repo, &paused_state.created_worktree_incarnations)),
+    )
+}
+
+/// Resumes a paused `AwaitingHuman` Run in the exact same Run after authenticated
+/// operator decisions have been recorded, admitting and executing only the
+/// newly human-approved dynamic O1 department(s) (never re-running completed
+/// earlier waves) and finalizing the same Run cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resume_supervisor_run_with_runner_and_creation(
+    repo: &Path,
+    run_id: RunId,
+    options: SupervisorRunOptions,
+    execution_runtime: SupervisorExecutionRuntime,
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    runtime_model_catalog: RuntimeModelCatalogAcquisition,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorFinalReport> {
+    let repo = discover_repo_root(repo)?;
+    let (mut checkpoint_writer, snapshot) = open_supervisor_checkpoint_for_resume(&repo, &run_id)?;
+    let pause = snapshot.awaiting_human_pause.clone().with_context(|| {
+        format!(
+            "run '{}' is not currently paused in AwaitingHuman",
+            run_id.as_str()
+        )
+    })?;
+    let awaiting_ids = super::escalation::awaiting_human_proposal_ids(&pause.escalation_records);
+    let missing: Vec<String> = awaiting_ids
+        .iter()
+        .filter(|id| !pause.recorded_decisions.contains_key(*id))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "cannot resume paused run '{}': awaiting-human escalation(s) still lack recorded operator decisions: {}",
+            run_id.as_str(),
+            missing.join(", ")
+        );
+    }
+    let manager = WorktreeManager::new(&repo);
+    let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
+    snapshot.verify_completed_worktrees(&manager)?;
+
+    let has_any_approve = awaiting_ids.iter().any(|id| {
+        matches!(
+            pause.recorded_decisions.get(id).map(|d| &d.action),
+            Some(super::escalation::OperatorEscalationAction::ApproveReplan { .. })
+        )
+    });
+    if !has_any_approve {
+        return finalize_paused_run_from_rejections(
+            &repo,
+            &run_id,
+            &mut checkpoint_writer,
+            &snapshot,
+        );
+    }
+
+    let mut artifact_writer = ArtifactRunWriter::reopen_unfinalized(&repo, &pause.artifact)?;
+    let paused_state = load_verified_paused_awaiting_human_state(
+        &artifact_writer,
+        &run_id,
+        &pause,
+        snapshot.plan_revisions.len(),
+    )?;
+    let _routing_policy_guard = crate::selection::routing_policy::bind_routing_policy(
+        paused_state.resolved_routing_policy.clone(),
+    )?;
+    seal_successful_preflight_decisions(&paused_state.selection_decisions, None)?;
+    let run_dir = artifact_writer.run_dir().to_path_buf();
+    let dirs = RunDirs::for_writer(&artifact_writer);
+    super::messaging_bridge::recover_supervisor_messaging_session(&run_dir)
+        .context("supervisor messaging recovery failed on awaiting-human resume")?;
+
+    let runtime_model_catalog = runtime_model_catalog
+        .map_err(|failure| anyhow!("runtime model catalog unavailable on resume: {failure:?}"))?;
+
+    let mut plan = paused_state.plan.clone();
+    let mut requested_plan = paused_state.requested_plan.clone();
+    let mut assignment_schedule = paused_state.assignment_schedule.clone();
+    let max_concurrent_children = paused_state.max_concurrent_children;
+    let runtime = paused_state.runtime;
+    let budget_config = paused_state.run_budget_config.clone();
+    let paused_budget_report = paused_state
+        .paused_report
+        .run_budget
+        .clone()
+        .unwrap_or_else(|| snapshot.run_budget.clone());
+    let budget_ledger = RunBudgetLedger::from_paused_report(
+        budget_config.limits,
+        options.budget_overrides,
+        paused_state.run_budget_max_duration_seconds,
+        options.budget_max_duration_seconds,
+        &paused_budget_report,
+    )
+    .context("failed to restore cumulative run budget ledger from paused report")?;
+    let mut live_escalation_ledger =
+        super::escalation::RunEscalationLedger::from_records(pause.escalation_records.clone())?;
+    let completed_set: BTreeSet<String> = snapshot.completed_assignments.iter().cloned().collect();
+    let mut dynamic_controller =
+        super::dynamic_replan::DynamicO1ExpansionController::from_resumed_state(
+            paused_state.dynamic_o1_expansion.clone(),
+            plan.max_child_assignments,
+            plan.max_depth,
+            &plan.assignments,
+            snapshot.plan_revisions.clone(),
+            completed_set,
+        )?;
+
+    let mut plan_metadata = SupervisorPlanMetadata {
+        run_budget: budget_config.clone(),
+        run_budget_max_duration_seconds: paused_state.run_budget_max_duration_seconds,
+        assignment_schedule: assignment_schedule.clone(),
+        dynamic_o1_expansion: Some(paused_state.dynamic_o1_expansion.clone()),
+        ..SupervisorPlanMetadata::default()
+    };
+
+    let sync_store = SyncStore::open(&repo)?;
+    let semantic_store = SemanticIntentStore::open(&repo)?;
+    let field_guide_store = FieldGuideStore::open(&repo, FieldGuideLimits::default())
+        .context("failed to open authenticated field guide for resumed supervise run")?;
+    let field_guide = SupervisorFieldGuidePrompt::from_store(&field_guide_store)?;
+    let mut orchestration_journal =
+        initialize_orchestration_event_journal(&repo, &run_id, options.parent_node.as_deref());
+    let primary_run_baseline = Some(supervisor_primary_worktree_snapshot(
+        &repo,
+        execution_runtime,
+    )?);
+    let existing_ids = manager
+        .list()?
+        .into_iter()
+        .map(|record| record.name)
+        .collect::<BTreeSet<_>>();
+    let assessment_runtime =
+        preclaim_assessment_runtime(runtime, execution_runtime, worktree_creation);
+    let preclaim_evidence = supervisor_preclaim_run_evidence(&repo, runtime, assessment_runtime);
+
+    // Apply all authenticated operator decisions for AwaitingHuman proposals.
+    let mut approved_triggers = Vec::new();
+    let mut approved_assignments = Vec::new();
+    let mut approval_tokens = Vec::new();
+    let next_round = dynamic_controller.next_revision_number()?;
+    let mut known_ids = dynamic_controller.tracked_assignment_ids();
+    let mut ordinal = 0usize;
+    for proposal_id in &awaiting_ids {
+        let decision = pause
+            .recorded_decisions
+            .get(proposal_id)
+            .with_context(|| format!("missing decision for '{proposal_id}'"))?;
+        let record = live_escalation_ledger
+            .get(proposal_id)
+            .with_context(|| format!("missing ledger record for '{proposal_id}'"))?
+            .clone();
+        decision.validate_for(run_id.as_str(), &record)?;
+        match &decision.action {
+            super::escalation::OperatorEscalationAction::Reject { rationale } => {
+                live_escalation_ledger.reject(proposal_id, rationale.clone())?;
+            }
+            super::escalation::OperatorEscalationAction::ApproveReplan { .. } => {
+                ordinal = ordinal.saturating_add(1);
+                let synthesized = super::dynamic_replan::synthesize_human_approved_o1_assignment(
+                    next_round,
+                    ordinal,
+                    &record.proposal,
+                    decision,
+                    &known_ids,
+                )?;
+                known_ids.insert(synthesized.id.clone());
+                approval_tokens.push(decision.approval_evidence_token());
+                approved_triggers.push(proposal_id.clone());
+                approved_assignments.push(synthesized);
+            }
+        }
+    }
+
+    // Verify messaging capacity & cumulative budget headroom before admitting human-approved wave.
+    let required_messaging_identities = approved_assignments
+        .iter()
+        .map(|assignment| 1usize.saturating_add(assignment.worker_assignments.len()))
+        .fold(0usize, usize::saturating_add);
+    if let Some(remaining_capacity) =
+        super::messaging_bridge::remaining_messaging_credential_capacity(&run_dir)?
+    {
+        if required_messaging_identities > remaining_capacity {
+            bail!(
+                "human-approved O1 wave requires {required_messaging_identities} messaging credential(s), exceeding remaining session capacity ({remaining_capacity})"
+            );
+        }
+    }
+    let budget_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+        &budget_ledger,
+        &budget_config,
+        &plan,
+        runtime,
+        &[],
+        &paused_state.selection_decisions,
+    );
+    let remaining_budget_ok = budget_headroom.allows_wave(approved_assignments.len());
+    let combined_evidence = approval_tokens.join("; ");
+    let rationale = format!(
+        "O2 supervisor admitted {} human-approved O1 department(s) in revision {} upon same-run resume ({})",
+        approved_assignments.len(),
+        next_round,
+        combined_evidence,
+    );
+    let admission = dynamic_controller.admit_o1_expansion(
+        AgentRole::Supervisor,
+        approved_triggers,
+        approved_assignments,
+        rationale,
+        &mut live_escalation_ledger,
+        remaining_budget_ok,
+        Some(&combined_evidence),
+    )?;
+    let (admitted_revision, admitted_assignments) = match admission {
+        super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+            revision,
+            admitted_assignments,
+        } => (revision, admitted_assignments),
+        super::dynamic_replan::DynamicO1AdmissionOutcome::RequiresHumanApproval { reason } => {
+            bail!("human-approved O1 expansion could not be admitted on resume: {reason}");
+        }
+    };
+
+    let start_index = plan.assignments.len();
+    let added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry> = admitted_assignments
+        .iter()
+        .enumerate()
+        .map(|(offset, assignment)| DynamicAssignmentCheckpointEntry {
+            assignment_id: assignment.id.clone(),
+            index: start_index + offset,
+            claim_paths: assignment.assigned_paths.clone(),
+        })
+        .collect();
+
+    let mut progress = SchedulerProgress::new_with_selection_state(
+        plan.assignments.len(),
+        max_concurrent_children,
+        None,
+        runtime,
+    )?;
+    progress
+        .budget_degradation
+        .policy
+        .initial_selector_decisions = paused_state.selection_decisions.clone();
+    progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
+    progress.prepared_preclaim_evidence = Some(preclaim_evidence);
+    // Mark prior completed Wave 0 assignments as already completed so dependency
+    // edges referencing Wave 0 prerequisites evaluate as Ready without re-running them.
+    let prior_reports_by_id: BTreeMap<&str, &OrchestratorReviewReport> = paused_state
+        .paused_report
+        .orchestrator_reports
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    for (idx, assignment) in plan.assignments.iter().enumerate() {
+        if let Some(prior) = prior_reports_by_id.get(assignment.id.as_str()) {
+            progress.indexed_outcomes[idx] = Some(AssignmentExecutionOutcome {
+                report: Some((*prior).clone()),
+                ..AssignmentExecutionOutcome::default()
+            });
+        }
+    }
+    let mut wave_pending = BTreeSet::new();
+    let cloned_for_requested = admitted_assignments.clone();
+    let applied_revision = apply_admitted_o1_plan_revision(
+        &mut plan,
+        &mut assignment_schedule,
+        &mut progress,
+        &mut wave_pending,
+        super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+            revision: admitted_revision,
+            admitted_assignments,
+        },
+    )?
+    .context("admitted human-approved revision missing after apply")?;
+    requested_plan.assignments.extend(cloned_for_requested);
+
+    checkpoint_writer.plan_revision_admitted(&applied_revision, &added_checkpoint_entries)?;
+    super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+        &run_dir,
+        applied_revision.revision,
+        &plan.assignments[start_index..],
+    )?;
+
+    let mut prepared_semantic_assignments: Vec<PreparedSemanticAssignment> = plan
+        .assignments
+        .iter()
+        .map(|_| PreparedSemanticAssignment::default())
+        .collect();
+    if max_concurrent_children > 1 {
+        let new_semantic = prepare_semantic_warn_assignments_slice(
+            &semantic_store,
+            &plan,
+            &assignment_schedule,
+            start_index,
+        )?;
+        for (slot, val) in prepared_semantic_assignments[start_index..]
+            .iter_mut()
+            .zip(new_semantic)
+        {
+            *slot = val;
+        }
+    }
+
+    let mut autonomy_kpi_collector = AutonomyKpiCollector::default();
+    let mut collected = CollectedAssignmentOutcomes {
+        preclaim_parked_assignment_ids: paused_state.preclaim_parked_assignment_ids.clone(),
+        ..CollectedAssignmentOutcomes::default()
+    };
+    collected
+        .selection_decisions
+        .extend(paused_state.selection_decisions.clone());
+    collected
+        .usage_samples
+        .extend(paused_state.usage_samples.clone());
+    collected
+        .candidate_inspections
+        .extend(paused_state.candidate_inspections.clone());
+    collected
+        .command_records
+        .extend(paused_state.command_records.clone());
+    collected
+        .created_worktree_incarnations
+        .extend(paused_state.created_worktree_incarnations.clone());
+    collected.plan_revisions = snapshot.plan_revisions.clone();
+
+    let consultant = SupervisorConsultantPlan::default();
+    let assignment_metadata = AssignmentMetadata::new();
+    let cancellation = ProcessCancellation::new();
+    let mut dynamic_escalation_failed = false;
+
+    let scheduler_result = {
+        let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut artifact_writer,
+            journal: &mut orchestration_journal,
+            autonomy_kpis: &mut autonomy_kpi_collector,
+            checkpoint: Some(&mut checkpoint_writer),
+        });
+        record_shared_orchestration_event(
+            &shared_artifacts,
+            "supervisor",
+            None,
+            OrchestrationRole::Supervisor,
+            OrchestrationEventKind::Status,
+            json!({
+                "status": "awaiting_human_resumed",
+                "revision": applied_revision.revision,
+                "trigger_proposal_ids": applied_revision.trigger_proposal_ids,
+                "added_o1_assignment_ids": applied_revision.added_o1_assignment_ids,
+            }),
+        )?;
+        record_shared_orchestration_event(
+            &shared_artifacts,
+            "supervisor",
+            None,
+            OrchestrationRole::Supervisor,
+            OrchestrationEventKind::Status,
+            json!({
+                "status": "plan_revision_admitted",
+                "revision": applied_revision.revision,
+                "trigger_proposal_ids": applied_revision.trigger_proposal_ids,
+                "added_o1_assignment_ids": applied_revision.added_o1_assignment_ids,
+                "added_dependency_edges": applied_revision.added_dependency_edges,
+            }),
+        )?;
+        if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+            let mut new_decisions = Vec::new();
+            for index in start_index..plan.assignments.len() {
+                let decision = preclaim_assignment(
+                    &shared_artifacts,
+                    &plan.assignments[index],
+                    &requested_plan.assignments,
+                    evidence,
+                )?;
+                if !decision.allows_path_claim() {
+                    collected
+                        .preclaim_parked_assignment_ids
+                        .insert(decision.assignment_id.clone());
+                }
+                new_decisions.push(decision);
+            }
+            for decision in new_decisions {
+                progress.push_preclaim_decision(decision);
+            }
+        }
+        let semantic_block_gate = SemanticBlockGate::default();
+        let serial_semantic_warn_intents = Mutex::new(Vec::<(usize, SemanticIntent)>::new());
+        let mut scheduler_result = Ok(());
+        loop {
+            let completed_wave_indices = wave_pending.clone();
+            let wave_result = {
+                let scheduler_context = AssignmentSchedulerContext {
+                    plan: &plan,
+                    requested_plan: &requested_plan,
+                    budget_config: &budget_config,
+                    consultant: &consultant,
+                    assignment_metadata: &assignment_metadata,
+                    evidence_only_reaudit: None,
+                    options: &options,
+                    repo: &repo,
+                    run_dir: &run_dir,
+                    dirs: &dirs,
+                    execution_runtime,
+                    execution_target: None,
+                    worktree_creation,
+                    manager: &manager,
+                    existing_ids: &existing_ids,
+                    sync_store: &sync_store,
+                    semantic_store: &semantic_store,
+                    prepared_semantic_assignments: &prepared_semantic_assignments,
+                    assignment_schedule: &assignment_schedule,
+                    field_guide: &field_guide,
+                    artifacts: &shared_artifacts,
+                    budget_ledger: &budget_ledger,
+                    runtime_model_catalog: &runtime_model_catalog,
+                    external_runner,
+                    release_per_assignment: true,
+                };
+                if max_concurrent_children == 1 {
+                    run_serial_assignment_schedule_for_pending(
+                        &scheduler_context,
+                        &mut progress,
+                        &cancellation,
+                        &serial_semantic_warn_intents,
+                        wave_pending,
+                    )
+                } else {
+                    run_concurrent_assignment_schedule_for_pending(
+                        &scheduler_context,
+                        &mut progress,
+                        &cancellation,
+                        &semantic_block_gate,
+                        wave_pending,
+                    )
+                }
+            };
+            let wave_aborted = completed_wave_indices.iter().any(|idx| {
+                progress
+                    .indexed_outcomes
+                    .get(*idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|outcome| outcome.requires_scheduler_abort())
+            });
+            let allow_new_expansion = wave_result.is_ok()
+                && !wave_aborted
+                && !progress.budget_prevented_dispatch
+                && !progress.breaker_prevented_admission
+                && !cancellation.is_cancelled();
+            let headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                &budget_ledger,
+                &budget_config,
+                &plan,
+                runtime,
+                &progress.budget_degradation.policy.selector_decisions,
+                &progress
+                    .budget_degradation
+                    .policy
+                    .initial_selector_decisions,
+            );
+            let remaining_capacity = if allow_new_expansion {
+                super::messaging_bridge::remaining_messaging_credential_capacity(&run_dir)?
+            } else {
+                None
+            };
+            let wave_eval = evaluate_live_o2_dynamic_replan_wave(
+                &completed_wave_indices,
+                &mut plan,
+                &mut requested_plan,
+                &mut assignment_schedule,
+                &mut progress,
+                &mut dynamic_controller,
+                &mut live_escalation_ledger,
+                allow_new_expansion,
+                headroom,
+                remaining_capacity,
+                false,
+                false,
+            )?;
+            dynamic_escalation_failed |= wave_eval.escalation_ingestion_failed;
+            if wave_result.is_err() {
+                scheduler_result = wave_result;
+                break;
+            }
+            let Some(next_rev) = wave_eval.admitted_revision else {
+                break;
+            };
+            let next_start = prepared_semantic_assignments.len();
+            {
+                let mut guard = shared_artifacts
+                    .lock()
+                    .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                    checkpoint
+                        .plan_revision_admitted(&next_rev, &wave_eval.added_checkpoint_entries)?;
+                }
+            }
+            super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                &run_dir,
+                next_rev.revision,
+                &plan.assignments[next_start..],
+            )?;
+            record_shared_orchestration_event(
+                &shared_artifacts,
+                "supervisor",
+                None,
+                OrchestrationRole::Supervisor,
+                OrchestrationEventKind::Status,
+                json!({
+                    "status": "plan_revision_admitted",
+                    "revision": next_rev.revision,
+                    "trigger_proposal_ids": next_rev.trigger_proposal_ids,
+                    "added_o1_assignment_ids": next_rev.added_o1_assignment_ids,
+                    "added_dependency_edges": next_rev.added_dependency_edges,
+                }),
+            )?;
+            for _ in next_start..plan.assignments.len() {
+                prepared_semantic_assignments.push(PreparedSemanticAssignment::default());
+            }
+            wave_pending = wave_eval.admitted_indices;
+        }
+        scheduler_result
+    };
+
+    let achieved_concurrency = progress.concurrency.finish();
+    let budget_prevented_dispatch = progress.budget_prevented_dispatch;
+    let mut budget_degradations = paused_state.budget_degradations;
+    budget_degradations.append(&mut progress.budget_degradation.records);
+    let mut assignment_effort_bindings = paused_state.assignment_effort_bindings;
+    assignment_effort_bindings.append(&mut progress.budget_degradation.assignment_effort_bindings);
+    let breaker_prevented_admission = progress.breaker_prevented_admission;
+    let circuit_breaker_trip = progress.circuit_breaker_trip;
+    collected.escalation_ledger = live_escalation_ledger;
+    collected.assignment_execution_failed |= dynamic_escalation_failed;
+    collected
+        .plan_revisions
+        .append(&mut progress.plan_revisions);
+
+    // Collect Wave 0 + Wave 1+ outcomes without losing prior Wave 0 reports.
+    let fatal_errors =
+        collect_indexed_assignment_outcomes(progress.indexed_outcomes, true, &mut collected);
+    let mut run_result = scheduler_result;
+    if run_result.is_ok() {
+        if let Some(error) = fatal_errors.into_iter().next() {
+            run_result = Err(anyhow!("{error}"));
+        }
+    }
+    plan_metadata.assignment_schedule = assignment_schedule.clone();
+    if let Err(error) = &run_result {
+        collected.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: format!("{error:#}"),
+            paths: Vec::new(),
+        });
+    }
+    let mut resource_cleanup = SchedulerResourceCleanup {
+        sync_store: Some(&sync_store),
+        semantic_store: Some(&semantic_store),
+        resources: CollectedSchedulerResources::take_from(&mut collected),
+        release_skipped_per_assignment_on_error: true,
+    };
+    let planned_scheduler_resources = planned_collected_scheduler_resources(
+        resource_cleanup.sync_store,
+        resource_cleanup.semantic_store,
+        &resource_cleanup.resources,
+    )?;
+    let ReleasedSchedulerResources {
+        released_claims,
+        release_errors,
+        released_semantic_intents,
+        semantic_release_errors,
+    } = planned_scheduler_resources.clone();
+    let final_primary_integrity_failed = match primary_run_baseline.as_ref() {
+        Some(baseline) => match supervisor_primary_worktree_snapshot(&repo, execution_runtime) {
+            Ok(final_snap) => {
+                if final_snap.inspection_problem().is_some() {
+                    true
+                } else {
+                    !primary_integrity_changes(baseline, &final_snap).is_empty()
+                }
+            }
+            Err(_) => true,
+        },
+        None => true,
+    };
+    let (run_budget_report, budget_accounting_failed) = match budget_ledger.report() {
+        Ok(report) => (Some(report), false),
+        Err(_) => (None, true),
+    };
+    collected.usage_incomplete |= budget_accounting_failed
+        || run_budget_report
+            .as_ref()
+            .is_some_and(|report| !report.usage_complete);
+    let autonomy_kpis =
+        autonomy_kpi_collector.report(orchestration_journal_observable(&orchestration_journal));
+    let breaker_tripped = circuit_breaker_trip.is_some() && breaker_prevented_admission;
+    let supervisor_breaker_trip = circuit_breaker_trip.map(|trip| SupervisorBreakerTrip {
+        reason: trip.reason,
+        window: trip.window,
+        autonomy_kpis: autonomy_kpis.clone(),
+        recovery_guidance: BREAKER_RECOVERY_GUIDANCE.to_string(),
+    });
+    let environment_failures =
+        aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
+    let failed = run_result.is_err()
+        || !release_errors.is_empty()
+        || !semantic_release_errors.is_empty()
+        || collected.assignment_execution_failed
+        || budget_prevented_dispatch
+        || budget_accounting_failed
+        || collected.external_containment_failed
+        || final_primary_integrity_failed
+        || breaker_tripped
+        || !environment_failures.is_empty()
+        || collected.orchestrator_reports.iter().any(report_failed);
+    let success = !failed;
+    let usage_complete = !collected.usage_incomplete;
+    let pause_again = !failed && collected.escalation_ledger.has_awaiting_human();
+    let pause_again_inputs = pause_again.then(|| {
+        (
+            collected.usage_samples.clone(),
+            collected.candidate_inspections.clone(),
+            collected.command_records.clone(),
+            collected.selection_decisions.clone(),
+            collected.preclaim_parked_assignment_ids.clone(),
+            budget_degradations.clone(),
+            assignment_effort_bindings.clone(),
+        )
+    });
+    let RoleUsageAggregation {
+        reports: mut role_usage,
+        lens_reports: review_lens_usage,
+        total_usage,
+        total_cost_usd: observed_total_cost_usd,
+        lens_total_usage: review_lens_total_usage,
+        lens_total_cost_usd: observed_review_lens_total_cost_usd,
+    } = role_usage_report(&plan, std::mem::take(&mut collected.usage_samples))?;
+    let total_cost_usd =
+        finalize_supervisor_cost(usage_complete, &mut role_usage, observed_total_cost_usd);
+    let review_lens_total_cost_usd = usage_complete
+        .then_some(observed_review_lens_total_cost_usd)
+        .flatten();
+    let bloated_file_flags = accepted_bloated_file_flags(&collected.orchestrator_reports);
+    let decomposition_candidates =
+        accepted_decomposition_candidates(&collected.orchestrator_reports);
+    let (assignment_traceability, runtime_coverage_gaps) = supervisor_assignment_traceability(
+        &plan,
+        &plan_metadata,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+    );
+    let mut coverage_gaps = plan_metadata.coverage_gaps.clone();
+    coverage_gaps.extend(runtime_coverage_gaps);
+    let sandbox_denials = aggregate_sandbox_denials(&collected.command_records);
+    let external_containment_failed = collected.external_containment_failed;
+    let created_worktree_incarnations =
+        std::mem::take(&mut collected.created_worktree_incarnations);
+    let mut final_report = build_supervisor_final_report(SupervisorFinalReportConstruction {
+        plan: &plan,
+        runtime_model_catalog: Some(&runtime_model_catalog),
+        max_concurrent_children,
+        admission_policy_input: paused_state.admission_policy_input.clone(),
+        achieved_concurrency,
+        has_multiple_independent_assignment_scopes: has_multiple_independent_assignment_scopes(
+            &assignment_schedule,
+            &plan_metadata,
+        ),
+        run_id: run_id.clone(),
+        report_plan_file: paused_state.paused_report.plan_file.clone(),
+        report_run_dir: paused_state.paused_report.run_dir.clone(),
+        runtime,
+        execution_runtime,
+        success,
+        run_budget_report,
+        budget_degradations,
+        assignment_effort_bindings,
+        evidence_only_reaudit: None,
+        role_usage,
+        review_lens_usage,
+        review_lens_total_usage,
+        review_lens_total_cost_usd,
+        total_usage,
+        total_cost_usd,
+        usage_complete,
+        environment_failures,
+        sandbox_denials,
+        collected,
+        this_run_attempt_rows: load_this_run_attempt_cost_rows(artifact_writer.run_dir()),
+        bloated_file_flags,
+        decomposition_candidates,
+        assignment_traceability,
+        coverage_gaps,
+        supervisor_breaker_trip,
+        autonomy_kpis,
+        released_claims,
+        release_errors,
+        released_semantic_intents,
+        semantic_release_errors,
+        external_containment_failed,
+        final_primary_integrity_failed,
+        budget_prevented_dispatch,
+        budget_accounting_failed,
+        breaker_tripped,
+        field_guide_mutation_failed: false,
+    });
+    if let Some(profile) = final_report.role_economics_profile.as_mut() {
+        profile.resolved_objective_profile = paused_state
+            .paused_report
+            .role_economics_profile
+            .as_ref()
+            .and_then(|prior| prior.resolved_objective_profile.clone());
+    }
+    if pause_again && super::escalation::has_awaiting_human(&final_report.escalation_records) {
+        if let Some((
+            paused_usage_samples,
+            paused_candidate_inspections,
+            paused_command_records,
+            paused_selection_decisions,
+            paused_preclaim_parked_assignment_ids,
+            paused_budget_degradations,
+            paused_assignment_effort_bindings,
+        )) = pause_again_inputs
+        {
+            let released = resource_cleanup.release();
+            if released != planned_scheduler_resources {
+                bail!(
+                    "awaiting-human re-pause cleanup differed from planned resources: planned={planned_scheduler_resources:?}, observed={released:?}"
+                );
+            }
+            let awaiting =
+                super::escalation::awaiting_human_proposal_ids(&final_report.escalation_records);
+            final_report.run_lifecycle = SupervisorRunLifecycle::Resumable;
+            final_report.next_safe_action = format!(
+                "record authenticated human decisions for awaiting-human escalation(s) [{}] with `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` and then resume the same run",
+                awaiting.join(", "),
+                final_report.run_id.as_str(),
+            );
+            let next_paused = PausedAwaitingHumanRunState {
+                schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
+                run_id: final_report.run_id.as_str().to_string(),
+                plan,
+                requested_plan,
+                dynamic_o1_expansion: paused_state.dynamic_o1_expansion,
+                run_budget_config: budget_config,
+                run_budget_max_duration_seconds: paused_state.run_budget_max_duration_seconds,
+                assignment_schedule,
+                runtime,
+                max_concurrent_children,
+                admission_policy_input: paused_state.admission_policy_input,
+                resolved_routing_policy: paused_state.resolved_routing_policy,
+                paused_report: final_report.clone(),
+                usage_samples: paused_usage_samples,
+                candidate_inspections: paused_candidate_inspections,
+                command_records: paused_command_records,
+                selection_decisions: paused_selection_decisions,
+                budget_degradations: paused_budget_degradations,
+                assignment_effort_bindings: paused_assignment_effort_bindings,
+                created_worktree_incarnations,
+                preclaim_parked_assignment_ids: paused_preclaim_parked_assignment_ids,
+            };
+            let rel_path = paused_awaiting_human_state_path(final_report.plan_revisions.len());
+            let mut bytes = serde_json::to_vec_pretty(&next_paused)?;
+            bytes.push(b'\n');
+            if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
+                bail!(
+                    "paused awaiting-human state {} exceeds {} byte limit",
+                    rel_path.display(),
+                    MAX_SUPERVISOR_REPORT_BYTES
+                );
+            }
+            let sha = crate::artifacts::state_auth::sha256_hex(&bytes);
+            artifact_writer.write_bytes(
+                &rel_path,
+                &bytes,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            if let Some(journal) = orchestration_journal.as_mut() {
+                let _ = journal.append(
+                    &mut artifact_writer,
+                    "supervisor",
+                    None,
+                    OrchestrationRole::Supervisor,
+                    OrchestrationEventKind::Status,
+                    json!({
+                        "status": "awaiting_human",
+                        "awaiting_human_proposal_ids": awaiting,
+                        "paused_state_sha256": sha,
+                    }),
+                );
+            }
+            let post_binding = artifact_writer.resume_binding()?;
+            checkpoint_writer.awaiting_human_paused(
+                post_binding,
+                final_report
+                    .run_budget
+                    .clone()
+                    .context("missing budget report on re-pause")?,
+                &final_report.escalation_records,
+                sha,
+            )?;
+            return Ok(final_report);
+        }
+    }
+
+    let binding = artifact_writer.resume_binding()?;
+    checkpoint_writer.scheduler_closed(
+        binding,
+        final_report
+            .run_budget
+            .clone()
+            .context("run budget accounting missing at resumed scheduler close")?,
+    )?;
+    persist_supervisor_final_report_with_post_retirement(
+        final_report,
+        &mut orchestration_journal,
+        artifact_writer,
+        Some(&mut checkpoint_writer),
+        (!external_containment_failed)
+            .then_some(crate::artifacts::ArtifactScratchQuiescence::Verified),
+        || {
+            let released = resource_cleanup.release();
+            if released != planned_scheduler_resources {
+                bail!(
+                    "resumed scheduler cleanup differed from planned resources: planned={planned_scheduler_resources:?}, observed={released:?}"
                 );
             }
             Ok(())
@@ -12402,7 +13596,7 @@ mod selection_policy_tests {
         ))
     }
 
-    fn automatic_provenance() -> Result<crate::selection::SelectionProvenance> {
+    pub(super) fn automatic_provenance() -> Result<crate::selection::SelectionProvenance> {
         automatic_selection_fixture()?
             .2
             .into_iter()
@@ -18212,6 +19406,8 @@ mod run_scoped_replan_scheduler_tests {
                 &budget_config,
                 &plan,
                 SupervisorRuntime::Fake,
+                &[],
+                &[],
             );
             assert!(headroom.has_hard_cost_ceiling);
             assert_eq!(headroom.remaining_hard_cost_usd, Some(0.50));
@@ -18244,9 +19440,69 @@ mod run_scoped_replan_scheduler_tests {
                 &budget_config,
                 &unpriced_plan,
                 SupervisorRuntime::Fake,
+                &[],
+                &[],
             );
             assert!(unpriced_headroom.per_o1_estimated_cost_usd.is_none());
             assert!(!unpriced_headroom.allows_wave(1));
+
+            // Automatic / omitted role_models resolve via selector_decisions / initial_selector_decisions.
+            let mut auto_plan = plan.clone();
+            auto_plan.role_models.clear();
+            auto_plan.review_lenses[0].backend = ReviewLensBackendConfig::Model {
+                backend_id: "default-lens".to_string(),
+                model: "automatic".to_string(),
+                model_provider: None,
+                reasoning_effort: None,
+            };
+            let no_selector_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                &ledger_budget,
+                &budget_config,
+                &auto_plan,
+                SupervisorRuntime::Fake,
+                &[],
+                &[],
+            );
+            assert!(
+                no_selector_headroom.per_o1_estimated_cost_usd.is_none(),
+                "automatic role_models with no selector decision must still fail closed"
+            );
+            assert!(!no_selector_headroom.allows_wave(1));
+
+            let base_prov =
+                crate::supervise::scheduler::selection_policy_tests::automatic_provenance()?;
+            let make_sel = |role: AgentRole, model: &str| {
+                let mut prov = base_prov.clone();
+                if let Some(choice) = prov.choice.as_mut() {
+                    choice.candidate.model = model.to_string();
+                }
+                SupervisorSelectionEvent {
+                    assignment_id: None,
+                    parent_assignment_id: None,
+                    attempt: 0,
+                    role,
+                    primary_cause: SupervisorSelectionEventCause::Initial,
+                    provenance: prov,
+                }
+            };
+            let initial_sel = vec![
+                make_sel(AgentRole::ChildOrchestrator, "fake-o1"),
+                make_sel(AgentRole::Auditor, "fake-auditor"),
+            ];
+            let selector_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                &ledger_budget,
+                &budget_config,
+                &auto_plan,
+                SupervisorRuntime::Fake,
+                &[],
+                &initial_sel,
+            );
+            let sel_est = selector_headroom
+                .per_o1_estimated_cost_usd
+                .expect("selector-resolved cost estimate");
+            assert!((sel_est - 0.30).abs() < 1e-9, "got {sel_est}");
+            assert!(selector_headroom.allows_wave(1));
+            assert!(!selector_headroom.allows_wave(2));
 
             // End-to-end wave evaluation refuses a 2-O1 wave into AwaitingHuman under $0.50 cap.
             let mut requested_plan = plan.clone();

@@ -3361,6 +3361,7 @@ fn run_supervise_command(
             }
             Ok(())
         }
+        SuperviseSubcommand::ResolveEscalation(args) => run_resolve_escalation(args),
         SuperviseSubcommand::Collect(args) => {
             let report = supervise::collect_supervisor_run(args.repo, RunId::new(&args.run_id)?)?;
             print_query_report(&report, args.json)?;
@@ -3448,6 +3449,9 @@ enum SuperviseSubcommand {
     Status(StatusSuperviseArgs),
     /// Resume safe finalization from an authenticated scheduler checkpoint.
     Resume(ResumeSuperviseArgs),
+    /// Record an authenticated operator decision (approve or reject) for a paused AwaitingHuman escalation.
+    #[command(name = "resolve-escalation")]
+    ResolveEscalation(ResolveEscalationArgs),
     /// Collect the durable supervisor final report.
     Collect(CollectSuperviseArgs),
     /// File a redacted defect issue for a finished run that did not succeed.
@@ -4034,6 +4038,103 @@ struct ResumeSuperviseArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum EscalationDecisionKindArg {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Args)]
+struct ResolveEscalationArgs {
+    /// Paused run identifier containing the AwaitingHuman escalation.
+    #[arg(long)]
+    run_id: String,
+    /// Target escalation proposal_id inside the paused run.
+    #[arg(long)]
+    proposal_id: String,
+    /// Operator decision: approve dynamic O1 replan or reject the escalation.
+    #[arg(long, value_enum)]
+    decision: EscalationDecisionKindArg,
+    /// Operator identity recorded as human-approval provenance.
+    #[arg(long)]
+    decided_by: String,
+    /// Concise approval or disposition note recorded in the authenticated checkpoint.
+    #[arg(long)]
+    note: String,
+    /// Rejection rationale (required when --decision reject).
+    #[arg(long)]
+    rationale: Option<String>,
+    /// Optional repo-relative scope path override (repeatable, allowed only with --decision approve).
+    #[arg(long = "override-path")]
+    override_paths: Vec<PathBuf>,
+    /// Optional bounded operator guidance appended to the synthesized O1 task (approve only).
+    #[arg(long)]
+    guidance: Option<String>,
+    /// Optional expected SHA-256 of the canonical escalation proposal to pin operator review.
+    #[arg(long)]
+    proposal_sha256: Option<String>,
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_resolve_escalation(args: ResolveEscalationArgs) -> Result<()> {
+    let run_id = RunId::new(&args.run_id)?;
+    let awaiting = supervise::inspect_supervisor_awaiting_human(&args.repo, run_id.clone())?;
+    let record = awaiting
+        .iter()
+        .find(|entry| entry.proposal.proposal_id == args.proposal_id)
+        .with_context(|| {
+            format!(
+                "no AwaitingHuman escalation proposal '{}' found in run '{}'",
+                args.proposal_id,
+                run_id.as_str()
+            )
+        })?;
+    let computed_sha = record.proposal.canonical_sha256()?;
+    if let Some(expected_sha) = args.proposal_sha256.as_deref() {
+        if expected_sha != computed_sha {
+            bail!(
+                "--proposal-sha256 '{}' does not match authenticated proposal digest '{}'",
+                expected_sha,
+                computed_sha
+            );
+        }
+    }
+    let action = match args.decision {
+        EscalationDecisionKindArg::Approve => {
+            if args.rationale.is_some() {
+                bail!("--rationale is only valid with --decision reject");
+            }
+            supervise::OperatorEscalationAction::ApproveReplan {
+                override_paths: args.override_paths,
+                additional_guidance: args.guidance,
+            }
+        }
+        EscalationDecisionKindArg::Reject => {
+            if !args.override_paths.is_empty() || args.guidance.is_some() {
+                bail!("--override-path and --guidance are only valid with --decision approve");
+            }
+            let rationale = args.rationale.unwrap_or_else(|| args.note.clone());
+            supervise::OperatorEscalationAction::Reject { rationale }
+        }
+    };
+    let decision = supervise::OperatorEscalationDecision {
+        schema_version: supervise::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+        run_id: run_id.as_str().to_string(),
+        proposal_id: args.proposal_id,
+        proposal_sha256: computed_sha,
+        decided_by: args.decided_by,
+        approval_note: args.note,
+        action,
+    };
+    let receipt = supervise::record_supervisor_escalation_decision(&args.repo, decision)?;
+    print_query_report(&receipt, args.json)
 }
 
 #[derive(Debug, Args)]
@@ -10220,6 +10321,75 @@ mod cli_integration_tests {
             br#"{"access_token":"expired","expiry_date":1000,"refresh_token":"present"}"#,
         )?;
         assert!(antigravity_local_auth_present_at(with_oauth.path(), now));
+        Ok(())
+    }
+
+    #[test]
+    fn supervise_resolve_escalation_cli_parses_approve_and_reject_flags() -> Result<()> {
+        let approve_cli = Cli::try_parse_from([
+            "mars",
+            "supervise",
+            "resolve-escalation",
+            "--run-id",
+            "run-1",
+            "--proposal-id",
+            "esc-arch",
+            "--decision",
+            "approve",
+            "--decided-by",
+            "owner",
+            "--note",
+            "Approved for bounded scope",
+            "--override-path",
+            "src/auth.rs",
+            "--guidance",
+            "Keep changes minimal",
+            "--json",
+        ])?;
+        match approve_cli.command {
+            Command::Supervise(cmd) => match cmd.command {
+                SuperviseSubcommand::ResolveEscalation(args) => {
+                    assert_eq!(args.run_id, "run-1");
+                    assert_eq!(args.proposal_id, "esc-arch");
+                    assert!(matches!(args.decision, EscalationDecisionKindArg::Approve));
+                    assert_eq!(args.decided_by, "owner");
+                    assert_eq!(args.note, "Approved for bounded scope");
+                    assert_eq!(args.override_paths, vec![PathBuf::from("src/auth.rs")]);
+                    assert_eq!(args.guidance.as_deref(), Some("Keep changes minimal"));
+                    assert!(args.json);
+                }
+                other => panic!("expected ResolveEscalation, got {other:?}"),
+            },
+            other => panic!("expected Supervise, got {other:?}"),
+        }
+
+        let reject_cli = Cli::try_parse_from([
+            "mars",
+            "supervise",
+            "resolve-escalation",
+            "--run-id",
+            "run-1",
+            "--proposal-id",
+            "esc-defer",
+            "--decision",
+            "reject",
+            "--decided-by",
+            "owner",
+            "--note",
+            "Defer",
+            "--rationale",
+            "Out of scope",
+        ])?;
+        match reject_cli.command {
+            Command::Supervise(cmd) => match cmd.command {
+                SuperviseSubcommand::ResolveEscalation(args) => {
+                    assert!(matches!(args.decision, EscalationDecisionKindArg::Reject));
+                    assert_eq!(args.rationale.as_deref(), Some("Out of scope"));
+                }
+                other => panic!("expected ResolveEscalation, got {other:?}"),
+            },
+            other => panic!("expected Supervise, got {other:?}"),
+        }
         Ok(())
     }
 }
