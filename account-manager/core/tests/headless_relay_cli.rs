@@ -560,6 +560,66 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
     assert!(codex_allowed.status.success(), "{codex_allowed:?}");
     assert_clean(&codex_allowed, &sandbox);
 
+    // Workspace Gemini settings (`<cwd>/.gemini/settings.json`, distinct from
+    // `$HOME/.gemini`) are refused directly and via symlinks while unrelated
+    // documents in `<cwd>` succeed.
+    let workspace_dir = sandbox.home.path().join("workspace");
+    let workspace_gemini_dir = workspace_dir.join(".gemini");
+    std::fs::create_dir_all(&workspace_gemini_dir).expect("mkdir workspace/.gemini");
+    let workspace_gemini_settings = workspace_gemini_dir.join("settings.json");
+    let workspace_rules = workspace_dir.join("workspace-rules.json");
+    std::fs::write(
+        &workspace_gemini_settings,
+        r#"{"schemaVersion":1,"rules":[]}"#,
+    )
+    .expect("write");
+    std::fs::write(&workspace_rules, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+    let mut cmd_ws_gemini = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        workspace_gemini_settings.to_str().expect("utf8"),
+        "--relay-settings",
+        settings_arg,
+    ]);
+    cmd_ws_gemini.current_dir(&workspace_dir);
+    let ws_gemini = cmd_ws_gemini.output().expect("run cam-relay");
+    assert_failure_for(&ws_gemini, 1, FORBIDDEN_DOC_ERR, "workspace-gemini");
+    assert_clean(&ws_gemini, &sandbox);
+
+    #[cfg(unix)]
+    {
+        let link = workspace_dir.join("linked-workspace-gemini.json");
+        std::os::unix::fs::symlink(&workspace_gemini_settings, &link).expect("symlink");
+        let mut cmd_link = sandbox.command(&[
+            "--check-config",
+            "--route-rules",
+            link.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ]);
+        cmd_link.current_dir(&workspace_dir);
+        let ws_gemini_link = cmd_link.output().expect("run cam-relay");
+        assert_failure_for(
+            &ws_gemini_link,
+            1,
+            FORBIDDEN_DOC_ERR,
+            "workspace-gemini-link",
+        );
+        assert_clean(&ws_gemini_link, &sandbox);
+    }
+
+    let mut cmd_ws_allowed = sandbox.command(&[
+        "--check-config",
+        "--route-rules",
+        workspace_rules.to_str().expect("utf8"),
+        "--relay-settings",
+        settings_arg,
+    ]);
+    cmd_ws_allowed.current_dir(&workspace_dir);
+    let ws_allowed = cmd_ws_allowed.output().expect("run cam-relay");
+    assert!(ws_allowed.status.success(), "{ws_allowed:?}");
+    assert_clean(&ws_allowed, &sandbox);
+
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
     // directories cleanly inside the sandbox.
     #[cfg(unix)]
