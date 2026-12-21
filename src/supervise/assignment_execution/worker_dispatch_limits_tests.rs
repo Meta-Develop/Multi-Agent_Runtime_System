@@ -606,6 +606,7 @@ fn qualification_mode(
     let result = if stop_while_waiting {
         dispatch_with_exhausting_sibling(&context, &mut outcome, &preflight, prepared)?
     } else {
+        let mut budget_policy = context.budget_policy.clone();
         super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
             &context,
             &mut outcome,
@@ -613,7 +614,7 @@ fn qualification_mode(
             run_id.as_str(),
             1,
             prepared,
-            &context.budget_policy,
+            &mut budget_policy,
             1,
             &dirs.schemas.join("orchestrator-review-report.schema.json"),
             &dirs.schemas.join("worker-report.schema.json"),

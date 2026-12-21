@@ -63,6 +63,7 @@ const OAUTH_REMOVED_AUTH_ENVIRONMENT: &[&str] = &[
 ];
 
 type OAuthCompleter = fn(&Path) -> Result<()>;
+type QuotaRunner = fn(&Path) -> std::io::Result<Vec<u8>>;
 
 /// `None` is production and reads process state. `Some` is a hermetic test
 /// context: every environment-derived value must come from injected fields.
@@ -83,6 +84,8 @@ pub struct GeminiCliAdapter {
     test_program: Option<PathBuf>,
     /// Test seam that writes isolated OAuth files and never opens a browser.
     oauth_completer: Option<OAuthCompleter>,
+    /// Optional injectable Code Assist `retrieveUserQuota` probe (stays offline in tests unless set).
+    quota_runner: Option<QuotaRunner>,
     /// Hermetic login-service tests: honour cancel via async watch only.
     #[doc(hidden)]
     test_oauth_watch_cancel_driver: bool,
@@ -115,8 +118,15 @@ impl GeminiCliAdapter {
             home: Some(home),
             test_program: None,
             oauth_completer: None,
+            quota_runner: None,
             test_oauth_watch_cancel_driver: false,
         }
+    }
+
+    /// Inject a hermetic `retrieveUserQuota` response runner for offline tests.
+    pub fn with_quota_runner(mut self, runner: QuotaRunner) -> Self {
+        self.quota_runner = Some(runner);
+        self
     }
 
     /// Fully injected constructor for integration fixtures. It deliberately
@@ -142,6 +152,7 @@ impl GeminiCliAdapter {
             }),
             test_program: None,
             oauth_completer: None,
+            quota_runner: None,
             test_oauth_watch_cancel_driver: false,
         }
     }
@@ -183,6 +194,7 @@ impl GeminiCliAdapter {
             }),
             test_program: self.test_program.clone(),
             oauth_completer: self.oauth_completer,
+            quota_runner: self.quota_runner,
             test_oauth_watch_cancel_driver: self.test_oauth_watch_cancel_driver,
         }
     }
@@ -518,6 +530,7 @@ impl GeminiCliAdapter {
             is_stored: false,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         })
     }
 
@@ -616,6 +629,7 @@ impl ProviderAdapter for GeminiCliAdapter {
                     is_stored: true,
                     is_incomplete: !complete,
                     expires_at: self.stored_oauth_expiry(stored),
+                    account_incarnation: Some(stored.account_incarnation.clone()),
                 }
             })
             .collect();
@@ -643,6 +657,7 @@ impl ProviderAdapter for GeminiCliAdapter {
                 is_stored: false,
                 is_incomplete: false,
                 expires_at: None,
+                account_incarnation: None,
             });
         }
         Ok(accounts)
@@ -758,9 +773,52 @@ impl ProviderAdapter for GeminiCliAdapter {
     }
 
     fn quota(&self) -> Result<Vec<crate::model::QuotaSnapshot>> {
-        // Published limits do not establish a local usage signal; none was
-        // observed (`docs/research/gemini-cli.md` section 6).
-        Ok(Vec::new())
+        let Some(runner) = self.quota_runner else {
+            // No local quota file exists without a live Code Assist call (`docs/research/gemini-cli.md` §6).
+            return Ok(Vec::new());
+        };
+        let home =
+            self.home.clone().or_else(home_dir).ok_or_else(|| {
+                config_read("home directory is unavailable for Gemini quota probe")
+            })?;
+        let bytes = runner(&home).map_err(|error| {
+            config_read(format!("Gemini quota probe failed ({})", error.kind()))
+        })?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| config_read("Gemini quota probe returned invalid JSON"))?;
+        parse_gemini_user_quota_response(
+            LIVE_OAUTH_ACCOUNT_ID,
+            &payload,
+            time::OffsetDateTime::now_utc(),
+        )
+        .map_err(config_read)
+    }
+
+    fn quota_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<Vec<crate::model::QuotaSnapshot>> {
+        let Some(runner) = self.quota_runner else {
+            return Ok(Vec::new());
+        };
+        self.validate_metadata(account)?;
+        if account.material != StoredAccountMaterial::VendorHome {
+            return Ok(Vec::new());
+        }
+        let home = self.managed_home(account)?;
+        let bytes = runner(&home).map_err(|error| {
+            config_read(format!("Gemini quota probe failed ({})", error.kind()))
+        })?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| config_read("Gemini quota probe returned invalid JSON"))?;
+        parse_gemini_user_quota_response(&account.id, &payload, time::OffsetDateTime::now_utc())
+            .map_err(config_read)
     }
 
     fn observe_auth_for_account(
@@ -814,6 +872,79 @@ impl ProviderAdapter for GeminiCliAdapter {
             _ => Ok(CategoryObservation::unavailable()),
         }
     }
+}
+
+/// Parse an authenticated Code Assist `retrieveUserQuota` response (`docs/research/gemini-cli.md` §6).
+///
+/// Only buckets with an explicit, valid `remainingFraction` in `0.0..=1.0` are accepted;
+/// client-synthesized placeholders (such as `limit = 100` without `remainingFraction`) are ignored.
+pub fn parse_gemini_user_quota_response(
+    account_id: &str,
+    payload: &serde_json::Value,
+    captured_at: time::OffsetDateTime,
+) -> std::result::Result<Vec<crate::model::QuotaSnapshot>, String> {
+    use crate::model::{QuotaSnapshot, QuotaSource};
+    use time::format_description::well_known::Rfc3339;
+
+    let captured_at_str = captured_at
+        .format(&Rfc3339)
+        .map_err(|_| "failed to format capture timestamp".to_string())?;
+    let Some(buckets) = payload.get("buckets").and_then(serde_json::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+
+    let mut snapshots = Vec::new();
+    for bucket in buckets {
+        let Some(object) = bucket.as_object() else {
+            return Err("Gemini retrieveUserQuota bucket must be an object".to_string());
+        };
+        let Some(remaining_fraction) = object
+            .get("remainingFraction")
+            .and_then(serde_json::Value::as_f64)
+        else {
+            continue;
+        };
+        if !remaining_fraction.is_finite() || !(0.0..=1.0).contains(&remaining_fraction) {
+            return Err(
+                "Gemini retrieveUserQuota remainingFraction must be within 0.0..=1.0".to_string(),
+            );
+        }
+        let utilization = ((1.0 - remaining_fraction).clamp(0.0, 1.0)) as f32;
+        let model = object
+            .get("modelId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let window_label = object
+            .get("tokenType")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let resets_at = match object.get("resetTime").filter(|v| !v.is_null()) {
+            Some(raw) => {
+                let text = raw.as_str().ok_or_else(|| {
+                    "Gemini retrieveUserQuota resetTime must be a string".to_string()
+                })?;
+                time::OffsetDateTime::parse(text, &Rfc3339)
+                    .map_err(|_| "Gemini retrieveUserQuota resetTime is not RFC3339".to_string())?;
+                Some(text.to_owned())
+            }
+            None => None,
+        };
+        snapshots.push(QuotaSnapshot {
+            account_id: account_id.to_owned(),
+            model,
+            utilization,
+            window_label,
+            resets_at,
+            captured_at: captured_at_str.clone(),
+            source: QuotaSource::Api,
+            account_incarnation: None,
+        });
+    }
+    Ok(snapshots)
 }
 
 #[derive(Clone, Default)]
@@ -1060,7 +1191,7 @@ fn same_location(left: &Path, right: &Path) -> bool {
 /// first. Unless `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` is explicitly present, its
 /// sibling `system-defaults.json` is the defaults source. Relative overrides
 /// are interpreted from the exact child cwd, as Node file I/O would do.
-fn resolve_system_settings_paths(
+pub(crate) fn resolve_system_settings_paths(
     cwd: &Path,
     settings_override: Option<&std::ffi::OsStr>,
     defaults_override: Option<&std::ffi::OsStr>,

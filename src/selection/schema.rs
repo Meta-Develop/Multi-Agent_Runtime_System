@@ -202,6 +202,7 @@ fn runtime_pool_state() -> Value {
         "entitlement_capacity_units" => nonnegative_integer(),
         "entitlement_remaining_units" => nonnegative_integer(),
         "pool_pressure_basis_points" => basis_points(),
+        "reset_remaining_basis_points" => nullable(basis_points()),
         "observed_consumption_units" => nonnegative_integer(),
         "marginal_cost_microunits" => nonnegative_integer(),
         "exhausted" => json!({"type": "boolean"}),
@@ -277,7 +278,7 @@ fn resolved_routing_objective_profile() -> Value {
 }
 
 fn selector_calibration() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "name" => nonempty_string(),
         "version" => positive_integer(),
         "effective_date" => date(),
@@ -289,7 +290,11 @@ fn selector_calibration() -> Value {
         "entitlement_scarcity_full_cost_microunits" => nonnegative_integer(),
         "retry_penalty_microunits" => nonnegative_integer(),
         "degrade_effort_rank_penalty_microunits" => nonnegative_integer(),
-    )
+    );
+    schema["properties"]["omission_risk_full_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["reward_hack_risk_full_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
+    schema
 }
 
 fn class_fit_prior() -> Value {
@@ -325,7 +330,7 @@ fn one_shot_environment_fallback() -> Value {
 }
 
 fn model_prior() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "runtime" => nonempty_string(),
         "model" => nonempty_string(),
         "observed_on" => date(),
@@ -347,7 +352,10 @@ fn model_prior() -> Value {
         "class_fit" => array(class_fit_prior()),
         "authority_evidence" => array(authority_evidence_prior()),
         "one_shot_environment_fallbacks" => array(one_shot_environment_fallback()),
-    )
+    );
+    schema["properties"]["omission_risk_bp"] = basis_points();
+    schema["properties"]["reward_hack_risk_bp"] = basis_points();
+    schema
 }
 
 fn public_benchmark_row() -> Value {
@@ -375,6 +383,9 @@ fn public_benchmark_snapshot() -> Value {
         "task_classes" => set(nonempty_string()),
         "rows" => array(public_benchmark_row()),
     );
+    schema["properties"]["dimension"] = enum_schema(&["task_quality", "completeness", "integrity"]);
+    schema["properties"]["weight_bp"] = json!({"type": "integer", "minimum": 1, "maximum": 10_000});
+    schema["properties"]["calibration_only"] = json!({"type": "boolean"});
     schema["properties"]["reference_lane"] = nullable(candidate_key());
     schema["properties"]["max_age_days"] = json!({"type": "integer", "minimum": 1, "maximum": 90});
     schema
@@ -427,6 +438,8 @@ fn outcome_record() -> Value {
     );
     schema["properties"]["assignment_shape_identity"] = assignment_shape_identity();
     schema["properties"]["pricing"] = array(crate::supervise::outcome_charge_schema_value());
+    schema["properties"]["quality_failure_mode"] =
+        nullable(enum_schema(&["omission", "reward_hack", "other"]));
     schema
 }
 
@@ -448,13 +461,20 @@ fn environment_rejection_state() -> Value {
 }
 
 fn dynamic_signals() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "retry_count" => nonnegative_integer(),
         "budget_signal" => enum_schema(&["continue", "degrade", "owner_escalation"]),
         "previous_choice" => nullable(candidate_key()),
         "previous_catalog_digest" => nullable(json!({"type": "string", "pattern": "^[0-9a-f]{64}$"})),
         "environment_rejections" => array(environment_rejection_state()),
-    )
+    );
+    schema["properties"]["prior_failed_choices"] = array(candidate_key());
+    schema["properties"]["review_author_runtime"] = nullable(json!({
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^\\S(.*\\S)?$"
+    }));
+    schema
 }
 
 fn selection_input() -> Value {
@@ -625,7 +645,7 @@ fn candidate_switch_cost_evidence() -> Value {
 }
 
 fn score_breakdown() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "posterior_quality_basis_points" => basis_points(),
         "authority_quality_basis_points" => nullable(basis_points()),
         "expected_total_cost_per_accepted_task_microunits" => nonnegative_integer(),
@@ -655,7 +675,10 @@ fn score_breakdown() -> Value {
         "human_review_adjustment_microunits" => nonnegative_integer(),
         "total_adjustment_microunits" => nonnegative_integer(),
         "total_score_microunits" => nonnegative_integer(),
-    )
+    );
+    schema["properties"]["trait_risk_cost_microunits"] = nonnegative_integer();
+    schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
+    schema
 }
 
 fn candidate_evaluation() -> Value {
@@ -970,7 +993,7 @@ pub(crate) fn accepted_task_cost_lane_schema_value(role: Value) -> Value {
 }
 
 pub(crate) fn selection_event_schema_value() -> Value {
-    strict_object!(
+    let mut schema = strict_object!(
         "assignment_id" => nullable(nonempty_string()),
         "attempt" => nonnegative_integer(),
         "role" => enum_schema(&[
@@ -978,7 +1001,9 @@ pub(crate) fn selection_event_schema_value() -> Value {
         ]),
         "primary_cause" => enum_schema(&["initial", "debug_override", "budget_degrade", "retry"]),
         "provenance" => selection_provenance_schema_value(),
-    )
+    );
+    schema["properties"]["parent_assignment_id"] = nullable(nonempty_string());
+    schema
 }
 
 #[cfg(test)]
@@ -1006,22 +1031,36 @@ mod tests {
                         let properties =
                             object["properties"].as_object().expect("object properties");
                         let required = object["required"].as_array().expect("object required");
-                        let optional = if path == "$/properties/provenance" {
+                        let optional = if path == "$" {
+                            &["parent_assignment_id"][..]
+                        } else if path == "$/properties/provenance" {
                         &["outcome_history", "operator_prior_data", "routing_policy"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input" {
                         &["assignment_shape_identity"][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/outcomes/items" {
-                        &["assignment_shape_identity", "pricing"][..]
+                        &["assignment_shape_identity", "pricing", "quality_failure_mode"][..]
                     } else if path
                         == "$/properties/provenance/properties/normalized_input/properties/catalogs/items/properties/models/items"
                     {
                         &["access"][..]
                     } else if path == "$/properties/provenance/properties/candidate_set/items" {
                         &["loaded_policy_evidence"][..]
+                    } else if path == "$/properties/provenance/properties/candidate_set/items/properties/score/oneOf/0" {
+                        &["trait_risk_cost_microunits", "cross_family_audit_discount_microunits"][..]
+                    } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
+                        &["prior_failed_choices", "review_author_runtime"][..]
                     } else if path == priors_path {
                         &["public_benchmarks", "public_benchmarks_evaluated_on"][..]
+                    } else if path == format!("{priors_path}/properties/objective_profiles/items") {
+                        &[
+                            "omission_risk_full_cost_microunits",
+                            "reward_hack_risk_full_cost_microunits",
+                            "cross_family_audit_discount_microunits",
+                        ][..]
+                    } else if path == format!("{priors_path}/properties/models/items") {
+                        &["omission_risk_bp", "reward_hack_risk_bp"][..]
                     } else if path == benchmark_path {
-                        &["reference_lane", "max_age_days"][..]
+                        &["dimension", "weight_bp", "calibration_only", "reference_lane", "max_age_days"][..]
                     } else if path == benchmark_row_path {
                         &["requested_effort", "cost_per_task_microunits"][..]
                     } else if path == policy_path {

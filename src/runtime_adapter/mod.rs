@@ -5,6 +5,7 @@
 //! protocols can be added behind this boundary without making the supervisor's
 //! runtime selection a vendor enum again.
 
+pub(crate) mod antigravity;
 mod capabilities;
 pub(crate) mod claude;
 pub mod cursor;
@@ -132,6 +133,9 @@ pub enum RuntimeId {
     #[serde(rename = "vibe")]
     #[value(name = "vibe")]
     Vibe,
+    #[serde(rename = "antigravity")]
+    #[value(name = "antigravity", alias = "agy")]
+    Antigravity,
 }
 
 /// Common launch boundary implemented by every subprocess runtime adapter.
@@ -361,6 +365,7 @@ pub fn adapter_for(id: AdapterId) -> Box<dyn AgentRuntimeAdapter> {
         AdapterId::GeminiCli => Box::new(GeminiAdapter::from_environment()),
         AdapterId::DeepSeek => Box::new(DeepSeekAdapter::from_environment()),
         AdapterId::Vibe => Box::new(VibeAdapter::from_environment()),
+        AdapterId::Antigravity => Box::new(AntigravityAdapter::from_environment()),
     }
 }
 
@@ -410,6 +415,29 @@ impl AgentRuntimeAdapter for VibeAdapter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityAdapter {
+    config: RuntimeAdapterConfig,
+}
+
+impl AntigravityAdapter {
+    pub fn from_environment() -> Self {
+        Self {
+            config: RuntimeAdapterConfig::from_adapter_environment(AdapterId::Antigravity),
+        }
+    }
+}
+
+impl AgentRuntimeAdapter for AntigravityAdapter {
+    fn adapter_id(&self) -> AdapterId {
+        AdapterId::Antigravity
+    }
+
+    fn config(&self) -> &RuntimeAdapterConfig {
+        &self.config
+    }
+}
+
 impl RuntimeId {
     pub const fn as_str(self) -> &'static str {
         AdapterId::from_runtime(self).as_str()
@@ -430,6 +458,29 @@ impl RuntimeId {
     /// Non-Codex, non-Fake subprocess CLIs launched through the adapter boundary.
     pub const fn is_adapter_subprocess(self) -> bool {
         !matches!(self, Self::Codex | Self::Fake)
+    }
+
+    /// Runtimes that support verified read-only `source_inputs` Researcher launches
+    /// under MARS outer confinement (with Codex additionally verifying its inner sandbox).
+    /// Whether this runtime supports read-only `Researcher` execution under
+    /// strict Linux read-only containment (`assignment_execution.rs`).
+    pub const fn supports_researcher_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Codex
+                | Self::GeminiCli
+                | Self::DeepSeek
+                | Self::Antigravity
+                | Self::ClaudeCode
+                | Self::Vibe
+        )
+    }
+
+    pub const fn supports_researcher_source_inputs(self) -> bool {
+        matches!(
+            self,
+            Self::Codex | Self::ClaudeCode | Self::Vibe | Self::Antigravity
+        )
     }
 }
 
@@ -677,13 +728,14 @@ impl RuntimeAdapterConfig {
                 OutputCaptureMode::Stdout,
                 false,
             ),
+            AdapterId::Antigravity => (
+                Self::antigravity_immutable_argument_template(),
+                OutputCaptureMode::Stdout,
+                false,
+            ),
             AdapterId::Codex | AdapterId::Fake => (Vec::new(), OutputCaptureMode::default(), false),
         };
-        let binary = if adapter == AdapterId::ClaudeCode {
-            claude::CLAUDE_NATIVE_EXECUTABLE
-        } else {
-            adapter.default_binary()
-        };
+        let binary = adapter.default_binary();
         Self {
             binary: Some(PathBuf::from(binary)),
             argument_template: template,
@@ -737,6 +789,7 @@ impl RuntimeAdapterConfig {
             AdapterId::ClaudeCode => config.restore_immutable_claude_descriptor(),
             AdapterId::DeepSeek => config.restore_immutable_deepseek_descriptor(),
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
+            AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
             _ => {}
         }
         Ok(config)
@@ -780,6 +833,7 @@ impl RuntimeAdapterConfig {
             AdapterId::ClaudeCode => config.restore_immutable_claude_descriptor(),
             AdapterId::DeepSeek => config.restore_immutable_deepseek_descriptor(),
             AdapterId::Vibe => config.restore_immutable_vibe_descriptor(),
+            AdapterId::Antigravity => config.restore_immutable_antigravity_descriptor(),
             _ => {}
         }
         config
@@ -801,10 +855,116 @@ impl RuntimeAdapterConfig {
         self.feed_prompt_on_stdin = false;
     }
 
+    pub(crate) fn antigravity_immutable_argument_template() -> Vec<String> {
+        vec![
+            "--mode".into(),
+            "plan".into(),
+            "--sandbox".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--no-server".into(),
+            "--model".into(),
+            "{model}".into(),
+            "--print".into(),
+            "{prompt_text}".into(),
+        ]
+    }
+
+    pub(crate) fn antigravity_writable_argument_template() -> Vec<String> {
+        vec![
+            "--mode".into(),
+            "accept-edits".into(),
+            "--sandbox".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--no-server".into(),
+            "--model".into(),
+            "{model}".into(),
+            "--print".into(),
+            "{prompt_text}".into(),
+        ]
+    }
+
+    pub(crate) fn with_antigravity_writable_template(mut self) -> Self {
+        self.argument_template = Self::antigravity_writable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+        self
+    }
+
+    fn restore_immutable_antigravity_descriptor(&mut self) {
+        self.argument_template = Self::antigravity_immutable_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+    }
+
+    /// Verify that an Antigravity launch config still matches the immutable
+    /// read-only plan/sandbox contract (only the executable path may differ).
+    pub(crate) fn validate_immutable_antigravity_read_only_descriptor(&self) -> Result<()> {
+        let mut expected = Self::defaults_for(AdapterId::Antigravity);
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "Antigravity launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
+                 argument template (--mode plan --sandbox), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable read-only Antigravity defaults"
+            );
+        }
+        Ok(())
+    }
+
+    /// Verify that an Antigravity launch config still matches the immutable
+    /// writable accept-edits/sandbox contract (only the executable path may differ).
+    pub(crate) fn validate_immutable_antigravity_writable_descriptor(&self) -> Result<()> {
+        let mut expected =
+            Self::defaults_for(AdapterId::Antigravity).with_antigravity_writable_template();
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "Antigravity writable launch contract refused: only MARS_ANTIGRAVITY_BIN may override the adapter; \
+                 argument template (--mode accept-edits --sandbox), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable writable Antigravity defaults"
+            );
+        }
+        Ok(())
+    }
+
+    /// Backwards-compatible alias for read-only descriptor validation.
+    #[allow(dead_code)]
+    pub(crate) fn validate_immutable_antigravity_descriptor(&self) -> Result<()> {
+        self.validate_immutable_antigravity_read_only_descriptor()
+    }
+
+    /// Prove the exact immutable writable Antigravity launch contract for one
+    /// concrete managed child worktree launch. Elevation is per-launch only;
+    /// the static [`RuntimeCapabilities::ANTIGRAVITY`] row stays fail-closed
+    /// and primary-worktree writes remain refused.
+    pub(crate) fn antigravity_writable_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_antigravity_writable_descriptor()?;
+        antigravity::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!(
+                "Antigravity writable launch contract refused: workspace must be an absolute path"
+            );
+        }
+        Ok(RuntimeCapabilities::ANTIGRAVITY_MANAGED)
+    }
+
     fn replace_operator_argument_template(&mut self, adapter: AdapterId, args: &str) {
         if matches!(
             adapter,
-            AdapterId::Grok | AdapterId::ClaudeCode | AdapterId::DeepSeek | AdapterId::Vibe
+            AdapterId::Grok
+                | AdapterId::ClaudeCode
+                | AdapterId::DeepSeek
+                | AdapterId::Vibe
+                | AdapterId::Antigravity
         ) {
             return;
         }
@@ -826,12 +986,93 @@ impl RuntimeAdapterConfig {
     }
 
     fn restore_immutable_claude_descriptor(&mut self) {
-        self.binary = Some(PathBuf::from(claude::CLAUDE_NATIVE_EXECUTABLE));
+        if self
+            .binary
+            .as_deref()
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            self.binary = Some(PathBuf::from(AdapterId::ClaudeCode.default_binary()));
+        }
         self.argument_template = claude::immutable_argument_template();
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
         self.feed_prompt_on_stdin = true;
+    }
+
+    /// Switch a Claude Code adapter descriptor to the immutable read-only
+    /// template (`--tools Read,Glob,Grep --allowedTools Read,Glob,Grep`).
+    pub(crate) fn with_claude_read_only_template(mut self) -> Self {
+        self.argument_template = claude::read_only_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = true;
+        self
+    }
+
+    /// Prove one exact read-only Claude Code launch contract.
+    pub(crate) fn claude_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Option<RuntimeCapabilities> {
+        claude::prove_read_only_launch(self, context)
+    }
+
+    /// Switch a Vibe adapter descriptor to the immutable read-only template
+    /// (`--enabled-tools read_file`, disabling `bash`, `write_file`, `edit`,
+    /// and all subagent tools in headless mode).
+    pub(crate) fn with_vibe_read_only_template(mut self) -> Self {
+        self.argument_template = vibe::read_only_argument_template();
+        self.env_passthrough.clear();
+        self.working_dir_flag = None;
+        self.output_capture = OutputCaptureMode::Stdout;
+        self.feed_prompt_on_stdin = false;
+        self
+    }
+
+    /// Prove the exact immutable read-only Vibe launch contract for one launch.
+    pub(crate) fn vibe_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        let mut expected = Self::defaults_for(AdapterId::Vibe).with_vibe_read_only_template();
+        expected.binary = self.binary.clone();
+        if self != &expected {
+            bail!(
+                "Vibe read-only launch contract refused: only MARS_VIBE_BIN may override the adapter; \
+                 argument template (--enabled-tools read_file), environment passthrough, stdin prompt, \
+                 cwd flag, and output capture must stay at the immutable read-only Vibe defaults"
+            );
+        }
+        vibe::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!("Vibe read-only launch contract refused: workspace must be an absolute path");
+        }
+        Ok(RuntimeCapabilities {
+            writable_workspace: WorkspaceWritability::Unsupported,
+            side_effect_confinement: SideEffectConfinement::Verified,
+            ..RuntimeCapabilities::VIBE
+        })
+    }
+
+    pub(crate) fn antigravity_read_only_launch_contract(
+        &self,
+        context: &LaunchContext<'_>,
+    ) -> Result<RuntimeCapabilities> {
+        self.validate_immutable_antigravity_read_only_descriptor()?;
+        antigravity::validate_model(context.model)?;
+        if !context.cwd.is_absolute() {
+            bail!(
+                "Antigravity read-only launch contract refused: workspace must be an absolute path"
+            );
+        }
+        Ok(RuntimeCapabilities {
+            writable_workspace: WorkspaceWritability::Unsupported,
+            side_effect_confinement: SideEffectConfinement::Verified,
+            session_resume: SessionResume::Unsupported,
+            ..RuntimeCapabilities::ANTIGRAVITY
+        })
     }
 
     /// Prove one exact fresh bare Claude managed-Worker invocation. This does
@@ -868,10 +1109,7 @@ impl RuntimeAdapterConfig {
         if !context.cwd.is_absolute() {
             bail!("Vibe launch contract refused: workspace must be an absolute path");
         }
-        Ok(RuntimeCapabilities {
-            side_effect_confinement: SideEffectConfinement::Verified,
-            ..RuntimeCapabilities::VIBE
-        })
+        Ok(RuntimeCapabilities::VIBE_MANAGED)
     }
 
     pub const fn grok_interaction_protocol(&self) -> GrokInteractionProtocol {
@@ -1069,8 +1307,9 @@ impl RuntimeAdapterConfig {
             .argument_template
             .iter()
             .any(|token| token == "{vibe_output_dir}")
+            && self.vibe_launch_contract(context).is_err()
         {
-            self.vibe_launch_contract(context)?;
+            self.vibe_read_only_launch_contract(context)?;
         }
         let values = BTreeMap::from([
             ("prompt", context.prompt.display().to_string()),
@@ -2403,15 +2642,15 @@ mod tests {
 
     #[test]
     fn claude_defaults_match_contained_native_worker_and_feed_prompt_on_stdin() -> Result<()> {
-        let adapter = ClaudeCodeAdapter::from_environment();
+        let adapter = ClaudeCodeAdapter {
+            config: RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode),
+            hosted_callback: None,
+        };
         assert_eq!(adapter.adapter_id(), AdapterId::ClaudeCode);
         assert_eq!(adapter.capabilities(), RuntimeCapabilities::CLAUDE_CODE);
         assert!(!adapter.capabilities().admits_writable_release());
         let config = adapter.config();
-        assert_eq!(
-            config.binary_path(),
-            Path::new(claude::CLAUDE_NATIVE_EXECUTABLE)
-        );
+        assert_eq!(config.binary_path(), Path::new("claude"));
         assert_eq!(config.output_capture, OutputCaptureMode::Stdout);
         assert!(config.feed_prompt_on_stdin);
         assert_eq!(
@@ -2841,7 +3080,7 @@ mod tests {
                 Some("blocking_pre_action_callback != All"),
                 "{id} writable gate must be capability-derived, not vendor-named"
             );
-            let expected = if id == AdapterId::Fake {
+            let expected = if matches!(id, AdapterId::Fake) {
                 "writable_workspace == unsupported"
             } else {
                 "side_effect_confinement != verified"
@@ -2922,12 +3161,8 @@ mod tests {
             assert_eq!(adapter.adapter_id(), id);
             assert_eq!(adapter.capabilities(), id.capabilities());
             assert_eq!(
-                adapter.config().binary_path(),
-                if id == AdapterId::ClaudeCode {
-                    Path::new(claude::CLAUDE_NATIVE_EXECUTABLE)
-                } else {
-                    Path::new(id.default_binary())
-                }
+                RuntimeAdapterConfig::defaults_for(id).binary_path(),
+                Path::new(id.default_binary())
             );
             assert!(
                 !adapter.capabilities().admits_writable_release(),
@@ -2944,17 +3179,11 @@ mod tests {
     fn shared_conformance_suite_covers_every_known_adapter() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let prompt = workspace.path().join("prompt.txt");
+        std::fs::write(&prompt, "conformance prompt")?;
         let output = workspace.path().join("out.txt");
         for adapter in AdapterId::ALL {
             let config = RuntimeAdapterConfig::defaults_for(adapter);
-            assert_eq!(
-                config.binary_path(),
-                if adapter == AdapterId::ClaudeCode {
-                    Path::new(claude::CLAUDE_NATIVE_EXECUTABLE)
-                } else {
-                    Path::new(adapter.default_binary())
-                }
-            );
+            assert_eq!(config.binary_path(), Path::new(adapter.default_binary()));
             assert!(
                 adapter.capabilities().writable_refusal().is_some(),
                 "{adapter} must refuse primary-writable release until a hosted All-callback exists"
@@ -2985,14 +3214,7 @@ mod tests {
                 workspace.path(),
                 &output,
             ))?;
-            assert_eq!(
-                spec.program,
-                PathBuf::from(if adapter == AdapterId::ClaudeCode {
-                    claude::CLAUDE_NATIVE_EXECUTABLE
-                } else {
-                    adapter.default_binary()
-                })
-            );
+            assert_eq!(spec.program, PathBuf::from(adapter.default_binary()));
             assert_eq!(spec.cwd, workspace.path());
         }
         Ok(())
@@ -3007,7 +3229,7 @@ mod tests {
         )
     }
 
-    fn installed_cli_help(binary: &str) -> Option<String> {
+    fn installed_cli_help(binary: impl AsRef<std::ffi::OsStr>) -> Option<String> {
         let output = Command::new(binary).arg("--help").output().ok()?;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -3018,9 +3240,14 @@ mod tests {
         }
     }
 
-    fn require_installed_cli_help(binary: &str) -> String {
-        installed_cli_help(binary)
-            .unwrap_or_else(|| panic!("{VERIFY_INSTALLED_CLIS_ENV}=1 requires `{binary}` on PATH"))
+    fn require_installed_cli_help(binary: impl AsRef<std::ffi::OsStr>) -> String {
+        let binary = binary.as_ref();
+        installed_cli_help(binary).unwrap_or_else(|| {
+            panic!(
+                "{VERIFY_INSTALLED_CLIS_ENV}=1 requires `{}` on PATH",
+                Path::new(binary).display()
+            )
+        })
     }
 
     fn assert_help_contains(help: &str, flags: &[&str], label: &str) {
@@ -3117,6 +3344,131 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_descriptor_ignores_non_bin_env_overrides_and_rejects_mutations() -> Result<()> {
+        let env = [
+            ("MARS_ANTIGRAVITY_BIN", "/usr/local/bin/agy"),
+            (
+                "MARS_ANTIGRAVITY_ARGS",
+                "--dangerously-skip-permissions --print {prompt_text}",
+            ),
+            ("MARS_ANTIGRAVITY_ENV", "SOME_VAR"),
+            ("MARS_ANTIGRAVITY_CWD_FLAG", "--workspace"),
+            ("MARS_ANTIGRAVITY_OUTPUT_CAPTURE", "output_file"),
+            ("MARS_ANTIGRAVITY_STDIN_PROMPT", "1"),
+        ];
+        let lookup = |name: &str| {
+            env.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| (*v).to_string())
+                .ok_or(env::VarError::NotPresent)
+        };
+        let loaded = RuntimeAdapterConfig::try_from_adapter_environment_lookup(
+            AdapterId::Antigravity,
+            lookup,
+        )?;
+        assert_eq!(loaded.binary_path(), Path::new("/usr/local/bin/agy"));
+        assert_eq!(
+            loaded.argument_template,
+            RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+        assert!(loaded.env_passthrough.is_empty());
+        assert_eq!(loaded.working_dir_flag, None);
+        assert_eq!(loaded.output_capture, OutputCaptureMode::Stdout);
+        assert!(!loaded.feed_prompt_on_stdin);
+        loaded.validate_immutable_antigravity_read_only_descriptor()?;
+        assert!(loaded
+            .validate_immutable_antigravity_writable_descriptor()
+            .is_err());
+
+        let writable = loaded.clone().with_antigravity_writable_template();
+        writable.validate_immutable_antigravity_writable_descriptor()?;
+        assert!(writable
+            .validate_immutable_antigravity_read_only_descriptor()
+            .is_err());
+
+        // Mutating argument template to strip --mode plan or --sandbox must fail closed
+        let mut tampered = loaded.clone();
+        tampered.argument_template.retain(|arg| arg != "--sandbox");
+        assert!(tampered
+            .validate_immutable_antigravity_descriptor()
+            .is_err());
+        assert!(tampered
+            .validate_immutable_antigravity_writable_descriptor()
+            .is_err());
+
+        // Rendering valid prompt fixture expands expected immutable argv
+        let workspace = tempfile::tempdir()?;
+        let prompt = workspace.path().join("prompt.txt");
+        std::fs::write(&prompt, "check status")?;
+        let output = workspace.path().join("out.txt");
+        let read_only_caps = loaded.antigravity_read_only_launch_contract(&launch_context(
+            &prompt,
+            Some("gemini-4-carbon-medium"),
+            None,
+            workspace.path(),
+            &output,
+        ))?;
+        assert_eq!(
+            read_only_caps.writable_workspace,
+            WorkspaceWritability::Unsupported
+        );
+        assert_eq!(read_only_caps.session_resume, SessionResume::Unsupported);
+
+        let writable_caps = writable.antigravity_writable_launch_contract(&launch_context(
+            &prompt,
+            Some("gemini-4-carbon-medium"),
+            None,
+            workspace.path(),
+            &output,
+        ))?;
+        assert!(writable_caps.admits_worktree_writable());
+        assert!(!writable_caps.admits_writable_release());
+        assert_eq!(writable_caps.session_resume, SessionResume::Unsupported);
+        assert!(loaded
+            .antigravity_writable_launch_contract(&launch_context(
+                &prompt,
+                Some("gemini-4-carbon-medium"),
+                None,
+                workspace.path(),
+                &output,
+            ))
+            .is_err());
+        assert!(writable
+            .antigravity_writable_launch_contract(&launch_context(
+                &prompt,
+                None,
+                None,
+                workspace.path(),
+                &output,
+            ))
+            .is_err());
+        let spec = loaded.render(&launch_context(
+            &prompt,
+            Some("gemini-4-neon-medium"),
+            None,
+            workspace.path(),
+            &output,
+        ))?;
+        assert_eq!(
+            spec.argv,
+            vec![
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--output-format",
+                "stream-json",
+                "--no-server",
+                "--model",
+                "gemini-4-neon-medium",
+                "--print",
+                "check status",
+            ]
+        );
+        assert_eq!(spec.output_capture, OutputCaptureMode::Stdout);
+        Ok(())
+    }
+
+    #[test]
     fn cursor_template_flags_are_present_in_the_pinned_help_fixture() {
         assert_cursor_help_contract(
             include_str!("fixtures/cursor-agent-help.txt"),
@@ -3174,8 +3526,24 @@ mod tests {
         if !installed_cli_verification_enabled() {
             return;
         }
+        let binary = claude::resolve_configured_claude_executable(
+            env::var_os("MARS_CLAUDE_BIN").as_deref(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{VERIFY_INSTALLED_CLIS_ENV}=1 requires a valid Claude CLI via MARS_CLAUDE_BIN or PATH: {error:#}"
+            )
+        });
+        crate::external_agent::validate_external_program_identity(&binary, false).unwrap_or_else(
+            |error| {
+                panic!(
+                    "{VERIFY_INSTALLED_CLIS_ENV}=1 refused unsafe Claude CLI '{}': {error:#}",
+                    binary.display()
+                )
+            },
+        );
         assert_claude_help_contract(
-            &require_installed_cli_help(claude::CLAUDE_NATIVE_EXECUTABLE),
+            &require_installed_cli_help(&binary),
             "installed claude help",
         );
     }

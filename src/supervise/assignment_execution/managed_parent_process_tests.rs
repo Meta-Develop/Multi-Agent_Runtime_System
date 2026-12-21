@@ -218,6 +218,7 @@ pub(super) fn exercise(
             .mode(0o700)
             .create(destination)?;
     }
+    let mut budget_policy = context.budget_policy.clone();
     let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
         context,
         outcome,
@@ -225,7 +226,7 @@ pub(super) fn exercise(
         context.options.run_id.as_str(),
         1,
         prepared,
-        &context.budget_policy,
+        &mut budget_policy,
         1,
         &schemas.join("orchestrator-review-report.schema.json"),
         &schemas.join("worker-report.schema.json"),
@@ -709,6 +710,7 @@ fn exercise_second_cycle(
     let schemas = &context.dirs.schemas;
     let run_id = context.options.run_id.as_str();
     let max_attempts = 2;
+    let mut budget_policy = context.budget_policy.clone();
     let first_findings = {
         let first = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
             context,
@@ -717,7 +719,7 @@ fn exercise_second_cycle(
             run_id,
             1,
             prepared,
-            &context.budget_policy,
+            &mut budget_policy,
             max_attempts,
             &schemas.join("orchestrator-review-report.schema.json"),
             &schemas.join("worker-report.schema.json"),
@@ -750,7 +752,7 @@ fn exercise_second_cycle(
     let prepared = match prepare_managed_parent_initial_attempt(
         context,
         outcome,
-        &context.budget_policy,
+        &budget_policy,
         preflight,
         run_id,
         3,
@@ -772,7 +774,7 @@ fn exercise_second_cycle(
         run_id,
         3,
         prepared,
-        &context.budget_policy,
+        &mut budget_policy,
         max_attempts,
         &schemas.join("orchestrator-review-report.schema.json"),
         &schemas.join("worker-report.schema.json"),

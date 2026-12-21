@@ -1,6 +1,7 @@
 //! Vibe integration tests. Synthetic inputs only. The supervised HTTP fixture
 //! uses loopback and never opens a real credential file.
 use super::*;
+use crate::supervise::SupervisorRuntime;
 
 #[cfg(target_os = "linux")]
 pub(crate) const LOOPBACK_FIXTURE_KEY: &str = "synthetic-vibe-loopback-key";
@@ -1133,13 +1134,35 @@ fn vibe_read_only_profile_and_missing_selection_are_refused() {
     read_only.invocation = ExternalAgentInvocation::Vibe;
     let error = ExternalProviderProfile::for_command(&read_only, Default::default())
         .err()
-        .expect("read-only Vibe refused");
+        .expect("read-only Vibe without adapter config refused");
     assert!(
         error
             .to_string()
-            .contains("admitted only for the writable execution-phase"),
+            .contains("read-only Vibe requires an adapter configuration"),
         "{error:#}"
     );
+
+    let mut read_only_with_writable_template = read_only.clone();
+    read_only_with_writable_template.runtime_adapter =
+        Some(RuntimeAdapterConfig::defaults_for(AdapterId::Vibe));
+    let error =
+        ExternalProviderProfile::for_command(&read_only_with_writable_template, Default::default())
+            .err()
+            .expect("read-only Vibe with writable template refused");
+    assert!(
+        error
+            .to_string()
+            .contains("argument template (--enabled-tools read_file)"),
+        "{error:#}"
+    );
+
+    let mut read_only_valid = read_only;
+    read_only_valid.model = Some("mistral-large-4-0".to_string());
+    read_only_valid.runtime_adapter =
+        Some(RuntimeAdapterConfig::defaults_for(AdapterId::Vibe).with_vibe_read_only_template());
+    let profile = ExternalProviderProfile::for_command(&read_only_valid, Default::default())
+        .expect("read-only Vibe with immutable read-only template admitted");
+    assert!(matches!(profile, ExternalProviderProfile::Codex(_)));
 
     let mut writable = vibe_command();
     writable.workspace_access = WorkspaceAccess::ReadWrite;
@@ -1588,4 +1611,455 @@ printf '%s\n' '{"outcome":"finished","usage":{"input_tokens":11,"output_tokens":
         assert_eq!(usage.total_tokens, 18);
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn captured_envelope_managed_parent_transport_and_env_isolation_for_claude_and_vibe() -> Result<()>
+{
+    use crate::selection::routing_policy::ControlTransport;
+
+    let mut vibe_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/opt/vibe-venv/bin/vibe",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("mistral-large-4-0".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::Vibe,
+        RuntimeAdapterConfig::defaults_for(AdapterId::Vibe).with_vibe_read_only_template(),
+    );
+    assert_eq!(
+        vibe_parent
+            .managed_parent_control_transport(SupervisorRuntime::Vibe)
+            .expect("vibe managed parent transport"),
+        ControlTransport::SupervisorCapturedEnvelope
+    );
+
+    let claude_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/claude",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("claude-sonnet-4-6".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::ClaudeCode,
+        RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode).with_claude_read_only_template(),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let error = claude_parent
+            .managed_parent_control_transport(SupervisorRuntime::ClaudeCode)
+            .expect_err("Linux Claude managed parent without frozen CAM binding must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("managed Claude parent requires an admitted CAM account binding"),
+            "{error:#}"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        claude_parent
+            .managed_parent_control_transport(SupervisorRuntime::ClaudeCode)
+            .expect("claude managed parent transport"),
+        ControlTransport::SupervisorCapturedEnvelope
+    );
+
+    let agy_parent = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/agy",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
+    .with_model_selection(
+        Some("gemini-4-neon-high".to_string()),
+        Some("high".to_string()),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::Antigravity,
+        RuntimeAdapterConfig::defaults_for(AdapterId::Antigravity),
+    );
+    assert!(agy_parent
+        .managed_parent_control_transport(SupervisorRuntime::Antigravity)
+        .is_ok());
+
+    // Captured-envelope managed parents must never receive loopback IPC env vars.
+    let server = crate::messaging::transport::AssignmentMessagingServer::start(
+        "run-1",
+        "child-orch-1",
+        |_| Ok(serde_json::json!({})),
+    )?;
+    let messaging_launch = server.launch();
+    vibe_parent = vibe_parent.with_assignment_messaging(messaging_launch.clone());
+    assert!(vibe_parent.is_captured_envelope_managed_parent());
+    assert!(
+        assignment_messaging_launch_environment_overlay(&vibe_parent)?.is_empty(),
+        "Vibe captured-envelope managed parent must not receive loopback IPC env vars"
+    );
+    let claude_parent = claude_parent.with_assignment_messaging(messaging_launch);
+    assert!(claude_parent.is_captured_envelope_managed_parent());
+    assert!(
+        assignment_messaging_launch_environment_overlay(&claude_parent)?.is_empty(),
+        "Claude captured-envelope managed parent must not receive loopback IPC env vars"
+    );
+
+    // Claude read-only broker binding succeeds without a writable Worker reservation
+    // and refuses drifted/writable templates.
+    let (binding_id, auth_mode) = claude_parent
+        .claude_read_only_broker_binding()
+        .expect("read-only Claude broker binding");
+    assert_ne!(binding_id, 0);
+    assert_eq!(auth_mode, ClaudeAuthMode::ManagedOAuth);
+    let drifted_claude = ExternalAgentCommand::codex_read_only_consultant(
+        "/usr/local/bin/claude",
+        "/workspace",
+        "/private/prompt.md",
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_agent_lifecycle("/registry", "auditor", "run-1", "auditor-1")
+    .with_runtime_adapter(
+        SupervisorRuntime::ClaudeCode,
+        RuntimeAdapterConfig::defaults_for(AdapterId::ClaudeCode),
+    );
+    assert!(drifted_claude.claude_read_only_broker_binding().is_err());
+
+    // Captured-envelope continuation rejects initial marker and passes clean continuation prompt.
+    let temp = tempfile::tempdir()?;
+    let cont_prompt = temp.path().join("continuation.md");
+    fs::write(
+        &cont_prompt,
+        "Continuation turn: review worker outputs and produce final report.\n",
+    )?;
+    let continuation_cmd = ExternalAgentCommand::codex_read_only_consultant(
+        "/opt/vibe-venv/bin/vibe",
+        "/workspace",
+        &cont_prompt,
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_captured_envelope_continuation();
+    continuation_cmd.verify_assignment_messaging_protocol_instructions()?;
+
+    let bad_cont_prompt = temp.path().join("bad-continuation.md");
+    fs::write(
+        &bad_cont_prompt,
+        "This transport has no dynamic worker-request tool and provides no acknowledgment during this turn.\n",
+    )?;
+    let bad_continuation_cmd = ExternalAgentCommand::codex_read_only_consultant(
+        "/opt/vibe-venv/bin/vibe",
+        "/workspace",
+        &bad_cont_prompt,
+        "/private/events.jsonl",
+        "/private/last-message.raw",
+        Duration::from_secs(30),
+    )
+    .with_agent_lifecycle("/registry", "child_orchestrator", "run-1", "child-orch-1")
+    .with_captured_envelope_continuation();
+    assert!(bad_continuation_cmd
+        .verify_assignment_messaging_protocol_instructions()
+        .is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_oidc_session_loader_enforces_owner_only_0600_and_stages_private_files() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let vibe_dir = temp.path().join("vibe-source");
+    fs::create_dir(&vibe_dir)?;
+    assert!(vibe::load_oidc_session_from_dir(&vibe_dir)?.is_none());
+
+    let tokens_path = vibe_dir.join("oidc_tokens.json");
+    // Symlink must be refused.
+    let target_tokens = temp.path().join("real-tokens.json");
+    fs::write(
+        &target_tokens,
+        r#"{"access_token":"synthetic-oidc-access-123456"}"#,
+    )?;
+    fs::set_permissions(&target_tokens, fs::Permissions::from_mode(0o600))?;
+    std::os::unix::fs::symlink(&target_tokens, &tokens_path)?;
+    assert!(
+        vibe::load_oidc_session_from_dir(&vibe_dir).is_err(),
+        "symlink oidc_tokens.json must fail closed"
+    );
+    fs::remove_file(&tokens_path)?;
+
+    // Malformed JSON, blank tokens, and short (<16 byte) tokens must be refused.
+    fs::write(&tokens_path, "{not-json")?;
+    fs::set_permissions(&tokens_path, fs::Permissions::from_mode(0o600))?;
+    assert!(vibe::load_oidc_session_from_dir(&vibe_dir).is_err());
+    fs::write(&tokens_path, r#"{"access_token":"   "}"#)?;
+    assert!(vibe::load_oidc_session_from_dir(&vibe_dir).is_err());
+    fs::write(&tokens_path, r#"{"access_token":"short-token"}"#)?;
+    assert!(
+        vibe::load_oidc_session_from_dir(&vibe_dir).is_err(),
+        "tokens shorter than MIN_CREDENTIAL_BYTES must fail closed"
+    );
+    fs::write(
+        &tokens_path,
+        r#"{"access_token":"synthetic-valid-access-token-123456","refresh_token":{"nested":"unredacted"}}"#,
+    )?;
+    assert!(
+        vibe::load_oidc_session_from_dir(&vibe_dir).is_err(),
+        "non-string refresh_token must fail closed even when access_token is valid"
+    );
+
+    // World-readable 0644 must be refused.
+    let access_token = r#"synthetic-oidc-"access"\token-987654"#;
+    let refresh_token = "synthetic-oidc-refresh-token-543210";
+    let tokens_json = serde_json::json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    })
+    .to_string();
+    fs::write(&tokens_path, tokens_json)?;
+    fs::set_permissions(&tokens_path, fs::Permissions::from_mode(0o644))?;
+    assert!(
+        vibe::load_oidc_session_from_dir(&vibe_dir).is_err(),
+        "world-readable oidc_tokens.json must fail closed"
+    );
+
+    fs::set_permissions(&tokens_path, fs::Permissions::from_mode(0o600))?;
+    let mechanism_path = vibe_dir.join("auth_mechanism.json");
+    fs::write(&mechanism_path, r#"{"version":1,"mechanism":"oidc"}"#)?;
+    fs::set_permissions(&mechanism_path, fs::Permissions::from_mode(0o600))?;
+
+    let session = vibe::load_oidc_session_from_dir(&vibe_dir)?
+        .expect("valid owner-only OIDC session should load");
+    assert_eq!(
+        session.redaction_tokens,
+        vec![access_token.to_string(), refresh_token.to_string()]
+    );
+
+    let staging_dir = temp.path().join("staging");
+    fs::create_dir(&staging_dir)?;
+    fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))?;
+    let mut root = SecureOutputRoot::open_private(&staging_dir)?;
+    let staged_output = staging_dir.join("last-message.raw");
+    let mut spec = ExternalAgentCommand::codex(
+        "/usr/local/bin/vibe",
+        temp.path(),
+        temp.path().join("prompt.md"),
+        temp.path().join("events.jsonl"),
+        &staged_output,
+        Duration::from_secs(10),
+    );
+    spec.model = Some("devstral-2".to_string());
+    let mut staging = vibe::stage(&spec, &mut root, &staged_output)?;
+
+    // Fail closed when neither API key nor OIDC session is staged.
+    let mut missing_env = BTreeMap::new();
+    assert!(
+        vibe::apply_environment_with_optional_credential(&staging, &mut missing_env, None).is_err(),
+        "must fail closed when neither API key nor OIDC session is present"
+    );
+
+    vibe::write_staged_oidc_session(&staging.home, &session)?;
+    staging.oidc_staged = true;
+    staging.oidc_redaction_tokens = session.redaction_tokens.clone();
+
+    let staged_tokens = staging.home.path().join("oidc_tokens.json");
+    let staged_mechanism = staging.home.path().join("auth_mechanism.json");
+    assert_eq!(
+        fs::metadata(&staged_tokens)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&staged_mechanism)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Explicit API key takes precedence when provided.
+    let mut api_env = BTreeMap::new();
+    vibe::apply_environment_with_optional_credential(
+        &staging,
+        &mut api_env,
+        Some("synthetic-explicit-api-key"),
+    )?;
+    assert_eq!(
+        api_env.get("MISTRAL_API_KEY").map(String::as_str),
+        Some("synthetic-explicit-api-key")
+    );
+
+    // OIDC mode sets VIBE_HOME without MISTRAL_API_KEY.
+    let mut oidc_env = BTreeMap::new();
+    vibe::apply_environment_with_optional_credential(&staging, &mut oidc_env, None)?;
+    assert!(!oidc_env.contains_key("MISTRAL_API_KEY"));
+    assert_eq!(
+        oidc_env.get("VIBE_HOME").map(String::as_str),
+        Some(staging.home.path().to_str().unwrap())
+    );
+
+    // CredentialRedactor redacts raw, JSON-escaped, and nested-JSON-escaped OIDC tokens.
+    let redactor = CredentialRedactor::from_runtime(&oidc_env, None, None)?
+        .with_vibe_oidc_tokens(staging.oidc_redaction_tokens())?;
+    let escaped_access = serde_json::to_string(access_token)?;
+    let escaped_access_inner = &escaped_access[1..escaped_access.len() - 1];
+    let nested_access = serde_json::to_string(escaped_access_inner)?;
+    let nested_access_inner = &nested_access[1..nested_access.len() - 1];
+    let leaked = format!(
+        "raw={access_token} json={escaped_access_inner} nested={nested_access_inner} refresh={refresh_token}"
+    );
+    let redacted = redactor.redact_string(&leaked);
+    assert!(!redacted.contains(access_token));
+    assert!(!redacted.contains(escaped_access_inner));
+    assert!(!redacted.contains(nested_access_inner));
+    assert!(!redacted.contains(refresh_token));
+
+    // Duplicate token keys must never leak unvalidated earlier values into staged JSON.
+    let duplicate_dir = temp.path().join("vibe-duplicate");
+    fs::create_dir(&duplicate_dir)?;
+    let dup_path = duplicate_dir.join("oidc_tokens.json");
+    fs::write(
+        &dup_path,
+        r#"{"access_token":"smuggled-earlier-secret-999999","access_token":"validated-final-secret-111111"}"#,
+    )?;
+    fs::set_permissions(&dup_path, fs::Permissions::from_mode(0o600))?;
+    let dup_session = vibe::load_oidc_session_from_dir(&duplicate_dir)?
+        .expect("canonicalized OIDC session should load");
+    assert_eq!(
+        dup_session.redaction_tokens,
+        vec!["validated-final-secret-111111".to_string()]
+    );
+    let dup_stage_dir = temp.path().join("staging-dup");
+    fs::create_dir(&dup_stage_dir)?;
+    fs::set_permissions(&dup_stage_dir, fs::Permissions::from_mode(0o700))?;
+    let mut dup_root = SecureOutputRoot::open_private(&dup_stage_dir)?;
+    let dup_output = dup_stage_dir.join("last-message.raw");
+    let mut dup_spec = ExternalAgentCommand::codex(
+        "/usr/local/bin/vibe",
+        temp.path(),
+        temp.path().join("prompt.md"),
+        temp.path().join("events.jsonl"),
+        &dup_output,
+        Duration::from_secs(10),
+    );
+    dup_spec.model = Some("devstral-2".to_string());
+    let dup_staging = vibe::stage(&dup_spec, &mut dup_root, &dup_output)?;
+    vibe::write_staged_oidc_session(&dup_staging.home, &dup_session)?;
+    let staged_dup_bytes = fs::read_to_string(dup_staging.home.path().join("oidc_tokens.json"))?;
+    assert!(!staged_dup_bytes.contains("smuggled-earlier-secret-999999"));
+    assert!(staged_dup_bytes.contains("validated-final-secret-111111"));
+    dup_staging.cleanup()?;
+
+    // Vibe 3.2+ nested `entries` envelope with JSON-encoded string tokens and 0664 auth_mechanism.
+    let envelope_dir = temp.path().join("vibe-envelope");
+    fs::create_dir(&envelope_dir)?;
+    let env_access = "synthetic-envelope-access-token-123456";
+    let env_refresh = "synthetic-envelope-refresh-token-654321";
+    let inner_json = serde_json::json!({
+        "version": 1,
+        "access_token": env_access,
+        "refresh_token": env_refresh,
+        "id_token": null,
+    })
+    .to_string();
+    let envelope_json = serde_json::json!({
+        "version": 1,
+        "entries": {
+            "cli-oidc:v1:tokens": inner_json,
+        }
+    })
+    .to_string();
+    let env_tokens_path = envelope_dir.join("oidc_tokens.json");
+    fs::write(&env_tokens_path, envelope_json)?;
+    fs::set_permissions(&env_tokens_path, fs::Permissions::from_mode(0o600))?;
+    let env_mech_path = envelope_dir.join("auth_mechanism.json");
+    fs::write(&env_mech_path, r#"{"version":1,"mechanism":"oidc"}"#)?;
+    // World-writable auth_mechanism.json (0666) must fail closed.
+    fs::set_permissions(&env_mech_path, fs::Permissions::from_mode(0o666))?;
+    assert!(
+        vibe::load_oidc_session_from_dir(&envelope_dir).is_err(),
+        "world-writable auth_mechanism.json must fail closed"
+    );
+    fs::set_permissions(&env_mech_path, fs::Permissions::from_mode(0o664))?;
+    let env_session = vibe::load_oidc_session_from_dir(&envelope_dir)?
+        .expect("Vibe 3.2+ entries envelope OIDC session should load");
+    assert_eq!(
+        env_session.redaction_tokens,
+        vec![env_access.to_string(), env_refresh.to_string()]
+    );
+
+    // Nested malformed token inside entries must fail closed.
+    let bad_inner = serde_json::json!({
+        "entries": {
+            "cli-oidc:v1:tokens": r#"{"access_token":"synthetic-valid-access-token-123456","refresh_token":{"nested":"bad"}}"#
+        }
+    })
+    .to_string();
+    fs::write(&env_tokens_path, bad_inner)?;
+    assert!(vibe::load_oidc_session_from_dir(&envelope_dir).is_err());
+
+    // Nested duplicate key inside entries must canonicalize out the smuggled value.
+    let dup_inner = serde_json::json!({
+        "entries": {
+            "cli-oidc:v1:tokens": r#"{"access_token":"smuggled-nested-secret-999999","access_token":"validated-nested-secret-222222"}"#
+        }
+    })
+    .to_string();
+    fs::write(&env_tokens_path, dup_inner)?;
+    let dup_env_session = vibe::load_oidc_session_from_dir(&envelope_dir)?
+        .expect("canonicalized nested envelope should load");
+    assert_eq!(
+        dup_env_session.redaction_tokens,
+        vec!["validated-nested-secret-222222".to_string()]
+    );
+    let dup_env_stage_dir = temp.path().join("staging-dup-env");
+    fs::create_dir(&dup_env_stage_dir)?;
+    fs::set_permissions(&dup_env_stage_dir, fs::Permissions::from_mode(0o700))?;
+    let mut dup_env_root = SecureOutputRoot::open_private(&dup_env_stage_dir)?;
+    let dup_env_output = dup_env_stage_dir.join("last-message.raw");
+    let mut dup_env_spec = ExternalAgentCommand::codex(
+        "/usr/local/bin/vibe",
+        temp.path(),
+        temp.path().join("prompt.md"),
+        temp.path().join("events.jsonl"),
+        &dup_env_output,
+        Duration::from_secs(10),
+    );
+    dup_env_spec.model = Some("devstral-2".to_string());
+    let dup_env_staging = vibe::stage(&dup_env_spec, &mut dup_env_root, &dup_env_output)?;
+    vibe::write_staged_oidc_session(&dup_env_staging.home, &dup_env_session)?;
+    let staged_dup_env_bytes =
+        fs::read_to_string(dup_env_staging.home.path().join("oidc_tokens.json"))?;
+    assert!(!staged_dup_env_bytes.contains("smuggled-nested-secret-999999"));
+    assert!(staged_dup_env_bytes.contains("validated-nested-secret-222222"));
+    dup_env_staging.cleanup()?;
+
+    staging.cleanup()?;
+    assert!(
+        !staged_tokens.exists(),
+        "cleanup must remove oidc_tokens.json"
+    );
+    assert!(
+        !staged_mechanism.exists(),
+        "cleanup must remove auth_mechanism.json"
+    );
+    Ok(())
 }

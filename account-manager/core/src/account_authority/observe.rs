@@ -145,14 +145,19 @@ pub struct ModelCatalogProvenance {
 }
 
 /// Closed effort spellings that may appear on Observed model content.
-fn is_known_observed_effort(value: &str) -> bool {
+fn is_selectable_observed_effort(value: &str) -> bool {
     matches!(
         value,
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
     )
 }
 
-/// Selection drops a row unless it has a non-empty menu of known efforts.
+fn is_known_observed_effort(value: &str) -> bool {
+    is_selectable_observed_effort(value) || value == "persistent"
+}
+
+/// Selection drops a row unless it has a non-empty menu of known efforts
+/// containing at least one standard selectable effort (e.g. `persistent`-only is not selectable).
 /// Omitted efforts stay representable on an Observed cache row.
 pub(crate) fn model_has_selectable_efforts(model: &ObservedModel) -> bool {
     model.supported_efforts.as_ref().is_some_and(|efforts| {
@@ -160,6 +165,9 @@ pub(crate) fn model_has_selectable_efforts(model: &ObservedModel) -> bool {
             && efforts
                 .iter()
                 .all(|effort| is_known_observed_effort(effort))
+            && efforts
+                .iter()
+                .any(|effort| is_selectable_observed_effort(effort))
     })
 }
 
