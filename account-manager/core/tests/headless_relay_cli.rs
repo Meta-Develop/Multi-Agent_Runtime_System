@@ -1796,6 +1796,63 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
     );
     assert_failure(&refused_skipped_fallback, 1, QUOTA_GATED_ERR);
     assert_clean(&refused_skipped_fallback, &sandbox);
+
+    // Incompatible-dialect fallback: no single inbound request body can
+    // translate to both Anthropic Messages (which requires `max_tokens` /
+    // `maxOutputTokens`) and OpenAI Images (which rejects `maxOutputTokens` and
+    // rejects non-image / non-Gemini inputs). Thus an intervening Anthropic
+    // Messages rule between an unforwardable Images rule on A and a gated
+    // Images rule on A cannot advance the clock for a request reaching A.
+    let image_and_anthropic_envs = vec![
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_DIALECT".to_owned(),
+            "openai-images-generations".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_ACCOUNT_ID".to_owned(),
+            "acct-img-a".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_DIALECT".to_owned(),
+            "anthropic-messages".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_ACCOUNT_ID".to_owned(),
+            "acct-anthropic".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ];
+    let incompatible_dialect_fallback = sandbox.file(
+        "incompatible-dialect-fallback.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"seed-a","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"seed-b","providerId":"claude-code","targetModel":"claude-3-5-sonnet"},{"matchModel":"work","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"work","providerId":"claude-code","targetModel":"claude-3-5-sonnet"},{"matchModel":"work","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8}]}"#,
+    );
+    let refused_incompatible_dialect = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            incompatible_dialect_fallback.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&image_and_anthropic_envs),
+    );
+    assert_failure(&refused_incompatible_dialect, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_incompatible_dialect, &sandbox);
     blocked_overlap_envs.clear();
 }
 
