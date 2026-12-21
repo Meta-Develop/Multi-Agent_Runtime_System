@@ -3,10 +3,12 @@ import Foundation
 import Security
 import Virtualization
 
-// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-a).
+// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-b).
 //
 // Authority boundary:
-// - Owns VZVirtualMachine configuration validation (5v-a) and lifecycle execution (5v-b+).
+// - Owns VZVirtualMachine configuration validation (5v-a) and headless VM boot,
+//   bounded graceful/destructive stop lifecycle, parent-loss supervision, and
+//   ephemeral seed shredding (5v-b).
 // - Holds zero repository, provider, credential, or publication authority.
 // - Deployment floor: macOS 12.0 (VZGenericPlatformConfiguration + destructive stop).
 // - Strictly excludes VirtioFS/directory sharing, shared clipboard, USB, consoles,
@@ -76,6 +78,21 @@ private struct DeviceGraphConfigInput: Codable {
     let console_devices: Int?
     let usb_devices: Int?
     let shared_clipboard: Bool?
+    let vsock_port: UInt32?
+    let graceful_shutdown_timeout_secs: UInt64?
+    let max_runtime_secs: UInt64?
+    let serial_output_path: String?
+    let ephemeral_shred_root: String?
+    let ephemeral_files_to_shred: [String]?
+}
+
+private struct LifecycleEvent: Codable {
+    let schema_version: Int
+    let event: String
+    let architecture: String
+    let network_profile: String
+    let reason: String?
+    let shredded_files: Int?
 }
 
 private struct ValidationReport: Codable {
@@ -540,7 +557,28 @@ private func pinRequiredArtifact(
     )
 }
 
-private func validateConfigurationFixture(at configPath: String) throws -> ValidationReport {
+private struct PreparedVmConfiguration {
+    let input: DeviceGraphConfigInput
+    let hostArch: String
+    let vzConfig: VZVirtualMachineConfiguration
+    let pinnedFiles: [PinnedRegularFile]
+    let serialOutputHandle: FileHandle?
+    let consoleCount: Int
+
+    func releaseResources() {
+        if let handle = serialOutputHandle {
+            try? handle.close()
+        }
+        for pinned in pinnedFiles {
+            pinned.closeHandle()
+        }
+    }
+}
+
+private func buildAndValidateConfiguration(
+    at configPath: String,
+    attachSerialOutput: Bool
+) throws -> PreparedVmConfiguration {
     let pinnedConfig = try pinRegularNonSymlinkFile(
         configPath,
         label: "config_file",
@@ -595,134 +633,655 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     if input.network_profile == "none", input.credential_disk != nil {
         throw HelperError.message("offline network_profile='none' must attach zero credential disks")
     }
-
-    var pinnedFiles: [PinnedRegularFile] = []
-    defer {
-        for pinned in pinnedFiles {
-            pinned.closeHandle()
+    let rawGrace = input.graceful_shutdown_timeout_secs ?? 10
+    guard rawGrace >= 1 && rawGrace <= 30 else {
+        throw HelperError.message("graceful_shutdown_timeout_secs must be 1..=30")
+    }
+    if let maxRt = input.max_runtime_secs, maxRt < 1 || maxRt > 86_400 {
+        throw HelperError.message("max_runtime_secs must be 1..=86400")
+    }
+    var attachedPaths: Set<String> = [
+        input.kernel.path,
+        input.initrd.path,
+        input.rootfs.path,
+    ]
+    if let scratchPath = input.scratch?.path {
+        attachedPaths.insert(scratchPath)
+    }
+    if let credPath = input.credential_disk?.path {
+        attachedPaths.insert(credPath)
+    }
+    if let serialPath = input.serial_output_path {
+        guard serialPath.hasPrefix("/"),
+              !serialPath.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
+            throw HelperError.message("serial_output_path must be a canonical absolute path")
+        }
+        guard !attachedPaths.contains(serialPath) else {
+            throw HelperError.message("serial_output_path must not alias any VM artifact attachment")
+        }
+    }
+    let immutablePaths: Set<String> = [
+        input.kernel.path,
+        input.initrd.path,
+        input.rootfs.path,
+    ]
+    let shredPaths = input.ephemeral_files_to_shred ?? []
+    guard shredPaths.count <= 32 else {
+        throw HelperError.message("ephemeral_files_to_shred exceeds 32 entries")
+    }
+    let normalizedShredRoot: String?
+    if let rawRoot = input.ephemeral_shred_root {
+        let trimmedRoot = rawRoot.hasSuffix("/") && rawRoot.count > 1 ? String(rawRoot.dropLast()) : rawRoot
+        let rootParts = trimmedRoot.split(separator: "/", omittingEmptySubsequences: false)
+        guard trimmedRoot.hasPrefix("/"),
+              rootParts.count >= 3,
+              !rootParts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw HelperError.message("ephemeral_shred_root '\(rawRoot)' must be a canonical non-top-level directory path")
+        }
+        let forbiddenPrefixes = [
+            "/etc", "/private/etc", "/System", "/Library", "/usr", "/bin", "/sbin",
+        ]
+        for forbidden in forbiddenPrefixes {
+            if trimmedRoot == forbidden || trimmedRoot.hasPrefix(forbidden + "/") {
+                throw HelperError.message("ephemeral_shred_root '\(trimmedRoot)' is inside a forbidden system prefix")
+            }
+        }
+        for imm in immutablePaths {
+            if imm == trimmedRoot || imm.hasPrefix(trimmedRoot + "/") {
+                throw HelperError.message("ephemeral_shred_root must not enclose immutable VM artifact '\(imm)'")
+            }
+        }
+        if let selfExecPath = Bundle.main.executablePath,
+           selfExecPath == trimmedRoot || selfExecPath.hasPrefix(trimmedRoot + "/") {
+            throw HelperError.message("ephemeral_shred_root must not enclose helper executable")
+        }
+        normalizedShredRoot = trimmedRoot
+    } else {
+        normalizedShredRoot = nil
+    }
+    if !shredPaths.isEmpty, normalizedShredRoot == nil {
+        throw HelperError.message("ephemeral_shred_root is required whenever ephemeral_files_to_shred is non-empty")
+    }
+    var seenShredPaths: Set<String> = []
+    for sp in shredPaths {
+        let spParts = sp.split(separator: "/", omittingEmptySubsequences: false)
+        guard sp.hasPrefix("/"),
+              spParts.count >= 3,
+              !spParts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw HelperError.message("invalid ephemeral_files_to_shred path '\(sp)'")
+        }
+        if let shredRoot = normalizedShredRoot {
+            guard sp.hasPrefix(shredRoot + "/") else {
+                throw HelperError.message("ephemeral_files_to_shred path '\(sp)' escapes ephemeral_shred_root '\(shredRoot)'")
+            }
+        }
+        guard !immutablePaths.contains(sp) else {
+            throw HelperError.message("ephemeral_files_to_shred must never target immutable artifact '\(sp)'")
+        }
+        guard seenShredPaths.insert(sp).inserted else {
+            throw HelperError.message("duplicate path '\(sp)' in ephemeral_files_to_shred")
         }
     }
 
-    let requireRootImmutable = input.require_root_owned_immutable ?? true
-    let pinnedKernel = try pinRequiredArtifact(
-        path: input.kernel.path,
-        label: "kernel",
-        requireRootOwned: requireRootImmutable,
-        expectedSize: input.kernel.expected_size_bytes,
-        expectedDev: input.kernel.expected_dev,
-        expectedIno: input.kernel.expected_ino
-    )
-    pinnedFiles.append(pinnedKernel)
-    let pinnedInitrd = try pinRequiredArtifact(
-        path: input.initrd.path,
-        label: "initrd",
-        requireRootOwned: requireRootImmutable,
-        expectedSize: input.initrd.expected_size_bytes,
-        expectedDev: input.initrd.expected_dev,
-        expectedIno: input.initrd.expected_ino
-    )
-    pinnedFiles.append(pinnedInitrd)
-    let pinnedRootfs = try pinRequiredArtifact(
-        path: input.rootfs.path,
-        label: "rootfs",
-        requireRootOwned: requireRootImmutable,
-        expectedSize: input.rootfs.expected_size_bytes,
-        expectedDev: input.rootfs.expected_dev,
-        expectedIno: input.rootfs.expected_ino,
-        strictUpperBoundBytes: maxRootfsBytes
-    )
-    pinnedFiles.append(pinnedRootfs)
-
-    let config = VZVirtualMachineConfiguration()
-    config.platform = VZGenericPlatformConfiguration()
-    config.cpuCount = input.cpu_count
-    config.memorySize = input.memory_bytes
-
-    let bootLoader = VZLinuxBootLoader(kernelURL: pinnedKernel.url)
-    bootLoader.initialRamdiskURL = pinnedInitrd.url
-    bootLoader.commandLine = input.kernel_cmdline
-    config.bootLoader = bootLoader
-
-    var storageDevices: [VZStorageDeviceConfiguration] = []
-    let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: pinnedRootfs.url, readOnly: true)
-    try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
-    storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
-
-    if let scratch = input.scratch {
-        let pinnedScratch = try pinRequiredArtifact(
-            path: scratch.path,
-            label: "scratch",
-            requireRootOwned: false,
-            expectedSize: scratch.expected_size_bytes,
-            expectedDev: scratch.expected_dev,
-            expectedIno: scratch.expected_ino
+    var pinnedFiles: [PinnedRegularFile] = []
+    var serialHandle: FileHandle? = nil
+    var createdSerialTarget: (parentFd: Int32, leafName: String)? = nil
+    do {
+        let requireRootImmutable = input.require_root_owned_immutable ?? true
+        let pinnedKernel = try pinRequiredArtifact(
+            path: input.kernel.path,
+            label: "kernel",
+            requireRootOwned: requireRootImmutable,
+            expectedSize: input.kernel.expected_size_bytes,
+            expectedDev: input.kernel.expected_dev,
+            expectedIno: input.kernel.expected_ino
         )
-        pinnedFiles.append(pinnedScratch)
-        let scratchAttachment = try VZDiskImageStorageDeviceAttachment(
-            url: pinnedScratch.url,
-            readOnly: scratch.read_only
+        pinnedFiles.append(pinnedKernel)
+        let pinnedInitrd = try pinRequiredArtifact(
+            path: input.initrd.path,
+            label: "initrd",
+            requireRootOwned: requireRootImmutable,
+            expectedSize: input.initrd.expected_size_bytes,
+            expectedDev: input.initrd.expected_dev,
+            expectedIno: input.initrd.expected_ino
         )
-        try pinnedScratch.verifyUnchangedAtPath(label: "scratch")
-        storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: scratchAttachment))
-    }
-
-    if let cred = input.credential_disk {
-        let pinnedCred = try pinRequiredArtifact(
-            path: cred.path,
-            label: "credential_disk",
-            requireRootOwned: false,
-            expectedSize: cred.expected_size_bytes,
-            expectedDev: cred.expected_dev,
-            expectedIno: cred.expected_ino
+        pinnedFiles.append(pinnedInitrd)
+        let pinnedRootfs = try pinRequiredArtifact(
+            path: input.rootfs.path,
+            label: "rootfs",
+            requireRootOwned: requireRootImmutable,
+            expectedSize: input.rootfs.expected_size_bytes,
+            expectedDev: input.rootfs.expected_dev,
+            expectedIno: input.rootfs.expected_ino,
+            strictUpperBoundBytes: maxRootfsBytes
         )
-        pinnedFiles.append(pinnedCred)
-        let credAttachment = try VZDiskImageStorageDeviceAttachment(
-            url: pinnedCred.url,
-            readOnly: cred.read_only
+        pinnedFiles.append(pinnedRootfs)
+
+        let config = VZVirtualMachineConfiguration()
+        config.platform = VZGenericPlatformConfiguration()
+        config.cpuCount = input.cpu_count
+        config.memorySize = input.memory_bytes
+
+        let bootLoader = VZLinuxBootLoader(kernelURL: pinnedKernel.url)
+        bootLoader.initialRamdiskURL = pinnedInitrd.url
+        bootLoader.commandLine = input.kernel_cmdline
+        config.bootLoader = bootLoader
+
+        var storageDevices: [VZStorageDeviceConfiguration] = []
+        let rootAttachment = try VZDiskImageStorageDeviceAttachment(url: pinnedRootfs.url, readOnly: true)
+        try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
+        storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: rootAttachment))
+
+        if let scratch = input.scratch {
+            let pinnedScratch = try pinRequiredArtifact(
+                path: scratch.path,
+                label: "scratch",
+                requireRootOwned: false,
+                expectedSize: scratch.expected_size_bytes,
+                expectedDev: scratch.expected_dev,
+                expectedIno: scratch.expected_ino
+            )
+            pinnedFiles.append(pinnedScratch)
+            let scratchAttachment = try VZDiskImageStorageDeviceAttachment(
+                url: pinnedScratch.url,
+                readOnly: scratch.read_only
+            )
+            try pinnedScratch.verifyUnchangedAtPath(label: "scratch")
+            storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: scratchAttachment))
+        }
+
+        if let cred = input.credential_disk {
+            let pinnedCred = try pinRequiredArtifact(
+                path: cred.path,
+                label: "credential_disk",
+                requireRootOwned: false,
+                expectedSize: cred.expected_size_bytes,
+                expectedDev: cred.expected_dev,
+                expectedIno: cred.expected_ino
+            )
+            pinnedFiles.append(pinnedCred)
+            let credAttachment = try VZDiskImageStorageDeviceAttachment(
+                url: pinnedCred.url,
+                readOnly: cred.read_only
+            )
+            try pinnedCred.verifyUnchangedAtPath(label: "credential_disk")
+            storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: credAttachment))
+        }
+
+        config.storageDevices = storageDevices
+        config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+        config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        config.directorySharingDevices = []
+        config.audioDevices = []
+        config.serialPorts = []
+        var consoleCount = 0
+        if #available(macOS 13.0, *) {
+            config.consoleDevices = []
+            consoleCount = config.consoleDevices.count
+        }
+
+        if attachSerialOutput, let serialPath = input.serial_output_path {
+            let parent = try openProtectedParentDirectory(
+                serialPath,
+                label: "serial_output_path",
+                requireRootOwned: false
+            )
+            let outFd = parent.leafName.withCString {
+                openat(parent.fd, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            }
+            guard outFd >= 0 else {
+                let saved = errno
+                _ = Darwin.close(parent.fd)
+                throw HelperError.message("serial_output_path openat(O_CREAT|O_EXCL|O_NOFOLLOW) failed (errno=\(saved))")
+            }
+            var outSt = stat()
+            guard fstat(outFd, &outSt) == 0,
+                  (outSt.st_mode & S_IFMT) == S_IFREG,
+                  outSt.st_uid == geteuid(),
+                  outSt.st_nlink == 1,
+                  (outSt.st_mode & 0o077) == 0 else {
+                _ = Darwin.close(outFd)
+                _ = parent.leafName.withCString { unlinkat(parent.fd, $0, 0) }
+                _ = Darwin.close(parent.fd)
+                throw HelperError.message("serial_output_path must be an owner-private regular file")
+            }
+            createdSerialTarget = (parentFd: parent.fd, leafName: parent.leafName)
+            let writeHandle = FileHandle(fileDescriptor: outFd, closeOnDealloc: true)
+            serialHandle = writeHandle
+            let serialConfig = VZVirtioConsoleDeviceSerialPortConfiguration()
+            // Strictly write-only guest serial capture: nil reading handle prevents interactive stdin.
+            serialConfig.attachment = VZFileHandleSerialPortAttachment(
+                fileHandleForReading: nil,
+                fileHandleForWriting: writeHandle
+            )
+            config.serialPorts = [serialConfig]
+        }
+
+        if input.network_profile == "apple_nat" {
+            let nic = VZVirtioNetworkDeviceConfiguration()
+            nic.attachment = VZNATNetworkDeviceAttachment()
+            config.networkDevices = [nic]
+        } else {
+            config.networkDevices = []
+        }
+
+        guard config.directorySharingDevices.isEmpty, consoleCount == 0 else {
+            throw HelperError.message("forbidden device attachment present after construction")
+        }
+
+        try config.validate()
+        try pinnedKernel.verifyUnchangedAtPath(label: "kernel")
+        try pinnedInitrd.verifyUnchangedAtPath(label: "initrd")
+        try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
+
+        if let created = createdSerialTarget {
+            _ = Darwin.close(created.parentFd)
+            createdSerialTarget = nil
+        }
+
+        return PreparedVmConfiguration(
+            input: input,
+            hostArch: hostArch,
+            vzConfig: config,
+            pinnedFiles: pinnedFiles,
+            serialOutputHandle: serialHandle,
+            consoleCount: consoleCount
         )
-        try pinnedCred.verifyUnchangedAtPath(label: "credential_disk")
-        storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: credAttachment))
+    } catch {
+        if let handle = serialHandle {
+            try? handle.close()
+        }
+        if let created = createdSerialTarget {
+            _ = created.leafName.withCString { unlinkat(created.parentFd, $0, 0) }
+            _ = Darwin.close(created.parentFd)
+        }
+        for pinned in pinnedFiles {
+            pinned.closeHandle()
+        }
+        throw error
     }
+}
 
-    config.storageDevices = storageDevices
-    config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
-    config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
-    config.directorySharingDevices = []
-    config.audioDevices = []
-    var consoleCount = 0
-    if #available(macOS 13.0, *) {
-        config.consoleDevices = []
-        consoleCount = config.consoleDevices.count
-    }
-
-    if input.network_profile == "apple_nat" {
-        let nic = VZVirtioNetworkDeviceConfiguration()
-        nic.attachment = VZNATNetworkDeviceAttachment()
-        config.networkDevices = [nic]
-    } else {
-        config.networkDevices = []
-    }
-
-    guard config.directorySharingDevices.isEmpty, consoleCount == 0 else {
-        throw HelperError.message("forbidden device attachment present after construction")
-    }
-
-    try config.validate()
-    try pinnedKernel.verifyUnchangedAtPath(label: "kernel")
-    try pinnedInitrd.verifyUnchangedAtPath(label: "initrd")
-    try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
-
+private func validateConfigurationFixture(at configPath: String) throws -> ValidationReport {
+    let prepared = try buildAndValidateConfiguration(at: configPath, attachSerialOutput: false)
+    defer { prepared.releaseResources() }
     return ValidationReport(
         schema_version: 1,
         valid: true,
         vz_validated: true,
-        architecture: hostArch,
-        network_profile: input.network_profile,
-        directory_sharing_devices: config.directorySharingDevices.count,
-        console_devices: consoleCount,
-        vsock_devices: config.socketDevices.count,
-        entropy_devices: config.entropyDevices.count
+        architecture: prepared.hostArch,
+        network_profile: prepared.input.network_profile,
+        directory_sharing_devices: prepared.vzConfig.directorySharingDevices.count,
+        console_devices: prepared.consoleCount,
+        vsock_devices: prepared.vzConfig.socketDevices.count,
+        entropy_devices: prepared.vzConfig.entropyDevices.count
     )
+}
+
+/// Best-effort zero-overwrites and unlinks owner-private ephemeral files
+/// strictly scoped under `shredRoot` on helper exit, refusing immutable
+/// kernel/initrd/rootfs/helper artifacts and symlinks.
+///
+/// Note: on APFS copy-on-write volumes, in-place zero overwrite is best-effort
+/// hygiene rather than physical media erasure; callers must keep sensitive
+/// material ephemeral and owner-private inside the dedicated per-run root.
+private func shredEphemeralFiles(
+    _ paths: [String],
+    shredRoot: String?,
+    protectedImmutableIdentities: [(UInt64, UInt64)],
+    protectedImmutablePaths: Set<String>
+) -> Int {
+    guard !paths.isEmpty, let rawRoot = shredRoot else { return 0 }
+    let normalizedRoot = rawRoot.hasSuffix("/") && rawRoot.count > 1
+        ? String(rawRoot.dropLast())
+        : rawRoot
+    // Verify the dedicated per-run shred root itself is real, non-symlink, and protected.
+    let rootProbeFd = normalizedRoot.withCString {
+        open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    }
+    guard rootProbeFd >= 0 else { return 0 }
+    var rootSt = stat()
+    let rootValid = fstat(rootProbeFd, &rootSt) == 0
+        && (rootSt.st_mode & S_IFMT) == S_IFDIR
+        && rootSt.st_uid == geteuid()
+        && (rootSt.st_mode & 0o022) == 0
+        && ((try? resolveDescriptorPath(rootProbeFd, label: "ephemeral_shred_root")) == normalizedRoot)
+    _ = Darwin.close(rootProbeFd)
+    guard rootValid else { return 0 }
+
+    let zeroChunk = [UInt8](repeating: 0, count: 65536)
+    var shredded = 0
+    for path in paths {
+        guard path.hasPrefix(normalizedRoot + "/") else { continue }
+        guard !protectedImmutablePaths.contains(path) else { continue }
+        guard let parent = try? openProtectedParentDirectory(
+            path,
+            label: "ephemeral_shred",
+            requireRootOwned: false
+        ) else {
+            continue
+        }
+        defer { _ = Darwin.close(parent.fd) }
+        guard parent.path == normalizedRoot || parent.path.hasPrefix(normalizedRoot + "/") else {
+            continue
+        }
+        let fd = parent.leafName.withCString {
+            openat(parent.fd, $0, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        }
+        if fd < 0 { continue }
+        var st = stat()
+        let ok = fstat(fd, &st) == 0
+            && (st.st_mode & S_IFMT) == S_IFREG
+            && st.st_uid == geteuid()
+            && st.st_nlink == 1
+            && (st.st_mode & 0o022) == 0
+        if ok {
+            let dev = UInt64(bitPattern: Int64(st.st_dev))
+            let ino = UInt64(st.st_ino)
+            let isImmutable = protectedImmutableIdentities.contains { $0.0 == dev && $0.1 == ino }
+            if !isImmutable {
+                var remaining = Int64(max(0, st.st_size))
+                let seekOk = lseek(fd, 0, SEEK_SET) == 0
+                var writeFailed = !seekOk
+                if seekOk {
+                    zeroChunk.withUnsafeBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress else {
+                            writeFailed = true
+                            return
+                        }
+                        while remaining > 0 {
+                            let toWrite = Int(min(Int64(zeroChunk.count), remaining))
+                            let written = Darwin.write(fd, base, toWrite)
+                            if written < 0 {
+                                if errno == EINTR { continue }
+                                writeFailed = true
+                                break
+                            }
+                            if written == 0 {
+                                writeFailed = true
+                                break
+                            }
+                            remaining -= Int64(written)
+                        }
+                    }
+                }
+                let fullyOverwritten = !writeFailed && remaining == 0
+                if fullyOverwritten {
+                    _ = fsync(fd)
+                }
+                var preUnlinkSt = stat()
+                let sameTarget = parent.leafName.withCString {
+                    fstatat(parent.fd, $0, &preUnlinkSt, AT_SYMLINK_NOFOLLOW)
+                } == 0
+                    && UInt64(bitPattern: Int64(preUnlinkSt.st_dev)) == dev
+                    && UInt64(preUnlinkSt.st_ino) == ino
+                _ = Darwin.close(fd)
+                if sameTarget, parent.leafName.withCString({ unlinkat(parent.fd, $0, 0) }) == 0 {
+                    if fullyOverwritten {
+                        shredded += 1
+                    }
+                }
+                continue
+            }
+        }
+        _ = Darwin.close(fd)
+    }
+    return shredded
+}
+
+private final class HelperVmDelegate: NSObject, VZVirtualMachineDelegate {
+    private let onStopped: (Error?) -> Void
+
+    init(onStopped: @escaping (Error?) -> Void) {
+        self.onStopped = onStopped
+    }
+
+    func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        onStopped(nil)
+    }
+
+    func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        onStopped(error)
+    }
+}
+
+private func runBootLifecycle(at configPath: String) -> Int32 {
+    let prepared: PreparedVmConfiguration
+    do {
+        prepared = try vzLifecycleQueue.sync {
+            try buildAndValidateConfiguration(at: configPath, attachSerialOutput: true)
+        }
+    } catch {
+        fputs("mars-darwin-vm boot validation failed: \(error)\n", stderr)
+        return 2
+    }
+
+    var immutablePaths: Set<String> = [
+        prepared.input.kernel.path,
+        prepared.input.initrd.path,
+        prepared.input.rootfs.path,
+    ]
+    var immutableIds: [(UInt64, UInt64)] = prepared.pinnedFiles.prefix(3).map { ($0.dev, $0.ino) }
+    if let selfExecPath = Bundle.main.executablePath {
+        immutablePaths.insert(selfExecPath)
+        var selfSt = stat()
+        if selfExecPath.withCString({ stat($0, &selfSt) }) == 0 {
+            immutableIds.append((UInt64(bitPattern: Int64(selfSt.st_dev)), UInt64(selfSt.st_ino)))
+        }
+    }
+    let shredPaths = prepared.input.ephemeral_files_to_shred ?? []
+    let shredRoot = prepared.input.ephemeral_shred_root
+    let rawGrace = prepared.input.graceful_shutdown_timeout_secs ?? 10
+    let destructiveStopWatchdogMarginSecs: Int = 5
+
+    let arch = prepared.hostArch
+    let netProfile = prepared.input.network_profile
+    let doneSem = DispatchSemaphore(value: 0)
+    var exitCode: Int32 = 0
+    var finished = false
+    var stopRequested = false
+    var pendingStopCode: Int32? = nil
+    var pendingStopReason: String? = nil
+    var stopFallbackTimer: DispatchSourceTimer? = nil
+    var runtimeDeadlineTimer: DispatchSourceTimer? = nil
+    var hardExitWatchdog: DispatchSourceTimer? = nil
+    let supervisionQueue = DispatchQueue(label: "dev.meta-develop.mars.darwin-vm.supervision")
+
+    // Ignore SIGPIPE so a dead parent custodian's closed stdout pipe never kills
+    // the helper before bounded stop and ephemeral shredding complete.
+    signal(SIGPIPE, SIG_IGN)
+    // Ignore default SIGTERM/SIGINT so DispatchSource drives bounded graceful/destructive stop.
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+
+    func finishOnce(code: Int32, reason: String) {
+        if finished { return }
+        finished = true
+        exitCode = code
+        stopFallbackTimer?.cancel()
+        stopFallbackTimer = nil
+        runtimeDeadlineTimer?.cancel()
+        runtimeDeadlineTimer = nil
+        hardExitWatchdog?.cancel()
+        hardExitWatchdog = nil
+        prepared.releaseResources()
+        // Always shred ephemeral files BEFORE writing any stdout event so EPIPE
+        // or a stalled parent pipe can never prevent cleanup.
+        let shreddedCount = shredEphemeralFiles(
+            shredPaths,
+            shredRoot: shredRoot,
+            protectedImmutableIdentities: immutableIds,
+            protectedImmutablePaths: immutablePaths
+        )
+        let ev = LifecycleEvent(
+            schema_version: 1,
+            event: "stopped",
+            architecture: arch,
+            network_profile: netProfile,
+            reason: reason,
+            shredded_files: shreddedCount
+        )
+        try? writeJSON(ev)
+        doneSem.signal()
+    }
+
+    // Construct VZVirtualMachine and bind delegate strictly on vzLifecycleQueue.
+    let delegate = HelperVmDelegate { err in
+        if let err {
+            finishOnce(code: 1, reason: "vm stopped with error: \(err)")
+        } else if let stopReason = pendingStopReason {
+            finishOnce(code: pendingStopCode ?? 0, reason: "\(stopReason); guest_stopped")
+        } else {
+            finishOnce(code: 0, reason: "guest_stopped")
+        }
+    }
+    let vm: VZVirtualMachine = vzLifecycleQueue.sync {
+        let instance = VZVirtualMachine(configuration: prepared.vzConfig, queue: vzLifecycleQueue)
+        instance.delegate = delegate
+        return instance
+    }
+
+    func armHardExitWatchdog(code: Int32, delaySecs: Int) {
+        let wd = DispatchSource.makeTimerSource(queue: supervisionQueue)
+        wd.schedule(deadline: .now() + .seconds(delaySecs))
+        wd.setEventHandler {
+            // Destructive vm.stop completion handler hung past deadline; shred
+            // ephemeral files and terminate unconditionally without blocking.
+            _ = shredEphemeralFiles(
+                shredPaths,
+                shredRoot: shredRoot,
+                protectedImmutableIdentities: immutableIds,
+                protectedImmutablePaths: immutablePaths
+            )
+            _exit(code)
+        }
+        hardExitWatchdog = wd
+        wd.resume()
+    }
+
+    func initiateStop(reason: String, code: Int32) {
+        vzLifecycleQueue.async {
+            if finished || stopRequested { return }
+            stopRequested = true
+            pendingStopCode = code
+            pendingStopReason = reason
+            let ev = LifecycleEvent(
+                schema_version: 1,
+                event: "stopping",
+                architecture: arch,
+                network_profile: netProfile,
+                reason: reason,
+                shredded_files: nil
+            )
+            try? writeJSON(ev)
+
+            if vm.state != .running && vm.state != .starting {
+                finishOnce(code: code, reason: reason)
+                return
+            }
+
+            armHardExitWatchdog(
+                code: code,
+                delaySecs: Int(rawGrace) + destructiveStopWatchdogMarginSecs
+            )
+
+            let timer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
+            timer.schedule(deadline: .now() + .seconds(Int(rawGrace)))
+            timer.setEventHandler {
+                if finished { return }
+                vm.stop { stopErr in
+                    if let stopErr {
+                        finishOnce(code: 1, reason: "\(reason); destructive stop error: \(stopErr)")
+                    } else {
+                        finishOnce(code: code, reason: "\(reason); destructive stop completed")
+                    }
+                }
+            }
+            stopFallbackTimer = timer
+            timer.resume()
+
+            do {
+                try vm.requestStop()
+            } catch {
+                // Guest cannot handle graceful ACPI/power request; immediately invoke destructive stop.
+                timer.cancel()
+                stopFallbackTimer = nil
+                hardExitWatchdog?.cancel()
+                armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
+                vm.stop { stopErr in
+                    if let stopErr {
+                        finishOnce(code: 1, reason: "\(reason); destructive stop error: \(stopErr)")
+                    } else {
+                        finishOnce(code: code, reason: "\(reason); destructive stop completed")
+                    }
+                }
+            }
+        }
+    }
+
+    let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: supervisionQueue)
+    sigTermSrc.setEventHandler { initiateStop(reason: "sigterm", code: 143) }
+    sigTermSrc.resume()
+
+    let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: supervisionQueue)
+    sigIntSrc.setEventHandler { initiateStop(reason: "sigint", code: 130) }
+    sigIntSrc.resume()
+
+    let parentPid = getppid()
+    var parentWatchSrc: DispatchSourceProcess? = nil
+    if parentPid <= 1 {
+        initiateStop(reason: "parent_already_exited", code: 1)
+    } else {
+        let pSrc = DispatchSource.makeProcessSource(
+            identifier: parentPid,
+            eventMask: .exit,
+            queue: supervisionQueue
+        )
+        pSrc.setEventHandler { initiateStop(reason: "parent_exited", code: 1) }
+        parentWatchSrc = pSrc
+        pSrc.resume()
+        if getppid() != parentPid {
+            initiateStop(reason: "parent_exited", code: 1)
+        }
+    }
+
+    // Schedule optional runtime deadline and start VM strictly on vzLifecycleQueue
+    // so runtimeDeadlineTimer has single-queue ownership (zero data race).
+    vzLifecycleQueue.async {
+        if finished || stopRequested { return }
+        if let maxRt = prepared.input.max_runtime_secs {
+            let rtTimer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
+            rtTimer.schedule(deadline: .now() + .seconds(Int(maxRt)))
+            rtTimer.setEventHandler { initiateStop(reason: "max_runtime_exceeded", code: 124) }
+            runtimeDeadlineTimer = rtTimer
+            rtTimer.resume()
+        }
+        vm.start { result in
+            switch result {
+            case .success:
+                let ev = LifecycleEvent(
+                    schema_version: 1,
+                    event: "started",
+                    architecture: arch,
+                    network_profile: netProfile,
+                    reason: nil,
+                    shredded_files: nil
+                )
+                try? writeJSON(ev)
+            case .failure(let startErr):
+                fputs("mars-darwin-vm failed to start VM: \(startErr)\n", stderr)
+                finishOnce(code: 1, reason: "start_failed: \(startErr)")
+            }
+        }
+    }
+
+    withExtendedLifetime(delegate) {
+        doneSem.wait()
+    }
+    sigTermSrc.cancel()
+    sigIntSrc.cancel()
+    parentWatchSrc?.cancel()
+    return exitCode
 }
 
 // Single-queue VZ lifecycle ownership boundary reserved for Phase 5v-b.
@@ -741,6 +1300,7 @@ private func writeJSON<T: Encodable>(_ value: T) throws {
 }
 
 private func runMain() -> Int32 {
+    signal(SIGPIPE, SIG_IGN)
     let args = Array(CommandLine.arguments.dropFirst())
     if args == ["--version"] {
         print("mars-darwin-vm \(helperVersion)")
@@ -761,7 +1321,7 @@ private func runMain() -> Int32 {
             vz_supported: VZVirtualMachine.isSupported,
             virtualization_entitlement: probeEntitlementStatus(virtualizationEntitlement),
             forbidden_networking_entitlement: probeEntitlementStatus(forbiddenNetworkingEntitlement),
-            boot_implemented: false
+            boot_implemented: true
         )
         do {
             try writeJSON(report)
@@ -783,8 +1343,11 @@ private func runMain() -> Int32 {
             return 2
         }
     }
+    if args.count == 2 && args[0] == "--boot-config" {
+        return runBootLifecycle(at: args[1])
+    }
     fputs(
-        "Usage: mars-darwin-vm (--version | --preflight-json | --validate-config PATH)\n",
+        "Usage: mars-darwin-vm (--version | --preflight-json | --validate-config PATH | --boot-config PATH)\n",
         stderr
     )
     return 64
