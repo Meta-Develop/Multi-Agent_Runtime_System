@@ -228,8 +228,10 @@ pub(super) fn exercise(
     }
     let original_weekly_fixture =
         WEEKLY_CONTINUATION_FIXTURE.replace(WeeklyContinuationFixture::for_case(case));
+    let initial_reservation_id = prepared.budget_reservation.reservation.id;
     let mut budget_policy = context.budget_policy.clone();
-    let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
+    let mut settled_continuation = None;
+    let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt_with_settled_identity(
         context,
         outcome,
         preflight,
@@ -237,6 +239,7 @@ pub(super) fn exercise(
         1,
         prepared,
         &mut budget_policy,
+        &mut settled_continuation,
         1,
         &schemas.join("orchestrator-review-report.schema.json"),
         &schemas.join("worker-report.schema.json"),
@@ -253,7 +256,16 @@ pub(super) fn exercise(
     overlapping_workers.check()?;
     let observed = calls.lock().unwrap().clone();
     if case.starts_with("managed-cycle-isolated-") {
-        return exercise_isolated_result(case, context, preflight, outcome, result, &observed);
+        return exercise_isolated_result(
+            case,
+            context,
+            preflight,
+            outcome,
+            result,
+            &observed,
+            settled_continuation.as_ref(),
+            initial_reservation_id,
+        );
     }
     match case {
         "managed-cycle-happy" | "managed-cycle-lost-reply" => {
@@ -365,10 +377,25 @@ pub(super) fn exercise(
             assert!(outcome.usage_incomplete);
             let budget = context.budget_ledger.report()?;
             assert_eq!(budget.active_reservations, 0);
+            let settled = settled_continuation
+                .as_ref()
+                .context("serial quarantine must retain settled continuation identity")?;
+            assert_eq!(settled.attempt, 2);
+            assert_ne!(settled.settlement.1, initial_reservation_id);
+            assert!(budget
+                .charges
+                .iter()
+                .any(|charge| charge.reservation_id == settled.settlement.1.get()));
             if case == "managed-cycle-final-panic" {
+                assert!(settled.external_run.is_none());
                 assert!(!budget.usage_complete);
                 assert_eq!(budget.consumed.tokens, 44);
                 assert_eq!(budget.charges.len(), 4);
+            } else {
+                assert!(settled
+                    .external_run
+                    .as_ref()
+                    .is_some_and(|run| !run.scratch_quiescence_verified()));
             }
             assert_eq!(observed, ["parent", "worker", "worker-two", "parent"]);
         }
@@ -378,6 +405,7 @@ pub(super) fn exercise(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exercise_isolated_result(
     case: &str,
     context: &AssignmentExecutionContext<'_, '_>,
@@ -385,6 +413,8 @@ fn exercise_isolated_result(
     outcome: &AssignmentExecutionOutcome,
     result: Result<CollectedChildAttempt<'_>>,
     observed: &[String],
+    settled_continuation: Option<&super::SettledContinuationAttemptIdentity<'_>>,
+    initial_reservation_id: crate::supervise_budget::BudgetReservationId,
 ) -> Result<()> {
     if case.starts_with("managed-cycle-isolated-capacity-") {
         return exercise_isolated_capacity_result(
@@ -546,6 +576,26 @@ fn exercise_isolated_result(
             !budget.usage_complete,
             "missing usage disappeared from the run ledger"
         );
+    }
+    if case == "managed-cycle-isolated-final-unknown-containment"
+        || case == "managed-cycle-isolated-final-panic"
+    {
+        let settled = settled_continuation
+            .context("isolated quarantine must retain settled continuation identity")?;
+        assert_eq!(settled.attempt, 2);
+        assert_ne!(settled.settlement.1, initial_reservation_id);
+        assert!(budget
+            .charges
+            .iter()
+            .any(|charge| charge.reservation_id == settled.settlement.1.get()));
+        if case == "managed-cycle-isolated-final-panic" {
+            assert!(settled.external_run.is_none());
+        } else {
+            assert!(settled
+                .external_run
+                .as_ref()
+                .is_some_and(|run| !run.scratch_quiescence_verified()));
+        }
     }
     assert_eq!(
         fs::read_to_string(context.repo.join("src/lib.rs"))?,

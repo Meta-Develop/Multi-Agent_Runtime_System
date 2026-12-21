@@ -4709,13 +4709,70 @@ fn resolve_primary_runtime_executable(
     }
 }
 
+/// Search `search_dirs` in priority order and apply runtime-specific `qualify`
+/// to every generically valid executable candidate until one qualifies.
+/// Candidates that pass generic execute-bit/ownership checks but fail
+/// runtime-specific qualification (for example, an execute-only `0111` binary
+/// that cannot be opened for hashing) do not mask later qualified installations
+/// in `$HOME/.local/bin` or system directories.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn qualify_in_search_dirs<Q>(
+    binary_name: &str,
+    search_dirs: &[PathBuf],
+    qualify: &Q,
+) -> Result<Option<PathBuf>>
+where
+    Q: Fn(&Path) -> Result<PathBuf>,
+{
+    let program = Path::new(binary_name);
+    if program.is_absolute() || program.components().count() != 1 {
+        return Ok(None);
+    }
+    let mut first_error = None;
+    for dir in search_dirs {
+        let candidate = dir.join(program);
+        let Some(canonical) = qualified_external_executable(&candidate) else {
+            continue;
+        };
+        match qualify(&canonical) {
+            Ok(qualified) => return Ok(Some(qualified)),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+/// Extract an explicit operator binary override (`MARS_<RUNTIME>_BIN`) from
+/// environment lookup without confusing `RuntimeAdapterConfig::defaults_for`'s
+/// bare default binary name (`cursor-agent`, `gemini`) for an explicit override.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn explicit_adapter_bin_override_from_lookup<F>(
+    runtime: supervise::SupervisorRuntime,
+    lookup: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let prefix = crate::runtime_adapter::AdapterId::from_runtime(runtime).env_prefix()?;
+    lookup(&format!("{prefix}_BIN"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Resolve and qualify Claude Code when no frozen executable or explicit
 /// `--additional-runtime-bin` binding exists. When `MARS_CLAUDE_BIN` is set,
 /// fail closed without searching ambient standard directories. When unset, try
 /// the PATH resolver first; if its returned candidate fails qualification (for
-/// example, a non-executable `0644` file earlier in `PATH`) or is missing,
-/// fall back to qualified candidates in standard user/system directories while
-/// preserving the original error when no qualified binary exists anywhere.
+/// example, a non-executable `0644` or execute-only `0111` file earlier in
+/// `PATH`) or is missing, fall back to qualified candidates across all standard
+/// user/system directories while preserving the original error when none qualify.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn resolve_claude_program_with_fallback<Q>(
     path_candidate: Result<PathBuf>,
@@ -4735,13 +4792,12 @@ where
         Err(error) => error,
     };
     if !has_override {
-        if let Some(fallback) = resolve_executable_in_dirs(
-            Path::new(supervise::SupervisorRuntime::ClaudeCode.default_binary()),
+        if let Ok(Some(qualified)) = qualify_in_search_dirs(
+            supervise::SupervisorRuntime::ClaudeCode.default_binary(),
             search_dirs,
+            &qualify,
         ) {
-            if let Ok(qualified) = qualify(&fallback) {
-                return Ok(qualified);
-            }
+            return Ok(qualified);
         }
     }
     Err(first_error)
@@ -4765,10 +4821,10 @@ where
     if let Some(explicit) = explicit_override {
         return qualify(explicit);
     }
-    if let Some(discovered) = resolve_executable_in_dirs(Path::new(default_binary), search_dirs) {
-        return qualify(&discovered);
+    match qualify_in_search_dirs(default_binary, search_dirs, &qualify)? {
+        Some(qualified) => Ok(qualified),
+        None => qualify(Path::new(default_binary)),
     }
-    qualify(Path::new(default_binary))
 }
 
 /// Single shared CAM runtime discovery and qualification path used by both
@@ -4812,12 +4868,14 @@ pub(crate) fn qualify_ambient_cam_runtime_executable(
             )
         }
         SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
-            let configured =
-                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?
-                    .binary
-                    .filter(|path| !path.as_os_str().is_empty());
+            // Validate adapter environment overrides without letting
+            // `RuntimeAdapterConfig::defaults_for`'s bare default binary name
+            // (`cursor-agent` / `gemini`) impersonate an explicit override.
+            let _ = crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+            let explicit_override =
+                explicit_adapter_bin_override_from_lookup(runtime, |name| std::env::var_os(name));
             resolve_explicit_or_ambient_adapter_program(
-                configured.as_deref(),
+                explicit_override.as_deref(),
                 runtime.default_binary(),
                 &search_dirs,
                 qualify,
@@ -9294,12 +9352,19 @@ mod cli_integration_tests {
 
         let search_dirs =
             standard_runtime_search_dirs(Some(path_dir.as_os_str()), Some(home.as_path()));
-        let qualify_non_symlink = |program: &Path| -> Result<PathBuf> {
+        let qualify_readable_non_symlink = |program: &Path| -> Result<PathBuf> {
             if std::fs::symlink_metadata(program)?.file_type().is_symlink() {
                 bail!("explicit external executable may not be a symlink");
             }
             let canonical = std::fs::canonicalize(program)?;
             crate::external_agent::validate_external_program_identity(&canonical, false)?;
+            // Mirror Claude/adapter executable hashing: execute-only (`0111`)
+            // files pass generic identity checks yet fail readable qualification.
+            let mode = std::fs::metadata(&canonical)?.permissions().mode();
+            if mode & 0o444 == 0 {
+                bail!("executable is not readable for identity hashing");
+            }
+            let _ = std::fs::File::open(&canonical)?;
             Ok(canonical)
         };
 
@@ -9309,7 +9374,21 @@ mod cli_integration_tests {
                 Ok(canonical_non_exec.clone()),
                 None,
                 &search_dirs,
-                qualify_non_symlink,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_claude
+        );
+        // Execute-only (`0111`) PATH candidate passes generic executable validation
+        // yet fails readable qualification; fallback must continue searching past
+        // the rejected first PATH entry to discover readable `$HOME/.local/bin/claude`.
+        std::fs::set_permissions(&non_exec_claude, std::fs::Permissions::from_mode(0o111))?;
+        assert!(qualified_external_executable(&non_exec_claude).is_some());
+        assert_eq!(
+            resolve_claude_program_with_fallback(
+                Ok(canonical_non_exec.clone()),
+                None,
+                &search_dirs,
+                qualify_readable_non_symlink,
             )?,
             canonical_claude
         );
@@ -9322,7 +9401,7 @@ mod cli_integration_tests {
                 ))),
                 Some(std::ffi::OsStr::new("")),
                 &search_dirs,
-                qualify_non_symlink,
+                qualify_readable_non_symlink,
             )?,
             canonical_claude
         );
@@ -9331,25 +9410,65 @@ mod cli_integration_tests {
             Ok(canonical_non_exec),
             Some(std::ffi::OsStr::new("/nonexistent/override-claude")),
             &search_dirs,
-            qualify_non_symlink,
+            qualify_readable_non_symlink,
         )
         .is_err());
 
-        // P2-3: explicit Cursor override symlink must reach adapter qualification
-        // un-canonicalized and fail closed, whereas ambient discovery (no override)
-        // resolves qualified standard-dir binaries cleanly.
+        // P2-3 + ambient Cursor/Gemini discovery:
+        // `RuntimeAdapterConfig::defaults_for` always populates bare default
+        // binary names (`cursor-agent`, `gemini`), so explicit override extraction
+        // must inspect `{prefix}_BIN` directly. When unset or empty, ambient
+        // standard-dir discovery finds qualified binaries (even past an earlier
+        // `0111` unreadable candidate); when explicitly set to a symlink,
+        // qualification receives the un-canonicalized path and fails closed.
+        let cursor_defaults = crate::runtime_adapter::RuntimeAdapterConfig::defaults_for(
+            crate::runtime_adapter::AdapterId::Cursor,
+        );
+        assert_eq!(
+            cursor_defaults.binary.as_deref(),
+            Some(Path::new("cursor-agent"))
+        );
+        let gemini_defaults = crate::runtime_adapter::RuntimeAdapterConfig::defaults_for(
+            crate::runtime_adapter::AdapterId::GeminiCli,
+        );
+        assert_eq!(gemini_defaults.binary.as_deref(), Some(Path::new("gemini")));
+        assert_eq!(
+            explicit_adapter_bin_override_from_lookup(supervise::SupervisorRuntime::Cursor, |_| {
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            explicit_adapter_bin_override_from_lookup(
+                supervise::SupervisorRuntime::GeminiCli,
+                |name| (name == "MARS_GEMINI_BIN").then(|| std::ffi::OsString::from("")),
+            ),
+            None
+        );
+
         let cursor_wrapper = local_bin.join("cursor-agent");
         std::fs::write(&cursor_wrapper, b"#!/bin/sh\nexit 0\n")?;
         std::fs::set_permissions(&cursor_wrapper, std::fs::Permissions::from_mode(0o755))?;
         let canonical_cursor = std::fs::canonicalize(&cursor_wrapper)?;
+        let unreadable_cursor = path_dir.join("cursor-agent");
+        std::fs::write(&unreadable_cursor, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&unreadable_cursor, std::fs::Permissions::from_mode(0o111))?;
         let cursor_symlink = home.join("cursor-symlink");
         std::os::unix::fs::symlink(&canonical_cursor, &cursor_symlink)?;
 
+        let explicit_cursor_symlink = explicit_adapter_bin_override_from_lookup(
+            supervise::SupervisorRuntime::Cursor,
+            |name| (name == "MARS_CURSOR_BIN").then(|| cursor_symlink.as_os_str().to_os_string()),
+        );
+        assert_eq!(
+            explicit_cursor_symlink.as_deref(),
+            Some(cursor_symlink.as_path())
+        );
         let symlink_err = resolve_explicit_or_ambient_adapter_program(
-            Some(cursor_symlink.as_path()),
+            explicit_cursor_symlink.as_deref(),
             "cursor-agent",
             &search_dirs,
-            qualify_non_symlink,
+            qualify_readable_non_symlink,
         )
         .expect_err(
             "explicit absolute Cursor symlink must fail closed without pre-canonicalization",
@@ -9357,12 +9476,34 @@ mod cli_integration_tests {
         assert!(symlink_err.to_string().contains("may not be a symlink"));
         assert_eq!(
             resolve_explicit_or_ambient_adapter_program(
-                None,
+                explicit_adapter_bin_override_from_lookup(
+                    supervise::SupervisorRuntime::Cursor,
+                    |_| None,
+                )
+                .as_deref(),
                 "cursor-agent",
                 &search_dirs,
-                qualify_non_symlink,
+                qualify_readable_non_symlink,
             )?,
             canonical_cursor
+        );
+
+        let gemini_wrapper = local_bin.join("gemini");
+        std::fs::write(&gemini_wrapper, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&gemini_wrapper, std::fs::Permissions::from_mode(0o755))?;
+        let canonical_gemini = std::fs::canonicalize(&gemini_wrapper)?;
+        assert_eq!(
+            resolve_explicit_or_ambient_adapter_program(
+                explicit_adapter_bin_override_from_lookup(
+                    supervise::SupervisorRuntime::GeminiCli,
+                    |_| None,
+                )
+                .as_deref(),
+                "gemini",
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_gemini
         );
         Ok(())
     }
