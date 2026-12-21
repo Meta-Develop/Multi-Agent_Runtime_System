@@ -911,11 +911,11 @@ impl ConsumedPermitStore {
         // Open a fresh independent directory file description relative to the retained
         // `records_dir_fd` so every enumeration starts at directory offset 0 without
         // sharing stream position across repeated scans.
-        // SAFETY: `records_dir_fd` is a valid retained directory descriptor and `.\0` is NUL-terminated.
+        // SAFETY: `records_dir_fd` is a valid retained directory descriptor and `c"."` is NUL-terminated.
         let list_fd = unsafe {
             libc::openat(
                 self.records_dir_fd.as_raw_fd(),
-                b".\0".as_ptr().cast::<libc::c_char>(),
+                c".".as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             )
         };
@@ -1407,6 +1407,7 @@ fn open_owner_private_dir_fd(path: &std::path::Path) -> Result<(std::os::fd::Own
         "{} must be owner-private (mode 0700)",
         path.display()
     );
+    #[allow(clippy::unnecessary_cast)]
     Ok((fd, st.st_dev as u64, st.st_ino as u64))
 }
 

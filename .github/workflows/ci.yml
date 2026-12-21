@@ -693,6 +693,15 @@ jobs:
             --run-preflight
           test -f "$helper_out/mars-darwin-vm"
           test -f "$helper_out/helper-build-receipt.json"
+          python3 - "$helper_out/helper-build-receipt.json" <<'PY'
+          import json, re, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              receipt = json.load(fh)
+          assert receipt.get("signing_mode") == "ad_hoc", receipt
+          assert receipt.get("virtualization_entitlement") is True, receipt
+          cdhash = receipt.get("cdhash_hex", "")
+          assert isinstance(cdhash, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", cdhash), receipt
+          PY
 
   required-rust-gate:
     name: Required Rust CI gate

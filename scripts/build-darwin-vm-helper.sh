@@ -96,8 +96,8 @@ esac
 
 case "$SIGNING_MODE" in
   adhoc)
-    if [[ -n "$SIGNING_IDENTITY" || -n "$EXPECTED_TEAM_ID" ]]; then
-      echo "--signing-mode adhoc refuses --identity and --team-id" >&2
+    if [[ -n "$SIGNING_IDENTITY" || -n "$EXPECTED_TEAM_ID" || -n "$DESIGNATED_REQUIREMENT" ]]; then
+      echo "--signing-mode adhoc refuses --identity, --team-id, and --designated-requirement" >&2
       exit 64
     fi
     ;;
@@ -139,6 +139,7 @@ import hashlib
 import json
 import os
 import pathlib
+import plistlib
 import re
 import secrets
 import shutil
@@ -431,13 +432,22 @@ try:
         text=True,
         stderr=subprocess.DEVNULL,
     )
-    if "<key>com.apple.security.virtualization</key>" not in ent_xml:
-        raise SystemExit("error: signed helper lacks com.apple.security.virtualization entitlement")
-    if "<key>com.apple.vm.networking</key>" in ent_xml:
+    try:
+        entitlements_dict = plistlib.loads(ent_xml.encode("utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"error: failed to parse signed helper entitlements plist: {exc}") from exc
+    if (
+        not isinstance(entitlements_dict, dict)
+        or entitlements_dict.get("com.apple.security.virtualization") is not True
+    ):
+        raise SystemExit(
+            "error: signed helper lacks com.apple.security.virtualization=true entitlement"
+        )
+    if "com.apple.vm.networking" in entitlements_dict:
         raise SystemExit("error: forbidden com.apple.vm.networking entitlement detected")
 
     codesign_proc = subprocess.run(
-        ["codesign", "-dvv", str(staged_bin_path)],
+        ["codesign", "-dvvv", str(staged_bin_path)],
         capture_output=True,
         text=True,
         check=True,
@@ -447,6 +457,8 @@ try:
     if not m_cd:
         raise SystemExit("error: could not extract CDHash from codesign output")
     cdhash = m_cd.group(1).lower()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", cdhash):
+        raise SystemExit(f"error: unexpected CDHash length/format from codesign: {cdhash!r}")
 
     m_team = re.search(r"(?m)^TeamIdentifier=(.+)$", cs_info)
     team_id = m_team.group(1).strip() if m_team else ""
