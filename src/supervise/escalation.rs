@@ -11,6 +11,7 @@
 //! `AwaitingHuman` proposal fails closed and cannot finalize as `success`.
 
 use super::{serialize_paths, AgentRole, OrchestratorReviewReport};
+use crate::sync::normalize_repo_relative_path;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,15 @@ use std::path::PathBuf;
 
 /// Maximum number of escalation proposals tracked within a single Run.
 pub const MAX_RUN_ESCALATION_PROPOSALS: usize = 128;
+
+/// Schema version for authenticated operator decisions resolving `AwaitingHuman`
+/// Run-scoped escalations inside the same Run.
+pub const OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION: u32 = 1;
+
+const MAX_OPERATOR_DECIDED_BY_CHARS: usize = 128;
+const MAX_OPERATOR_NOTE_CHARS: usize = 512;
+const MAX_OPERATOR_GUIDANCE_CHARS: usize = 512;
+const MAX_OPERATOR_OVERRIDE_PATHS: usize = 64;
 
 fn default_true() -> bool {
     true
@@ -73,6 +83,241 @@ impl EscalationProposal {
         }
         Ok(())
     }
+
+    /// Computes a deterministic SHA-256 digest over the canonical sorted-key
+    /// JSON representation of this proposal so operator decisions stay
+    /// cryptographically bound to the exact proposal payload.
+    pub fn canonical_sha256(&self) -> Result<String> {
+        self.validate()?;
+        let value = serde_json::to_value(self)?;
+        let canonical = canonical_json_bytes(&value)?;
+        Ok(crate::artifacts::state_auth::sha256_hex(&canonical))
+    }
+}
+
+fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>> {
+    fn write_canonical(value: &serde_json::Value, out: &mut Vec<u8>) -> Result<()> {
+        match value {
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {
+                serde_json::to_writer(&mut *out, value)?;
+            }
+            serde_json::Value::Array(items) => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_canonical(item, out)?;
+                }
+                out.push(b']');
+            }
+            serde_json::Value::Object(map) => {
+                out.push(b'{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, key)?;
+                    out.push(b':');
+                    write_canonical(&map[key], out)?;
+                }
+                out.push(b'}');
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    write_canonical(value, &mut out)?;
+    Ok(out)
+}
+
+/// Operator action resolving an `AwaitingHuman` escalation inside the same Run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OperatorEscalationAction {
+    /// Authorize O2 to synthesize and admit a dynamic O1 department in this Run.
+    ApproveReplan {
+        /// Optional operator-specified repo-relative scope overriding `proposal.suggested_paths`.
+        #[serde(default, serialize_with = "serialize_paths")]
+        override_paths: Vec<PathBuf>,
+        /// Optional bounded operator guidance appended to the synthesized O1 task.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        additional_guidance: Option<String>,
+    },
+    /// Reject the escalation proposal with recorded operator rationale (terminal).
+    Reject { rationale: String },
+}
+
+/// Durable, Run-scoped operator decision bound to one exact `AwaitingHuman`
+/// escalation proposal via `(run_id, proposal_id, proposal_sha256)`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorEscalationDecision {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub proposal_id: String,
+    pub proposal_sha256: String,
+    pub decided_by: String,
+    pub approval_note: String,
+    pub action: OperatorEscalationAction,
+}
+
+impl OperatorEscalationDecision {
+    /// Returns the effective repo-relative scope paths for an `ApproveReplan`
+    /// decision (`override_paths` if non-empty, otherwise `proposal.suggested_paths`).
+    pub fn effective_replan_paths(&self, proposal: &EscalationProposal) -> Option<Vec<PathBuf>> {
+        match &self.action {
+            OperatorEscalationAction::ApproveReplan { override_paths, .. } => {
+                if override_paths.is_empty() {
+                    Some(proposal.suggested_paths.clone())
+                } else {
+                    Some(override_paths.clone())
+                }
+            }
+            OperatorEscalationAction::Reject { .. } => None,
+        }
+    }
+
+    /// Validates this operator decision strictly against the target Run ID and
+    /// paused `EscalationRecord`, failing closed on schema mismatch, wrong Run,
+    /// wrong proposal digest, non-`AwaitingHuman` state, empty evidence, or
+    /// protected/invalid replan scope paths.
+    pub fn validate_for(&self, expected_run_id: &str, record: &EscalationRecord) -> Result<()> {
+        if self.schema_version != OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION {
+            bail!(
+                "unsupported operator escalation decision schema_version {} (expected {OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION})",
+                self.schema_version
+            );
+        }
+        if self.run_id != expected_run_id {
+            bail!(
+                "operator escalation decision run_id '{}' does not match target run '{}'",
+                self.run_id,
+                expected_run_id
+            );
+        }
+        if self.proposal_id != record.proposal.proposal_id {
+            bail!(
+                "operator escalation decision proposal_id '{}' does not match record '{}'",
+                self.proposal_id,
+                record.proposal.proposal_id
+            );
+        }
+        if !matches!(
+            record.state,
+            EscalationDispositionState::AwaitingHuman { .. }
+        ) {
+            bail!(
+                "escalation proposal '{}' is not in AwaitingHuman state (observed {:?})",
+                record.proposal.proposal_id,
+                record.state
+            );
+        }
+        let expected_sha = record.proposal.canonical_sha256()?;
+        if self.proposal_sha256 != expected_sha {
+            bail!(
+                "operator escalation decision proposal_sha256 '{}' does not match authenticated proposal digest '{}'",
+                self.proposal_sha256,
+                expected_sha
+            );
+        }
+        let decided_by = self.decided_by.trim();
+        if decided_by.is_empty() || decided_by.chars().count() > MAX_OPERATOR_DECIDED_BY_CHARS {
+            bail!(
+                "operator escalation decision decided_by must be 1..={MAX_OPERATOR_DECIDED_BY_CHARS} non-whitespace characters"
+            );
+        }
+        let note = self.approval_note.trim();
+        if note.is_empty() || note.chars().count() > MAX_OPERATOR_NOTE_CHARS {
+            bail!(
+                "operator escalation decision approval_note must be 1..={MAX_OPERATOR_NOTE_CHARS} non-whitespace characters"
+            );
+        }
+        match &self.action {
+            OperatorEscalationAction::ApproveReplan {
+                override_paths,
+                additional_guidance,
+            } => {
+                if override_paths.len() > MAX_OPERATOR_OVERRIDE_PATHS {
+                    bail!(
+                        "operator escalation override_paths exceeds maximum count ({MAX_OPERATOR_OVERRIDE_PATHS})"
+                    );
+                }
+                if let Some(guidance) = additional_guidance {
+                    if guidance.trim().is_empty()
+                        || guidance.chars().count() > MAX_OPERATOR_GUIDANCE_CHARS
+                    {
+                        bail!(
+                            "operator escalation additional_guidance must be 1..={MAX_OPERATOR_GUIDANCE_CHARS} characters when provided"
+                        );
+                    }
+                }
+                let effective = if override_paths.is_empty() {
+                    &record.proposal.suggested_paths
+                } else {
+                    override_paths
+                };
+                if effective.is_empty() {
+                    bail!(
+                        "approving replan for escalation '{}' requires at least one repo-relative path (via suggested_paths or override_paths)",
+                        record.proposal.proposal_id
+                    );
+                }
+                for path in effective {
+                    let normalized = normalize_repo_relative_path(path)?;
+                    super::dynamic_replan::ensure_dynamic_o1_path_allowed(&normalized)?;
+                }
+            }
+            OperatorEscalationAction::Reject { rationale } => {
+                let rationale = rationale.trim();
+                if rationale.is_empty() || rationale.chars().count() > MAX_OPERATOR_NOTE_CHARS {
+                    bail!(
+                        "operator escalation rejection rationale must be 1..={MAX_OPERATOR_NOTE_CHARS} non-whitespace characters"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a sanitized non-empty human approval provenance string bound to
+    /// the operator identity, proposal ID, and proposal digest.
+    pub fn approval_evidence_token(&self) -> String {
+        let actor = super::dynamic_replan::sanitize_untrusted_escalation_text(
+            &self.decided_by,
+            MAX_OPERATOR_DECIDED_BY_CHARS,
+        );
+        let prefix: String = self.proposal_sha256.chars().take(16).collect();
+        format!(
+            "human_approval:by={actor}:proposal={}:sha256={prefix}",
+            self.proposal_id
+        )
+    }
+
+    pub fn action_kind(&self) -> &'static str {
+        match self.action {
+            OperatorEscalationAction::ApproveReplan { .. } => "approve_replan",
+            OperatorEscalationAction::Reject { .. } => "reject",
+        }
+    }
+}
+
+/// Receipt returned after durably recording an operator escalation decision in
+/// the Run's authenticated checkpoint journal.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EscalationDecisionReceipt {
+    pub run_id: String,
+    pub proposal_id: String,
+    pub proposal_sha256: String,
+    pub action: String,
+    pub decided_by: String,
+    pub already_recorded: bool,
+    pub remaining_awaiting_human_ids: Vec<String>,
 }
 
 /// Mandatory O2 lifecycle state for a Run-scoped escalation proposal.
@@ -137,6 +382,22 @@ pub fn unresolved_escalation_ids(records: &[EscalationRecord]) -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` if any escalation record is currently paused in `AwaitingHuman`.
+pub fn has_awaiting_human(records: &[EscalationRecord]) -> bool {
+    records
+        .iter()
+        .any(|record| record.state.is_awaiting_human())
+}
+
+/// Returns the sorted IDs of all escalation records currently in `AwaitingHuman`.
+pub fn awaiting_human_proposal_ids(records: &[EscalationRecord]) -> Vec<String> {
+    records
+        .iter()
+        .filter(|record| record.state.is_awaiting_human())
+        .map(|record| record.proposal.proposal_id.clone())
+        .collect()
+}
+
 /// O2-owned Run-scoped escalation disposition ledger.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RunEscalationLedger {
@@ -146,6 +407,25 @@ pub struct RunEscalationLedger {
 impl RunEscalationLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hydrates a [`RunEscalationLedger`] from authenticated persisted records,
+    /// validating every proposal and rejecting duplicate IDs or over-capacity sets.
+    pub fn from_records(records: Vec<EscalationRecord>) -> Result<Self> {
+        if records.len() > MAX_RUN_ESCALATION_PROPOSALS {
+            bail!(
+                "persisted escalation ledger exceeds maximum capacity ({MAX_RUN_ESCALATION_PROPOSALS})"
+            );
+        }
+        let mut map = BTreeMap::new();
+        for record in records {
+            record.proposal.validate()?;
+            let id = record.proposal.proposal_id.clone();
+            if map.insert(id.clone(), record).is_some() {
+                bail!("duplicate escalation proposal_id '{id}' in persisted escalation ledger");
+            }
+        }
+        Ok(Self { records: map })
     }
 
     /// Submits a new escalation proposal in `Pending` state.
@@ -537,5 +817,76 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].proposal, valid);
         assert_eq!(records[0].state, EscalationDispositionState::Pending);
+    }
+
+    #[test]
+    fn operator_escalation_decision_validates_run_digest_state_and_protected_paths() -> Result<()> {
+        let proposal = sample_proposal("esc-auth", EscalationProposalKind::HumanDecisionRequired);
+        let sha = proposal.canonical_sha256()?;
+        assert_eq!(sha.len(), 64);
+        assert_eq!(sha, proposal.canonical_sha256()?);
+
+        let awaiting_record = EscalationRecord {
+            proposal: proposal.clone(),
+            state: EscalationDispositionState::AwaitingHuman {
+                question: "Approve auth domain?".to_string(),
+            },
+        };
+        let approve = OperatorEscalationDecision {
+            schema_version: OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+            run_id: "run-1".to_string(),
+            proposal_id: "esc-auth".to_string(),
+            proposal_sha256: sha.clone(),
+            decided_by: "owner".to_string(),
+            approval_note: "Approved auth migration".to_string(),
+            action: OperatorEscalationAction::ApproveReplan {
+                override_paths: vec![PathBuf::from("src/auth.rs")],
+                additional_guidance: Some("Keep schema backwards-compatible".to_string()),
+            },
+        };
+        approve.validate_for("run-1", &awaiting_record)?;
+        assert!(approve.approval_evidence_token().contains("by=owner"));
+
+        // Wrong run_id -> fail closed.
+        assert!(approve.validate_for("run-other", &awaiting_record).is_err());
+
+        // Mismatched proposal_sha256 -> fail closed.
+        let mut wrong_sha = approve.clone();
+        wrong_sha.proposal_sha256 = "0".repeat(64);
+        assert!(wrong_sha.validate_for("run-1", &awaiting_record).is_err());
+
+        // Non-AwaitingHuman state -> fail closed.
+        let pending_record = EscalationRecord {
+            proposal: proposal.clone(),
+            state: EscalationDispositionState::Pending,
+        };
+        assert!(approve.validate_for("run-1", &pending_record).is_err());
+
+        // Protected override path -> fail closed even under explicit human approval.
+        let mut protected_override = approve.clone();
+        protected_override.action = OperatorEscalationAction::ApproveReplan {
+            override_paths: vec![PathBuf::from(".git/config")],
+            additional_guidance: None,
+        };
+        assert!(protected_override
+            .validate_for("run-1", &awaiting_record)
+            .is_err());
+
+        // Valid rejection and empty-rationale refusal.
+        let reject = OperatorEscalationDecision {
+            action: OperatorEscalationAction::Reject {
+                rationale: "Out of scope for this milestone".to_string(),
+            },
+            ..approve.clone()
+        };
+        reject.validate_for("run-1", &awaiting_record)?;
+        let bad_reject = OperatorEscalationDecision {
+            action: OperatorEscalationAction::Reject {
+                rationale: "   ".to_string(),
+            },
+            ..approve
+        };
+        assert!(bad_reject.validate_for("run-1", &awaiting_record).is_err());
+        Ok(())
     }
 }

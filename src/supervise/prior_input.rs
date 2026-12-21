@@ -552,6 +552,64 @@ pub fn bind_frozen_operator_prior_data_for_run(
     Ok(Some(install(Some(binding))))
 }
 
+/// Restores and enforces the authenticated frozen operator prior-data snapshot
+/// archived inside an unfinalized paused `AwaitingHuman` run.
+pub(super) fn restore_for_paused_run(
+    artifact_writer: &ArtifactRunWriter,
+    repo: &Path,
+) -> Result<Option<OperatorPriorDataGuard>> {
+    const MAX_EFFECTIVE_PRIOR_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_BINDING_PROVENANCE_BYTES: usize = 64 * 1024;
+    let raw = artifact_writer.read_optional_authenticated(
+        Path::new(RAW_ARTIFACT),
+        MAX_OPERATOR_PRIOR_INPUT_BYTES as usize,
+    )?;
+    let effective = artifact_writer
+        .read_optional_authenticated(Path::new(EFFECTIVE_ARTIFACT), MAX_EFFECTIVE_PRIOR_BYTES)?;
+    let provenance = artifact_writer
+        .read_optional_authenticated(Path::new(BINDING_ARTIFACT), MAX_BINDING_PROVENANCE_BYTES)?;
+    match (raw, effective, provenance) {
+        (None, None, None) => Ok(None),
+        (Some(raw), Some(effective), Some(provenance)) => {
+            require_supported_prior_input_platform()?;
+            let saved_provenance: selection::OperatorPriorDataProvenance =
+                serde_json::from_slice(&provenance)?;
+            let relative_path = PathBuf::from(&saved_provenance.relative_path);
+            if normalize_repo_relative_path(&relative_path)? != relative_path {
+                bail!("frozen operator prior-data path is not normalized");
+            }
+            let saved_effective: EffectivePriorSnapshot = serde_json::from_slice(&effective)?;
+            let binding = bind_from_bytes(
+                repo.to_path_buf(),
+                relative_path,
+                raw,
+                saved_effective
+                    .priors
+                    .public_benchmarks_evaluated_on
+                    .as_deref(),
+            )?;
+            if binding.provenance != saved_provenance
+                || binding.effective.priors != saved_effective.priors
+                || binding.effective.capability_policy != saved_effective.capability_policy
+            {
+                bail!("frozen operator prior data no longer reproduces its authenticated effective policy");
+            }
+            if let Some(existing) = captured_binding() {
+                if existing.repo != repo
+                    || existing.provenance != binding.provenance
+                    || existing.effective.priors != binding.effective.priors
+                    || existing.effective.capability_policy != binding.effective.capability_policy
+                {
+                    bail!("active operator prior-data binding does not match paused run's frozen snapshot");
+                }
+                return Ok(None);
+            }
+            Ok(Some(install(Some(binding))))
+        }
+        _ => bail!("paused operator prior-data artifact set is incomplete"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
