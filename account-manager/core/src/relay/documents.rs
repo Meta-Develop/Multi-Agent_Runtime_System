@@ -208,10 +208,13 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 fn is_forbidden_document_path(canonical: &Path) -> bool {
     let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
     let home_dir = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf());
-    let mut roots =
-        forbidden_document_roots_with(data_dir.as_deref(), home_dir.as_deref(), |name| {
-            std::env::var_os(name)
-        });
+    let cwd = std::env::current_dir().ok();
+    let mut roots = forbidden_document_roots_with(
+        data_dir.as_deref(),
+        home_dir.as_deref(),
+        cwd.as_deref(),
+        |name| std::env::var_os(name),
+    );
     if let Some(backups) = backup::default_root() {
         roots.push(backups);
     }
@@ -224,6 +227,7 @@ fn is_forbidden_document_path(canonical: &Path) -> bool {
 fn forbidden_document_roots_with(
     data_dir: Option<&Path>,
     home_dir: Option<&Path>,
+    cwd: Option<&Path>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -255,8 +259,6 @@ fn forbidden_document_roots_with(
         "GROK_HOME",
         "GROK_AUTH_PATH",
         "CURSOR_CONFIG_DIR",
-        "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
-        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
     ] {
         if let Some(value) = env_lookup(env_name) {
             if !value.is_empty() {
@@ -270,6 +272,25 @@ fn forbidden_document_roots_with(
             roots.push(PathBuf::from(value).join(".gemini"));
         }
     }
+    // Reuse Gemini CLI's canonical system-settings resolution so both platform
+    // defaults and the derived sibling `system-defaults.json` are refused.
+    let base_cwd = cwd.unwrap_or_else(|| Path::new(""));
+    let (default_system, default_system_defaults) =
+        providers::gemini_cli::resolve_system_settings_paths(base_cwd, None, None);
+    roots.push(default_system);
+    roots.push(default_system_defaults);
+    let gemini_settings_override =
+        env_lookup("GEMINI_CLI_SYSTEM_SETTINGS_PATH").filter(|value| !value.is_empty());
+    let gemini_defaults_override =
+        env_lookup("GEMINI_CLI_SYSTEM_DEFAULTS_PATH").filter(|value| !value.is_empty());
+    let (resolved_system, resolved_system_defaults) =
+        providers::gemini_cli::resolve_system_settings_paths(
+            base_cwd,
+            gemini_settings_override.as_deref(),
+            gemini_defaults_override.as_deref(),
+        );
+    roots.push(resolved_system);
+    roots.push(resolved_system_defaults);
     roots
 }
 
@@ -374,7 +395,9 @@ mod tests {
         let grok_auth_override = dir.path().join("standalone-grok-auth.json");
         let codex_override = dir.path().join("custom-codex");
         let gemini_home_override = dir.path().join("custom-gemini-home");
-        let gemini_system_override = dir.path().join("gemini-system-settings.json");
+        let gemini_system_dir = dir.path().join("gemini-system");
+        let gemini_system_override = gemini_system_dir.join("settings.json");
+        let gemini_derived_defaults = gemini_system_dir.join("system-defaults.json");
 
         for subdir in [
             data_dir.join("accounts/codex-cli/acct-1"),
@@ -390,6 +413,7 @@ mod tests {
             cursor_override.clone(),
             codex_override.clone(),
             gemini_home_override.join(".gemini"),
+            gemini_system_dir.clone(),
         ] {
             fs::create_dir_all(&subdir).expect("mkdir");
         }
@@ -413,6 +437,7 @@ mod tests {
             codex_override.join("auth.json"),
             gemini_home_override.join(".gemini/settings.json"),
             gemini_system_override.clone(),
+            gemini_derived_defaults.clone(),
         ];
         for file in &protected_files {
             fs::write(file, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
@@ -440,7 +465,12 @@ mod tests {
 
         for file in &protected_files {
             let canonical = fs::canonicalize(file).expect("canonicalize");
-            let roots = forbidden_document_roots_with(Some(&data_dir), Some(&home_dir), lookup);
+            let roots = forbidden_document_roots_with(
+                Some(&data_dir),
+                Some(&home_dir),
+                Some(dir.path()),
+                lookup,
+            );
             assert!(
                 matches_any_forbidden_root(&canonical, roots),
                 "expected protected path to be refused: {}",
@@ -448,9 +478,27 @@ mod tests {
             );
         }
 
+        // Platform-default Gemini system paths are always included even when
+        // no Gemini environment override is set.
+        let (platform_system, platform_defaults) =
+            providers::gemini_cli::resolve_system_settings_paths(dir.path(), None, None);
+        let default_roots = forbidden_document_roots_with(
+            Some(&data_dir),
+            Some(&home_dir),
+            Some(dir.path()),
+            |_| None,
+        );
+        assert!(default_roots.contains(&platform_system));
+        assert!(default_roots.contains(&platform_defaults));
+
         for file in &allowed_files {
             let canonical = fs::canonicalize(file).expect("canonicalize");
-            let roots = forbidden_document_roots_with(Some(&data_dir), Some(&home_dir), lookup);
+            let roots = forbidden_document_roots_with(
+                Some(&data_dir),
+                Some(&home_dir),
+                Some(dir.path()),
+                lookup,
+            );
             assert!(
                 !matches_any_forbidden_root(&canonical, roots),
                 "expected relay document path to be allowed: {}",
