@@ -142,6 +142,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn recognized_flag(name: &str) -> Option<&'static str> {
+    match name {
+        "--bind" => Some("--bind"),
+        "--port" => Some("--port"),
+        "--allow-non-loopback" => Some("--allow-non-loopback"),
+        "--auth-token-env" => Some("--auth-token-env"),
+        "--mode" => Some("--mode"),
+        "--route-rules" => Some("--route-rules"),
+        "--relay-settings" => Some("--relay-settings"),
+        "--check-config" => Some("--check-config"),
+        "--help" | "-h" => Some("--help"),
+        "--version" | "-V" => Some("--version"),
+        _ => None,
+    }
+}
+
 fn parse_flags(args: Vec<OsString>) -> Result<Flags, CliError> {
     let mut flags = Flags::default();
     let mut seen: HashSet<&'static str> = HashSet::new();
@@ -156,19 +172,7 @@ fn parse_flags(args: Vec<OsString>) -> Result<Flags, CliError> {
             }
             _ => (arg, None),
         };
-        let canonical: &'static str = match name.as_str() {
-            "--bind" => "--bind",
-            "--port" => "--port",
-            "--allow-non-loopback" => "--allow-non-loopback",
-            "--auth-token-env" => "--auth-token-env",
-            "--mode" => "--mode",
-            "--route-rules" => "--route-rules",
-            "--relay-settings" => "--relay-settings",
-            "--check-config" => "--check-config",
-            "--help" | "-h" => "--help",
-            "--version" | "-V" => "--version",
-            _ => return Err(usage("unknown argument")),
-        };
+        let canonical = recognized_flag(&name).ok_or_else(|| usage("unknown argument"))?;
         if !seen.insert(canonical) {
             return Err(usage(format!("duplicate flag {canonical}")));
         }
@@ -190,11 +194,18 @@ fn parse_flags(args: Vec<OsString>) -> Result<Flags, CliError> {
         }
         let value = match inline {
             Some(value) => value,
-            None => iter
-                .next()
-                .ok_or_else(|| usage(format!("{canonical} requires a value")))?
-                .into_string()
-                .map_err(|_| usage("arguments must be valid UTF-8"))?,
+            None => {
+                let next = iter
+                    .next()
+                    .ok_or_else(|| usage(format!("{canonical} requires a value")))?
+                    .into_string()
+                    .map_err(|_| usage("arguments must be valid UTF-8"))?;
+                let maybe_flag = next.split_once('=').map_or(next.as_str(), |(n, _)| n);
+                if recognized_flag(maybe_flag).is_some() {
+                    return Err(usage(format!("{canonical} requires a value")));
+                }
+                next
+            }
         };
         let slot = match canonical {
             "--bind" => &mut flags.bind,
