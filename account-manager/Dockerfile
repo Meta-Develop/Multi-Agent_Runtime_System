@@ -9,10 +9,14 @@
 #
 # The image contains no credentials, tokens, `.env` files, route rules or user
 # configuration. Supply those at run time (environment variables and a mounted,
-# read-only configuration directory). The relay serves plain HTTP on loopback by
-# default, which is unreachable from outside a container, so a published port
-# needs `--bind 0.0.0.0 --allow-non-loopback`, a non-empty RFC 6750 bearer token
-# in CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN, and one
+# read-only staging directory containing only the non-secret route-rules.json
+# and relay-settings.json). Desktop-saved files use mode 0600, whereas this
+# image runs as UID 10001 (`relay`), so stage copies readable by UID 10001
+# (e.g. `chmod 0644` or `chown 10001`, or pass `--user "$(id -u):$(id -g)"`)
+# and never bind-mount the desktop data directory itself. The relay serves plain
+# HTTP on loopback by default, which is unreachable from outside a container, so
+# a published port needs `--bind 0.0.0.0 --allow-non-loopback`, a non-empty RFC
+# 6750 bearer token in CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN, and one
 # CODING_AGENT_MANAGER_RELAY_TARGET_* group per provider referenced by
 # route-rules.json. Publish only to host loopback (`-p 127.0.0.1:8787:8787`,
 # requiring Docker Engine >= 28.0.0 to rely on loopback isolation from adjacent

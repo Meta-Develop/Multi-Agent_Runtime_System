@@ -72,8 +72,13 @@ docker build -f account-manager/Dockerfile -t cam-relay .
 ```
 
 The image bakes in no credentials, tokens, rules, or settings; supply them at
-run time. See the README for the variables. A listener that is reachable from
-outside the container needs `--bind 0.0.0.0 --allow-non-loopback` and a
+run time. See the README for the variables. Because the container runs as
+non-root UID `10001` and desktop-saved `route-rules.json` /
+`relay-settings.json` use Unix mode `0600`, copy only those non-secret files
+into a dedicated read-only staging directory readable by UID `10001` (for
+example `chmod 0644` or `chown 10001` on the staged copies, or run with
+`--user "$(id -u):$(id -g)"`) rather than bind-mounting the desktop data
+directory directly. A listener that is reachable from outside the container needs `--bind 0.0.0.0 --allow-non-loopback` and a
 non-empty `CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN`; otherwise the relay refuses
 to start. Because `cam-relay` serves plain HTTP without built-in TLS, any
 non-loopback or remote deployment must terminate TLS in front of the relay (for
