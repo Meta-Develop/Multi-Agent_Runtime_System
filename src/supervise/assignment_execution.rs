@@ -23950,6 +23950,7 @@ done
         )?;
         quarantine_budget.state = super::DispatchBudgetReservationState::Settled;
         let mut unquiescent_grok_run = grok_external_run.clone();
+        unquiescent_grok_run.stdout.target_launch_attempted = true;
         unquiescent_grok_run.process_tree = None;
         assert!(!unquiescent_grok_run.scratch_quiescence_verified());
         super::record_settled_continuation_identity(

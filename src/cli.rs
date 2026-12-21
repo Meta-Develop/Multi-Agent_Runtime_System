@@ -4288,6 +4288,7 @@ fn plan_explicit_runtime_executable_binding(
     if explicit_runtime.is_none()
         && normal_intake_selected
         && resolved_runtime != supervise::SupervisorRuntime::Codex
+        && raw_runtime_bin.is_some()
     {
         if let Some((_, explicit_primary)) = additional_runtime_bins
             .iter()
@@ -4300,15 +4301,13 @@ fn plan_explicit_runtime_executable_binding(
                 .collect();
             return Ok((explicit_primary.clone(), remaining));
         }
-        if raw_runtime_bin.is_some() {
-            let primary = resolve_non_codex_primary().with_context(|| {
-                format!(
-                    "failed to qualify primary '{}' executable for runtime binding",
-                    resolved_runtime.as_str()
-                )
-            })?;
-            return Ok((primary, additional_runtime_bins.to_vec()));
-        }
+        let primary = resolve_non_codex_primary().with_context(|| {
+            format!(
+                "failed to qualify primary '{}' executable for runtime binding",
+                resolved_runtime.as_str()
+            )
+        })?;
+        return Ok((primary, additional_runtime_bins.to_vec()));
     }
     bail!("--additional-runtime-bin requires an explicit --runtime-bin")
 }
@@ -4805,9 +4804,12 @@ where
 
 /// Resolve and qualify Cursor / Gemini CLI adapter executables identically
 /// across intake and automatic secondary binding. Explicit env overrides are
-/// passed un-canonicalized straight to adapter qualification so explicit
-/// symlinks (for example, `MARS_CURSOR_BIN` pointing to a symlink) fail closed;
-/// only when no override is configured are ambient standard directories searched.
+/// passed un-canonicalized straight to adapter qualification so each adapter's
+/// own explicit-path rules apply unchanged (for example, `MARS_CURSOR_BIN`
+/// fails closed on explicit symlinks via `resolve_external_program`, while
+/// `MARS_GEMINI_BIN` delegates to Gemini's exact canonical Nix pin check without
+/// ambient directory fallback); only when no override is configured are ambient
+/// standard directories searched.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn resolve_explicit_or_ambient_adapter_program<Q>(
     explicit_override: Option<&Path>,
@@ -9309,6 +9311,22 @@ mod cli_integration_tests {
             .to_string()
             .contains("--additional-runtime-bin requires an explicit --runtime-bin"));
 
+        // Automatic normal intake without `--runtime-bin` must also refuse
+        // `--additional-runtime-bin`, even when an additional entry matches the
+        // winning non-Codex runtime.
+        let intake_missing_bin_err = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            None,
+            &[(SupervisorRuntime::ClaudeCode, claude.clone())],
+            || Some(claude.clone()),
+        )
+        .expect_err("automatic intake without --runtime-bin must refuse --additional-runtime-bin");
+        assert!(intake_missing_bin_err
+            .to_string()
+            .contains("--additional-runtime-bin requires an explicit --runtime-bin"));
+
         // Duplicate entries in `--additional-runtime-bin` fail closed.
         let dup_err = plan_explicit_runtime_executable_binding(
             None,
@@ -9492,6 +9510,29 @@ mod cli_integration_tests {
         std::fs::write(&gemini_wrapper, b"#!/bin/sh\nexit 0\n")?;
         std::fs::set_permissions(&gemini_wrapper, std::fs::Permissions::from_mode(0o755))?;
         let canonical_gemini = std::fs::canonicalize(&gemini_wrapper)?;
+        // Explicit `MARS_GEMINI_BIN` refuses ambient fallback when rejected by
+        // qualification (mirroring Gemini's exact-pin check without touching
+        // ambient standard dirs).
+        let explicit_gemini_override = explicit_adapter_bin_override_from_lookup(
+            supervise::SupervisorRuntime::GeminiCli,
+            |name| {
+                (name == "MARS_GEMINI_BIN")
+                    .then(|| std::ffi::OsString::from("/nonexistent/unpinned-gemini"))
+            },
+        );
+        assert!(resolve_explicit_or_ambient_adapter_program(
+            explicit_gemini_override.as_deref(),
+            "gemini",
+            &search_dirs,
+            |program| {
+                if program == canonical_gemini {
+                    Ok(canonical_gemini.clone())
+                } else {
+                    bail!("unpinned Gemini executable refused: {}", program.display())
+                }
+            },
+        )
+        .is_err());
         assert_eq!(
             resolve_explicit_or_ambient_adapter_program(
                 explicit_adapter_bin_override_from_lookup(
