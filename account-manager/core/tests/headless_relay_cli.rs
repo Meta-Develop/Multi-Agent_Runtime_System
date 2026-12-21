@@ -930,17 +930,28 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
         );
         assert_clean(&junction_refused, &sandbox);
 
-        // Windows verbatim (`\\?\`) paths containing `.` or `..` segments must
-        // be rejected rather than rewritten.
+        // Windows verbatim (`\\?\`) and device (`\\.\`) paths containing `.`
+        // or `..` segments must be rejected rather than rewritten.
         let canon_win = std::fs::canonicalize(&win_tree).expect("canon win_tree");
+        let canon_win_str = canon_win.to_string_lossy();
+        let plain_win = canon_win_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_win_str);
         let verbatim_dot = format!(r"{}\allowed-sibling\.\rules.json", canon_win.display());
         let verbatim_dotdot = format!(
             r"{}\safe-sibling\..\allowed-sibling\rules.json",
             canon_win.display()
         );
+        let device_dot = format!(r"\\.\{}\allowed-sibling\.\rules.json", plain_win);
+        let device_dotdot = format!(
+            r"\\.\{}\safe-sibling\..\allowed-sibling\rules.json",
+            plain_win
+        );
         for (label, arg) in [
             ("win-verbatim-dot", verbatim_dot.as_str()),
             ("win-verbatim-dotdot", verbatim_dotdot.as_str()),
+            ("win-device-dot", device_dot.as_str()),
+            ("win-device-dotdot", device_dotdot.as_str()),
         ] {
             let output = sandbox.run(
                 &[
@@ -1615,6 +1626,13 @@ mod live_tests {
         path.to_str().expect("utf8 path")
     }
 
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("loopback client")
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn live_routed_relay_applies_fr9_budget_and_exits_cleanly_on_sigterm() {
         let (upstream, seen) = mock_upstream().await;
@@ -1638,7 +1656,7 @@ mod live_tests {
         .await;
         let relay_ref = &mut relay.0;
 
-        let client = reqwest::Client::new();
+        let client = loopback_client();
         let response = client
             .post(relay_ref.url())
             .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
@@ -1694,7 +1712,7 @@ mod live_tests {
         .await;
         let relay_ref = &mut relay.0;
 
-        let client = reqwest::Client::new();
+        let client = loopback_client();
         let payload =
             json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]});
         let denied = client
@@ -1771,10 +1789,7 @@ mod live_tests {
         .await;
         let relay_ref = &mut relay.0;
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client");
+        let client = loopback_client();
         let response = client
             .post(relay_ref.url())
             .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))

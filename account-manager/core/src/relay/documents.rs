@@ -516,6 +516,12 @@ fn normalize_lexical_parent_components(path: &Path) -> Vec<OwnedComponent> {
 }
 
 fn resolve_document_path(path: &Path, provider: &str) -> Result<Option<PathBuf>> {
+    // Reject `.` and `..` in Windows verbatim (`\\?\`) and device (`\\.\`)
+    // inputs BEFORE calling `std::path::absolute` (`GetFullPathNameW`), which
+    // otherwise normalizes `\\.\` relative components before we inspect them.
+    if verbatim_path_contains_relative_segments(path) {
+        return Err(read_error(provider, "the file could not be read"));
+    }
     let resolved_roots = resolve_forbidden_roots(forbidden_document_roots());
     #[cfg(windows)]
     {
@@ -1653,35 +1659,64 @@ mod tests {
         #[cfg(windows)]
         let _ = through_file;
 
-        // Windows verbatim paths (`\\?\...`) must reject `.` and `..` segments
-        // rather than rewriting them.
-        assert!(verbatim_path_contains_relative_segments(Path::new(
-            r"\\?\C:\dir\.\route-rules.json"
-        )));
-        assert!(verbatim_path_contains_relative_segments(Path::new(
-            r"\\?\C:\dir\sub\..\route-rules.json"
-        )));
+        // Windows verbatim (`\\?\...`) and device (`\\.\...`) paths must reject
+        // `.` and `..` segments rather than rewriting them, both as direct
+        // inputs and as symlink targets.
+        for bad_verbatim in [
+            r"\\?\C:\dir\.\route-rules.json",
+            r"\\?\C:\dir\sub\..\route-rules.json",
+            r"\\.\C:\dir\.\route-rules.json",
+            r"\\.\C:\dir\sub\..\route-rules.json",
+        ] {
+            assert!(
+                verbatim_path_contains_relative_segments(Path::new(bad_verbatim)),
+                "expected relative verbatim path to be rejected: {bad_verbatim}"
+            );
+            assert!(
+                resolve_document_path(Path::new(bad_verbatim), "router").is_err(),
+                "expected resolve_document_path to reject: {bad_verbatim}"
+            );
+        }
         assert!(!verbatim_path_contains_relative_segments(Path::new(
             r"\\?\C:\dir\route-rules.json"
         )));
+        assert!(!verbatim_path_contains_relative_segments(Path::new(
+            r"\\.\C:\dir\route-rules.json"
+        )));
+
+        #[cfg(unix)]
+        {
+            for (name, target) in [
+                ("verbatim-dot-link", r"\\?\C:\dir\.\route-rules.json"),
+                ("device-dotdot-link", r"\\.\C:\dir\sub\..\route-rules.json"),
+            ] {
+                let link = dir.path().join(name);
+                std::os::unix::fs::symlink(target, &link).expect("symlink verbatim target");
+                assert!(
+                    require_route_rules(&link).is_err(),
+                    "symlink with verbatim relative target must fail: {target}"
+                );
+            }
+        }
 
         #[cfg(windows)]
         {
             let canonical_dir = fs::canonicalize(dir.path()).expect("canon dir");
             let sub = dir.path().join("sub");
             fs::create_dir_all(&sub).expect("mkdir sub");
-            let verbatim_dot = PathBuf::from(format!(
-                r"{}\.\{}",
-                canonical_dir.display(),
-                ROUTE_RULES_FILE
-            ));
-            let verbatim_dotdot = PathBuf::from(format!(
-                r"{}\sub\..\{}",
-                canonical_dir.display(),
-                ROUTE_RULES_FILE
-            ));
-            assert!(require_route_rules(&verbatim_dot).is_err());
-            assert!(require_route_rules(&verbatim_dotdot).is_err());
+            let stripped = canonical_dir
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&canonical_dir.to_string_lossy())
+                .to_owned();
+            for bad in [
+                format!(r"{}\.\{}", canonical_dir.display(), ROUTE_RULES_FILE),
+                format!(r"{}\sub\..\{}", canonical_dir.display(), ROUTE_RULES_FILE),
+                format!(r"\\.\{}\.\{}", stripped, ROUTE_RULES_FILE),
+                format!(r"\\.\{}\sub\..\{}", stripped, ROUTE_RULES_FILE),
+            ] {
+                assert!(require_route_rules(Path::new(&bad)).is_err(), "{bad}");
+            }
             let trailing_backslash = PathBuf::from(format!(r"{}\", rules.display()));
             assert!(require_route_rules(&trailing_backslash).is_err());
         }
