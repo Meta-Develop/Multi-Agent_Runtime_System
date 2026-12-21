@@ -15,6 +15,7 @@
 //!   copies secret bytes into logs, diagnostics, or error strings.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::account_authority::StoredAccountRegistry;
 use crate::error::{Error, Result};
@@ -22,6 +23,7 @@ use crate::model::{AuthKind, RouteRule, StoredAccountMaterial, StoredAccountStat
 use crate::router::validate_rules;
 use crate::storage::{CredentialStore, SecretRef};
 
+use super::server::endpoint_host_is_loopback;
 use super::{
     routed_targets_from_environment, RelayTarget, RelayUpstreamAuth, RoutedRelayTarget, WireFormat,
 };
@@ -29,12 +31,19 @@ use super::{
 /// Pinned official HTTPS base URL for Gemini API-key relay targets.
 pub const GEMINI_OFFICIAL_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/";
 
+/// Bounded wait for acquiring a shared [`SelectedUseLease`] during managed
+/// relay target resolution so exclusive registry leases never stall startup
+/// indefinitely (`Error::AccountAuthorityBusy` on expiry).
+const MANAGED_TARGET_LEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Explicit endpoint policy for opt-in managed-account relay target resolution.
 ///
 /// Defaults to pinned official HTTPS endpoints per supported API-key provider.
-/// Callers (and hermetic tests) may register explicit per-provider overrides
-/// validated by [`RelayTarget::new`] (HTTPS or loopback HTTP only, trailing `/`,
-/// no credentials, query, or fragment).
+/// Callers (and hermetic tests) may register per-provider overrides ONLY for
+/// either the provider's pinned official HTTPS vendor host(s) or a loopback
+/// endpoint (`127.0.0.1`, `[::1]`, RFC 6761 `localhost` / `*.localhost`).
+/// Arbitrary third-party HTTPS hosts are strictly refused so a stored API key
+/// can never be exfiltrated to an unowned host (`docs/SECURITY_MODEL.md` §4).
 #[derive(Debug, Clone, Default)]
 pub struct ManagedRelayEndpointPolicy {
     overrides: BTreeMap<String, String>,
@@ -46,7 +55,8 @@ impl ManagedRelayEndpointPolicy {
     }
 
     /// Register an explicit base URL override for `provider_id`, validating
-    /// immediately that the URL obeys the relay's HTTPS / loopback-HTTP rules.
+    /// immediately that the URL obeys both [`RelayTarget::new`] and the
+    /// vendor-host-or-loopback policy (`docs/SECURITY_MODEL.md` §4).
     pub fn with_endpoint_override(
         mut self,
         provider_id: impl Into<String>,
@@ -56,6 +66,22 @@ impl ManagedRelayEndpointPolicy {
         let endpoint = endpoint.into();
         let profile = managed_api_key_profile(&provider_id)?;
         let _ = RelayTarget::new(&endpoint, profile.dialect)?;
+        let parsed = reqwest::Url::parse(&endpoint)
+            .map_err(|_| managed_relay_error("managed relay endpoint override is invalid"))?;
+        let host_allowed = endpoint_host_is_loopback(&parsed)
+            || (parsed.scheme() == "https"
+                && parsed.port().is_none_or(|port| port == 443)
+                && parsed.host_str().is_some_and(|host| {
+                    profile
+                        .allowed_vendor_hosts
+                        .iter()
+                        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+                }));
+        if !host_allowed {
+            return Err(managed_relay_error(format!(
+                "managed relay endpoint override for `{provider_id}` must target the pinned vendor host over HTTPS or a loopback test listener"
+            )));
+        }
         self.overrides.insert(provider_id, endpoint);
         Ok(self)
     }
@@ -71,6 +97,7 @@ impl ManagedRelayEndpointPolicy {
 struct ManagedApiKeyProfile {
     dialect: WireFormat,
     default_base_url: &'static str,
+    allowed_vendor_hosts: &'static [&'static str],
     auth_header: Option<&'static str>,
 }
 
@@ -79,6 +106,7 @@ fn managed_api_key_profile(provider_id: &str) -> Result<ManagedApiKeyProfile> {
         "gemini-cli" => Ok(ManagedApiKeyProfile {
             dialect: WireFormat::GeminiGenerateContent,
             default_base_url: GEMINI_OFFICIAL_API_BASE_URL,
+            allowed_vendor_hosts: &["generativelanguage.googleapis.com"],
             auth_header: Some("x-goog-api-key"),
         }),
         _ => Err(managed_relay_error(format!(
@@ -102,6 +130,10 @@ fn managed_relay_error(message: impl Into<String>) -> Error {
 /// vendor-written home rather than `CredentialStore`, uses a non-API-key auth
 /// mode, has a missing/empty/malformed secret in `credential_store`, or lacks
 /// a verified API-key relay wire profile.
+///
+/// This function acquires synchronous cross-process registry/lease locks and
+/// reads from [`CredentialStore`]; async callers must invoke it via
+/// `tokio::task::spawn_blocking`.
 pub fn resolve_managed_account_relay_targets(
     rules: &[RouteRule],
     registry: &StoredAccountRegistry,
@@ -176,7 +208,10 @@ fn resolve_single_managed_provider(
     let binding = registry
         .selected_binding(provider_id)?
         .ok_or_else(|| Error::NoSelectedAccount(provider_id.to_owned()))?;
-    let (lease, account) = registry.acquire_selected_use_snapshot(&binding)?;
+    let (lease, account) = registry.acquire_selected_use_snapshot_with_deadline(
+        &binding,
+        Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT,
+    )?;
 
     if account.state != StoredAccountState::Complete
         || account.provider_id != provider_id

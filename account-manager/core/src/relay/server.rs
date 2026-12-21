@@ -36,7 +36,7 @@ use super::{
     StreamTranslator as CoreStreamTranslator, TranslatedEvent, TranslatedRequest,
     TranslationContext, WireFormat,
 };
-use crate::account_authority::SelectedUseLease;
+use crate::account_authority::{validate_account_incarnation, SelectedUseLease};
 use crate::error::{Error, Result};
 use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule};
 use crate::providers;
@@ -286,14 +286,11 @@ impl RoutedRelayTarget {
     /// stay scoped strictly to that incarnation.
     pub fn with_account_incarnation(mut self, incarnation: impl Into<String>) -> Result<Self> {
         let incarnation = incarnation.into();
-        if incarnation.trim().is_empty()
-            || incarnation.trim() != incarnation
-            || incarnation.chars().any(char::is_control)
-        {
-            return Err(relay_error(
-                "routed relay target account incarnation must be a nonempty single-line token",
-            ));
-        }
+        validate_account_incarnation(&incarnation).map_err(|_| {
+            relay_error(
+                "routed relay target account incarnation must be a valid 32-character lowercase hex identifier",
+            )
+        })?;
         self.account_incarnation = Some(incarnation);
         Ok(self)
     }
@@ -508,7 +505,7 @@ fn validate_upstream_endpoint(endpoint: &reqwest::Url) -> Result<()> {
     }
 }
 
-fn endpoint_host_is_loopback(endpoint: &reqwest::Url) -> bool {
+pub(crate) fn endpoint_host_is_loopback(endpoint: &reqwest::Url) -> bool {
     let Some(host) = endpoint.host_str() else {
         return false;
     };

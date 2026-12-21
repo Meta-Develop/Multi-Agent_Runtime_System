@@ -182,7 +182,10 @@ translate event by event, including upstream OpenAI Responses SSE streams
 (`response.created`, `response.in_progress`, text/function-call deltas,
 `response.function_call_arguments.done`, `response.completed`, and
 `response.incomplete`) translated to Chat Completions, Anthropic Messages, and
-Gemini targets. Cross-dialect streaming requests from OpenAI Responses (whose
+Gemini targets. Consistent with non-streaming Responses translation,
+`output_item.added` items of `type: "reasoning"` (and other non-`message` /
+non-`function_call` item types) fail closed because target dialects lack a
+lossless counterpart. Cross-dialect streaming requests from OpenAI Responses (whose
 target response stream would be OpenAI Responses) and cross-dialect streaming
 targets into OpenAI Responses remain explicit errors because the relay never
 buffers generated content. Gemini-target tool-call streams that would require

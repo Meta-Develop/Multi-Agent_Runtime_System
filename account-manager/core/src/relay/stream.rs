@@ -42,6 +42,8 @@ pub struct StreamTranslator {
     input_tokens: Option<Value>,
     block_started: bool,
     active_block_index: Option<u64>,
+    active_block_is_tool: bool,
+    active_tool_index: Option<u64>,
     next_block_index: u64,
     response_item_started: bool,
     tool_output_indices: HashMap<u64, u64>,
@@ -62,6 +64,8 @@ impl StreamTranslator {
             input_tokens: None,
             block_started: false,
             active_block_index: None,
+            active_block_is_tool: false,
+            active_tool_index: None,
             next_block_index: 0,
             response_item_started: false,
             tool_output_indices: HashMap::new(),
@@ -99,8 +103,20 @@ impl StreamTranslator {
             ));
         }
 
-        if event.terminal && self.terminal_emitted {
-            return Ok(Vec::new());
+        if self.terminal_emitted {
+            if event.terminal {
+                return Ok(Vec::new());
+            }
+            return Err(reject(
+                "stream",
+                "unexpected event received after terminal stream completion",
+            ));
+        }
+        if event.terminal && self.from == WireFormat::OpenAiResponses && !self.finished {
+            return Err(reject(
+                "stream",
+                "OpenAI Responses stream terminated before response.completed or response.incomplete",
+            ));
         }
 
         let canonical = if event.terminal {
@@ -281,10 +297,24 @@ impl StreamTranslator {
                 )?);
             }
             CanonicalEvent::Text { index: _, text } => {
+                if self.block_started && self.active_block_is_tool {
+                    let active = self.active_block_index.unwrap_or(0);
+                    out.extend(json_event(
+                        Some("content_block_stop"),
+                        json!({ "type": "content_block_stop", "index": active }),
+                        false,
+                    )?);
+                    self.block_started = false;
+                    self.active_block_index = None;
+                    self.active_block_is_tool = false;
+                    self.active_tool_index = None;
+                }
                 if !self.block_started {
                     let index = self.next_block_index;
                     self.next_block_index += 1;
                     self.active_block_index = Some(index);
+                    self.active_block_is_tool = false;
+                    self.active_tool_index = None;
                     out.extend(json_event(
                         Some("content_block_start"),
                         json!({ "type": "content_block_start", "index": index, "content_block": { "type": "text", "text": "" } }),
@@ -299,7 +329,11 @@ impl StreamTranslator {
                     false,
                 )?);
             }
-            CanonicalEvent::ToolStart { index: _, id, name } => {
+            CanonicalEvent::ToolStart {
+                index: tool_idx,
+                id,
+                name,
+            } => {
                 if self.block_started {
                     let active = self.active_block_index.unwrap_or(0);
                     out.extend(json_event(
@@ -311,6 +345,8 @@ impl StreamTranslator {
                 let index = self.next_block_index;
                 self.next_block_index += 1;
                 self.active_block_index = Some(index);
+                self.active_block_is_tool = true;
+                self.active_tool_index = Some(tool_idx);
                 out.extend(json_event(
                     Some("content_block_start"),
                     json!({ "type": "content_block_start", "index": index, "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
@@ -319,12 +355,18 @@ impl StreamTranslator {
                 self.block_started = true;
             }
             CanonicalEvent::ToolDelta {
-                index: _,
+                index: tool_idx,
                 arguments,
             } => {
                 let index = self.active_block_index.ok_or_else(|| {
                     reject("stream.tool_call", "tool delta arrived before tool start")
                 })?;
+                if !self.active_block_is_tool || self.active_tool_index != Some(tool_idx) {
+                    return Err(reject(
+                        "stream.tool_call",
+                        "interleaved tool delta does not match active Anthropic tool_use block",
+                    ));
+                }
                 out.extend(json_event(
                     Some("content_block_delta"),
                     json!({ "type": "content_block_delta", "index": index, "delta": { "type": "input_json_delta", "partial_json": arguments } }),
@@ -345,6 +387,8 @@ impl StreamTranslator {
                     )?);
                     self.block_started = false;
                     self.active_block_index = None;
+                    self.active_block_is_tool = false;
+                    self.active_tool_index = None;
                 }
                 let mut value = json!({
                     "type": "message_delta",
@@ -759,6 +803,12 @@ fn decode_responses(
     if event.event_name.is_some_and(|name| name != kind) {
         return Err(reject("event", "SSE event name does not match JSON type"));
     }
+    if kind == "response.created" && started {
+        return Err(reject(
+            "stream.id",
+            "duplicate response.created in OpenAI Responses stream",
+        ));
+    }
     if kind != "response.created" && !started {
         return Err(reject(
             "stream.id",
@@ -789,10 +839,6 @@ fn decode_responses(
             text: required_string(&root, "delta", "$")?.into(),
         }]),
         "response.output_item.added" => {
-            let output_index = root
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
             let item = expect_object(
                 root.get("item")
                     .ok_or_else(|| reject("item", "field is required"))?,
@@ -801,6 +847,10 @@ fn decode_responses(
             match required_string(item, "type", "item")? {
                 "message" => Ok(Vec::new()),
                 "function_call" => {
+                    let output_index = root
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| reject("output_index", "field is required"))?;
                     if tool_output_indices.contains_key(&output_index) {
                         return Err(reject(
                             "output_index",
@@ -822,6 +872,8 @@ fn decode_responses(
                         name: required_string(item, "name", "item")?.into(),
                     }])
                 }
+                // Match non-streaming `translate.rs` fail-closed handling for reasoning
+                // and other item kinds that lack a target-dialect counterpart.
                 other => Err(reject(
                     "item.type",
                     format!("unsupported Responses output item `{other}`"),
@@ -832,7 +884,7 @@ fn decode_responses(
             let output_index = root
                 .get("output_index")
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
+                .ok_or_else(|| reject("output_index", "field is required"))?;
             let tool_index = tool_output_indices
                 .get(&output_index)
                 .copied()
