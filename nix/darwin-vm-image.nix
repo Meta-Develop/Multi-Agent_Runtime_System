@@ -524,8 +524,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     # are deterministic regardless of wall-clock build time.
     ${pkgs.findutils}/bin/find "$rootfs_dir" -exec ${pkgs.coreutils}/bin/touch -h -d '@1' {} +
 
-    # Derive deterministic RFC 4122 UUIDs for the ext4 filesystem UUID and
-    # directory hash_seed from the clean source revision + closure store paths.
+    # Derive deterministic RFC 9562 v8 custom UUIDs for the ext4 filesystem UUID
+    # and directory hash_seed from the clean source revision + closure store paths.
     read -r rootfs_uuid rootfs_hash_seed < <(${pkgs.python3}/bin/python3 - \
       "${nixSystem}" \
       "${marsSourceIdentity.revision}" \
@@ -550,8 +550,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
                 + closure_bytes
             ).digest()[:16]
         )
-        # Set RFC 4122 version 5 (name-based) and variant 1 bits.
-        digest[6] = (digest[6] & 0x0F) | 0x50
+        # Set RFC 9562 version 8 (custom SHA-256 deterministic) and variant 1 bits.
+        digest[6] = (digest[6] & 0x0F) | 0x80
         digest[8] = (digest[8] & 0x3F) | 0x80
         h = digest.hex()
         return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
@@ -560,6 +560,9 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     PY
     )
 
+    # Populate the ext4 image deterministically, then normalize every inode's
+    # 32-bit UID/GID to 0:0 via debugfs so builder UID/GID differences (such as
+    # Nix auto-allocate-uids) cannot leak into the rootfs image.
     rootfs_img="$out/guest/rootfs.ext4"
     ${pkgs.coreutils}/bin/truncate -s "''${image_mb}M" "$rootfs_img"
     TZ=UTC SOURCE_DATE_EPOCH=1 E2FSPROGS_FAKE_TIME=1 \
@@ -572,6 +575,35 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       -m 0 \
       -O ^has_journal \
       "$rootfs_img"
+
+    debugfs_cmds="$TMPDIR/normalize-owners.debugfs"
+    ${pkgs.python3}/bin/python3 - "$rootfs_dir" "$debugfs_cmds" <<'PY'
+    import os
+    import pathlib
+    import sys
+
+    stage = pathlib.Path(sys.argv[1])
+    out_path = pathlib.Path(sys.argv[2])
+    rel_paths = ["/", "/lost+found"]
+    for cur_root, dirs, files in os.walk(stage, followlinks=False):
+        dirs.sort()
+        files.sort()
+        base = pathlib.Path(cur_root)
+        for name in dirs + files:
+            rel = (base / name).relative_to(stage).as_posix()
+            rel_paths.append(f"/{rel}")
+    lines = []
+    for rel in rel_paths:
+        escaped = rel.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'set_inode_field "{escaped}" uid 0')
+        lines.append(f'set_inode_field "{escaped}" gid 0')
+        lines.append(f'set_inode_field "{escaped}" osd2.linux2.l_i_uid_high 0')
+        lines.append(f'set_inode_field "{escaped}" osd2.linux2.l_i_gid_high 0')
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    PY
+    TZ=UTC SOURCE_DATE_EPOCH=1 E2FSPROGS_FAKE_TIME=1 \
+      ${pkgs.e2fsprogs}/bin/debugfs -w -f "$debugfs_cmds" "$rootfs_img" >/dev/null
+    rm -f "$debugfs_cmds"
     ${pkgs.e2fsprogs}/bin/e2fsck -fn "$rootfs_img"
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_img"
 

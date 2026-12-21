@@ -85,8 +85,14 @@ done
 
 [[ -n "$INSTALL_ROOT" && -n "$GENERATION" && -n "$KEY_ID" && -n "$SIGNING_KEY_FILE" ]] || usage
 
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-"$PYTHON_BIN" - \
+# Always run an isolated Python interpreter (-I ignores CWD, PYTHONPATH, and
+# PYTHON* env vars) and refuse arbitrary PYTHON_BIN environment overrides.
+PYTHON_EXE="$(command -v python3 || true)"
+if [[ -z "$PYTHON_EXE" || "$PYTHON_EXE" != /* || ! -x "$PYTHON_EXE" ]]; then
+  echo "error: absolute executable python3 not found in PATH" >&2
+  exit 127
+fi
+"$PYTHON_EXE" -I - \
   "$INSTALL_ROOT" \
   "$GENERATION" \
   "$KEY_ID" \
@@ -111,6 +117,8 @@ MAX_ROOTFS_BYTES = 5 * 1024 * 1024 * 1024
 DOMAIN_RELEASE_MANIFEST_V1 = b"mars.darwin_vm.release_manifest.v1\x00"
 
 # --- Pure-Python RFC 8032 Ed25519 sign + verify (zero external deps) ---
+# Note: Python bigint arithmetic is variable-time; this routine is intended
+# strictly for offline single-operator release-signing ceremonies.
 _P = (1 << 255) - 19
 _L = (1 << 252) + 27742317777372353535851937790883648493
 _D = (-121665 * pow(121666, _P - 2, _P)) % _P
@@ -477,14 +485,6 @@ def atomic_write_under_dir(
     mode: int,
     allow_replace: bool,
 ) -> None:
-    if not allow_replace:
-        try:
-            os.lstat(target_name, dir_fd=dir_fd)
-            raise SystemExit(
-                f"error: {target_name} already exists (pass --allow-replace to replace)"
-            )
-        except FileNotFoundError:
-            pass
     tmp_name = f".{target_name}.tmp-{secrets.token_hex(8)}"
     tfd = os.open(
         tmp_name,
@@ -502,14 +502,268 @@ def atomic_write_under_dir(
             os.fsync(tfd)
         finally:
             os.close(tfd)
-        os.replace(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        if allow_replace:
+            os.replace(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            try:
+                os.link(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except FileExistsError:
+                raise SystemExit(
+                    f"error: {target_name} already exists (pass --allow-replace to replace)"
+                )
+            os.unlink(tmp_name, dir_fd=dir_fd)
         os.fsync(dir_fd)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
             pass
         raise
+
+
+def _parse_json_strict_no_duplicates(raw_text: str, label: str) -> object:
+    def _pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise SystemExit(f"error: duplicate JSON key {k!r} in {label}")
+            obj[k] = v
+        return obj
+
+    try:
+        return json.loads(raw_text, object_pairs_hook=_pairs_hook)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"error: failed to parse {label}: {exc}") from exc
+
+
+def _require_strict_int(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise SystemExit(f"error: {label} must be a positive integer")
+    return value
+
+
+def _require_strict_str(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise SystemExit(f"error: {label} must be a non-empty string")
+    return value
+
+
+def _check_keys_and_no_nulls(
+    obj: object,
+    required: set[str],
+    optional: set[str],
+    label: str,
+) -> dict[str, object]:
+    if not isinstance(obj, dict):
+        raise SystemExit(f"error: {label} must be a JSON object")
+    allowed = required | optional
+    for k, v in obj.items():
+        if k not in allowed:
+            raise SystemExit(
+                f"error: unknown key {k!r} in {label} (would diverge from Rust canonical serialization)"
+            )
+        if v is None:
+            raise SystemExit(
+                f"error: explicit null on {label}.{k} is forbidden (omit absent optional fields to match Rust canonical serialization)"
+            )
+    missing = sorted(required - set(obj.keys()))
+    if missing:
+        raise SystemExit(f"error: {label} missing required keys: {', '.join(missing)}")
+    return obj
+
+
+def _validate_file_binding(obj: object, label: str) -> dict[str, object]:
+    d = _check_keys_and_no_nulls(obj, {"relative_path", "sha256", "size_bytes"}, set(), label)
+    _require_strict_str(d["relative_path"], f"{label}.relative_path")
+    sha = _require_strict_str(d["sha256"], f"{label}.sha256")
+    if not HEX64_RE.fullmatch(sha):
+        raise SystemExit(f"error: {label}.sha256 must be 64 lowercase hex characters")
+    _require_strict_int(d["size_bytes"], f"{label}.size_bytes")
+    return d
+
+
+def validate_manifest_schema(raw: object) -> dict[str, object]:
+    manifest = _check_keys_and_no_nulls(
+        raw,
+        {
+            "schema_version",
+            "architecture",
+            "package_version",
+            "source_revision",
+            "source_state",
+            "flake_lock_sha256",
+            "cargo_lock_sha256",
+            "toolchain",
+            "host_mars",
+            "helper",
+            "guest_image",
+        },
+        {"installer"},
+        "manifest",
+    )
+    if isinstance(manifest["schema_version"], bool) or manifest["schema_version"] != 1:
+        raise SystemExit(
+            f"error: unsupported manifest schema_version {manifest.get('schema_version')!r}"
+        )
+    if manifest["architecture"] not in ("aarch64", "x86_64"):
+        raise SystemExit(f"error: unsupported architecture {manifest['architecture']!r}")
+    if manifest["source_state"] != "clean":
+        raise SystemExit(
+            f"error: refusing to sign non-clean manifest (source_state={manifest['source_state']!r})"
+        )
+    _require_strict_str(manifest["package_version"], "manifest.package_version")
+    rev = _require_strict_str(manifest["source_revision"], "manifest.source_revision")
+    if not re.fullmatch(r"[0-9a-f]{40}", rev):
+        raise SystemExit("error: manifest.source_revision must be 40 lowercase hex characters")
+    for field in ("flake_lock_sha256", "cargo_lock_sha256"):
+        if not HEX64_RE.fullmatch(_require_strict_str(manifest[field], f"manifest.{field}")):
+            raise SystemExit(f"error: manifest.{field} must be 64 lowercase hex characters")
+
+    tc = _check_keys_and_no_nulls(
+        manifest["toolchain"],
+        {"rust_version", "xcode_version", "macos_sdk_version", "swift_version"},
+        {"nix_version"},
+        "manifest.toolchain",
+    )
+    for k, v in tc.items():
+        _require_strict_str(v, f"manifest.toolchain.{k}")
+
+    _validate_file_binding(manifest["host_mars"], "manifest.host_mars")
+
+    helper = _check_keys_and_no_nulls(
+        manifest["helper"],
+        {
+            "relative_path",
+            "sha256",
+            "size_bytes",
+            "source_sha256",
+            "entitlements_sha256",
+            "min_macos_version",
+            "signing_mode",
+            "cdhash_hex",
+            "virtualization_entitlement",
+        },
+        {"team_id", "designated_requirement"},
+        "manifest.helper",
+    )
+    _require_strict_str(helper["relative_path"], "manifest.helper.relative_path")
+    _require_strict_int(helper["size_bytes"], "manifest.helper.size_bytes")
+    for field in ("sha256", "source_sha256", "entitlements_sha256"):
+        if not HEX64_RE.fullmatch(_require_strict_str(helper[field], f"manifest.helper.{field}")):
+            raise SystemExit(f"error: manifest.helper.{field} must be 64 lowercase hex characters")
+    _require_strict_str(helper["min_macos_version"], "manifest.helper.min_macos_version")
+    if helper["signing_mode"] not in ("ad_hoc", "developer_id"):
+        raise SystemExit(f"error: unsupported helper.signing_mode {helper['signing_mode']!r}")
+    cdhash = _require_strict_str(helper["cdhash_hex"], "manifest.helper.cdhash_hex")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", cdhash):
+        raise SystemExit("error: manifest.helper.cdhash_hex must be 40 or 64 lowercase hex characters")
+    if helper["virtualization_entitlement"] is not True:
+        raise SystemExit("error: manifest.helper.virtualization_entitlement must be true")
+    if helper["signing_mode"] == "ad_hoc" and "team_id" in helper:
+        raise SystemExit("error: ad_hoc helper must not set team_id")
+    if helper["signing_mode"] == "developer_id":
+        _require_strict_str(helper.get("team_id"), "manifest.helper.team_id")
+        _require_strict_str(
+            helper.get("designated_requirement"), "manifest.helper.designated_requirement"
+        )
+
+    if "installer" in manifest:
+        inst = _check_keys_and_no_nulls(
+            manifest["installer"],
+            {"filename", "sha256", "size_bytes", "notarized", "stapled"},
+            set(),
+            "manifest.installer",
+        )
+        _require_strict_str(inst["filename"], "manifest.installer.filename")
+        if not HEX64_RE.fullmatch(_require_strict_str(inst["sha256"], "manifest.installer.sha256")):
+            raise SystemExit("error: manifest.installer.sha256 must be 64 lowercase hex characters")
+        _require_strict_int(inst["size_bytes"], "manifest.installer.size_bytes")
+        if inst["notarized"] is not True or inst["stapled"] is not True:
+            raise SystemExit("error: manifest.installer must be notarized and stapled")
+
+    guest = _check_keys_and_no_nulls(
+        manifest["guest_image"],
+        {
+            "nix_system",
+            "kernel",
+            "initrd",
+            "rootfs",
+            "guest_mars_sha256",
+            "guest_source_manifest_sha256",
+            "nix_closure_sha256",
+            "kernel_config_sha256",
+            "executable_inventory",
+            "license_provenance_sha256",
+            "builder_receipt_sha256",
+        },
+        {
+            "boot_init_sha256",
+            "guest_unit_sha256",
+            "firewall_source_sha256",
+            "firewall_policy_sha256",
+        },
+        "manifest.guest_image",
+    )
+    _require_strict_str(guest["nix_system"], "manifest.guest_image.nix_system")
+    _validate_file_binding(guest["kernel"], "manifest.guest_image.kernel")
+    _validate_file_binding(guest["initrd"], "manifest.guest_image.initrd")
+    rootfs = _check_keys_and_no_nulls(
+        guest["rootfs"],
+        {
+            "relative_path",
+            "encoded_sha256",
+            "encoded_bytes",
+            "expanded_sha256",
+            "expanded_bytes",
+            "filesystem",
+            "read_only",
+        },
+        set(),
+        "manifest.guest_image.rootfs",
+    )
+    _require_strict_str(rootfs["relative_path"], "manifest.guest_image.rootfs.relative_path")
+    for field in ("encoded_sha256", "expanded_sha256"):
+        if not HEX64_RE.fullmatch(
+            _require_strict_str(rootfs[field], f"manifest.guest_image.rootfs.{field}")
+        ):
+            raise SystemExit(
+                f"error: manifest.guest_image.rootfs.{field} must be 64 lowercase hex characters"
+            )
+    enc_b = _require_strict_int(rootfs["encoded_bytes"], "manifest.guest_image.rootfs.encoded_bytes")
+    exp_b = _require_strict_int(
+        rootfs["expanded_bytes"], "manifest.guest_image.rootfs.expanded_bytes"
+    )
+    if enc_b > exp_b or exp_b >= MAX_ROOTFS_BYTES:
+        raise SystemExit("error: manifest.guest_image.rootfs byte bounds violated")
+    if rootfs["filesystem"] != "ext4":
+        raise SystemExit("error: manifest.guest_image.rootfs.filesystem must be 'ext4'")
+    if rootfs["read_only"] is not True:
+        raise SystemExit("error: guest_image.rootfs.read_only must be true")
+    for field in (
+        "guest_mars_sha256",
+        "guest_source_manifest_sha256",
+        "nix_closure_sha256",
+        "kernel_config_sha256",
+        "license_provenance_sha256",
+        "builder_receipt_sha256",
+        "boot_init_sha256",
+        "guest_unit_sha256",
+        "firewall_source_sha256",
+        "firewall_policy_sha256",
+    ):
+        if field in guest:
+            if not HEX64_RE.fullmatch(
+                _require_strict_str(guest[field], f"manifest.guest_image.{field}")
+            ):
+                raise SystemExit(
+                    f"error: manifest.guest_image.{field} must be 64 lowercase hex characters"
+                )
+    inv = guest["executable_inventory"]
+    if not isinstance(inv, list) or not inv:
+        raise SystemExit("error: manifest.guest_image.executable_inventory must be a non-empty list")
+    for idx, item in enumerate(inv):
+        _validate_file_binding(item, f"manifest.guest_image.executable_inventory[{idx}]")
+    return manifest
 
 
 def load_signing_seed(key_path: pathlib.Path) -> bytes:
@@ -592,17 +846,12 @@ try:
                     f"error: manifest.sha256 ({recorded_sha}) does not match --generation ({generation})"
                 )
 
-            manifest = json.loads(unsigned_bytes.decode("utf-8"))
-            if not isinstance(manifest, dict):
-                raise SystemExit("error: unsigned manifest must be a JSON object")
-            if manifest.get("schema_version") != 1:
-                raise SystemExit(
-                    f"error: unsupported manifest schema_version {manifest.get('schema_version')}"
+            manifest = validate_manifest_schema(
+                _parse_json_strict_no_duplicates(
+                    unsigned_bytes.decode("utf-8"),
+                    "darwin-vm-manifest.unsigned.json",
                 )
-            if manifest.get("source_state") != "clean":
-                raise SystemExit(
-                    f"error: refusing to sign non-clean manifest (source_state={manifest.get('source_state')!r})"
-                )
+            )
 
             canonical_manifest = canonical_bytes(manifest)
             computed_sha = hashlib.sha256(canonical_manifest).hexdigest()

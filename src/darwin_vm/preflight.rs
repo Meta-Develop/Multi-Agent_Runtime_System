@@ -202,6 +202,14 @@ impl QualificationHelperIdentity {
         &self.invocation_id
     }
 
+    pub(crate) fn expected_sha256(&self) -> &str {
+        &self.expected_sha256
+    }
+
+    pub(crate) fn expected_cdhash_hex(&self) -> &str {
+        &self.expected_cdhash_hex
+    }
+
     pub fn verify_on_disk(
         &self,
         file: &BoundHelperFileIdentity,
@@ -284,6 +292,14 @@ impl ProductionHelperIdentity {
             pinned_team_id: p.helper_team_id.clone(),
             pinned_designated_requirement: p.helper_designated_requirement.clone(),
         })
+    }
+
+    pub(crate) fn expected_sha256(&self) -> &str {
+        &self.expected_sha256
+    }
+
+    pub(crate) fn expected_cdhash_hex(&self) -> &str {
+        &self.expected_cdhash_hex
     }
 
     pub fn verify_on_disk(
@@ -1324,39 +1340,52 @@ fn inspect_revocation_floor_offline(
     base_generation_floor: u64,
     require_root_owned: bool,
 ) -> RevocationFloorState {
-    match read_relative_bounded_under_root(
-        install_root,
-        &[DARWIN_VM_REVOCATION_FILENAME],
-        MAX_OFFLINE_JSON_BYTES,
-        require_root_owned,
-    ) {
-        Ok(None) => RevocationFloorState::Effective(base_generation_floor),
-        Err(err) => {
-            RevocationFloorState::InvalidDenied(format!("revocation file inspection failed: {err}"))
-        }
-        Ok(Some(bytes)) => {
-            if production_trust_roots.is_empty() {
-                return RevocationFloorState::Unknown(
-                    "no pinned local production trust root configured to verify revocation.json"
-                        .to_owned(),
-                );
+    // Evaluate BOTH the persisted high-water watermark (`revocation-floor.json`)
+    // and any newly staged `revocation.json`, taking the maximum floor and
+    // failing closed if either file is corrupt, symlinked, or untrusted.
+    let mut effective = base_generation_floor;
+    for filename in [
+        crate::darwin_vm::release_policy::DARWIN_VM_REVOCATION_FLOOR_STATE_FILE,
+        DARWIN_VM_REVOCATION_FILENAME,
+    ] {
+        match read_relative_bounded_under_root(
+            install_root,
+            &[filename],
+            MAX_OFFLINE_JSON_BYTES,
+            require_root_owned,
+        ) {
+            Ok(None) => {}
+            Err(err) => {
+                return RevocationFloorState::InvalidDenied(format!(
+                    "{filename} inspection failed: {err}"
+                ));
             }
-            let signed: SignedPolicyRevocationV1 = match serde_json::from_slice(&bytes) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return RevocationFloorState::InvalidDenied(format!(
-                        "revocation file parse failed: {err}"
+            Ok(Some(bytes)) => {
+                if production_trust_roots.is_empty() {
+                    return RevocationFloorState::Unknown(format!(
+                        "no pinned local production trust root configured to verify {filename}"
                     ));
                 }
-            };
-            match signed.verify_floor(production_trust_roots, base_generation_floor) {
-                Ok(effective) => RevocationFloorState::Effective(effective),
-                Err(err) => RevocationFloorState::InvalidDenied(format!(
-                    "revocation file verification failed: {err}"
-                )),
+                let signed: SignedPolicyRevocationV1 = match serde_json::from_slice(&bytes) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        return RevocationFloorState::InvalidDenied(format!(
+                            "{filename} parse failed: {err}"
+                        ));
+                    }
+                };
+                match signed.verify_floor(production_trust_roots, effective) {
+                    Ok(raised) => effective = effective.max(raised),
+                    Err(err) => {
+                        return RevocationFloorState::InvalidDenied(format!(
+                            "{filename} verification failed: {err}"
+                        ));
+                    }
+                }
             }
         }
     }
+    RevocationFloorState::Effective(effective)
 }
 
 fn invalid_helper_sig(reason: &str) -> StaticCodeSignatureInfo {
@@ -1571,6 +1600,14 @@ pub const PINNED_RELEASE_MANIFEST_TRUST_ROOTS: &[TrustedEd25519Key] = &[];
 #[cfg(any(target_os = "macos", test))]
 pub const PINNED_PRODUCTION_TRUST_ROOTS: &[TrustedEd25519Key] = &[];
 
+/// Compiled-in minimum production policy generation floor.
+///
+/// Raised monotonically in release binaries and paired with the persisted
+/// high-water `revocation-floor.json` + `revocation.json` files so removing
+/// or downgrading `revocation.json` cannot roll back an enforced floor.
+#[cfg(any(target_os = "macos", test))]
+pub const PINNED_MINIMUM_POLICY_GENERATION_FLOOR: u64 = 1;
+
 /// Native macOS offline collector used by `src/doctor/macos.rs`.
 ///
 /// Runs strictly in-process with `kSecCSNoNetworkAccess`: zero subprocesses,
@@ -1597,7 +1634,7 @@ pub(crate) fn collect_offline_observation_native() -> EmbeddedVmObservation {
             &host_evidence,
             PINNED_RELEASE_MANIFEST_TRUST_ROOTS,
             PINNED_PRODUCTION_TRUST_ROOTS,
-            1,
+            PINNED_MINIMUM_POLICY_GENERATION_FLOOR,
             now,
             true,
             |helper_path| {

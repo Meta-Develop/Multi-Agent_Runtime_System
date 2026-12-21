@@ -82,6 +82,7 @@ private struct DeviceGraphConfigInput: Codable {
     let graceful_shutdown_timeout_secs: UInt64?
     let max_runtime_secs: UInt64?
     let serial_output_path: String?
+    let ephemeral_shred_root: String?
     let ephemeral_files_to_shred: [String]?
 }
 
@@ -668,11 +669,51 @@ private func buildAndValidateConfiguration(
     guard shredPaths.count <= 32 else {
         throw HelperError.message("ephemeral_files_to_shred exceeds 32 entries")
     }
+    let normalizedShredRoot: String?
+    if let rawRoot = input.ephemeral_shred_root {
+        let trimmedRoot = rawRoot.hasSuffix("/") && rawRoot.count > 1 ? String(rawRoot.dropLast()) : rawRoot
+        let rootParts = trimmedRoot.split(separator: "/", omittingEmptySubsequences: false)
+        guard trimmedRoot.hasPrefix("/"),
+              rootParts.count >= 3,
+              !rootParts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            throw HelperError.message("ephemeral_shred_root '\(rawRoot)' must be a canonical non-top-level directory path")
+        }
+        let forbiddenPrefixes = [
+            "/etc", "/private/etc", "/System", "/Library", "/usr", "/bin", "/sbin",
+        ]
+        for forbidden in forbiddenPrefixes {
+            if trimmedRoot == forbidden || trimmedRoot.hasPrefix(forbidden + "/") {
+                throw HelperError.message("ephemeral_shred_root '\(trimmedRoot)' is inside a forbidden system prefix")
+            }
+        }
+        for imm in immutablePaths {
+            if imm == trimmedRoot || imm.hasPrefix(trimmedRoot + "/") {
+                throw HelperError.message("ephemeral_shred_root must not enclose immutable VM artifact '\(imm)'")
+            }
+        }
+        if let selfExecPath = Bundle.main.executablePath,
+           selfExecPath == trimmedRoot || selfExecPath.hasPrefix(trimmedRoot + "/") {
+            throw HelperError.message("ephemeral_shred_root must not enclose helper executable")
+        }
+        normalizedShredRoot = trimmedRoot
+    } else {
+        normalizedShredRoot = nil
+    }
+    if !shredPaths.isEmpty, normalizedShredRoot == nil {
+        throw HelperError.message("ephemeral_shred_root is required whenever ephemeral_files_to_shred is non-empty")
+    }
     var seenShredPaths: Set<String> = []
     for sp in shredPaths {
+        let spParts = sp.split(separator: "/", omittingEmptySubsequences: false)
         guard sp.hasPrefix("/"),
-              !sp.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
+              spParts.count >= 3,
+              !spParts.dropFirst().contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
             throw HelperError.message("invalid ephemeral_files_to_shred path '\(sp)'")
+        }
+        if let shredRoot = normalizedShredRoot {
+            guard sp.hasPrefix(shredRoot + "/") else {
+                throw HelperError.message("ephemeral_files_to_shred path '\(sp)' escapes ephemeral_shred_root '\(shredRoot)'")
+            }
         }
         guard !immutablePaths.contains(sp) else {
             throw HelperError.message("ephemeral_files_to_shred must never target immutable artifact '\(sp)'")
@@ -684,6 +725,7 @@ private func buildAndValidateConfiguration(
 
     var pinnedFiles: [PinnedRegularFile] = []
     var serialHandle: FileHandle? = nil
+    var createdSerialTarget: (parentFd: Int32, leafName: String)? = nil
     do {
         let requireRootImmutable = input.require_root_owned_immutable ?? true
         let pinnedKernel = try pinRequiredArtifact(
@@ -784,12 +826,13 @@ private func buildAndValidateConfiguration(
                 label: "serial_output_path",
                 requireRootOwned: false
             )
-            defer { _ = Darwin.close(parent.fd) }
             let outFd = parent.leafName.withCString {
                 openat(parent.fd, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             }
             guard outFd >= 0 else {
-                throw HelperError.message("serial_output_path openat(O_CREAT|O_EXCL|O_NOFOLLOW) failed (errno=\(errno))")
+                let saved = errno
+                _ = Darwin.close(parent.fd)
+                throw HelperError.message("serial_output_path openat(O_CREAT|O_EXCL|O_NOFOLLOW) failed (errno=\(saved))")
             }
             var outSt = stat()
             guard fstat(outFd, &outSt) == 0,
@@ -799,8 +842,10 @@ private func buildAndValidateConfiguration(
                   (outSt.st_mode & 0o077) == 0 else {
                 _ = Darwin.close(outFd)
                 _ = parent.leafName.withCString { unlinkat(parent.fd, $0, 0) }
+                _ = Darwin.close(parent.fd)
                 throw HelperError.message("serial_output_path must be an owner-private regular file")
             }
+            createdSerialTarget = (parentFd: parent.fd, leafName: parent.leafName)
             let writeHandle = FileHandle(fileDescriptor: outFd, closeOnDealloc: true)
             serialHandle = writeHandle
             let serialConfig = VZVirtioConsoleDeviceSerialPortConfiguration()
@@ -829,6 +874,11 @@ private func buildAndValidateConfiguration(
         try pinnedInitrd.verifyUnchangedAtPath(label: "initrd")
         try pinnedRootfs.verifyUnchangedAtPath(label: "rootfs")
 
+        if let created = createdSerialTarget {
+            _ = Darwin.close(created.parentFd)
+            createdSerialTarget = nil
+        }
+
         return PreparedVmConfiguration(
             input: input,
             hostArch: hostArch,
@@ -840,6 +890,10 @@ private func buildAndValidateConfiguration(
     } catch {
         if let handle = serialHandle {
             try? handle.close()
+        }
+        if let created = createdSerialTarget {
+            _ = created.leafName.withCString { unlinkat(created.parentFd, $0, 0) }
+            _ = Darwin.close(created.parentFd)
         }
         for pinned in pinnedFiles {
             pinned.closeHandle()
@@ -864,17 +918,41 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
     )
 }
 
-/// Zero-overwrites and unlinks owner-private ephemeral files (such as temporary
-/// credential disks or seed files) on helper exit, strictly refusing to touch
-/// immutable kernel/initrd/rootfs artifacts or symlinks.
+/// Best-effort zero-overwrites and unlinks owner-private ephemeral files
+/// strictly scoped under `shredRoot` on helper exit, refusing immutable
+/// kernel/initrd/rootfs/helper artifacts and symlinks.
+///
+/// Note: on APFS copy-on-write volumes, in-place zero overwrite is best-effort
+/// hygiene rather than physical media erasure; callers must keep sensitive
+/// material ephemeral and owner-private inside the dedicated per-run root.
 private func shredEphemeralFiles(
     _ paths: [String],
+    shredRoot: String?,
     protectedImmutableIdentities: [(UInt64, UInt64)],
     protectedImmutablePaths: Set<String>
 ) -> Int {
+    guard !paths.isEmpty, let rawRoot = shredRoot else { return 0 }
+    let normalizedRoot = rawRoot.hasSuffix("/") && rawRoot.count > 1
+        ? String(rawRoot.dropLast())
+        : rawRoot
+    // Verify the dedicated per-run shred root itself is real, non-symlink, and protected.
+    let rootProbeFd = normalizedRoot.withCString {
+        open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    }
+    guard rootProbeFd >= 0 else { return 0 }
+    var rootSt = stat()
+    let rootValid = fstat(rootProbeFd, &rootSt) == 0
+        && (rootSt.st_mode & S_IFMT) == S_IFDIR
+        && rootSt.st_uid == geteuid()
+        && (rootSt.st_mode & 0o022) == 0
+        && ((try? resolveDescriptorPath(rootProbeFd, label: "ephemeral_shred_root")) == normalizedRoot)
+    _ = Darwin.close(rootProbeFd)
+    guard rootValid else { return 0 }
+
     let zeroChunk = [UInt8](repeating: 0, count: 65536)
     var shredded = 0
     for path in paths {
+        guard path.hasPrefix(normalizedRoot + "/") else { continue }
         guard !protectedImmutablePaths.contains(path) else { continue }
         guard let parent = try? openProtectedParentDirectory(
             path,
@@ -884,6 +962,9 @@ private func shredEphemeralFiles(
             continue
         }
         defer { _ = Darwin.close(parent.fd) }
+        guard parent.path == normalizedRoot || parent.path.hasPrefix(normalizedRoot + "/") else {
+            continue
+        }
         let fd = parent.leafName.withCString {
             openat(parent.fd, $0, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         }
@@ -900,17 +981,34 @@ private func shredEphemeralFiles(
             let isImmutable = protectedImmutableIdentities.contains { $0.0 == dev && $0.1 == ino }
             if !isImmutable {
                 var remaining = Int64(max(0, st.st_size))
-                _ = lseek(fd, 0, SEEK_SET)
-                zeroChunk.withUnsafeBytes { rawBuf in
-                    guard let base = rawBuf.baseAddress else { return }
-                    while remaining > 0 {
-                        let toWrite = Int(min(Int64(zeroChunk.count), remaining))
-                        let written = Darwin.write(fd, base, toWrite)
-                        if written <= 0 { break }
-                        remaining -= Int64(written)
+                let seekOk = lseek(fd, 0, SEEK_SET) == 0
+                var writeFailed = !seekOk
+                if seekOk {
+                    zeroChunk.withUnsafeBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress else {
+                            writeFailed = true
+                            return
+                        }
+                        while remaining > 0 {
+                            let toWrite = Int(min(Int64(zeroChunk.count), remaining))
+                            let written = Darwin.write(fd, base, toWrite)
+                            if written < 0 {
+                                if errno == EINTR { continue }
+                                writeFailed = true
+                                break
+                            }
+                            if written == 0 {
+                                writeFailed = true
+                                break
+                            }
+                            remaining -= Int64(written)
+                        }
                     }
                 }
-                _ = fsync(fd)
+                let fullyOverwritten = !writeFailed && remaining == 0
+                if fullyOverwritten {
+                    _ = fsync(fd)
+                }
                 var preUnlinkSt = stat()
                 let sameTarget = parent.leafName.withCString {
                     fstatat(parent.fd, $0, &preUnlinkSt, AT_SYMLINK_NOFOLLOW)
@@ -919,7 +1017,9 @@ private func shredEphemeralFiles(
                     && UInt64(preUnlinkSt.st_ino) == ino
                 _ = Darwin.close(fd)
                 if sameTarget, parent.leafName.withCString({ unlinkat(parent.fd, $0, 0) }) == 0 {
-                    shredded += 1
+                    if fullyOverwritten {
+                        shredded += 1
+                    }
                 }
                 continue
             }
@@ -970,7 +1070,9 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         }
     }
     let shredPaths = prepared.input.ephemeral_files_to_shred ?? []
+    let shredRoot = prepared.input.ephemeral_shred_root
     let rawGrace = prepared.input.graceful_shutdown_timeout_secs ?? 10
+    let destructiveStopWatchdogMarginSecs: Int = 5
 
     let arch = prepared.hostArch
     let netProfile = prepared.input.network_profile
@@ -982,13 +1084,15 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     var pendingStopReason: String? = nil
     var stopFallbackTimer: DispatchSourceTimer? = nil
     var runtimeDeadlineTimer: DispatchSourceTimer? = nil
+    var hardExitWatchdog: DispatchSourceTimer? = nil
     let supervisionQueue = DispatchQueue(label: "dev.meta-develop.mars.darwin-vm.supervision")
 
+    // Ignore SIGPIPE so a dead parent custodian's closed stdout pipe never kills
+    // the helper before bounded stop and ephemeral shredding complete.
+    signal(SIGPIPE, SIG_IGN)
     // Ignore default SIGTERM/SIGINT so DispatchSource drives bounded graceful/destructive stop.
     signal(SIGTERM, SIG_IGN)
     signal(SIGINT, SIG_IGN)
-
-    let vm = VZVirtualMachine(configuration: prepared.vzConfig, queue: vzLifecycleQueue)
 
     func finishOnce(code: Int32, reason: String) {
         if finished { return }
@@ -998,9 +1102,14 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         stopFallbackTimer = nil
         runtimeDeadlineTimer?.cancel()
         runtimeDeadlineTimer = nil
+        hardExitWatchdog?.cancel()
+        hardExitWatchdog = nil
         prepared.releaseResources()
+        // Always shred ephemeral files BEFORE writing any stdout event so EPIPE
+        // or a stalled parent pipe can never prevent cleanup.
         let shreddedCount = shredEphemeralFiles(
             shredPaths,
+            shredRoot: shredRoot,
             protectedImmutableIdentities: immutableIds,
             protectedImmutablePaths: immutablePaths
         )
@@ -1014,6 +1123,40 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         )
         try? writeJSON(ev)
         doneSem.signal()
+    }
+
+    // Construct VZVirtualMachine and bind delegate strictly on vzLifecycleQueue.
+    let delegate = HelperVmDelegate { err in
+        if let err {
+            finishOnce(code: 1, reason: "vm stopped with error: \(err)")
+        } else if let stopReason = pendingStopReason {
+            finishOnce(code: pendingStopCode ?? 0, reason: "\(stopReason); guest_stopped")
+        } else {
+            finishOnce(code: 0, reason: "guest_stopped")
+        }
+    }
+    let vm: VZVirtualMachine = vzLifecycleQueue.sync {
+        let instance = VZVirtualMachine(configuration: prepared.vzConfig, queue: vzLifecycleQueue)
+        instance.delegate = delegate
+        return instance
+    }
+
+    func armHardExitWatchdog(code: Int32, delaySecs: Int) {
+        let wd = DispatchSource.makeTimerSource(queue: supervisionQueue)
+        wd.schedule(deadline: .now() + .seconds(delaySecs))
+        wd.setEventHandler {
+            // Destructive vm.stop completion handler hung past deadline; shred
+            // ephemeral files and terminate unconditionally without blocking.
+            _ = shredEphemeralFiles(
+                shredPaths,
+                shredRoot: shredRoot,
+                protectedImmutableIdentities: immutableIds,
+                protectedImmutablePaths: immutablePaths
+            )
+            _exit(code)
+        }
+        hardExitWatchdog = wd
+        wd.resume()
     }
 
     func initiateStop(reason: String, code: Int32) {
@@ -1037,6 +1180,11 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                 return
             }
 
+            armHardExitWatchdog(
+                code: code,
+                delaySecs: Int(rawGrace) + destructiveStopWatchdogMarginSecs
+            )
+
             let timer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
             timer.schedule(deadline: .now() + .seconds(Int(rawGrace)))
             timer.setEventHandler {
@@ -1058,6 +1206,8 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                 // Guest cannot handle graceful ACPI/power request; immediately invoke destructive stop.
                 timer.cancel()
                 stopFallbackTimer = nil
+                hardExitWatchdog?.cancel()
+                armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
                 vm.stop { stopErr in
                     if let stopErr {
                         finishOnce(code: 1, reason: "\(reason); destructive stop error: \(stopErr)")
@@ -1068,17 +1218,6 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             }
         }
     }
-
-    let delegate = HelperVmDelegate { err in
-        if let err {
-            finishOnce(code: 1, reason: "vm stopped with error: \(err)")
-        } else if let stopReason = pendingStopReason {
-            finishOnce(code: pendingStopCode ?? 0, reason: "\(stopReason); guest_stopped")
-        } else {
-            finishOnce(code: 0, reason: "guest_stopped")
-        }
-    }
-    vm.delegate = delegate
 
     let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: supervisionQueue)
     sigTermSrc.setEventHandler { initiateStop(reason: "sigterm", code: 143) }
@@ -1106,16 +1245,17 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         }
     }
 
-    if let maxRt = prepared.input.max_runtime_secs {
-        let rtTimer = DispatchSource.makeTimerSource(queue: supervisionQueue)
-        rtTimer.schedule(deadline: .now() + .seconds(Int(maxRt)))
-        rtTimer.setEventHandler { initiateStop(reason: "max_runtime_exceeded", code: 124) }
-        runtimeDeadlineTimer = rtTimer
-        rtTimer.resume()
-    }
-
+    // Schedule optional runtime deadline and start VM strictly on vzLifecycleQueue
+    // so runtimeDeadlineTimer has single-queue ownership (zero data race).
     vzLifecycleQueue.async {
         if finished || stopRequested { return }
+        if let maxRt = prepared.input.max_runtime_secs {
+            let rtTimer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
+            rtTimer.schedule(deadline: .now() + .seconds(Int(maxRt)))
+            rtTimer.setEventHandler { initiateStop(reason: "max_runtime_exceeded", code: 124) }
+            runtimeDeadlineTimer = rtTimer
+            rtTimer.resume()
+        }
         vm.start { result in
             switch result {
             case .success:
@@ -1160,6 +1300,7 @@ private func writeJSON<T: Encodable>(_ value: T) throws {
 }
 
 private func runMain() -> Int32 {
+    signal(SIGPIPE, SIG_IGN)
     let args = Array(CommandLine.arguments.dropFirst())
     if args == ["--version"] {
         print("mars-darwin-vm \(helperVersion)")
