@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -146,22 +146,14 @@ fn field_category(field: RouteRuleField) -> &'static str {
 /// credential store, or standard vendor home directory, and must be a regular
 /// file opened nonblocking on Unix so a FIFO can never stall the loader.
 fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
-    // Also reject a requested path whose parent resolves inside a protected
-    // directory, even when the final component is a symlink pointing outside.
-    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(canonical_parent) = fs::canonicalize(parent_dir) {
-            if is_forbidden_document_path(&canonical_parent.join(file_name)) {
-                return Err(read_error(
-                    provider,
-                    "relay documents may not resolve into managed vendor or credential paths",
-                ));
-            }
-        }
+    // Reject any requested path whose logical ancestry traverses a protected
+    // directory or file (for example, an intermediate directory symlink below a
+    // vendor home that points outside it), as well as any resolved target.
+    if requested_path_traverses_forbidden_root(path) {
+        return Err(read_error(
+            provider,
+            "relay documents may not resolve into managed vendor or credential paths",
+        ));
     }
     let canonical = match fs::canonicalize(path) {
         Ok(canonical) => canonical,
@@ -450,7 +442,47 @@ fn open_handle_matches_canonical_path(
     }
 }
 
-fn is_forbidden_document_path(canonical: &Path) -> bool {
+fn requested_path_traverses_forbidden_root(path: &Path) -> bool {
+    let cwd = std::env::current_dir().ok();
+    let roots = resolve_forbidden_roots(forbidden_document_roots());
+    requested_path_traverses_roots(path, cwd.as_deref(), &roots)
+}
+
+fn requested_path_traverses_roots(
+    path: &Path,
+    cwd: Option<&Path>,
+    resolved_roots: &[PathBuf],
+) -> bool {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(cwd) = cwd {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(part) => {
+                current.push(part);
+            }
+        }
+        if let Ok(resolved) = fs::canonicalize(&current) {
+            if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn forbidden_document_roots() -> Vec<PathBuf> {
     let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
     let base_dirs = directories::BaseDirs::new();
     let home_dir = base_dirs.as_ref().map(|base| base.home_dir().to_path_buf());
@@ -471,7 +503,18 @@ fn is_forbidden_document_path(canonical: &Path) -> bool {
     if let Ok(encrypted_store) = EncryptedFileStore::default_path() {
         roots.push(encrypted_store);
     }
-    matches_any_forbidden_root(canonical, roots)
+    roots
+}
+
+fn resolve_forbidden_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots
+        .into_iter()
+        .map(|root| fs::canonicalize(&root).unwrap_or(root))
+        .collect()
+}
+
+fn is_forbidden_document_path(canonical: &Path) -> bool {
+    matches_any_forbidden_root(canonical, forbidden_document_roots())
 }
 
 fn push_dir_and_files(roots: &mut Vec<PathBuf>, dir: PathBuf, files: &[&str]) {
@@ -975,7 +1018,32 @@ mod tests {
             }
             assert!(!matches_any_forbidden_root(
                 &fs::canonicalize(&cwd_rules).expect("canonicalize"),
-                vendor_leaf_roots,
+                vendor_leaf_roots.clone(),
+            ));
+
+            // An intermediate directory symlink below a protected vendor home
+            // pointing outside that vendor home must still be refused when the
+            // requested path traverses the protected subtree.
+            let outside_dir = dir.path().join("outside-via-dir-link");
+            fs::create_dir_all(&outside_dir).expect("mkdir outside");
+            let outside_rules = write(
+                &outside_dir,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let dir_link = claude_override.join("linked-subdir");
+            std::os::unix::fs::symlink(&outside_dir, &dir_link).expect("symlink dir");
+            let via_protected_dir_link = dir_link.join(ROUTE_RULES_FILE);
+            let resolved_vendor_roots = resolve_forbidden_roots(vendor_leaf_roots);
+            assert!(requested_path_traverses_roots(
+                &via_protected_dir_link,
+                Some(dir.path()),
+                &resolved_vendor_roots,
+            ));
+            assert!(!requested_path_traverses_roots(
+                &outside_rules,
+                Some(dir.path()),
+                &resolved_vendor_roots,
             ));
         }
         let empty_codex_roots = forbidden_document_roots_with(

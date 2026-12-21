@@ -708,6 +708,42 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             assert_failure_for(&output, 1, FORBIDDEN_DOC_ERR, label);
             assert_clean(&output, &sandbox);
         }
+
+        // An intermediate directory symlink below a protected vendor home
+        // pointing outside must still be refused when traversed through the
+        // vendor subtree, while opening the outside file directly succeeds.
+        let outside_dir = sandbox.home.path().join("outside-dir-symlink-target");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let outside_rules = outside_dir.join("rules.json");
+        std::fs::write(&outside_rules, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        let subdir_link = claude_dir.join("nested-link");
+        std::os::unix::fs::symlink(&outside_dir, &subdir_link).expect("symlink dir");
+        let traversed = subdir_link.join("rules.json");
+        let refused = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                traversed.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[("CLAUDE_CONFIG_DIR", claude_dir.to_str().expect("utf8"))],
+        );
+        assert_failure_for(&refused, 1, FORBIDDEN_DOC_ERR, "vendor-dir-symlink");
+        assert_clean(&refused, &sandbox);
+
+        let direct = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                outside_rules.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[("CLAUDE_CONFIG_DIR", claude_dir.to_str().expect("utf8"))],
+        );
+        assert!(direct.status.success(), "{direct:?}");
+        assert_clean(&direct, &sandbox);
     }
 
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
