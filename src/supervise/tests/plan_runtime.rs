@@ -1291,6 +1291,11 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         {
             row.execution_cost_microunits = 60_000;
             row.review_cost_microunits = 30_000;
+        } else if row.task_class == "localized_code_change"
+            && row.effort == crate::selection::ReasoningEffort::Xhigh
+        {
+            row.review_cost_microunits = 5_000;
+            row.rereview_cost_microunits = 1_000;
         }
     }
     let snapshot = super::prior_input::OperatorPriorSnapshot {
@@ -4512,7 +4517,17 @@ fn verified_supervise_dispatch_consumes_and_persists_the_selector_triple() {
         Some(selector_effort_as_str(choice.candidate.effort))
     );
 
-    assert_eq!(execution.selection_decisions.len(), 6);
+    assert_eq!(execution.selection_decisions.len(), 7);
+    let dispatch_roles: std::collections::BTreeSet<AgentRole> = execution
+        .selection_decisions
+        .iter()
+        .filter(|event| event.assignment_id.as_deref() == Some(assignment.id.as_str()))
+        .map(|event| event.role)
+        .collect();
+    assert_eq!(
+        dispatch_roles,
+        std::collections::BTreeSet::from([AgentRole::ChildOrchestrator, AgentRole::Worker])
+    );
     let ledger = execution
         .assignment_selection_ledger
         .iter()
