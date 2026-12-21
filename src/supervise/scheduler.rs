@@ -2151,21 +2151,56 @@ fn apply_admitted_o1_plan_revision(
     }
 }
 
+fn conservative_model_cost_usd(
+    tokens: usize,
+    model: &str,
+    plan: &SupervisorPlan,
+    runtime: SupervisorRuntime,
+    budget_ledger: &RunBudgetLedger,
+) -> Option<f64> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("automatic") {
+        return None;
+    }
+    let pricing = if runtime == SupervisorRuntime::Fake {
+        pricing_for_runtime(plan, trimmed, runtime)
+    } else {
+        budget_ledger
+            .operator_pricing
+            .as_ref()
+            .filter(|view| view.matches_prices(&plan.model_pricing))
+            .and_then(|view| view.price_for(runtime, trimmed))
+    }?;
+    const TOKENS_PER_MILLION: f64 = 1_000_000.0;
+    let conservative_rate = pricing
+        .input_usd_per_million_tokens
+        .max(pricing.output_usd_per_million_tokens);
+    let cost = tokens as f64 * conservative_rate / TOKENS_PER_MILLION;
+    (cost.is_finite() && cost >= 0.0).then_some(cost)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DynamicBudgetHeadroom {
     new_dispatch_allowed: bool,
     has_any_ceiling: bool,
+    has_hard_cost_ceiling: bool,
     remaining_hard_tokens: Option<usize>,
     per_o1_estimated_tokens: Option<usize>,
+    remaining_hard_cost_usd: Option<f64>,
+    per_o1_estimated_cost_usd: Option<f64>,
 }
 
 impl DynamicBudgetHeadroom {
     fn from_ledger_and_config(
         budget_ledger: &RunBudgetLedger,
         budget_config: &SupervisorBudgetConfig,
-        review_lens_count: usize,
+        plan: &SupervisorPlan,
+        runtime: SupervisorRuntime,
     ) -> Self {
-        let has_any_ceiling = budget_ledger.effective_limits().has_any_ceiling();
+        let effective_limits = budget_ledger.effective_limits();
+        let has_any_ceiling = effective_limits.has_any_ceiling();
+        let has_hard_cost_ceiling = effective_limits.hard_cost_usd.is_some();
+        let review_lens_count = plan.review_lenses.len();
         let per_o1_estimated_tokens = budget_config
             .reservation_tokens(AgentRole::ChildOrchestrator)
             .and_then(|o1_tokens| {
@@ -2177,18 +2212,62 @@ impl DynamicBudgetHeadroom {
                     o1_tokens.checked_add(review_tokens)
                 }
             });
+        let per_o1_estimated_cost_usd = (|| -> Option<f64> {
+            let o1_tokens = budget_config.reservation_tokens(AgentRole::ChildOrchestrator)?;
+            let o1_model = plan
+                .role_models
+                .get(&AgentRole::ChildOrchestrator)
+                .and_then(|selection| selection.model.as_deref())?;
+            let mut total =
+                conservative_model_cost_usd(o1_tokens, o1_model, plan, runtime, budget_ledger)?;
+            if !plan.review_lenses.is_empty() {
+                let auditor_tokens = budget_config.reservation_tokens(AgentRole::Auditor)?;
+                let default_auditor_model = plan
+                    .role_models
+                    .get(&AgentRole::Auditor)
+                    .and_then(|selection| selection.model.as_deref());
+                for lens in &plan.review_lenses {
+                    match &lens.backend {
+                        ReviewLensBackendConfig::Model { model, .. } => {
+                            let resolved_model = if !model.trim().is_empty()
+                                && !model.trim().eq_ignore_ascii_case("automatic")
+                            {
+                                model.as_str()
+                            } else {
+                                default_auditor_model?
+                            };
+                            total += conservative_model_cost_usd(
+                                auditor_tokens,
+                                resolved_model,
+                                plan,
+                                runtime,
+                                budget_ledger,
+                            )?;
+                        }
+                        ReviewLensBackendConfig::Precomputed { .. } => {}
+                    }
+                }
+            }
+            (total.is_finite() && total >= 0.0).then_some(total)
+        })();
         match budget_ledger.report() {
             Ok(report) => Self {
                 new_dispatch_allowed: report.new_dispatch_allowed,
                 has_any_ceiling,
+                has_hard_cost_ceiling,
                 remaining_hard_tokens: report.remaining.hard_tokens,
                 per_o1_estimated_tokens,
+                remaining_hard_cost_usd: report.remaining.hard_cost_usd,
+                per_o1_estimated_cost_usd,
             },
             Err(_) => Self {
                 new_dispatch_allowed: false,
                 has_any_ceiling,
+                has_hard_cost_ceiling,
                 remaining_hard_tokens: Some(0),
                 per_o1_estimated_tokens,
+                remaining_hard_cost_usd: Some(0.0),
+                per_o1_estimated_cost_usd,
             },
         }
     }
@@ -2198,8 +2277,11 @@ impl DynamicBudgetHeadroom {
         Self {
             new_dispatch_allowed: allowed,
             has_any_ceiling: false,
+            has_hard_cost_ceiling: false,
             remaining_hard_tokens: None,
             per_o1_estimated_tokens: None,
+            remaining_hard_cost_usd: None,
+            per_o1_estimated_cost_usd: None,
         }
     }
 
@@ -2210,14 +2292,36 @@ impl DynamicBudgetHeadroom {
         if !self.has_any_ceiling {
             return true;
         }
-        let Some(per_o1) = self.per_o1_estimated_tokens else {
-            return false;
-        };
-        let Some(needed) = per_o1.checked_mul(candidate_count) else {
-            return false;
-        };
-        self.remaining_hard_tokens
-            .is_none_or(|remaining| remaining >= needed)
+        if self.remaining_hard_tokens.is_some() || !self.has_hard_cost_ceiling {
+            let Some(per_o1) = self.per_o1_estimated_tokens else {
+                return false;
+            };
+            let Some(needed) = per_o1.checked_mul(candidate_count) else {
+                return false;
+            };
+            if self
+                .remaining_hard_tokens
+                .is_some_and(|remaining| remaining < needed)
+            {
+                return false;
+            }
+        }
+        if self.has_hard_cost_ceiling || self.remaining_hard_cost_usd.is_some() {
+            let Some(remaining_cost) = self.remaining_hard_cost_usd else {
+                return false;
+            };
+            if !remaining_cost.is_finite() || remaining_cost <= 0.0 {
+                return false;
+            }
+            let Some(per_o1_cost) = self.per_o1_estimated_cost_usd else {
+                return false;
+            };
+            let needed_cost = per_o1_cost * (candidate_count as f64);
+            if !needed_cost.is_finite() || needed_cost < 0.0 || remaining_cost < needed_cost {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -2240,6 +2344,7 @@ fn evaluate_live_o2_dynamic_replan_wave(
     ledger: &mut super::escalation::RunEscalationLedger,
     allow_new_expansion: bool,
     budget_headroom: DynamicBudgetHeadroom,
+    remaining_messaging_capacity: Option<usize>,
     primary_worktree_target: bool,
     evidence_only_reaudit: bool,
 ) -> Result<DynamicReplanWaveEvaluation> {
@@ -2336,13 +2441,12 @@ fn evaluate_live_o2_dynamic_replan_wave(
         })
         .collect();
 
-    // 4. Partition Pending proposals: fail closed to AwaitingHuman when human
-    //    judgment, protected paths, missing paths, failed-scope overlaps,
-    //    pre-claim non-viability, primary-worktree target, or re-audit apply.
+    // 4. Pass 1: Partition Pending proposals and synthesize valid, non-failed-overlapping
+    //    candidates; fail closed to AwaitingHuman when human judgment, protected paths,
+    //    missing paths, failed-scope overlaps, primary-worktree target, or re-audit apply.
     let next_round = controller.next_revision_number()?;
     let mut known_ids = controller.tracked_assignment_ids();
-    let mut trigger_proposal_ids = Vec::new();
-    let mut synthesized_assignments = Vec::new();
+    let mut candidates: Vec<(String, OrchestratorAssignment)> = Vec::new();
     let mut ordinal = 0usize;
     for record in pending_records {
         let proposal = &record.proposal;
@@ -2409,30 +2513,8 @@ fn evaluate_live_o2_dynamic_replan_wave(
                     )?;
                     continue;
                 }
-                if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
-                    let mut prospective_requested = Vec::with_capacity(
-                        requested_plan.assignments.len() + synthesized_assignments.len() + 1,
-                    );
-                    prospective_requested.extend(requested_plan.assignments.iter().cloned());
-                    prospective_requested.extend(synthesized_assignments.iter().cloned());
-                    prospective_requested.push(assignment.clone());
-                    let decision = evidence.evaluate(&assignment, &prospective_requested);
-                    if !decision.allows_path_claim() {
-                        ledger.request_human_decision(
-                            &proposal.proposal_id,
-                            format!(
-                                "dynamic O1 candidate '{}' for escalation '{}' failed pre-claim viability ({}); explicit human approval or narrower verifiable scope is required",
-                                assignment.id,
-                                proposal.proposal_id,
-                                decision.reason
-                            ),
-                        )?;
-                        continue;
-                    }
-                }
                 known_ids.insert(assignment.id.clone());
-                trigger_proposal_ids.push(proposal.proposal_id.clone());
-                synthesized_assignments.push(assignment);
+                candidates.push((proposal.proposal_id.clone(), assignment));
             }
             Err(err) => {
                 ledger.request_human_decision(
@@ -2446,9 +2528,73 @@ fn evaluate_live_o2_dynamic_replan_wave(
         }
     }
 
-    if synthesized_assignments.is_empty() {
+    // Pass 2: Evaluate pre-claim viability against the complete prospective wave
+    // (`requested_plan.assignments` + all surviving candidates), iterating to a
+    // fixed point (bounded by `candidates.len()`) so pre-admission viability
+    // matches post-admission `preclaim_assignment` 1-to-1.
+    if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+        let max_passes = candidates.len().saturating_add(1);
+        for _ in 0..max_passes {
+            if candidates.is_empty() {
+                break;
+            }
+            let mut full_prospective_requested =
+                Vec::with_capacity(requested_plan.assignments.len() + candidates.len());
+            full_prospective_requested.extend(requested_plan.assignments.iter().cloned());
+            full_prospective_requested.extend(candidates.iter().map(|(_, a)| a.clone()));
+
+            let mut next_candidates = Vec::with_capacity(candidates.len());
+            let mut dropped_any = false;
+            for (proposal_id, assignment) in candidates {
+                let decision = evidence.evaluate(&assignment, &full_prospective_requested);
+                if !decision.allows_path_claim() {
+                    ledger.request_human_decision(
+                        &proposal_id,
+                        format!(
+                            "dynamic O1 candidate '{}' for escalation '{}' failed pre-claim viability ({}); explicit human approval or narrower verifiable scope is required",
+                            assignment.id, proposal_id, decision.reason
+                        ),
+                    )?;
+                    dropped_any = true;
+                } else {
+                    next_candidates.push((proposal_id, assignment));
+                }
+            }
+            candidates = next_candidates;
+            if !dropped_any {
+                break;
+            }
+        }
+    }
+
+    if candidates.is_empty() {
         return Ok(evaluation);
     }
+
+    // Atomic pre-check for messaging credential capacity before checkpointing any
+    // `PlanRevision` or mutating controller state.
+    let required_messaging_identities = candidates
+        .iter()
+        .map(|(_, assignment)| 1usize.saturating_add(assignment.worker_assignments.len()))
+        .fold(0usize, usize::saturating_add);
+    if let Some(remaining_capacity) = remaining_messaging_capacity {
+        if required_messaging_identities > remaining_capacity {
+            for (proposal_id, _) in &candidates {
+                ledger.request_human_decision(
+                    proposal_id,
+                    format!(
+                        "dynamic O1 expansion wave requires {required_messaging_identities} messaging credential(s), exceeding remaining session capacity ({remaining_capacity}); explicit human approval is required"
+                    ),
+                )?;
+            }
+            return Ok(evaluation);
+        }
+    }
+
+    let (trigger_proposal_ids, synthesized_assignments): (
+        Vec<String>,
+        Vec<OrchestratorAssignment>,
+    ) = candidates.into_iter().unzip();
 
     // 5. Admit through the Single-O2 DynamicO1ExpansionController (enforcing policy,
     //    max_replan_rounds, max_child_assignments, remaining budget headroom for
@@ -9890,8 +10036,21 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 let budget_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
                     &budget_ledger,
                     budget_config,
-                    plan.review_lenses.len(),
+                    &plan,
+                    options.runtime,
                 );
+                let remaining_messaging_capacity = if allow_new_expansion {
+                    match super::messaging_bridge::remaining_messaging_credential_capacity(&run_dir)
+                    {
+                        Ok(capacity) => capacity,
+                        Err(err) => {
+                            scheduler_result = wave_result.and(Err(err));
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let wave_eval = match evaluate_live_o2_dynamic_replan_wave(
                     &completed_wave_indices,
                     &mut plan,
@@ -9902,6 +10061,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     &mut live_escalation_ledger,
                     allow_new_expansion,
                     budget_headroom,
+                    remaining_messaging_capacity,
                     plan_metadata.execution_target.is_some(),
                     evidence_only_reaudit.is_some(),
                 ) {
@@ -17165,6 +17325,7 @@ mod run_scoped_replan_scheduler_tests {
             &mut ledger,
             true,
             DynamicBudgetHeadroom::unbounded(true),
+            None,
             false,
             false,
         )?;
@@ -17218,6 +17379,7 @@ mod run_scoped_replan_scheduler_tests {
             &mut ledger,
             true,
             DynamicBudgetHeadroom::unbounded(true),
+            None,
             false,
             false,
         )?;
@@ -17369,6 +17531,7 @@ mod run_scoped_replan_scheduler_tests {
                 &mut ledger,
                 true,
                 DynamicBudgetHeadroom::unbounded(remaining_budget_ok),
+                None,
                 primary_worktree_target,
                 evidence_only_reaudit,
             )?;
@@ -17445,6 +17608,7 @@ mod run_scoped_replan_scheduler_tests {
             &mut ledger,
             true,
             DynamicBudgetHeadroom::unbounded(true),
+            None,
             false,
             false,
         )?;
@@ -17465,6 +17629,7 @@ mod run_scoped_replan_scheduler_tests {
             &mut ledger,
             true,
             DynamicBudgetHeadroom::unbounded(true),
+            None,
             false,
             false,
         )?;
@@ -17659,6 +17824,7 @@ mod run_scoped_replan_scheduler_tests {
                 &mut ledger,
                 true,
                 DynamicBudgetHeadroom::unbounded(true),
+                None,
                 false,
                 false,
             )?;
@@ -17729,6 +17895,7 @@ mod run_scoped_replan_scheduler_tests {
                 &mut ledger,
                 true,
                 DynamicBudgetHeadroom::unbounded(true),
+                None,
                 false,
                 false,
             )?;
@@ -17800,6 +17967,7 @@ mod run_scoped_replan_scheduler_tests {
                 &mut ledger,
                 true,
                 DynamicBudgetHeadroom::unbounded(true),
+                None,
                 false,
                 false,
             )?;
@@ -17868,8 +18036,11 @@ mod run_scoped_replan_scheduler_tests {
             let tight_headroom = DynamicBudgetHeadroom {
                 new_dispatch_allowed: true,
                 has_any_ceiling: true,
+                has_hard_cost_ceiling: false,
                 remaining_hard_tokens: Some(5_000),
                 per_o1_estimated_tokens: Some(3_000),
+                remaining_hard_cost_usd: None,
+                per_o1_estimated_cost_usd: None,
             };
             assert!(tight_headroom.allows_wave(1));
             assert!(!tight_headroom.allows_wave(2));
@@ -17884,6 +18055,7 @@ mod run_scoped_replan_scheduler_tests {
                 &mut ledger,
                 true,
                 tight_headroom,
+                None,
                 false,
                 false,
             )?;
@@ -17898,6 +18070,381 @@ mod run_scoped_replan_scheduler_tests {
             ));
             assert!(matches!(
                 ledger.get("esc-2").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+        }
+
+        // 5. Atomic messaging credential capacity pre-check transitions proposals cleanly
+        //    to AwaitingHuman before admitting or checkpointing any PlanRevision.
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Messaging credential capacity pre-check",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            for (id, path) in [("esc-cap-1", "src/cap1.rs"), ("esc-cap-2", "src/cap2.rs")] {
+                wave0.escalation_proposals.push(EscalationProposal {
+                    proposal_id: id.to_string(),
+                    origin_assignment_id: "o1-initial".to_string(),
+                    origin_role: AgentRole::Worker,
+                    kind: EscalationProposalKind::NewDomainNeeded,
+                    summary: format!("Add {id}"),
+                    evidence: vec![path.to_string()],
+                    suggested_paths: vec![PathBuf::from(path)],
+                    blocking: true,
+                });
+            }
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            // Only 1 credential remains for a 2-candidate wave -> fail closed to AwaitingHuman.
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                Some(1),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(plan.assignments.len(), 1);
+            assert_eq!(controller.replan_rounds_used(), 0);
+            for id in ["esc-cap-1", "esc-cap-2"] {
+                match ledger.get(id).map(|r| &r.state) {
+                    Some(
+                        crate::supervise::escalation::EscalationDispositionState::AwaitingHuman {
+                            question,
+                            ..
+                        },
+                    ) => assert!(question.contains("messaging credential"), "{question}"),
+                    other => panic!("expected AwaitingHuman for {id}, got {other:?}"),
+                }
+            }
+        }
+
+        // 6. Cost-ceiling headroom projection enforces hard_cost_usd conservatively
+        //    from role_models + model_pricing + role token reservations.
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Cost ceiling headroom projection",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "role_models": {
+                    "child_orchestrator": { "model": "fake-o1" },
+                    "auditor": { "model": "fake-auditor" }
+                },
+                "model_pricing": {
+                    "fake-o1": {
+                        "input_usd_per_million_tokens": 10.0,
+                        "output_usd_per_million_tokens": 20.0
+                    },
+                    "fake-auditor": {
+                        "input_usd_per_million_tokens": 5.0,
+                        "output_usd_per_million_tokens": 10.0
+                    }
+                },
+                "review_lenses": [
+                    {
+                        "id": "lens-1",
+                        "backend": { "kind": "model", "backend_id": "b1", "model": "automatic" },
+                        "information_scope": "diff_only"
+                    }
+                ],
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let budget_config = SupervisorBudgetConfig {
+                limits: crate::supervise_budget::RunBudgetLimits {
+                    hard_cost_usd: Some(0.50),
+                    ..Default::default()
+                },
+                role_token_reservations: BTreeMap::from([
+                    (AgentRole::ChildOrchestrator, 10_000),
+                    (AgentRole::Auditor, 10_000),
+                ]),
+                ..Default::default()
+            };
+            // Per O1 conservative cost = 10_000 * $20/1M ($0.20) + 10_000 * $10/1M ($0.10) = $0.30.
+            // Remaining hard_cost_usd = $0.50 -> allows 1 O1 ($0.30), refuses 2 O1s ($0.60).
+            let ledger_budget = RunBudgetLedger::new(budget_config.limits)?;
+            let headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                &ledger_budget,
+                &budget_config,
+                &plan,
+                SupervisorRuntime::Fake,
+            );
+            assert!(headroom.has_hard_cost_ceiling);
+            assert_eq!(headroom.remaining_hard_cost_usd, Some(0.50));
+            let estimated = headroom
+                .per_o1_estimated_cost_usd
+                .expect("per-O1 cost estimate");
+            assert!((estimated - 0.30).abs() < 1e-9, "got {estimated}");
+            assert!(headroom.allows_wave(1));
+            assert!(!headroom.allows_wave(2));
+
+            // Remaining cost <= 0.0 fails closed even for 1 candidate.
+            let zero_cost = DynamicBudgetHeadroom {
+                remaining_hard_cost_usd: Some(0.0),
+                ..headroom
+            };
+            assert!(!zero_cost.allows_wave(1));
+
+            // Unknown remaining cost (e.g. incomplete committed cost) fails closed.
+            let unknown_remaining = DynamicBudgetHeadroom {
+                remaining_hard_cost_usd: None,
+                ..headroom
+            };
+            assert!(!unknown_remaining.allows_wave(1));
+
+            // Missing role pricing under hard_cost_usd fails closed.
+            let mut unpriced_plan = plan.clone();
+            unpriced_plan.model_pricing.clear();
+            let unpriced_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                &ledger_budget,
+                &budget_config,
+                &unpriced_plan,
+                SupervisorRuntime::Fake,
+            );
+            assert!(unpriced_headroom.per_o1_estimated_cost_usd.is_none());
+            assert!(!unpriced_headroom.allows_wave(1));
+
+            // End-to-end wave evaluation refuses a 2-O1 wave into AwaitingHuman under $0.50 cap.
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut escalation_ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            for (id, path) in [("esc-cost-1", "src/c1.rs"), ("esc-cost-2", "src/c2.rs")] {
+                wave0.escalation_proposals.push(EscalationProposal {
+                    proposal_id: id.to_string(),
+                    origin_assignment_id: "o1-initial".to_string(),
+                    origin_role: AgentRole::Worker,
+                    kind: EscalationProposalKind::NewDomainNeeded,
+                    summary: format!("Add {id}"),
+                    evidence: vec![path.to_string()],
+                    suggested_paths: vec![PathBuf::from(path)],
+                    blocking: true,
+                });
+            }
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut escalation_ledger,
+                true,
+                headroom,
+                None,
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            assert!(escalation_ledger.has_awaiting_human());
+        }
+
+        // 7. Two-pass fixed-point pre-claim viability evaluates every surviving candidate
+        //    against the complete prospective wave (not incrementally).
+        {
+            let temp = tempfile::tempdir()?;
+            let repo = temp.path().join("repo");
+            let _git_repo = git2::Repository::init(&repo)?;
+            std::fs::create_dir_all(repo.join("src"))?;
+            std::fs::create_dir_all(repo.join("tests"))?;
+            std::fs::write(
+                repo.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )?;
+            std::fs::write(repo.join("src/core.rs"), "pub fn core() {}\n")?;
+            std::fs::write(repo.join("src/a.rs"), "pub fn a() {}\n")?;
+            std::fs::write(repo.join("tests/a_test.rs"), "#[test] fn a_works() {}\n")?;
+
+            let repo_map = crate::repo_map::RepoMap {
+                root: repo.clone(),
+                entries: vec![
+                    crate::repo_map::RepoMapEntry {
+                        path: PathBuf::from("Cargo.toml"),
+                        kind: crate::repo_map::RepoEntryKind::File,
+                        size_bytes: Some(64),
+                        category: "manifest".to_string(),
+                        git_status: crate::repo_map::RepoGitStatus::Clean,
+                    },
+                    crate::repo_map::RepoMapEntry {
+                        path: PathBuf::from("src/core.rs"),
+                        kind: crate::repo_map::RepoEntryKind::File,
+                        size_bytes: Some(17),
+                        category: "source".to_string(),
+                        git_status: crate::repo_map::RepoGitStatus::Clean,
+                    },
+                    crate::repo_map::RepoMapEntry {
+                        path: PathBuf::from("src/a.rs"),
+                        kind: crate::repo_map::RepoEntryKind::File,
+                        size_bytes: Some(14),
+                        category: "source".to_string(),
+                        git_status: crate::repo_map::RepoGitStatus::Clean,
+                    },
+                    crate::repo_map::RepoMapEntry {
+                        path: PathBuf::from("tests/a_test.rs"),
+                        kind: crate::repo_map::RepoEntryKind::File,
+                        size_bytes: Some(24),
+                        category: "source".to_string(),
+                        git_status: crate::repo_map::RepoGitStatus::Clean,
+                    },
+                ],
+            };
+            let semantic_map = crate::repo_semantic::scan_repository(&repo)?;
+            let evidence = PreclaimRunEvidence::verified_for_test(
+                repo_map,
+                semantic_map,
+                SupervisorRuntime::Fake,
+            );
+
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Two-pass pre-claim evaluates complete prospective wave",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            progress.prepared_preclaim_evidence = Some(evidence);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            // Candidate 1 targets a valid file; candidate 2 targets a missing/unverifiable
+            // file so Pass 2 drops candidate 2 and re-evaluates candidate 1 against the
+            // fixed-point surviving slice, matching post-admission evaluation 1-to-1.
+            wave0.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-valid".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::Worker,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Add valid domain".to_string(),
+                evidence: vec!["src/a.rs".to_string(), "tests/a_test.rs".to_string()],
+                suggested_paths: vec![PathBuf::from("src/a.rs"), PathBuf::from("tests/a_test.rs")],
+                blocking: true,
+            });
+            wave0.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-invalid".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::Worker,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Add nonexistent directory scope".to_string(),
+                evidence: vec!["src/does-not-exist".to_string()],
+                suggested_paths: vec![PathBuf::from("src/does-not-exist")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                None,
+                false,
+                false,
+            )?;
+            let rev = eval
+                .admitted_revision
+                .expect("surviving valid candidate must still be admitted after fixed-point drop");
+            assert_eq!(rev.trigger_proposal_ids, vec!["esc-valid"]);
+            assert_eq!(plan.assignments.len(), 2);
+            let post_decision = progress
+                .prepared_preclaim_evidence
+                .as_ref()
+                .expect("prepared preclaim evidence")
+                .evaluate(&plan.assignments[1], &requested_plan.assignments);
+            assert!(
+                post_decision.allows_path_claim(),
+                "post-admission preclaim must match fixed-point precheck: {post_decision:?}"
+            );
+            assert!(matches!(
+                ledger.get("esc-invalid").map(|r| &r.state),
                 Some(
                     crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
                 )
