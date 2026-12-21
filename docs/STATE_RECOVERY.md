@@ -12,7 +12,7 @@ initialization error.
 The repository must remain offline for the entire procedure: stop every MARS
 writer and verify that none can restart. Do not delete, replace, or "repair"
 `claims.lock`; a lock error is a reason to abort. Run the commands below from
-one Bash session, replace the placeholder paths, SHA-256, and commit, and stop on every
+one Bash session, replace the placeholder paths and SHA-256, and stop on every
 unexpected result:
 
 ```bash
@@ -25,14 +25,11 @@ REPO=/absolute/path/to/repository
 REPO=$(realpath -e -- "$REPO")
 DEV=/absolute/path/to/reviewed-current-dev-mars
 PINNED_PATH=/absolute/path/to/reviewed-previous-mars
-PINNED_SHA256=<64-lowercase-hex-sha256-of-reviewed-previous-mars>
-PINNED_CHECKOUT=/absolute/path/to/reviewed-previous-checkout
-PINNED_COMMIT=<40-hex-commit-of-reviewed-previous-checkout>
+PINNED_SHA256='REPLACE_WITH_64_LOWERCASE_HEX_SHA256'
 test -x "$PINNED_PATH"
 test -f "$PINNED_PATH"
 test ! -L "$PINNED_PATH"
 PINNED=$(realpath -e -- "$PINNED_PATH")
-PINNED_CHECKOUT=$(realpath -e -- "$PINNED_CHECKOUT")
 COMMON=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)
 COMMON=$(realpath -e -- "$COMMON")
 STATE="$COMMON/maco/state"
@@ -88,36 +85,26 @@ chmod 0600 -- "$RECOVERY/claims-v1.reviewed.json"
 cmp -s -- "$STATE/claims.json" "$RECOVERY/claims-v1.reviewed.json"
 ```
 
-The previous-version binary or wrapper must never run against the live repository: its legacy
+The previous-version binary must never run against the live repository: its legacy
 create-new PID lock is incompatible with the live persistent kernel lock and
 could otherwise fail on or remove a stale parseable `claims.lock`. Instead,
 create an isolated throwaway Git repository under the owner-private recovery
 directory, prove that it has a different Git common directory, and give it only
-the copied plaintext claims-v1. Pin the independently reviewed executable by its
-exact SHA-256 (`PINNED_SHA256`), and if it runs from a source checkout, pin that
-checkout (`PINNED_CHECKOUT`) at an exact clean plaintext-claims commit
-(`PINNED_COMMIT`) with no untracked files. That pre-migration version reads and
-writes plaintext claims-v1 and contains no authenticated-claims journal writer.
-Its isolated output therefore proves only which copied plaintext claim view it
-interpreted; it does not prove that the captured orphan journal was emitted by
-that build.
+the copied plaintext claims-v1. Use a standalone, independently reviewed
+pre-migration MARS executable pinned by its exact SHA-256 (`PINNED_SHA256`).
+That pre-migration binary reads and writes plaintext claims-v1 and contains no
+authenticated-claims journal writer. Its isolated output therefore proves only
+which copied plaintext claim view it interpreted; it does not prove that the
+captured orphan journal was emitted by that build.
 
 ```bash
+test "${#PINNED_SHA256}" -eq 64
+case "$PINNED_SHA256" in
+  *[!0-9a-f]*) exit 1 ;;
+esac
 test "$(sha256sum -- "$PINNED" | cut -d ' ' -f 1)" \
   = "$PINNED_SHA256"
 PINNED_ID=$(stat -c '%d:%i:%s:%f:%h' -- "$PINNED")
-
-test "$(realpath -e -- "$PINNED_CHECKOUT/Cargo.toml")" \
-  = "$PINNED_CHECKOUT/Cargo.toml"
-test "$(realpath -e -- "$(git -C "$PINNED_CHECKOUT" rev-parse --show-toplevel)")" \
-  = "$PINNED_CHECKOUT"
-PINNED_HEAD=$(git -C "$PINNED_CHECKOUT" rev-parse --verify 'HEAD^{commit}')
-printf '%s\n' "$PINNED_HEAD" >"$RECOVERY/pinned-head.txt"
-test "$PINNED_HEAD" = "$PINNED_COMMIT"
-git -C "$PINNED_CHECKOUT" status --porcelain=v1 \
-  --untracked-files=all --ignore-submodules=none \
-  >"$RECOVERY/pinned-checkout-status.before"
-test ! -s "$RECOVERY/pinned-checkout-status.before"
 
 PINNED_STAGE="$RECOVERY/pinned-plaintext-stage"
 test ! -e "$PINNED_STAGE"
@@ -139,25 +126,13 @@ cmp -s -- \
   "$RECOVERY/claims-v1.reviewed.json" \
   "$PINNED_STATE/claims.json"
 
-CARGO_NET_OFFLINE=true \
-CARGO_INCREMENTAL=0 \
-CARGO_TARGET_DIR="$RECOVERY/pinned-cargo-target" \
-  "$PINNED" sync status --repo "$PINNED_STAGE" --json \
+"$PINNED" sync status --repo "$PINNED_STAGE" --json \
   >"$RECOVERY/pinned-claims-view.json" \
   2>"$RECOVERY/pinned-claims-view.stderr"
 test ! -e "$PINNED_STATE/claims.lock"
 test "$(stat -c '%d:%i:%s:%f:%h' -- "$PINNED")" = "$PINNED_ID"
 test "$(sha256sum -- "$PINNED" | cut -d ' ' -f 1)" \
   = "$PINNED_SHA256"
-test "$(git -C "$PINNED_CHECKOUT" rev-parse --verify 'HEAD^{commit}')" \
-  = "$PINNED_HEAD"
-git -C "$PINNED_CHECKOUT" status --porcelain=v1 \
-  --untracked-files=all --ignore-submodules=none \
-  >"$RECOVERY/pinned-checkout-status.after"
-test ! -s "$RECOVERY/pinned-checkout-status.after"
-cmp -s -- \
-  "$RECOVERY/pinned-checkout-status.before" \
-  "$RECOVERY/pinned-checkout-status.after"
 cmp -s -- "$STATE/claims.json" "$RECOVERY/claims-v1.reviewed.json"
 test "$(stat -c '%d:%i:%s:%f:%h' -- "$STATE/claims.lock")" \
   = "$LIVE_CLAIMS_LOCK_ID"
@@ -329,8 +304,7 @@ reviewed development binary. The new authenticated claims snapshot is
 supported by the attested claims-v1 migration; the captured orphan journal
 remains unanchored and unadopted. Neither its writer provenance nor its
 authorization as the current logical state was established. The pinning checks
-bind the reviewed executable bytes and the clean pinned source checkout before
-and after the isolated invocation. They do not independently attest Cargo, rustc,
-cached dependencies, or the wider toolchain, and they do not defend against a
-hostile same-UID process racing and restoring checked paths during execution;
-the exclusive offline operator boundary remains a prerequisite.
+bind the reviewed standalone executable's inode and bytes before and after the
+isolated invocation. They do not defend against a hostile same-UID process
+racing and restoring checked paths during execution; the exclusive offline
+operator boundary remains a prerequisite.

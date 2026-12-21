@@ -364,7 +364,7 @@ structure and repository-relative paths, rejects a digest mismatch, and records
 the operator-attested unauthenticated-import provenance in the signed migration
 manifest.
 
-#### Offline recovery for an unanchored claims journal
+### Offline recovery for an unanchored claims journal
 
 Use the [full offline recovery procedure](../STATE_RECOVERY.md#offline-recovery-for-an-unanchored-claims-journal)
 only when the reviewed current development binary reports an authenticated

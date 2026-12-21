@@ -151,6 +151,19 @@ async function loadGuardedCodeAssist({
     throw new Error("bootstrap: vendor_root");
   }
   const activeVendorRoot = vendorRoot.replace(/\/+$/, "");
+  let vendorMeta;
+  let canonicalVendorRoot;
+  try {
+    vendorMeta = lstatSync(activeVendorRoot);
+    canonicalVendorRoot = realpathSync(activeVendorRoot);
+  } catch {
+    throw new Error("bootstrap: vendor_root");
+  }
+  if (vendorMeta.isSymbolicLink() || !vendorMeta.isDirectory()
+      || canonicalVendorRoot !== activeVendorRoot
+      || !canonicalVendorRoot.startsWith("/nix/store/")) {
+    throw new Error("bootstrap: vendor_root");
+  }
   const unit = createCodeAssistWireUnit({ parent });
   let stopped = false;
   let firstRefusal;

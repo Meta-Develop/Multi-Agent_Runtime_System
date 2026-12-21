@@ -2135,7 +2135,7 @@ pub(crate) fn qualify_runtime_executable_for_selection(
             if fs::canonicalize(&pins.node)? != pins.node_resolved {
                 bail!("Gemini pinned Node entry changed target");
             }
-            validate_external_program_identity(&pins.node_resolved, false)?;
+            validate_external_program_identity(&pins.node_resolved, true)?;
             if external_program_sha256(&pins.node_resolved)? != pins.node_sha256 {
                 bail!("Gemini pinned Node identity mismatch");
             }

@@ -1521,7 +1521,7 @@ fn run_linux_offline(
     if fs::canonicalize(&pins.node)? != pins.node_resolved {
         bail!("Gemini pinned Node entry changed target");
     }
-    super::validate_external_program_identity(&pins.node_resolved, false)?;
+    super::validate_external_program_identity(&pins.node_resolved, true)?;
     let node = read_bounded_regular_file_nofollow(&pins.node_resolved, 128 * 1024 * 1024)?;
     if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
@@ -1789,7 +1789,7 @@ fn run_linux_online(
     if fs::canonicalize(&pins.node)? != pins.node_resolved {
         bail!("Gemini pinned Node entry changed target");
     }
-    super::validate_external_program_identity(&pins.node_resolved, false)?;
+    super::validate_external_program_identity(&pins.node_resolved, true)?;
     let node = read_bounded_regular_file_nofollow(&pins.node_resolved, 128 * 1024 * 1024)?;
     if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");

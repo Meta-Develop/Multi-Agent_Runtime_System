@@ -81,17 +81,22 @@ calls, credit purchases, launch, integration, deployment or publication.
 
 ## Offline CLI
 
-From the repository root, with an evidence directory outside evaluated checkouts:
+From the repository root, pointing `--repo` at a local Git object repository
+containing the pinned `repository_base_snapshot` commit
+(`eb65786a6810091869b180829ca11b4044ce8857`) and with an evidence directory
+outside evaluated checkouts:
 
 ```bash
 python3 scripts/workbench/workbench-evaluation.py --help
 python3 scripts/workbench/workbench-evaluation.py validate \
-  examples/workbench-evaluation-plan.json --repo .
+  examples/workbench-evaluation-plan.json \
+  --repo /path/to/repo-containing-base-snapshot
 python3 -m unittest scripts.tests.test_workbench_evaluation -v
 
 # With no run indices this deliberately returns 1: all six cells are missing.
 python3 scripts/workbench/workbench-evaluation.py report \
-  examples/workbench-evaluation-plan.json --repo .
+  examples/workbench-evaluation-plan.json \
+  --repo /path/to/repo-containing-base-snapshot
 ```
 
 `--repo` is a local Git object repository containing the registered base and
