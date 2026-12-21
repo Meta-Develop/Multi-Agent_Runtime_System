@@ -432,7 +432,7 @@ pub(super) fn verify_researcher_inputs(
         if receipt.binding.run_id != report.run_id.as_str()
             || receipt.binding.task_id != *id
             || receipt.binding.role != "researcher"
-            || receipt.binding.runtime != SupervisorRuntime::Codex
+            || !receipt.binding.runtime.supports_researcher_source_inputs()
             || receipt.binding.attempt == 0
             || receipt.binding.command_summary != file.path
             || (file.path != PathBuf::from("logs").join(format!("{id}.summary.json"))
@@ -462,7 +462,9 @@ pub(super) fn verify_researcher_inputs(
             }
             continue;
         }
-        let complete = retained.iter().all(ResearcherInputReceipt::proves_release);
+        let complete = retained
+            .iter()
+            .all(|item| item.proves_release_for_runtime(receipt.binding.runtime));
         if receipt.target_launch_attempted && !complete {
             bail!("launched Researcher lacks complete input preflight and revalidation evidence");
         }

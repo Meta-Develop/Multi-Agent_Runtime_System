@@ -6,6 +6,7 @@ use super::{
     refuse_unless_text_format, reject, WireFormat,
 };
 use crate::error::Result;
+use crate::model::ReasoningBudgetConfig;
 
 /// A translated body plus the model that belongs in the target URL.
 ///
@@ -24,12 +25,76 @@ pub struct TranslationContext<'a> {
     pub source_model: Option<&'a str>,
     pub target_model: Option<&'a str>,
     pub source_stream: bool,
+    /// User-configured global default reasoning policy (FR-9, lowest precedence).
+    pub default_reasoning: Option<&'a ReasoningBudgetConfig>,
+    /// Per-route reasoning override (FR-9, overrides user default, yields to request).
+    pub route_reasoning: Option<&'a ReasoningBudgetConfig>,
 }
 
 #[derive(Debug, Clone)]
 enum Reasoning {
     Budget(Value),
     Effort(String),
+}
+
+impl Reasoning {
+    fn from_config(config: &ReasoningBudgetConfig) -> Self {
+        match config {
+            ReasoningBudgetConfig::Effort { effort } => Self::Effort(effort.as_str().to_owned()),
+            ReasoningBudgetConfig::BudgetTokens { budget_tokens } => {
+                Self::Budget(Value::from(*budget_tokens))
+            }
+        }
+    }
+}
+
+/// Resolve FR-9 reasoning precedence:
+/// inbound request field > per-route override > user default > None.
+fn resolve_reasoning(
+    request_reasoning: Option<Reasoning>,
+    context: TranslationContext<'_>,
+) -> Option<Reasoning> {
+    request_reasoning.or_else(|| {
+        context
+            .route_reasoning
+            .or(context.default_reasoning)
+            .map(Reasoning::from_config)
+    })
+}
+
+fn same_dialect_has_reasoning(format: WireFormat, root: &Map<String, Value>) -> bool {
+    match format {
+        WireFormat::OpenAiChatCompletions => root
+            .get("reasoning_effort")
+            .is_some_and(|value| !value.is_null()),
+        WireFormat::OpenAiResponses => root
+            .get("reasoning")
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("effort"))
+            .is_some_and(|value| !value.is_null()),
+        WireFormat::AnthropicMessages => root
+            .get("thinking")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                obj.get("type").is_some_and(|value| !value.is_null())
+                    || obj
+                        .get("budget_tokens")
+                        .is_some_and(|value| !value.is_null())
+            }),
+        WireFormat::GeminiGenerateContent => root
+            .get("generationConfig")
+            .and_then(Value::as_object)
+            .and_then(|cfg| cfg.get("thinkingConfig"))
+            .and_then(Value::as_object)
+            .is_some_and(|cfg| {
+                cfg.get("thinkingBudget")
+                    .is_some_and(|value| !value.is_null())
+                    || cfg
+                        .get("thinkingLevel")
+                        .is_some_and(|value| !value.is_null())
+            }),
+        WireFormat::OpenAiImagesGenerations => false,
+    }
 }
 
 /// Translate a request while carrying URL metadata that is not part of JSON.
@@ -53,14 +118,19 @@ pub fn translate_request(
                 Some(_) => return Err(reject("stream", "must be a boolean")),
             }
         };
-        let output = if let Some(target_model) = context.target_model {
+        let mut output = if let Some(target_model) = context.target_model {
             if to != WireFormat::GeminiGenerateContent {
                 root.insert("model".into(), Value::String(target_model.into()));
             }
-            serde_json::to_vec(&Value::Object(root))?
+            serde_json::to_vec(&Value::Object(root.clone()))?
         } else {
             body.to_vec()
         };
+        if !same_dialect_has_reasoning(from, &root) {
+            if let Some(fallback) = resolve_reasoning(None, context) {
+                insert_reasoning(to, &mut output, Some(fallback))?;
+            }
+        }
         return Ok(TranslatedRequest {
             body: output,
             target_model: (to == WireFormat::GeminiGenerateContent)
@@ -76,6 +146,7 @@ pub fn translate_request(
     }
 
     let (mut chat, reasoning, stream) = request_to_chat(from, context, body)?;
+    let reasoning = resolve_reasoning(reasoning, context);
     if let Some(target_model) = context.target_model {
         let mut root = parse_object(&chat)?;
         root.insert("model".into(), Value::String(target_model.into()));
@@ -190,7 +261,9 @@ fn extract_reasoning(from: WireFormat, body: &[u8]) -> Result<(Vec<u8>, Option<R
                 .map(|value| parse_anthropic_reasoning(&value))
                 .transpose()?;
             if let Some(Reasoning::Budget(budget)) = &reasoning {
-                let budget = budget.as_u64().expect("validated reasoning budget");
+                let budget = budget.as_u64().ok_or_else(|| {
+                    reject("thinking.budget_tokens", "must be a positive integer")
+                })?;
                 let max_tokens = root
                     .get("max_tokens")
                     .and_then(Value::as_u64)
@@ -330,7 +403,14 @@ fn insert_reasoning(
             root.insert("reasoning_effort".into(), Value::String(effort));
         }
         (WireFormat::OpenAiResponses, Reasoning::Effort(effort)) => {
-            root.insert("reasoning".into(), json!({ "effort": effort }));
+            let entry = root.entry("reasoning").or_insert_with(|| json!({}));
+            if entry.is_null() {
+                *entry = json!({});
+            }
+            let reasoning_obj = entry
+                .as_object_mut()
+                .ok_or_else(|| reject("reasoning", "must be a JSON object"))?;
+            reasoning_obj.insert("effort".into(), Value::String(effort));
         }
         (WireFormat::AnthropicMessages, Reasoning::Budget(budget)) => {
             let budget_tokens = budget
@@ -401,10 +481,22 @@ fn insert_reasoning(
 
 fn insert_gemini_thinking(root: &mut Map<String, Value>, field: &str, value: Value) -> Result<()> {
     let generation = root.entry("generationConfig").or_insert_with(|| json!({}));
+    if generation.is_null() {
+        *generation = json!({});
+    }
     let generation = generation
         .as_object_mut()
         .ok_or_else(|| reject("generationConfig", "must be a JSON object"))?;
-    generation.insert("thinkingConfig".into(), json!({ field: value }));
+    let thinking = generation
+        .entry("thinkingConfig")
+        .or_insert_with(|| json!({}));
+    if thinking.is_null() {
+        *thinking = json!({});
+    }
+    let thinking = thinking
+        .as_object_mut()
+        .ok_or_else(|| reject("generationConfig.thinkingConfig", "must be a JSON object"))?;
+    thinking.insert(field.into(), value);
     Ok(())
 }
 
@@ -501,16 +593,20 @@ fn responses_input_to_chat(items: &[Value], messages: &mut Vec<Value>) -> Result
                     "type": "function",
                     "function": { "name": name, "arguments": arguments },
                 });
-                if let Some(last) = messages.last_mut().filter(|message| {
-                    message.get("role").and_then(Value::as_str) == Some("assistant")
-                }) {
-                    last.as_object_mut()
-                        .expect("message object")
-                        .entry("tool_calls")
-                        .or_insert_with(|| json!([]))
-                        .as_array_mut()
-                        .expect("tool_calls array")
-                        .push(call);
+                if let Some(tool_calls) = messages
+                    .last_mut()
+                    .filter(|message| {
+                        message.get("role").and_then(Value::as_str) == Some("assistant")
+                    })
+                    .and_then(Value::as_object_mut)
+                    .and_then(|object| {
+                        object
+                            .entry("tool_calls")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                    })
+                {
+                    tool_calls.push(call);
                 } else {
                     messages.push(
                         json!({ "role": "assistant", "content": null, "tool_calls": [call] }),
@@ -1557,6 +1653,12 @@ pub fn translate_image_request(
             "Anthropic Messages has no image-generation endpoint",
         ));
     }
+    if resolve_reasoning(None, context).is_some() {
+        return Err(reject(
+            "reasoning",
+            "image generation has no reasoning-budget field",
+        ));
+    }
     if from == to {
         let mut root = parse_object(body)?;
         let output = if let Some(target_model) = context.target_model {
@@ -2136,18 +2238,15 @@ fn usage_counts(
             "input and output token counts overflow",
         )
     })?;
-    let total = match total_field.and_then(|field| usage.get(field)) {
-        None | Some(Value::Null) => sum,
-        Some(value) => {
+    let total = match total_field.and_then(|field| usage.get(field).map(|value| (field, value))) {
+        None | Some((_, Value::Null)) => sum,
+        Some((field, value)) => {
             let total = value.as_u64().ok_or_else(|| {
-                reject(
-                    &format!("{path}.{}", total_field.expect("present total field")),
-                    "must be a non-negative integer",
-                )
+                reject(&format!("{path}.{field}"), "must be a non-negative integer")
             })?;
             if total != sum {
                 return Err(reject(
-                    &format!("{path}.{}", total_field.expect("present total field")),
+                    &format!("{path}.{field}"),
                     "must equal input tokens plus output tokens",
                 ));
             }

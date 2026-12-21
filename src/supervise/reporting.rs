@@ -1144,7 +1144,8 @@ fn external_process_quiescent_for_scratch(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => run.scratch_quiescence_verified(),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => run.scratch_quiescence_verified(),
     }
 }
 
@@ -2460,7 +2461,8 @@ pub(super) fn external_safety_verified(run: &ExternalAgentRun, runtime: Supervis
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => {
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => {
             run.process_tree
                 .is_some_and(ProcessTreeEvidence::is_verified_empty)
                 && run
@@ -2553,6 +2555,7 @@ pub(super) fn external_process_completed(
                 && !run.stdout.raw_capture_truncated()))
         && (runtime != SupervisorRuntime::Cursor
             || cursor_managed_usage(run).is_some_and(|(_, complete)| complete))
+        && (runtime != SupervisorRuntime::Antigravity || run.antigravity_completed_for_cwd())
         && run
             .authenticated_app_server_evidence()
             .is_none_or(|evidence| {
@@ -2564,7 +2567,7 @@ pub(super) fn external_process_completed(
         && external_safety_verified(run, runtime)
 }
 
-fn cursor_managed_usage(run: &ExternalAgentRun) -> Option<(Usage, bool)> {
+pub(super) fn cursor_managed_usage(run: &ExternalAgentRun) -> Option<(Usage, bool)> {
     let evidence = run.cursor_managed_parent_evidence.as_ref()?;
     let counters = [
         evidence.input_tokens,
@@ -2655,6 +2658,22 @@ pub(super) fn external_usage_for_runtime(
             output_tokens,
             total_tokens,
         })
+    } else if runtime == SupervisorRuntime::Antigravity {
+        // Only validated terminal `result.usage` from a complete non-truncated
+        // Antigravity `stream-json` capture is spend evidence; never fall
+        // through to Codex usage parsing.
+        let captured = run.antigravity_usage(command)?;
+        let input_tokens = usize::try_from(captured.input_tokens).ok()?;
+        let output_tokens = usize::try_from(captured.output_tokens).ok()?;
+        let total_tokens = usize::try_from(captured.total_tokens).ok()?;
+        if input_tokens.checked_add(output_tokens) != Some(total_tokens) {
+            return None;
+        }
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        })
     } else {
         complete_external_codex_usage(run, command)
     }
@@ -2731,6 +2750,166 @@ fn deepseek_completion_usage_and_identity_follow_the_headless_stream() -> Result
         &run,
         SupervisorRuntime::DeepSeek
     ));
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn antigravity_completion_usage_follows_validated_stream_and_refuses_incomplete() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cwd = temp.path();
+    let command = ExternalAgentCommand::codex(
+        "/usr/local/bin/agy",
+        cwd,
+        cwd.join("prompt.txt"),
+        cwd.join("log.jsonl"),
+        cwd.join("report.json"),
+        std::time::Duration::from_secs(30),
+    )
+    .with_workspace_access(WorkspaceAccess::ReadWrite)
+    .with_runtime_adapter(
+        RuntimeId::Antigravity,
+        crate::runtime_adapter::RuntimeAdapterConfig::defaults(RuntimeId::Antigravity)
+            .with_antigravity_writable_template(),
+    )
+    .with_model_selection(
+        Some("gemini-4-carbon-medium".to_string()),
+        Some("medium".to_string()),
+    );
+
+    let make_run = |bytes: Vec<u8>, truncated: bool| {
+        let captured = crate::process_runner::CapturedBytes::from_bytes_with_truncation_for_test(
+            bytes, truncated,
+        );
+        let mut stdout =
+            crate::external_agent::CapturedOutput::from_captured_bytes_for_test(&captured);
+        stdout.target_launch_attempted = true;
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.publishable = true;
+        run.program_trust = ExternalProgramTrust::ExplicitCustom;
+        run.stdout = stdout;
+        run.process_tree = Some(crate::process_runner::ProcessTreeEvidence::VerifiedEmpty(
+            crate::process_runner::ContainmentBackend::SystemdUserService,
+        ));
+        run.side_effects = Some(
+            crate::process_runner::SideEffectConfinementEvidence::Verified(
+                crate::process_runner::SideEffectConfinementProfileKind::ExternalCodex,
+            ),
+        );
+        run
+    };
+
+    let complete_stream = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "conv-u1",
+            "init": {
+                "model": "gemini-4-carbon-medium",
+                "cwd": cwd.display().to_string(),
+                "tools": ["replace_file_content"]
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-u1",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}",
+                "usage": {
+                    "input_tokens": 16026,
+                    "output_tokens": 1762,
+                    "total_tokens": 17788
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let run = make_run(complete_stream.clone().into_bytes(), false);
+    assert!(external_process_completed(
+        &run,
+        SupervisorRuntime::Antigravity
+    ));
+    assert_eq!(
+        external_usage_for_runtime(&run, &command, SupervisorRuntime::Antigravity),
+        Some(Usage {
+            input_tokens: 16026,
+            output_tokens: 1762,
+            total_tokens: 17788,
+        })
+    );
+
+    // Truncated stream must refuse usage settlement.
+    let truncated_run = make_run(complete_stream.into_bytes(), true);
+    assert!(
+        external_usage_for_runtime(&truncated_run, &command, SupervisorRuntime::Antigravity)
+            .is_none()
+    );
+
+    // Missing usage field returns None rather than falling through to Codex parsing.
+    let missing_usage = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "conv-u2",
+            "init": {
+                "model": "gemini-4-carbon-medium",
+                "cwd": cwd.display().to_string(),
+                "tools": []
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-u2",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}"
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let missing_run = make_run(missing_usage.into_bytes(), false);
+    assert!(
+        external_usage_for_runtime(&missing_run, &command, SupervisorRuntime::Antigravity)
+            .is_none()
+    );
+
+    // Malformed usage (sum mismatch) returns None.
+    let malformed_usage = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "conv-u3",
+            "init": {
+                "model": "gemini-4-carbon-medium",
+                "cwd": cwd.display().to_string(),
+                "tools": []
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-u3",
+                "status": "SUCCESS",
+                "response": "{\"status\":\"succeeded\"}",
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 25,
+                    "total_tokens": 999
+                }
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let malformed_run = make_run(malformed_usage.into_bytes(), false);
+    assert!(
+        external_usage_for_runtime(&malformed_run, &command, SupervisorRuntime::Antigravity)
+            .is_none()
+    );
     Ok(())
 }
 
@@ -3656,9 +3835,13 @@ mod cursor_managed_usage_evidence {
                     .unwrap();
                 held
             };
-            let settled = held
-                .settle_bound_runtime(&fixture(&command), &command)
-                .unwrap();
+            let mut priced_run = fixture(&command);
+            priced_run
+                .cursor_managed_parent_evidence
+                .as_mut()
+                .expect("Cursor parent evidence")
+                .actual_provider_model = Some("synthetic-cursor-model".to_string());
+            let settled = held.settle_bound_runtime(&priced_run, &command).unwrap();
             let expected_cost = (!expired_at_settlement).then_some(0.000029);
             assert_eq!(settled.reliability, DispatchUsageReliability::Reliable);
             assert_eq!(settled.reliable_usage().unwrap().total_tokens, 13);
@@ -3723,6 +3906,105 @@ mod cursor_managed_usage_evidence {
                 None,
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cursor_settlement_without_verified_actual_model_leaves_contract_cost_incomplete() {
+        use crate::budget_ledger::{bind_rolling_budget, RollingBudgetQuota};
+        use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
+
+        let temp = tempfile::tempdir().unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        let run_id = "synthetic-cursor-pricing-unserved-model";
+        let selected = SelectedAccountBinding {
+            provider_id: "cursor".into(),
+            account_id: "synthetic-cursor-account".into(),
+            account_incarnation: "synthetic-cursor-incarnation".into(),
+            selection_revision: 1,
+        };
+        crate::account_authority::record_observed_cursor_selection(
+            Some(run_id),
+            "cursor",
+            Some("synthetic-authority".into()),
+            Some(&selected),
+        );
+        let _rolling = bind_rolling_budget(
+            temp.path(),
+            RollingBudgetQuota {
+                max_tokens: None,
+                max_cost_usd: Some(1.0),
+                window_seconds: 3600,
+            },
+            run_id,
+        )
+        .unwrap();
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "model_pricing": {"synthetic-cursor-model": {
+                "input_usd_per_million_tokens": 2.0,
+                "output_usd_per_million_tokens": 3.0
+            }}
+        }))
+        .unwrap();
+        let input = operator_pricing::synthetic_input(&plan, &selected.account_id).unwrap();
+        let input = serde_json::to_value(input).unwrap();
+        let mut contract: Value =
+            serde_json::from_str(input["contract_json"].as_str().unwrap()).unwrap();
+        contract["scopes"][0]["runtime"] = json!("cursor");
+        let source = json!({
+            "pricing_contract": contract,
+            "pricing_plan_id": "synthetic-plan",
+            "model_pricing": plan.model_pricing,
+        });
+        let view = operator_pricing::load(&source.to_string(), &mut plan)
+            .unwrap()
+            .unwrap()
+            .bind(run_id)
+            .unwrap();
+        let budget = SupervisorBudgetConfig {
+            worker_live_token_limits: BTreeMap::new(),
+            limits: RunBudgetLimits {
+                hard_cost_usd: Some(1.0),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([(AgentRole::Worker, 64)]),
+        };
+        let mut ledger = RunBudgetLedger::new(budget.limits).unwrap();
+        ledger.operator_pricing = Some(view);
+        let mut command = command(temp.path());
+        command.model = Some("synthetic-cursor-model".into());
+        let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+            &plan,
+            &budget,
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::Cursor),
+            &command,
+        )
+        .unwrap() else {
+            panic!("matching Cursor contract admission for unserved model check")
+        };
+        held.mark_invoked_for_runtime(SupervisorRuntime::Cursor)
+            .unwrap();
+        let settled = held
+            .settle_bound_runtime(&fixture(&command), &command)
+            .unwrap();
+        assert_eq!(settled.reliability, DispatchUsageReliability::Reliable);
+        assert_eq!(settled.model, None);
+        assert_eq!(settled.cost_usd, None);
+        let report = ledger.report().unwrap();
+        assert!(!report.cost_complete);
+        assert!(report.reasons.contains(&BudgetReason::MissingActualCost));
+        assert_eq!(
+            report.charges[0].pricing.basis,
+            ChargePricingBasis::Unpriced
+        );
+        assert_eq!(report.charges[0].pricing.model, None);
+        crate::account_authority::record_observed_cursor_selection(
+            Some(run_id),
+            "cursor",
+            None,
+            None,
+        );
     }
 
     #[test]

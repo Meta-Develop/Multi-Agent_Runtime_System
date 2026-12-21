@@ -242,24 +242,44 @@ pub(super) fn reselect_capacity_worker(
     context: &super::AssignmentExecutionContext<'_, '_>,
     outcome: &mut super::AssignmentExecutionOutcome,
     policy: &mut super::AssignmentBudgetPolicy,
+    parent_id: &str,
     worker_id: &str,
     attempt: usize,
 ) -> Result<()> {
-    let decisions = policy.reselect(
+    let decisions = reselect_capacity_worker_with_policy(
         context.options.runtime,
         context.runtime_model_catalog,
+        policy,
+        parent_id,
+        worker_id,
+        attempt,
+    )?;
+    outcome.selection_decisions.extend(decisions);
+    Ok(())
+}
+
+pub(super) fn reselect_capacity_worker_with_policy(
+    runtime: SupervisorRuntime,
+    catalog: &super::RuntimeModelCatalog,
+    policy: &mut super::AssignmentBudgetPolicy,
+    parent_id: &str,
+    worker_id: &str,
+    attempt: usize,
+) -> Result<Vec<super::SupervisorSelectionEvent>> {
+    policy.reselect_nested_worker(
+        runtime,
+        catalog,
+        parent_id,
         super::SelectorReselectionRequest {
             roles: &[super::AgentRole::Worker],
             assignment_id: Some(worker_id),
             attempt,
             primary_cause: super::SupervisorSelectionEventCause::Retry,
             retry_count: 1,
-            budget_signal: crate::selection::BudgetSignal::Continue,
+            budget_signal: policy.active_budget_signal,
             environment_rejections: &[],
         },
-    )?;
-    outcome.selection_decisions.extend(decisions);
-    Ok(())
+    )
 }
 
 /// Refuse every Vibe assignment that is not a direct execution-phase
@@ -279,11 +299,24 @@ pub(super) fn validate_assignment(
         && assignment.role == super::AgentRole::Worker
         && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
         && assignment.worker_assignments.is_empty();
-    if !direct_execution_worker {
+    let read_only_role = assignment.phase == AssignmentPhase::Execution
+        && matches!(
+            assignment.role,
+            super::AgentRole::Researcher
+                | super::AgentRole::Auditor
+                | super::AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let managed_parent_coordinator = assignment.phase == AssignmentPhase::Execution
+        && assignment.role == super::AgentRole::ChildOrchestrator
+        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+        && !assignment.worker_assignments.is_empty();
+    if !direct_execution_worker && !read_only_role && !managed_parent_coordinator {
         bail!(
-            "{}: Vibe is admitted only for a direct execution-phase, non-delegating terminal Worker \
-             with no nested worker assignments; assignment '{}' is phase '{}', role '{}', category \
-             '{}' with {} nested worker assignment(s)",
+            "{}: Vibe is admitted for an execution-phase non-delegating terminal Worker (writable) \
+             or read-only Researcher/Auditor/GateClassifier/ChildOrchestrator (--enabled-tools read_file); \
+             assignment '{}' is phase '{}', role '{}', category '{}' with {} nested worker assignment(s)",
             crate::external_agent::WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED,
             assignment.id,
             match assignment.phase {

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -23,8 +23,8 @@ use crate::login::{
     LoginAccountBinding, LoginAuthorization, LoginBrowserMode, LoginHandle, LoginStartRequest,
     LoginStatus,
 };
-use crate::model::{AuthKind, StoredAccountState};
-use crate::providers::{observe_selected_account, ProviderAdapter};
+use crate::model::AuthKind;
+use crate::providers::{observe_selected_account_with_deadline, ProviderAdapter};
 use crate::storage::CredentialStore;
 
 use super::launch_operation::LaunchOperationStore;
@@ -853,6 +853,16 @@ pub(crate) fn dispatch_for_peer(
     request: &DecodedRequest,
     caller: Option<&str>,
 ) -> AuthorityResponse {
+    dispatch_for_peer_with_deadline(ctx, request, caller, None)
+}
+
+/// Dispatch one decoded request with an optional socket request deadline.
+pub(crate) fn dispatch_for_peer_with_deadline(
+    ctx: &AuthorityContext,
+    request: &DecodedRequest,
+    caller: Option<&str>,
+    deadline: Option<Instant>,
+) -> AuthorityResponse {
     match &request.operation {
         DecodedOperation::LaunchStart {
             authority_id,
@@ -916,7 +926,7 @@ pub(crate) fn dispatch_for_peer(
         DecodedOperation::AccountObserve {
             authority_id,
             request: observe,
-        } => account_observe(ctx, &request.request_id, authority_id, observe),
+        } => account_observe(ctx, &request.request_id, authority_id, observe, deadline),
         DecodedOperation::LoginStart {
             provider_id,
             account_id,
@@ -1145,28 +1155,63 @@ fn selection_set(
             "selection.set requires providerId, accountId, and accountIncarnation",
         );
     }
-    let account = match ctx.registry.account(provider_id, account_id) {
-        Ok(account) => account,
-        Err(error) => return map_core_error(request_id, &error),
-    };
-    if account.account_incarnation != account_incarnation {
-        return AuthorityResponse::error(
-            request_id,
-            ErrorCode::StaleAccount,
-            "account incarnation does not match",
-        );
+    if let Ok(adapter) = ctx.adapter(provider_id) {
+        if adapter.activation_mechanism()
+            == crate::providers::ActivationMechanism::LaunchEnvironment
+        {
+            let target = match ctx.registry.complete(provider_id, account_id) {
+                Ok(account) => account,
+                Err(Error::UnknownAccount(_)) => {
+                    return map_core_error(
+                        request_id,
+                        &Error::StaleAccount {
+                            account_id: account_id.to_owned(),
+                        },
+                    );
+                }
+                Err(error) => return map_core_error(request_id, &error),
+            };
+            if target.account_incarnation != account_incarnation {
+                return map_core_error(
+                    request_id,
+                    &Error::StaleAccount {
+                        account_id: account_id.to_owned(),
+                    },
+                );
+            }
+            let (current, current_revision) = match ctx.registry.selected_with_revision(provider_id)
+            {
+                Ok(state) => state,
+                Err(error) => return map_core_error(request_id, &error),
+            };
+            if current_revision != selection_revision {
+                return map_core_error(
+                    request_id,
+                    &Error::StaleSelection {
+                        provider: provider_id.to_owned(),
+                    },
+                );
+            }
+            if let Some(current) = current {
+                if current.id != target.id {
+                    if let Err(error) =
+                        crate::providers::launch_spec_for(adapter.as_ref(), &current)
+                    {
+                        return map_core_error(request_id, &error);
+                    }
+                }
+            }
+            if let Err(error) = crate::providers::launch_spec_for(adapter.as_ref(), &target) {
+                return map_core_error(request_id, &error);
+            }
+        }
     }
-    if account.state != StoredAccountState::Complete {
-        return AuthorityResponse::error(
-            request_id,
-            ErrorCode::UnknownAccount,
-            "account is not a complete selectable account",
-        );
-    }
-    match ctx
-        .registry
-        .select_complete_revision(provider_id, account_id, Some(selection_revision))
-    {
+    match ctx.registry.select_complete_fenced(
+        provider_id,
+        account_id,
+        Some(account_incarnation),
+        Some(selection_revision),
+    ) {
         Ok(binding) => AuthorityResponse::result(
             request_id,
             serde_json::json!({
@@ -1187,6 +1232,7 @@ fn account_observe(
     request_id: &str,
     authority_id: &str,
     request: &AccountObserveRequest,
+    deadline: Option<Instant>,
 ) -> AuthorityResponse {
     if authority_id != ctx.authority_id {
         return AuthorityResponse::error(
@@ -1200,7 +1246,13 @@ fn account_observe(
         Err(error) => return map_core_error(request_id, &error),
     };
     let store = ctx.credential_store.as_deref();
-    match observe_selected_account(&ctx.registry, adapter.as_ref(), request.clone(), store) {
+    match observe_selected_account_with_deadline(
+        &ctx.registry,
+        adapter.as_ref(),
+        request.clone(),
+        store,
+        deadline,
+    ) {
         Ok(result) => match serde_json::to_value(result) {
             Ok(value) => AuthorityResponse::result(request_id, value),
             Err(error) => map_core_error(request_id, &Error::from(error)),

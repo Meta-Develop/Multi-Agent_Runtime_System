@@ -53,9 +53,12 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value};
 
 use super::{
-    account_id_is_safe, binary_on_path, home_dir, managed_account_dir, process_named_is_running,
-    ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome, ProviderAdapter,
+    account_id_is_safe, ambient_identity_token, binary_on_path, home_dir, managed_account_dir,
+    observe_legacy_slot_once, process_named_is_running, ActivationMechanism, AmbientPlanWithOwner,
+    LaunchSpec, ManagedAccountPlan, PendingOAuthHomePlan, PreparedPendingOAuthHome,
+    ProviderAdapter,
 };
+use crate::account_authority::StoredAccountRegistry;
 use crate::backup::BackupStore;
 use crate::error::{Error, Result};
 use crate::fsx;
@@ -78,6 +81,19 @@ use claude_switch::SwitchFault;
 /// therefore always produces this id.
 const ON_DISK_ACCOUNT_ID: &str = "claude-code-on-disk";
 
+#[cfg(test)]
+#[derive(Clone)]
+struct TestPathHook(std::sync::Arc<dyn Fn(&Path) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestPathHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestPathHook(..)")
+    }
+}
+
+type ClaudeAmbientLiveSnapshot = ([u8; 32], Option<Vec<u8>>);
+
 #[derive(Debug, Default)]
 pub struct ClaudeCodeAdapter {
     /// Injected home directory. `None` means the real user home, which is
@@ -97,6 +113,12 @@ pub struct ClaudeCodeAdapter {
     login_runner: Option<fn(&Path) -> std::io::Result<i32>>,
     #[cfg(test)]
     fault: SwitchFault,
+    #[cfg(test)]
+    legacy_slot_read_hook: Option<TestPathHook>,
+    #[cfg(test)]
+    ambient_plan_read_hook: Option<TestPathHook>,
+    #[cfg(test)]
+    managed_plan_read_hook: Option<TestPathHook>,
 }
 
 impl ClaudeCodeAdapter {
@@ -135,6 +157,12 @@ impl ClaudeCodeAdapter {
             login_runner: self.login_runner,
             #[cfg(test)]
             fault: self.fault,
+            #[cfg(test)]
+            legacy_slot_read_hook: self.legacy_slot_read_hook.clone(),
+            #[cfg(test)]
+            ambient_plan_read_hook: self.ambient_plan_read_hook.clone(),
+            #[cfg(test)]
+            managed_plan_read_hook: self.managed_plan_read_hook.clone(),
         }
     }
 
@@ -403,6 +431,7 @@ fn account_from_credentials(
         is_stored,
         is_incomplete: false,
         expires_at,
+        account_incarnation: None,
     }
 }
 
@@ -418,23 +447,80 @@ fn incomplete_account(provider_id: &str, account_id: &str) -> Account {
         is_stored: true,
         is_incomplete: true,
         expires_at: None,
+        account_incarnation: None,
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RegisteredSlotBinding {
+    incarnation: String,
+    state: StoredAccountState,
+    is_selected: bool,
+    auth_kind: AuthKind,
+    label: String,
+}
+
+fn registered_binding_for(
+    rows: &[StoredAccountMetadata],
+    account_id: &str,
+) -> Option<RegisteredSlotBinding> {
+    rows.iter()
+        .find(|row| row.id == account_id)
+        .map(|row| RegisteredSlotBinding {
+            incarnation: row.account_incarnation.clone(),
+            state: row.state,
+            is_selected: row.state == StoredAccountState::Complete && row.is_selected,
+            auth_kind: row.auth_kind,
+            label: row.label.clone(),
+        })
+}
+
+/// Structural check for usable live Claude OAuth authentication material
+/// without exposing or echoing secret bytes (FR-5 / NFR-1 / NFR-8).
+fn has_usable_claude_oauth_credentials(bytes: &[u8]) -> bool {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some(Value::Object(oauth)) = root.get(OAUTH_KEY) else {
+        return false;
+    };
+    let mut usable = false;
+    for field in ["accessToken", "refreshToken"] {
+        match oauth.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) if !raw.trim().is_empty() => usable = true,
+            Some(_) => return false,
+        }
+    }
+    usable
 }
 
 enum ManagedSlot {
     Complete {
         account_id: String,
         pair: claude_switch::StoredPair,
+        legacy_token: String,
+        registered: Option<RegisteredSlotBinding>,
     },
     Incomplete {
         account_id: String,
+        legacy_token: String,
+        registered: Option<RegisteredSlotBinding>,
     },
 }
 
 impl ManagedSlot {
     fn account_id(&self) -> &str {
         match self {
-            Self::Complete { account_id, .. } | Self::Incomplete { account_id } => account_id,
+            Self::Complete { account_id, .. } | Self::Incomplete { account_id, .. } => account_id,
+        }
+    }
+
+    fn registered(&self) -> Option<&RegisteredSlotBinding> {
+        match self {
+            Self::Complete { registered, .. } | Self::Incomplete { registered, .. } => {
+                registered.as_ref()
+            }
         }
     }
 }
@@ -478,16 +564,79 @@ fn leftover_managed_path(dir: &Path) -> PathBuf {
 }
 
 impl ClaudeCodeAdapter {
+    fn read_optional_regular_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!("{} ({})", path.display(), error.kind())));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(self.config_read(format!("{} is not a regular file", path.display())));
+        }
+        fs::read(path)
+            .map(Some)
+            .map_err(|error| self.config_read(format!("{} ({})", path.display(), error.kind())))
+    }
+
+    fn observe_consistent_managed_slot(
+        &self,
+        dir: &Path,
+        registry: &StoredAccountRegistry,
+        account_id: &str,
+    ) -> Result<Option<(super::ObservedLegacySlot, Option<RegisteredSlotBinding>)>> {
+        let files = &[".credentials.json", ".claude.json"];
+        for _ in 0..2 {
+            let reg_before = registered_binding_for(
+                &registry.provider_accounts_snapshot(self.id())?,
+                account_id,
+            );
+            let Some(observed) = observe_legacy_slot_once(dir, files) else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            if let Some(hook) = &self.legacy_slot_read_hook {
+                (hook.0)(dir);
+            }
+            let Some(verified) = observe_legacy_slot_once(dir, files) else {
+                return Ok(None);
+            };
+            let reg_after = registered_binding_for(
+                &registry.provider_accounts_snapshot(self.id())?,
+                account_id,
+            );
+            if observed.token == verified.token
+                && observed.files == verified.files
+                && reg_before == reg_after
+            {
+                return Ok(Some((observed, reg_before)));
+            }
+        }
+        Ok(None)
+    }
+
     fn live_slot(&self) -> LiveSlot {
         let Some(home) = self.resolved_home() else {
             return LiveSlot::Absent;
         };
         let paths = claude_switch::live_paths(&home);
-        let credentials = match self.read_optional_object(&paths.credentials) {
-            Ok(Some(object)) => object,
-            Ok(None) => return LiveSlot::Absent,
-            Err(error) => return LiveSlot::Damaged(error),
+        let cred_bytes = match fs::read(&paths.credentials) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return LiveSlot::Absent,
+            Err(error) => {
+                return LiveSlot::Damaged(self.config_read(format!(
+                    "{} ({})",
+                    paths.credentials.display(),
+                    error.kind()
+                )));
+            }
         };
+        let credentials =
+            match claude_switch::parse_object_bytes(&cred_bytes, &paths.credentials, self.id()) {
+                Ok(object) => object,
+                Err(error) => return LiveSlot::Damaged(error),
+            };
         if let Some(oauth) = credentials.get(OAUTH_KEY) {
             if !oauth.is_object() {
                 return LiveSlot::Damaged(self.config_read(format!(
@@ -496,22 +645,33 @@ impl ClaudeCodeAdapter {
                 )));
             }
         }
-        let identity = match self.read_optional_object(&paths.identity) {
-            Ok(value) => value,
-            Err(Error::ConfigRead { .. }) => None,
-            Err(error) => return LiveSlot::Damaged(error),
+        let (identity, id_bytes) = match fs::read(&paths.identity) {
+            Ok(bytes) => {
+                match claude_switch::parse_object_bytes(&bytes, &paths.identity, self.id()) {
+                    Ok(object) => (Some(object), Some(bytes)),
+                    Err(Error::ConfigRead { .. }) => (None, None),
+                    Err(error) => return LiveSlot::Damaged(error),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (None, None),
+            Err(_) => (None, None),
         };
+        let mut account = account_from_credentials(
+            self.id(),
+            ON_DISK_ACCOUNT_ID,
+            "Claude Code",
+            &credentials,
+            true,
+            false,
+        );
+        account.account_incarnation = Some(ambient_identity_token(
+            self.id(),
+            &[&cred_bytes, id_bytes.as_deref().unwrap_or(&[])],
+        ));
         LiveSlot::Present {
-            credentials: credentials.clone(),
-            identity: identity.clone(),
-            account: account_from_credentials(
-                self.id(),
-                ON_DISK_ACCOUNT_ID,
-                "Claude Code",
-                &credentials,
-                true,
-                false,
-            ),
+            credentials,
+            identity,
+            account,
         }
     }
 
@@ -549,72 +709,216 @@ impl ClaudeCodeAdapter {
         let Some(data_dir) = self.resolved_data_dir() else {
             return Ok(Vec::new());
         };
-        let root = data_dir.join("accounts").join(self.id());
-        let entries = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(self.config_read(format!("{} ({})", root.display(), error.kind())));
-            }
-        };
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(&data_dir));
+        // Propagate registry read failures so a damaged or unmigrated registry
+        // never silently falls back to unregistered legacy tokens.
+        let _initial_rows = registry.provider_accounts_snapshot(self.id())?;
 
-        let mut slots = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                self.config_read(format!("{} ({})", root.display(), error.kind()))
-            })?;
-            let name = entry.file_name();
-            let Some(account_id) = name.to_str() else {
-                continue;
-            };
-            if !account_id_is_safe(account_id) {
-                continue;
-            }
-            let file_type = entry.file_type().map_err(|error| {
-                self.config_read(format!("{} ({})", root.display(), error.kind()))
-            })?;
-            if !file_type.is_dir() {
-                continue;
-            }
-            let dir = managed_account_dir(&data_dir, self.id(), account_id);
-            match claude_switch::load_stored_pair(&dir, self.id()) {
-                Ok(Some(pair)) => slots.push(ManagedSlot::Complete {
-                    account_id: account_id.to_string(),
-                    pair,
-                }),
-                Ok(None) | Err(_) => slots.push(ManagedSlot::Incomplete {
-                    account_id: account_id.to_string(),
-                }),
-            }
-        }
-        slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
-
-        let mut claimed_active = false;
-        let mut accounts = Vec::with_capacity(slots.len());
-        for slot in slots {
-            match slot {
-                ManagedSlot::Incomplete { account_id } => {
-                    accounts.push(incomplete_account(self.id(), &account_id));
-                }
-                ManagedSlot::Complete { account_id, pair } => {
-                    let is_active = live_credentials.is_some_and(|credentials| {
-                        claude_switch::live_matches_stored(credentials, live_identity, &pair)
-                    }) && !claimed_active;
-                    if is_active {
-                        claimed_active = true;
+        for attempt in 0..2 {
+            let root = data_dir.join("accounts").join(self.id());
+            let mut slots = Vec::new();
+            let mut seen_disk_ids = std::collections::HashSet::new();
+            match fs::read_dir(&root) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(|error| {
+                            self.config_read(format!("{} ({})", root.display(), error.kind()))
+                        })?;
+                        let name = entry.file_name();
+                        let Some(account_id) = name.to_str() else {
+                            continue;
+                        };
+                        if !account_id_is_safe(account_id) {
+                            continue;
+                        }
+                        let file_type = entry.file_type().map_err(|error| {
+                            self.config_read(format!("{} ({})", root.display(), error.kind()))
+                        })?;
+                        if !file_type.is_dir() {
+                            if let Some(binding) = registered_binding_for(
+                                &registry.provider_accounts_snapshot(self.id())?,
+                                account_id,
+                            ) {
+                                seen_disk_ids.insert(account_id.to_string());
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: String::new(),
+                                    registered: Some(binding),
+                                });
+                            }
+                            continue;
+                        }
+                        seen_disk_ids.insert(account_id.to_string());
+                        let dir = managed_account_dir(&data_dir, self.id(), account_id);
+                        let Some((observed, registered)) =
+                            self.observe_consistent_managed_slot(&dir, &registry, account_id)?
+                        else {
+                            if let Some(binding) = registered_binding_for(
+                                &registry.provider_accounts_snapshot(self.id())?,
+                                account_id,
+                            ) {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: String::new(),
+                                    registered: Some(binding),
+                                });
+                            }
+                            continue;
+                        };
+                        if let Some(binding) = &registered {
+                            if binding.state != StoredAccountState::Complete {
+                                slots.push(ManagedSlot::Incomplete {
+                                    account_id: account_id.to_string(),
+                                    legacy_token: observed.token,
+                                    registered,
+                                });
+                                continue;
+                            }
+                        }
+                        let cred_bytes = observed.files.first().and_then(|bytes| bytes.as_deref());
+                        let id_bytes = observed.files.get(1).and_then(|bytes| bytes.as_deref());
+                        match (cred_bytes, id_bytes) {
+                            (Some(cred), Some(id)) => {
+                                match claude_switch::parse_stored_pair_bytes(
+                                    cred,
+                                    id,
+                                    &dir,
+                                    self.id(),
+                                ) {
+                                    Ok(pair) => slots.push(ManagedSlot::Complete {
+                                        account_id: account_id.to_string(),
+                                        pair,
+                                        legacy_token: observed.token,
+                                        registered,
+                                    }),
+                                    Err(_) => slots.push(ManagedSlot::Incomplete {
+                                        account_id: account_id.to_string(),
+                                        legacy_token: observed.token,
+                                        registered,
+                                    }),
+                                }
+                            }
+                            _ => slots.push(ManagedSlot::Incomplete {
+                                account_id: account_id.to_string(),
+                                legacy_token: observed.token,
+                                registered,
+                            }),
+                        }
                     }
-                    accounts.push(account_from_credentials(
-                        self.id(),
-                        &account_id,
-                        &account_id,
-                        &pair.credentials,
-                        is_active,
-                        true,
-                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(self.config_read(format!("{} ({})", root.display(), error.kind())));
                 }
             }
+            slots.sort_by(|left, right| left.account_id().cmp(right.account_id()));
+
+            // Reconcile EVERY observed row against one single final provider
+            // snapshot so concurrent selection switches between slot reads can
+            // never surface two launch-selected accounts or stale bindings.
+            let final_rows = registry.provider_accounts_snapshot(self.id())?;
+            let any_changed = slots.iter().any(|slot| {
+                let final_binding = registered_binding_for(&final_rows, slot.account_id());
+                slot.registered() != final_binding.as_ref()
+            });
+            if any_changed && attempt == 0 {
+                continue;
+            }
+
+            let mut claimed_active = false;
+            let mut accounts = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let final_binding = registered_binding_for(&final_rows, slot.account_id());
+                if slot.registered() != final_binding.as_ref() {
+                    continue;
+                }
+                match slot {
+                    ManagedSlot::Incomplete {
+                        account_id,
+                        legacy_token,
+                        registered,
+                    } => {
+                        let mut account = incomplete_account(self.id(), &account_id);
+                        if let Some(binding) = registered {
+                            account.label = binding.label;
+                            account.auth_kind = binding.auth_kind;
+                            account.account_incarnation = Some(binding.incarnation);
+                        } else {
+                            account.account_incarnation = Some(legacy_token);
+                        }
+                        accounts.push(account);
+                    }
+                    ManagedSlot::Complete {
+                        account_id,
+                        pair,
+                        legacy_token,
+                        registered,
+                    } => {
+                        let is_active = live_credentials.is_some_and(|credentials| {
+                            claude_switch::live_matches_stored(credentials, live_identity, &pair)
+                        }) && !claimed_active;
+                        if is_active {
+                            claimed_active = true;
+                        }
+                        let mut account = account_from_credentials(
+                            self.id(),
+                            &account_id,
+                            &account_id,
+                            &pair.credentials,
+                            is_active,
+                            true,
+                        );
+                        if let Some(binding) = registered {
+                            account.is_selected_for_launch = binding.is_selected;
+                            account.account_incarnation = Some(binding.incarnation);
+                        } else {
+                            account.account_incarnation = Some(legacy_token);
+                        }
+                        accounts.push(account);
+                    }
+                }
+            }
+
+            // Surface metadata-only registry rows (including interrupted `Deleting`
+            // tombstones whose backing directories were already removed) so the UI
+            // retains their registered incarnations for idempotent recovery.
+            for row in final_rows {
+                if seen_disk_ids.contains(&row.id) {
+                    continue;
+                }
+                let dir = managed_account_dir(&data_dir, self.id(), &row.id);
+                let dir_absent = matches!(
+                    fs::symlink_metadata(&dir),
+                    Err(error) if error.kind() == ErrorKind::NotFound
+                );
+                if row.material == StoredAccountMaterial::CredentialStore
+                    && row.state == StoredAccountState::Complete
+                {
+                    accounts.push(Account {
+                        id: row.id,
+                        provider_id: self.id().to_string(),
+                        label: row.label,
+                        masked_identity: None,
+                        auth_kind: row.auth_kind,
+                        is_active: false,
+                        is_selected_for_launch: row.is_selected,
+                        is_stored: true,
+                        is_incomplete: false,
+                        expires_at: None,
+                        account_incarnation: Some(row.account_incarnation),
+                    });
+                } else if dir_absent || row.material == StoredAccountMaterial::CredentialStore {
+                    let mut account = incomplete_account(self.id(), &row.id);
+                    account.label = row.label;
+                    account.auth_kind = row.auth_kind;
+                    account.account_incarnation = Some(row.account_incarnation);
+                    accounts.push(account);
+                }
+            }
+            accounts.sort_by(|left, right| left.id.cmp(&right.id));
+            return Ok(accounts);
         }
-        Ok(accounts)
+        Ok(Vec::new())
     }
 
     fn prepare_managed_dir(&self, dir: &Path) -> Result<()> {
@@ -779,11 +1083,202 @@ impl ClaudeCodeAdapter {
             )),
         }
     }
+    fn plan_label_from_identity_file(&self, identity_path: &Path) -> Result<Option<String>> {
+        let Some(identity) = self.read_optional_object(identity_path)? else {
+            return Ok(None);
+        };
+        self.plan_label_from_identity_object(&identity, identity_path)
+    }
+
+    fn plan_label_from_identity_object(
+        &self,
+        identity: &Map<String, Value>,
+        identity_path: &Path,
+    ) -> Result<Option<String>> {
+        let Some(oauth_account) = identity.get("oauthAccount") else {
+            return Ok(None);
+        };
+        if oauth_account.is_null() {
+            return Ok(None);
+        }
+        let Some(oauth_account) = oauth_account.as_object() else {
+            return Err(self.config_read(format!(
+                "{} oauthAccount is not an object",
+                identity_path.display()
+            )));
+        };
+        let plan_label = match oauth_account.get("billingType") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(label)) if !label.trim().is_empty() => {
+                Some(label.trim().to_string())
+            }
+            Some(Value::String(_)) => {
+                return Err(self.config_read(format!(
+                    "{} oauthAccount.billingType is empty",
+                    identity_path.display()
+                )));
+            }
+            Some(_) => {
+                return Err(self.config_read(format!(
+                    "{} oauthAccount.billingType is not a string",
+                    identity_path.display()
+                )));
+            }
+        };
+        Ok(plan_label)
+    }
+
+    fn ambient_live_snapshot(
+        &self,
+        paths: &claude_switch::LivePaths,
+    ) -> Result<Option<ClaudeAmbientLiveSnapshot>> {
+        use sha2::{Digest, Sha256};
+
+        let Some(cred_bytes) = self.read_optional_regular_bytes(&paths.credentials)? else {
+            return Ok(None);
+        };
+        if !has_usable_claude_oauth_credentials(&cred_bytes) {
+            return Ok(None);
+        }
+        let id_bytes = self.read_optional_regular_bytes(&paths.identity)?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"cam-claude-ambient-plan-v1\0");
+        hasher.update((cred_bytes.len() as u64).to_le_bytes());
+        hasher.update(Sha256::digest(&cred_bytes));
+        match &id_bytes {
+            Some(bytes) => {
+                hasher.update(b"\0id:present:");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(Sha256::digest(bytes));
+            }
+            None => hasher.update(b"\0id:absent"),
+        }
+        Ok(Some((hasher.finalize().into(), id_bytes)))
+    }
+
+    fn active_ambient_account(&self) -> Result<Option<(String, Option<String>)>> {
+        let (accounts, live_error) = self.list_accounts_detailed()?;
+        if let Some(error) = live_error {
+            return Err(error);
+        }
+        Ok(accounts
+            .into_iter()
+            .find(|account| account.is_active)
+            .map(|account| (account.id, account.account_incarnation)))
+    }
+
+    /// Collect the live Claude `billingType` plan label together with its
+    /// atomically verified active owner `(account_id, account_incarnation)`.
+    ///
+    /// Revalidates live credentials, identity bytes, and active ownership
+    /// before and after extraction, discarding the plan if ownership cannot be
+    /// established or changes mid-collection.
+    pub fn ambient_plan_with_owner(&self) -> Result<AmbientPlanWithOwner> {
+        self.recover_crashed_switch()?;
+        let Some(home) = self.resolved_home() else {
+            return Ok((None, None));
+        };
+        let paths = claude_switch::live_paths(&home);
+        let Some((before_fp, id_bytes)) = self.ambient_live_snapshot(&paths)? else {
+            return Ok((None, None));
+        };
+        let Some((before_id, before_inc)) = self.active_ambient_account()? else {
+            return Ok((None, None));
+        };
+        if before_inc.is_none() {
+            return Ok((None, None));
+        }
+        let plan = match id_bytes {
+            Some(bytes) => {
+                let identity =
+                    claude_switch::parse_object_bytes(&bytes, &paths.identity, self.id())?;
+                self.plan_label_from_identity_object(&identity, &paths.identity)?
+            }
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = &self.ambient_plan_read_hook {
+            (hook.0)(&home);
+        }
+        let Some((after_fp, _)) = self.ambient_live_snapshot(&paths)? else {
+            return Ok((None, None));
+        };
+        let Some((after_id, after_inc)) = self.active_ambient_account()? else {
+            return Ok((None, None));
+        };
+        if before_fp != after_fp || before_id != after_id || before_inc != after_inc {
+            return Ok((None, None));
+        }
+        match plan {
+            Some(label) => Ok((Some(label), Some((before_id, before_inc)))),
+            None => Ok((None, None)),
+        }
+    }
 }
 
 impl ProviderAdapter for ClaudeCodeAdapter {
     fn id(&self) -> &'static str {
         "claude-code"
+    }
+
+    fn activation_mechanism(&self) -> ActivationMechanism {
+        ActivationMechanism::LaunchEnvironment
+    }
+
+    fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+        {
+            return Err(
+                self.config_read("selected Claude Code account is not a complete managed account")
+            );
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|_| self.config_read("launch working directory is unavailable"))?;
+        match (account.auth_kind, account.material) {
+            (AuthKind::OAuth, StoredAccountMaterial::VendorHome) => {
+                let data_dir = self.resolved_data_dir().ok_or_else(|| {
+                    self.config_read("managed Claude Code data directory is unavailable")
+                })?;
+                if !data_dir.is_absolute() {
+                    return Err(
+                        self.config_read("managed Claude Code data directory must be absolute")
+                    );
+                }
+                let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+                if claude_switch::load_stored_pair(&dir, self.id())?.is_none() {
+                    return Err(Error::UnknownAccount(account.id.clone()));
+                }
+                Ok(LaunchSpec::new("claude")
+                    .current_dir(cwd)
+                    .credential_environment_inputs([
+                        "ANTHROPIC_API_KEY",
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                    ])
+                    .set_plain_env("CLAUDE_CONFIG_DIR", dir.as_os_str())
+                    .set_plain_env("CLAUDE_SECURESTORAGE_CONFIG_DIR", dir.as_os_str())
+                    .remove_env("ANTHROPIC_API_KEY")
+                    .remove_env("ANTHROPIC_AUTH_TOKEN")
+                    .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
+            }
+            (AuthKind::ApiKey, StoredAccountMaterial::CredentialStore) => {
+                Ok(LaunchSpec::new("claude")
+                    .current_dir(cwd)
+                    .credential_environment_inputs([
+                        "ANTHROPIC_API_KEY",
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                    ])
+                    .set_secret_env("ANTHROPIC_API_KEY")
+                    .remove_env("ANTHROPIC_AUTH_TOKEN")
+                    .remove_env("CLAUDE_CODE_OAUTH_TOKEN"))
+            }
+            _ => Err(self.config_read(
+                "selected Claude Code account has an unsupported auth/material combination",
+            )),
+        }
     }
 
     fn descriptor(&self) -> ProviderDescriptor {
@@ -801,6 +1296,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 ProviderCapability::AddAccount,
                 ProviderCapability::SwitchAccount,
                 ProviderCapability::DeleteAccount,
+                ProviderCapability::LaunchTool,
             ],
         }
     }
@@ -844,41 +1340,123 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         let Some(home) = self.resolved_home() else {
             return Ok(None);
         };
-        let identity_path = home.join(".claude.json");
-        let Some(identity) = self.read_optional_object(&identity_path)? else {
-            return Ok(None);
-        };
-        let Some(oauth_account) = identity.get("oauthAccount") else {
-            return Ok(None);
-        };
-        if oauth_account.is_null() {
+        self.plan_label_from_identity_file(&home.join(".claude.json"))
+    }
+
+    fn ambient_plan_with_owner(&self) -> Result<AmbientPlanWithOwner> {
+        ClaudeCodeAdapter::ambient_plan_with_owner(self)
+    }
+
+    fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+            || account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
             return Ok(None);
         }
-        let Some(oauth_account) = oauth_account.as_object() else {
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Ok(None);
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+        let dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(self.config_read(format!("{} ({})", dir.display(), error.kind())));
+            }
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err(self.config_read(format!(
-                "{} oauthAccount is not an object",
-                identity_path.display()
+                "{} is not a managed account directory",
+                dir.display()
             )));
+        }
+        let files = &[".credentials.json", ".claude.json"];
+        for rel in files {
+            let path = dir.join(rel);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                    return Err(
+                        self.config_read(format!("{} is not a regular file", path.display()))
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(self.config_read(format!("{} ({})", path.display(), error.kind())));
+                }
+            }
+        }
+        let Some(before) = observe_legacy_slot_once(&dir, files) else {
+            return Ok(None);
         };
-        let plan_label = match oauth_account.get("billingType") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(label)) if !label.trim().is_empty() => {
-                Some(label.trim().to_string())
-            }
-            Some(Value::String(_)) => {
-                return Err(self.config_read(format!(
-                    "{} oauthAccount.billingType is empty",
-                    identity_path.display()
-                )));
-            }
-            Some(_) => {
-                return Err(self.config_read(format!(
-                    "{} oauthAccount.billingType is not a string",
-                    identity_path.display()
-                )));
-            }
+        let (Some(cred_bytes), Some(id_bytes)) = (
+            before.files.first().and_then(|bytes| bytes.as_deref()),
+            before.files.get(1).and_then(|bytes| bytes.as_deref()),
+        ) else {
+            return Ok(None);
         };
-        Ok(plan_label)
+        if !has_usable_claude_oauth_credentials(cred_bytes) {
+            return Ok(None);
+        }
+        let identity_path = dir.join(".claude.json");
+        let identity = claude_switch::parse_object_bytes(id_bytes, &identity_path, self.id())?;
+        let plan = self.plan_label_from_identity_object(&identity, &identity_path)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.managed_plan_read_hook {
+            (hook.0)(&dir);
+        }
+        let Some(after) = observe_legacy_slot_once(&dir, files) else {
+            return Ok(None);
+        };
+        let after_usable = after
+            .files
+            .first()
+            .and_then(|bytes| bytes.as_deref())
+            .is_some_and(has_usable_claude_oauth_credentials);
+        if before.token != after.token || before.files != after.files || !after_usable {
+            return Ok(None);
+        }
+        Ok(plan)
+    }
+
+    fn validate_legacy_oauth_enrollment(&self, account_id: &str) -> Result<()> {
+        if !account_id_is_safe(account_id) {
+            return Err(self.config_read("legacy Claude account id is not a safe path component"));
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_read("managed Claude Code data directory is unavailable"));
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), account_id);
+        let dir_meta = fs::symlink_metadata(&dir)
+            .map_err(|error| self.config_read(format!("{} ({})", dir.display(), error.kind())))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(self.config_read(format!(
+                "{} is not a managed account directory",
+                dir.display()
+            )));
+        }
+        let Some(observed) = observe_legacy_slot_once(&dir, &[".credentials.json", ".claude.json"])
+        else {
+            return Err(
+                self.config_read("managed Claude slot files are not readable regular files")
+            );
+        };
+        let (Some(cred_bytes), Some(id_bytes)) = (
+            observed.files.first().and_then(|bytes| bytes.as_deref()),
+            observed.files.get(1).and_then(|bytes| bytes.as_deref()),
+        ) else {
+            return Err(self.config_read("managed Claude slot is incomplete"));
+        };
+        if !has_usable_claude_oauth_credentials(cred_bytes) {
+            return Err(self.config_read(
+                "legacy Claude slot does not contain usable OAuth credential material",
+            ));
+        }
+        let _pair = claude_switch::parse_stored_pair_bytes(cred_bytes, id_bytes, &dir, self.id())?;
+        Ok(())
     }
 
     fn activate_account(&self, account_id: &str) -> Result<()> {
@@ -1021,7 +1599,35 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 auth_kind: AuthKind::OAuth,
                 material: StoredAccountMaterial::VendorHome,
             }),
+            // API-key provisioning is not implemented on ClaudeCodeAdapter yet;
+            // keep plan honest (`None`) so add_managed_account_for never persists
+            // pending metadata against an unimplemented provisioner (NFR-8).
             AuthKind::ApiKey | AuthKind::Unknown => None,
+        }
+    }
+
+    fn validate_stored_account_delete(&self, account: &StoredAccountMetadata) -> Result<()> {
+        if account.provider_id != self.id() || !account_id_is_safe(&account.id) {
+            return Err(self.config_write("account metadata is invalid for deletion"));
+        }
+        let Some(data_dir) = self.resolved_data_dir() else {
+            return Err(self.config_write(
+                "application data directory is unavailable; cannot validate deletion",
+            ));
+        };
+        let dir = managed_account_dir(&data_dir, self.id(), &account.id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(self.config_write(format!(
+                        "{} is not a managed account directory",
+                        dir.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(self.config_write(format!("{} ({})", dir.display(), error.kind()))),
         }
     }
 
@@ -1194,6 +1800,15 @@ mod tests {
         .expect("expected json");
         expected[0]["isSelectedForLaunch"] = serde_json::Value::Bool(false);
         let got = serde_json::to_value(&accounts).expect("serialize");
+        let ambient_token = accounts[0]
+            .account_incarnation
+            .as_deref()
+            .expect("live on-disk Claude account carries opaque ambient token");
+        assert!(
+            ambient_token.starts_with("ambient:"),
+            "expected ambient: prefix, got {ambient_token}"
+        );
+        expected[0]["accountIncarnation"] = got[0]["accountIncarnation"].clone();
         assert_eq!(got, expected);
 
         assert_eq!(accounts.len(), 1);
@@ -1208,6 +1823,10 @@ mod tests {
 
         let again = adapter.list_accounts().expect("second list");
         assert_eq!(again[0].id, accounts[0].id);
+        assert_eq!(
+            again[0].account_incarnation,
+            accounts[0].account_incarnation
+        );
     }
 
     #[test]
@@ -1458,6 +2077,7 @@ mod tests {
                 ProviderCapability::AddAccount,
                 ProviderCapability::SwitchAccount,
                 ProviderCapability::DeleteAccount,
+                ProviderCapability::LaunchTool,
             ]
         );
         assert!(
@@ -2209,5 +2829,584 @@ mod tests {
             .delete_account("no-such-account")
             .expect_err("unknown");
         assert!(matches!(error, Error::UnknownAccount(_)));
+    }
+
+    #[test]
+    fn legacy_listing_never_pairs_predecessor_identity_with_replacement_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/legacy-slot");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-old"},"organizationUuid":"org-old-0001"}"#,
+        )
+        .expect("write old creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"old@example.com"}}"#,
+        )
+        .expect("write old identity");
+
+        let token_before = super::super::legacy_slot_identity_token(
+            &slot_dir,
+            &[".credentials.json", ".claude.json"],
+        )
+        .expect("token before");
+
+        // Case 1: One-shot replacement mid-listing must retry and yield the
+        // replacement's identity paired with the replacement's own token — never
+        // the predecessor's masked_identity with the replacement's token.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        let mut adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            if calls_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs::remove_dir_all(slot).expect("remove predecessor slot");
+                fs::create_dir_all(slot).expect("recreate replacement slot");
+                fs::write(
+                    slot.join(".credentials.json"),
+                    br#"{"claudeAiOauth":{"accessToken":"tok-new"},"organizationUuid":"org-new-9999"}"#,
+                )
+                .expect("write new creds");
+                fs::write(
+                    slot.join(".claude.json"),
+                    br#"{"oauthAccount":{"emailAddress":"new@example.com"}}"#,
+                )
+                .expect("write new identity");
+            }
+        })));
+
+        let accounts = adapter.list_accounts().expect("list during one-shot swap");
+        let listed = accounts
+            .iter()
+            .find(|account| account.id == "legacy-slot")
+            .expect("consistent replacement row listed after retry");
+        let token_after = super::super::legacy_slot_identity_token(
+            &slot_dir,
+            &[".credentials.json", ".claude.json"],
+        )
+        .expect("token after");
+        assert_ne!(token_before, token_after);
+        assert_eq!(listed.masked_identity.as_deref(), Some("****9999"));
+        assert_eq!(
+            listed.account_incarnation.as_deref(),
+            Some(token_after.as_str())
+        );
+
+        // Case 2: Continuous mutation across both verification attempts must
+        // discard the unstable slot rather than returning a mismatched row.
+        let seq = Arc::new(AtomicUsize::new(0));
+        let seq_for_hook = Arc::clone(&seq);
+        let mut unstable_adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        unstable_adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            let n = seq_for_hook.fetch_add(1, Ordering::SeqCst);
+            fs::write(
+                slot.join(".credentials.json"),
+                format!(
+                    r#"{{"claudeAiOauth":{{"accessToken":"tok-mut-{n}"}},"organizationUuid":"org-mut-{n:04}"}}"#
+                ),
+            )
+            .expect("mutate creds");
+        })));
+        let unstable_accounts = unstable_adapter
+            .list_accounts()
+            .expect("list during continuous mutation");
+        assert!(
+            unstable_accounts
+                .iter()
+                .all(|account| account.id != "legacy-slot"),
+            "continuously mutating legacy slot must be discarded: {unstable_accounts:?}"
+        );
+    }
+
+    #[test]
+    fn ambient_plan_with_owner_verifies_live_identity_and_discards_on_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Missing credentials with leftover .claude.json must discard orphan plan.
+        let orphan_home = tempfile::tempdir().expect("orphan home");
+        write_identity(
+            orphan_home.path(),
+            r#"{"oauthAccount":{"billingType":"max"}}"#,
+        );
+        let (orphan_plan, orphan_owner) = ClaudeCodeAdapter::with_home(orphan_home.path())
+            .ambient_plan_with_owner()
+            .expect("orphan plan lookup");
+        assert_eq!(orphan_plan, None);
+        assert_eq!(orphan_owner, None);
+
+        // Stable live account returns plan and matching opaque ambient owner.
+        let live_home = tempfile::tempdir().expect("live home");
+        write_credentials(
+            live_home.path(),
+            r#"{"claudeAiOauth":{"accessToken":"tok-a"},"organizationUuid":"org-aaaa-0001"}"#,
+        );
+        write_identity(
+            live_home.path(),
+            r#"{"oauthAccount":{"billingType":"pro"}}"#,
+        );
+        let adapter = ClaudeCodeAdapter::with_home(live_home.path());
+        let listed = adapter.list_accounts().expect("list live");
+        let expected_inc = listed[0].account_incarnation.clone();
+        assert!(expected_inc
+            .as_deref()
+            .is_some_and(|inc| inc.starts_with("ambient:")));
+        let (plan, owner) = adapter
+            .ambient_plan_with_owner()
+            .expect("stable ambient plan");
+        assert_eq!(plan.as_deref(), Some("pro"));
+        assert_eq!(owner, Some((ON_DISK_ACCOUNT_ID.to_string(), expected_inc)));
+
+        // Mid-collection live switch from account A to account B must discard A's plan.
+        let switched = Arc::new(AtomicBool::new(false));
+        let switched_for_hook = Arc::clone(&switched);
+        let mut racing = ClaudeCodeAdapter::with_home(live_home.path());
+        racing.ambient_plan_read_hook = Some(TestPathHook(Arc::new(move |home| {
+            if !switched_for_hook.swap(true, Ordering::SeqCst) {
+                write_credentials(
+                    home,
+                    r#"{"claudeAiOauth":{"accessToken":"tok-b"},"organizationUuid":"org-bbbb-0002"}"#,
+                );
+                write_identity(home, r#"{"oauthAccount":{"billingType":"team"}}"#);
+            }
+        })));
+        let (raced_plan, raced_owner) = racing
+            .ambient_plan_with_owner()
+            .expect("raced ambient plan discards cleanly");
+        assert_eq!(raced_plan, None);
+        assert_eq!(raced_owner, None);
+
+        // Empty, blank, or malformed credentials alongside a populated .claude.json
+        // must never attribute a stale billingType as a verified current plan.
+        let unusable_cases = [
+            ("empty object", "{}"),
+            ("empty oauth object", r#"{"claudeAiOauth":{}}"#),
+            (
+                "blank access token",
+                r#"{"claudeAiOauth":{"accessToken":"   "}}"#,
+            ),
+            (
+                "non-string access token",
+                r#"{"claudeAiOauth":{"accessToken":12345}}"#,
+            ),
+            ("malformed json", "{not valid json"),
+        ];
+        for (label, payload) in unusable_cases {
+            let bad_home = tempfile::tempdir().expect("bad home");
+            write_credentials(bad_home.path(), payload);
+            write_identity(bad_home.path(), r#"{"oauthAccount":{"billingType":"max"}}"#);
+            let (plan, owner) = ClaudeCodeAdapter::with_home(bad_home.path())
+                .ambient_plan_with_owner()
+                .unwrap_or_else(|error| {
+                    panic!("unusable credentials ({label}) must fail closed cleanly: {error}")
+                });
+            assert_eq!(plan, None, "plan must be discarded for {label}");
+            assert_eq!(owner, None, "owner must be absent for {label}");
+        }
+    }
+
+    #[test]
+    fn registered_listing_revalidates_registry_binding_and_surfaces_tombstones_and_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry_path = paths::stored_accounts_path(&data);
+        let registry = StoredAccountRegistry::new(registry_path.clone());
+
+        registry
+            .begin_add(
+                "claude-code",
+                "work",
+                "Work A",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin A");
+        let slot_dir = data.join("accounts/claude-code/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-a"},"organizationUuid":"org-reg-0001"}"#,
+        )
+        .expect("write creds A");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"a@example.com"}}"#,
+        )
+        .expect("write id A");
+        registry
+            .complete_add("claude-code", "work")
+            .expect("complete A");
+        registry
+            .select_complete("claude-code", "work")
+            .expect("select A");
+        let inc_a = registry
+            .account("claude-code", "work")
+            .expect("account A")
+            .account_incarnation;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = Arc::clone(&calls);
+        let reg_path_for_hook = registry_path.clone();
+        let mut adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            if calls_for_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                let reg = StoredAccountRegistry::new(reg_path_for_hook.clone());
+                let _ = reg
+                    .delete_hybrid_under_lock(
+                        "claude-code",
+                        "work",
+                        None,
+                        |_| Ok(()),
+                        |_| {
+                            fs::remove_dir_all(slot)?;
+                            Ok(())
+                        },
+                    )
+                    .expect("delete A");
+                reg.begin_add(
+                    "claude-code",
+                    "work",
+                    "Work B",
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin B");
+                fs::create_dir_all(slot).expect("mkdir B");
+                fs::write(
+                    slot.join(".credentials.json"),
+                    br#"{"claudeAiOauth":{"accessToken":"tok-b"},"organizationUuid":"org-reg-9999"}"#,
+                )
+                .expect("write creds B");
+                fs::write(
+                    slot.join(".claude.json"),
+                    br#"{"oauthAccount":{"emailAddress":"b@example.com"}}"#,
+                )
+                .expect("write id B");
+                reg.complete_add("claude-code", "work").expect("complete B");
+            }
+        })));
+
+        let accounts = adapter
+            .list_accounts()
+            .expect("list across registered replacement");
+        let work = accounts
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("work listed after retry");
+        let inc_b = registry
+            .account("claude-code", "work")
+            .expect("account B")
+            .account_incarnation;
+        assert_ne!(inc_a, inc_b);
+        assert_eq!(work.masked_identity.as_deref(), Some("****9999"));
+        assert_eq!(work.account_incarnation.as_deref(), Some(inc_b.as_str()));
+        assert!(
+            !work.is_selected_for_launch,
+            "replacement B must not inherit predecessor A's selection state"
+        );
+
+        // Interrupted deletion tombstone must remain visible with its registered incarnation.
+        registry
+            .begin_delete("claude-code", "work")
+            .expect("mark deleting");
+        fs::remove_dir_all(&slot_dir).expect("remove dir simulating crash before final commit");
+        let plain_adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let with_tombstone = plain_adapter
+            .list_accounts()
+            .expect("list surfaces tombstone");
+        let tombstone = with_tombstone
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("missing-material Deleting tombstone must remain visible for recovery");
+        assert!(tombstone.is_incomplete);
+        assert!(!tombstone.is_selected_for_launch);
+        assert_eq!(
+            tombstone.account_incarnation.as_deref(),
+            Some(inc_b.as_str())
+        );
+
+        // Corrupted stored-accounts.json must propagate an error instead of falling back to empty.
+        fs::write(&registry_path, b"{not valid json").expect("corrupt registry");
+        assert!(
+            plain_adapter.list_accounts().is_err(),
+            "corrupted registry must fail closed instead of falling back to legacy tokens"
+        );
+    }
+
+    #[test]
+    fn two_slot_selection_switch_during_listing_never_returns_two_selected_accounts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry_path = paths::stored_accounts_path(&data);
+        let registry = StoredAccountRegistry::new(registry_path.clone());
+
+        for (id, suffix) in [("acct-a", "0001"), ("acct-b", "0002")] {
+            registry
+                .begin_add(
+                    "claude-code",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            let slot_dir = data.join("accounts/claude-code").join(id);
+            fs::create_dir_all(&slot_dir).expect("mkdir");
+            fs::write(
+                slot_dir.join(".credentials.json"),
+                format!(
+                    r#"{{"claudeAiOauth":{{"accessToken":"tok-{id}"}},"organizationUuid":"org-{suffix}"}}"#
+                ),
+            )
+            .expect("write creds");
+            fs::write(
+                slot_dir.join(".claude.json"),
+                format!(r#"{{"oauthAccount":{{"emailAddress":"{id}@example.com"}}}}"#),
+            )
+            .expect("write id");
+            registry.complete_add("claude-code", id).expect("complete");
+        }
+        registry
+            .select_complete("claude-code", "acct-a")
+            .expect("select a");
+
+        let switched = Arc::new(AtomicBool::new(false));
+        let switched_for_hook = Arc::clone(&switched);
+        let reg_path_for_hook = registry_path.clone();
+        let mut adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        adapter.legacy_slot_read_hook = Some(TestPathHook(Arc::new(move |_slot| {
+            if !switched_for_hook.swap(true, Ordering::SeqCst) {
+                let reg = StoredAccountRegistry::new(reg_path_for_hook.clone());
+                reg.select_complete("claude-code", "acct-b")
+                    .expect("switch to b");
+            }
+        })));
+
+        let accounts = adapter.list_accounts().expect("list during switch");
+        let selected: Vec<&str> = accounts
+            .iter()
+            .filter(|account| account.is_selected_for_launch)
+            .map(|account| account.id.as_str())
+            .collect();
+        assert_eq!(
+            selected,
+            vec!["acct-b"],
+            "listing must reconcile against one final snapshot and never expose two selected accounts"
+        );
+    }
+
+    #[test]
+    fn managed_plan_requires_usable_stable_oauth_credentials() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-a"}}"#,
+        )
+        .expect("write creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"billingType":"max"}}"#,
+        )
+        .expect("write id");
+
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "claude-code".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+
+        // Mid-read credential change must discard the plan.
+        let mutated = Arc::new(AtomicBool::new(false));
+        let mutated_for_hook = Arc::clone(&mutated);
+        let mut racing = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        racing.managed_plan_read_hook = Some(TestPathHook(Arc::new(move |slot| {
+            if !mutated_for_hook.swap(true, Ordering::SeqCst) {
+                fs::write(
+                    slot.join(".credentials.json"),
+                    br#"{"claudeAiOauth":{"accessToken":"tok-b"}}"#,
+                )
+                .expect("swap creds");
+            }
+        })));
+        assert_eq!(
+            racing
+                .plan_label_for_account(&account)
+                .expect("raced managed plan"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_spec_rejects_symlinked_credential_files_and_managed_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/work");
+        let decoy_dir = dir.path().join("decoy");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::create_dir_all(&decoy_dir).expect("mkdir decoy");
+
+        let valid_creds = br#"{"claudeAiOauth":{"accessToken":"tok-valid"}}"#;
+        let valid_id = br#"{"oauthAccount":{"emailAddress":"valid@example.com"}}"#;
+        fs::write(slot_dir.join(".credentials.json"), valid_creds).expect("write slot creds");
+        fs::write(slot_dir.join(".claude.json"), valid_id).expect("write slot id");
+        fs::write(decoy_dir.join(".credentials.json"), valid_creds).expect("write decoy creds");
+        fs::write(decoy_dir.join(".claude.json"), valid_id).expect("write decoy id");
+
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "claude-code".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+        let adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        adapter
+            .launch_spec(&account)
+            .expect("regular managed files pass launch_spec");
+
+        // Case 1: Symlinked .credentials.json must fail closed.
+        fs::remove_file(slot_dir.join(".credentials.json")).expect("rm creds");
+        symlink(
+            decoy_dir.join(".credentials.json"),
+            slot_dir.join(".credentials.json"),
+        )
+        .expect("symlink creds");
+        assert!(matches!(
+            adapter.launch_spec(&account),
+            Err(Error::ConfigRead { .. })
+        ));
+
+        // Case 2: Symlinked .claude.json must fail closed.
+        fs::remove_file(slot_dir.join(".credentials.json")).expect("rm creds link");
+        fs::write(slot_dir.join(".credentials.json"), valid_creds).expect("restore creds");
+        fs::remove_file(slot_dir.join(".claude.json")).expect("rm id");
+        symlink(
+            decoy_dir.join(".claude.json"),
+            slot_dir.join(".claude.json"),
+        )
+        .expect("symlink id");
+        assert!(matches!(
+            adapter.launch_spec(&account),
+            Err(Error::ConfigRead { .. })
+        ));
+
+        // Case 3: Symlinked managed account directory itself must fail closed.
+        fs::remove_dir_all(&slot_dir).expect("rm slot dir");
+        symlink(&decoy_dir, &slot_dir).expect("symlink slot dir");
+        assert!(matches!(
+            adapter.launch_spec(&account),
+            Err(Error::ConfigRead { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_or_symlinked_registered_claude_slot_stays_visible_as_incomplete() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let work = registry
+            .begin_add(
+                "claude-code",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        registry
+            .complete_add("claude-code", "work")
+            .expect("complete");
+
+        let slot_dir = data.join("accounts/claude-code/work");
+        let decoy = dir.path().join("decoy.json");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(&decoy, br#"{"claudeAiOauth":{"accessToken":"tok"}}"#).expect("write decoy");
+        symlink(&decoy, slot_dir.join(".credentials.json")).expect("symlink creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"a@example.com"}}"#,
+        )
+        .expect("write id");
+
+        let adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let listed = adapter.list_accounts().expect("list unreadable claude");
+        let row = listed
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("registered unreadable claude slot must stay visible for deletion recovery");
+        assert!(row.is_stored);
+        assert!(row.is_incomplete);
+        assert!(!row.is_selected_for_launch);
+        assert_eq!(
+            row.account_incarnation.as_deref(),
+            Some(work.account_incarnation.as_str())
+        );
+
+        // Replacing the managed slot directory itself with a symlink must also keep
+        // the registered account visible as incomplete without following the symlink.
+        let decoy_dir = dir.path().join("decoy-slot");
+        fs::create_dir_all(&decoy_dir).expect("mkdir decoy slot");
+        fs::write(
+            decoy_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-decoy"}}"#,
+        )
+        .expect("write decoy creds");
+        fs::write(
+            decoy_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"decoy@example.com"}}"#,
+        )
+        .expect("write decoy id");
+        fs::remove_dir_all(&slot_dir).expect("rm slot dir");
+        symlink(&decoy_dir, &slot_dir).expect("symlink slot dir");
+
+        let listed_symlink_dir = adapter.list_accounts().expect("list symlinked claude dir");
+        let dir_row = listed_symlink_dir
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("registered symlinked claude slot dir must stay visible for deletion recovery");
+        assert!(dir_row.is_stored);
+        assert!(dir_row.is_incomplete);
+        assert!(!dir_row.is_selected_for_launch);
+        assert_eq!(
+            dir_row.account_incarnation.as_deref(),
+            Some(work.account_incarnation.as_str())
+        );
     }
 }

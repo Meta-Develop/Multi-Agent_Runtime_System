@@ -301,6 +301,7 @@ fn codex_parent_selects_prior_backed_deepseek_researcher_and_binds_canonical_lau
             AgentRole::Researcher,
             role_selection("deepseek-synthetic".into(), Some("high")),
         );
+        let mut account_plan = plan.clone();
         let resolution = initialize_supervisor_selection(
             &mut plan,
             SupervisorRuntime::Codex,
@@ -355,7 +356,6 @@ fn codex_parent_selects_prior_backed_deepseek_researcher_and_binds_canonical_lau
                 .as_ref()
                 .is_some_and(|choice| choice.candidate.runtime == "codex")));
         // An observed Codex primary must retain this authored non-CAM lane.
-        let mut account_plan = plan.clone();
         let account_resolution = initialize_supervisor_selection_with_accounts(
             &mut account_plan,
             SupervisorRuntime::Codex,

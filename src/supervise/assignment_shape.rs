@@ -76,6 +76,20 @@ impl AssignmentShapeDeclaration {
         })
     }
 
+    pub(super) fn effects(&self) -> AssignmentEffects {
+        self.effects
+    }
+
+    /// Preserve any conservatively elevated fitness dimensions from `previous`
+    /// so re-assessment after coalescing never lowers declared risk,
+    /// boundedness, context, or horizon.
+    pub(super) fn preserve_conservative_bounds(&mut self, previous: &Self) {
+        self.profile.risk = self.profile.risk.max(previous.profile.risk);
+        self.profile.boundedness = self.profile.boundedness.max(previous.profile.boundedness);
+        self.profile.context = self.profile.context.max(previous.profile.context);
+        self.profile.horizon = self.profile.horizon.max(previous.profile.horizon);
+    }
+
     /// Reject replay drift and dimensions below policy-derived minimums. A
     /// parent may conservatively raise a dimension, including to Unknown.
     pub fn validate(

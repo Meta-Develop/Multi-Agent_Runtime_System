@@ -168,5 +168,4 @@ that path. Destruction is a separate manual operation outside this lifecycle.
 
 ## 8. Reporting
 
-Vulnerability reporting is described in [`../SECURITY.md`](../SECURITY.md).
 Anything in §4 being false is a vulnerability, not a bug report.

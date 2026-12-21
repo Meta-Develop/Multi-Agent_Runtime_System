@@ -38,6 +38,19 @@ fn fixture(provider: &str) -> Result<(tempfile::TempDir, StoredAccountRegistry)>
             AuthKind::OAuth,
             StoredAccountMaterial::VendorHome,
         )?;
+        if provider == "codex-cli" {
+            let home = data.join("accounts").join(provider).join(account);
+            fs::create_dir_all(&home)?;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+            let path = home.join("auth.json");
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"tokens":{{"access_token":"FAKE-{account}-oauth","account_id":"acct-{account}"}}}}"#
+                ),
+            )?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
         registry.complete_add(provider, account)?;
     }
     registry.select_complete(provider, "work")?;
@@ -76,11 +89,7 @@ fn codex_gate(interactive: bool) -> Result<()> {
         let (root, registry) = fixture("codex-cli")?;
         let authority = crate::account_authority::codex::acquire_from_registry_for_test(&registry)?;
         let home = authority.managed_codex_home().to_path_buf();
-        fs::create_dir_all(&home)?;
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         let path = home.join("auth.json");
-        fs::write(&path, b"synthetic-selected-auth")?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let auth = ValidatedCodexAuth::load_for_managed_authority(authority)?;
         let handle = auth
             .managed_authority
@@ -89,7 +98,10 @@ fn codex_gate(interactive: bool) -> Result<()> {
             .launch
             .custody()
             .lifecycle();
-        fs::write(path, b"synthetic-selected-auth-changed-before-gate")?;
+        fs::write(
+            path,
+            br#"{"tokens":{"access_token":"FAKE-selected-auth-changed-before-gate","account_id":"acct-work"}}"#,
+        )?;
         let cancellation = ProcessCancellation::new();
         let run = || {
             if interactive {

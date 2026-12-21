@@ -167,21 +167,52 @@ pub(crate) fn decode_path_response(
     })
 }
 
+fn is_valid_lima_guest_private_path(linux: &str) -> bool {
+    if !linux.starts_with('/') || linux.starts_with("//") || linux.contains('\\') {
+        return false;
+    }
+    let parts: Vec<&str> = linux.split('/').skip(1).collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.trim() != *p)
+    {
+        return false;
+    }
+    !["/Users", "/mnt/mac", "/Volumes"].iter().any(|prefix| {
+        linux == *prefix
+            || linux
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 pub(crate) fn resolve_repo_path_in_wsl(
     execution: &Execution,
     raw: &str,
 ) -> Result<PathCoordinate, SessionError> {
     match parse_declared_repo_input(raw)? {
-        DeclaredPathInput::Linux(linux) => Ok(PathCoordinate {
-            linux_path: linux,
-            windows_path: None,
-        }),
+        DeclaredPathInput::Linux(linux) => {
+            if matches!(execution.identity, Identity::Lima { .. })
+                && !is_valid_lima_guest_private_path(&linux)
+            {
+                return Err(failure(
+                    "invalid_path",
+                    "Lima VM repositories must use a canonical guest-private Linux path outside /Users, /mnt/mac, and /Volumes.",
+                    false,
+                ));
+            }
+            Ok(PathCoordinate {
+                linux_path: linux,
+                windows_path: None,
+            })
+        }
         DeclaredPathInput::WindowsLocal {
             normalized,
             drive_letter,
         } => {
             let distribution = match &execution.identity {
-                Identity::Ssh => {
+                Identity::Ssh | Identity::Lima { .. } => {
                     return Err(failure(
                         "unsupported_windows_path",
                         "Local Windows paths require a selected local WSL distribution.",
@@ -420,6 +451,35 @@ mod tests {
                     .unwrap_err()
                     .code,
                 "path_translation_failed"
+            );
+        }
+    }
+
+    #[test]
+    fn lima_route_accepts_linux_paths_and_rejects_windows_drive_paths() {
+        let lima = crate::session_routes::Execution {
+            identity: Identity::Lima {
+                instance: "mars-linux".into(),
+            },
+            executable: std::path::PathBuf::from("/opt/homebrew/bin/limactl"),
+        };
+        let coord = resolve_repo_path_in_wsl(&lima, "/home/operator/project").unwrap();
+        assert_eq!(coord.linux_path, "/home/operator/project");
+        assert_eq!(coord.windows_path, None);
+        let err = resolve_repo_path_in_wsl(&lima, r"C:\projects\mars").unwrap_err();
+        assert_eq!(err.code, "unsupported_windows_path");
+        for bad in [
+            "/Users/operator/repo",
+            "/mnt/mac/repo",
+            "/Volumes/Data/repo",
+            "/home/operator/../other",
+            "/home/operator/./repo",
+            "/home/operator//repo",
+        ] {
+            assert_eq!(
+                resolve_repo_path_in_wsl(&lima, bad).unwrap_err().code,
+                "invalid_path",
+                "expected invalid_path for {bad}"
             );
         }
     }

@@ -19,7 +19,29 @@
     "minimum_quality_basis_points": 6000,
     "minimum_samples": 1
   },
-  "role_preferences": {},
+  "role_preferences": {
+    "auditor": {
+      "preferred_effort": null,
+      "minimum_effort": "high",
+      "require_measured_quality": false,
+      "minimum_quality_basis_points": 6000,
+      "minimum_samples": 1
+    },
+    "gate_classifier": {
+      "preferred_effort": null,
+      "minimum_effort": "high",
+      "require_measured_quality": false,
+      "minimum_quality_basis_points": 6000,
+      "minimum_samples": 1
+    },
+    "supervisor": {
+      "preferred_effort": null,
+      "minimum_effort": "high",
+      "require_measured_quality": false,
+      "minimum_quality_basis_points": 6000,
+      "minimum_samples": 1
+    }
+  },
   "task_estimation": {
     "max_declaration_bytes": 262144,
     "max_fragments": 256,
@@ -188,8 +210,8 @@
   },
   "objective": {
     "accepted_cycle_cost_weight": 1,
-    "rejected_attempt_weight": 1,
-    "effort_distance_weight": 1,
+    "rejected_attempt_weight": 25000,
+    "effort_distance_weight": 40000,
     "unknown_evidence_penalty": 1000000
   }
 }

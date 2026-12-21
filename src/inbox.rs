@@ -4599,7 +4599,15 @@ where
             return finish_independent_audit_lane_item(writer, input, review_loop, pr_intake, lane);
         }
     };
-    let decision = match review_loop_entry::select_critical_independent_auditor(&available_models) {
+    let trusted_version = if available_models_override.is_some() {
+        Some("0.169.1".to_string())
+    } else {
+        crate::codex_catalog::trusted_version(context.repo)
+    };
+    let decision = match review_loop_entry::select_critical_independent_auditor_with_cli_version(
+        &available_models,
+        trusted_version.as_deref(),
+    ) {
         Ok(decision) => decision,
         Err(error) => {
             let lane = review_loop_entry::blocked_independent_audit_lane_result(
@@ -6030,8 +6038,16 @@ pub(super) fn launch_inbox_read_only_independent_auditor(
         independent_auditor_available_models(&program, repo, timeout, Some(grant))
             .map_err(|blocker| format!("{blocker:?}"))?
     };
-    let decision = review_loop_entry::select_critical_independent_auditor(&available_models)
-        .map_err(|error| error.to_string())?;
+    let trusted_version = if catalog_models_override.is_some() {
+        Some("0.169.1".to_string())
+    } else {
+        crate::codex_catalog::trusted_version(repo)
+    };
+    let decision = review_loop_entry::select_critical_independent_auditor_with_cli_version(
+        &available_models,
+        trusted_version.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
     let selection = review_loop_entry::compact_independent_auditor_selection(&decision)
         .map_err(|error| error.to_string())?;
     let prompt = prompt_builder(&selection)?;
