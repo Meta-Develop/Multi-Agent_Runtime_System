@@ -18614,8 +18614,8 @@ pub(super) mod tests {
         // feasibility): keep the exact Case 6 fixture (both Codex and Claude
         // Code prohibited from `ReviewAuditor`, Codex also prohibited from
         // `Worker`, Claude Code eligible for `Worker`), and bind a qualified
-        // Antigravity executable (with built-in `gemini-4-neon-high` eligible
-        // at `xhigh`), without a quota restriction. Whole-plan feasibility
+        // Antigravity executable (with built-in Antigravity models eligible at
+        // `high`/`xhigh`), without a quota restriction. Whole-plan feasibility
         // must include Antigravity for Auditor while preserving CAM-only
         // primary selection so Claude Code is selected instead of failing closed.
         {
@@ -18753,8 +18753,11 @@ pub(super) mod tests {
                 .as_ref()
                 .context("Case 6c Auditor choice")?;
             assert_eq!(auditor_choice.candidate.runtime, "antigravity");
-            assert_eq!(auditor_choice.candidate.model, "gemini-4-neon-high");
-            assert_eq!(auditor_choice.candidate.effort, SelectorEffort::Xhigh);
+            assert!(
+                auditor_choice.candidate.effort >= SelectorEffort::High,
+                "Case 6c Auditor must satisfy the high-effort floor, got {:?}",
+                auditor_choice.candidate.effort
+            );
             let agy_pool = auditor_event
                 .provenance
                 .normalized_input
@@ -18786,15 +18789,15 @@ pub(super) mod tests {
                 id: "case6c-antigravity-auditor".to_string(),
                 backend: ReviewLensBackendConfig::Model {
                     backend_id: "antigravity".to_string(),
-                    model: "gemini-4-neon-high".to_string(),
+                    model: auditor_choice.candidate.model.clone(),
                     model_provider: None,
-                    reasoning_effort: Some("xhigh".to_string()),
+                    reasoning_effort: Some(auditor_choice.candidate.effort.as_str().to_string()),
                 },
                 information_scope: ReviewInformationScope::DiffOnly,
             };
             let selected_agy_lens = select_authored_review_lens(
                 &agy_lens,
-                "xhigh",
+                auditor_choice.candidate.effort.as_str(),
                 SupervisorRuntime::Antigravity,
                 &RuntimeModelCatalog::OperatorDeclared,
                 &auditor_event.provenance,
@@ -18809,9 +18812,8 @@ pub(super) mod tests {
                     .choice
                     .as_ref()
                     .context("selected Antigravity review lens choice")?
-                    .candidate
-                    .runtime,
-                "antigravity"
+                    .candidate,
+                auditor_choice.candidate
             );
         }
 

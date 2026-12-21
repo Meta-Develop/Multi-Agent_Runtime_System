@@ -4218,6 +4218,12 @@ where
                 runtime.as_str()
             );
         };
+        if supplied.is_absolute() && qualified.as_os_str() != supplied.as_os_str() {
+            bail!(
+                "runtime executable must be an absolute canonical path without symlinks: {}",
+                supplied.display()
+            );
+        }
         return Ok(Some(qualified));
     }
     Ok(Some(supplied.to_path_buf()))
@@ -10010,6 +10016,48 @@ mod cli_integration_tests {
             )
             .expect("ordinary resume normalizes qualified bare executable");
             assert_eq!(normalized, Some(claude_bin.clone()));
+
+            // Ordinary resume accepts the exact canonical absolute executable,
+            // while rejecting noncanonical aliases (symlinks or dot segments)
+            // so `bind_resume`'s canonical-path contract is never bypassed.
+            let canonical_resume = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Vibe,
+                Some(&claude_bin),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect("ordinary resume accepts canonical absolute path");
+            assert_eq!(canonical_resume, Some(claude_bin.clone()));
+
+            let alias = canonical_dir.join("vibe-alias");
+            std::os::unix::fs::symlink(&claude_bin, &alias).expect("create symlink alias");
+            let alias_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Vibe,
+                Some(&alias),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("ordinary resume must reject symlinked absolute primary alias");
+            assert!(
+                alias_err
+                    .to_string()
+                    .contains("absolute canonical path without symlinks"),
+                "unexpected alias error: {alias_err:#}"
+            );
+            let dot_path = canonical_dir.join("./claude");
+            let dot_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Vibe,
+                Some(&dot_path),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("ordinary resume must reject noncanonical dot-segment primary path");
+            assert!(
+                dot_err
+                    .to_string()
+                    .contains("absolute canonical path without symlinks"),
+                "unexpected dot-path error: {dot_err:#}"
+            );
 
             // Explicit mixed-runtime resume does not consult ambient search dirs.
             let explicit = resolve_resume_primary_runtime_bin_with(
