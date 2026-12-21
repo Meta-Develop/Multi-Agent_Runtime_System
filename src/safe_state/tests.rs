@@ -1,5 +1,27 @@
 use super::*;
-use tempfile::TempDir;
+
+/// Canonicalized temporary directory wrapper for `safe_state` tests so macOS
+/// default `TMPDIR` (`/var/folders/...` -> `/private/var/folders/...`) does not
+/// trigger symlink-ancestor rejections in strict `O_NOFOLLOW` directory tests.
+struct TempDir {
+    _inner: tempfile::TempDir,
+    canonical: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        let inner = tempfile::TempDir::new()?;
+        let canonical = fs::canonicalize(inner.path())?;
+        Ok(Self {
+            _inner: inner,
+            canonical,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.canonical
+    }
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -586,8 +608,7 @@ fn quarantined_direct_child_unlink_refuses_reappeared_source_without_deleting_re
 #[test]
 fn atomic_writer_uses_private_regular_files_and_preserves_lock_inode() {
     let temp = TempDir::new().expect("tempdir");
-    let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
-    let state = root.join("state").join("claims.json");
+    let state = temp.path().join("state").join("claims.json");
     AtomicStateWriter::write(&state, b"first\n").expect("first write");
     AtomicStateWriter::write(&state, b"second\n").expect("second write");
     assert_eq!(
@@ -750,7 +771,7 @@ fn safe_root_mount_identity_rechecks_path_and_direct_child() {
 #[cfg(unix)]
 #[test]
 fn directory_binding_guard_rejects_pathname_replacement() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = TempDir::new().expect("tempdir");
     let bound = temp.path().join("bound");
     let displaced = temp.path().join("displaced");
     fs::create_dir(&bound).expect("create bound directory");
@@ -767,7 +788,7 @@ fn directory_binding_guard_rejects_pathname_replacement() {
 
 #[test]
 fn directory_binding_guard_allows_child_entry_churn() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = TempDir::new().expect("tempdir");
     let bound = temp.path().join("bound");
     fs::create_dir(&bound).expect("create bound directory");
     let guard = DirectoryBindingGuard::bind(&bound).expect("bind directory");
@@ -1053,9 +1074,8 @@ fn safe_root_refuses_symlink_ancestor_and_names_the_failing_path() {
     use std::os::unix::fs::symlink;
 
     let temp = TempDir::new().expect("tempdir");
-    let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
-    let real = root.join("real");
-    let link = root.join("link");
+    let real = temp.path().join("real");
+    let link = temp.path().join("link");
     fs::create_dir(&real).expect("real");
     symlink(&real, &link).expect("symlink ancestor");
     let error = SafeRoot::open_or_create(link.join("state"))
@@ -2155,7 +2175,7 @@ fn bounded_tree_walk_enforces_entry_depth_and_path_budgets() {
 #[cfg(unix)]
 #[test]
 fn bounded_tree_walk_checks_deadline_after_callback() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = TempDir::new().expect("tempdir");
     fs::write(root.path().join("entry"), "data").expect("write entry");
     let limits = BoundedTreeWalkLimits {
         max_depth: 8,

@@ -1465,4 +1465,13 @@ pub(crate) mod tests {
             assert!(err.contains("protected ancestor"), "{err}");
         }
     }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn root_owned_inspection_and_reads_fail_closed_on_non_unix() {
+        let (_temp, temp_root) = canonical_temp_dir();
+        fs::write(temp_root.join("artifact.bin"), b"payload").unwrap();
+        assert!(inspect_relative_under_root(&temp_root, &["artifact.bin"], 64, true).is_err());
+        assert!(read_relative_bounded_under_root(&temp_root, &["artifact.bin"], 64, true).is_err());
+    }
 }

@@ -1673,6 +1673,35 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn init_with_ownership_root_owned_refuses_non_root_parent_without_creating_dir() {
+        // SAFETY: `geteuid()` is a standard POSIX read-only syscall with no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
+        let store_path = temp_root.join("root-only-permits");
+        let err = match ConsumedPermitStore::init_with_ownership(&store_path, [0x77; 32], true) {
+            Ok(_) => panic!("root-owned init must refuse user-owned parent directory"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("protected ancestry"), "{err}");
+        assert!(
+            !store_path.exists(),
+            "failed root-owned init must not create the target store directory"
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn init_with_ownership_root_owned_fails_closed_on_non_unix() {
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
+        let store_path = temp_root.join("root-only-permits");
+        assert!(ConsumedPermitStore::init_with_ownership(&store_path, [0x77; 32], true).is_err());
+        assert!(!store_path.exists());
+    }
+
     #[test]
     fn qualification_receipt_uses_distinct_signing_domain() {
         let qual_key =

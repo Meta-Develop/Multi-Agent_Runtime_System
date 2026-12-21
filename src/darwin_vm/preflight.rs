@@ -1461,6 +1461,14 @@ pub fn check_manifest_host_compatibility(
 /// Verifies a static Mach-O binary on disk against an explicit Apple code
 /// signing requirement string strictly offline (`kSecCSNoNetworkAccess` |
 /// `kSecCSStrictValidate` | `kSecCSCheckAllArchitectures`).
+///
+/// # Security Note (Path-Based Inspection)
+/// `SecStaticCodeCreateWithPath` resolves `path` at call time and follows
+/// symlinks, so a path-only check cannot prevent TOCTOU substitution before
+/// execution. Production or qualification launch paths MUST NOT gate execution
+/// on this helper alone: pair it with `O_NOFOLLOW` descriptor-verified
+/// `(dev, ino)` + manifest/cdhash checks (`verify_installed_generation` /
+/// `BoundHelperFileIdentity`) and post-spawn running-process identity checks.
 #[cfg(target_os = "macos")]
 pub fn verify_static_code_requirement_offline(path: &Path, requirement: &str) -> Result<()> {
     macos_native::verify_static_code_requirement_offline(path, requirement)
