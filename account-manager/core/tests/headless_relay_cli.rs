@@ -809,6 +809,100 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
         );
         assert!(dotdot_allowed.status.success(), "{dotdot_allowed:?}");
         assert_clean(&dotdot_allowed, &sandbox);
+
+        // Multi-hop symlink chain crossing a protected vendor home and ending
+        // outside (`chain-entry.json -> protected-claude/mid-escape.json ->
+        // outside/rules.json`) must still be refused.
+        let mid_escape = protected_sibling.join("mid-escape.json");
+        let chain_entry = sandbox.home.path().join("chain-entry.json");
+        std::os::unix::fs::symlink(&outside_rules, &mid_escape).expect("symlink mid");
+        std::os::unix::fs::symlink(&mid_escape, &chain_entry).expect("symlink chain");
+        let chain_refused = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                chain_entry.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[(
+                "CLAUDE_CONFIG_DIR",
+                protected_sibling.to_str().expect("utf8"),
+            )],
+        );
+        assert_failure_for(&chain_refused, 1, FORBIDDEN_DOC_ERR, "symlink-chain-vendor");
+        assert_clean(&chain_refused, &sandbox);
+    }
+
+    // Native Windows CLI coverage for Win32 lexical `..` normalization with
+    // NTFS directory junctions (requiring no elevated privileges).
+    #[cfg(windows)]
+    {
+        let win_tree = sandbox.home.path().join("win-dotdot-tree");
+        let protected_claude = win_tree.join("protected-claude");
+        let protected_sub = protected_claude.join("sub");
+        let safe_sibling = win_tree.join("safe-sibling");
+        let allowed_sibling = win_tree.join("allowed-sibling");
+        std::fs::create_dir_all(&protected_sub).expect("mkdir protected/sub");
+        std::fs::create_dir_all(&safe_sibling).expect("mkdir safe");
+        std::fs::create_dir_all(&allowed_sibling).expect("mkdir allowed");
+        let protected_rules = protected_claude.join("rules.json");
+        let allowed_rules = allowed_sibling.join("rules.json");
+        std::fs::write(&protected_rules, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        std::fs::write(&allowed_rules, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        let junction_to_protected = win_tree.join("junction-to-protected");
+        let junction_to_safe = win_tree.join("junction-to-safe");
+        for (link, target) in [
+            (&junction_to_protected, &protected_sub),
+            (&junction_to_safe, &safe_sibling),
+        ] {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J failed");
+        }
+        let win_allowed_arg = junction_to_protected
+            .join("..")
+            .join("allowed-sibling")
+            .join("rules.json");
+        let allowed = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                win_allowed_arg.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[(
+                "CLAUDE_CONFIG_DIR",
+                protected_claude.to_str().expect("utf8"),
+            )],
+        );
+        assert!(allowed.status.success(), "{allowed:?}");
+        assert_clean(&allowed, &sandbox);
+
+        let win_refused_arg = junction_to_safe
+            .join("..")
+            .join("protected-claude")
+            .join("rules.json");
+        let refused = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                win_refused_arg.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[(
+                "CLAUDE_CONFIG_DIR",
+                protected_claude.to_str().expect("utf8"),
+            )],
+        );
+        assert_failure_for(&refused, 1, FORBIDDEN_DOC_ERR, "win-junction-dotdot");
+        assert_clean(&refused, &sandbox);
     }
 
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
@@ -955,6 +1049,55 @@ fn check_config_accepts_valid_routed_and_fixed_configuration() {
     assert!(fixed.status.success(), "{fixed:?}");
     assert!(String::from_utf8_lossy(&fixed.stderr).contains("mode=fixed"));
     assert_clean(&fixed, &sandbox);
+
+    // IPv6 loopback HTTP upstreams (`[::1]`) are accepted in both fixed and
+    // routed modes, while non-loopback IPv6 HTTP upstreams are rejected.
+    let fixed_ipv6 = sandbox.run(
+        &["--check-config", "--mode", "fixed"],
+        &[
+            ("CODING_AGENT_MANAGER_RELAY_UPSTREAM_URL", "http://[::1]:9/"),
+            (
+                "CODING_AGENT_MANAGER_RELAY_UPSTREAM_DIALECT",
+                "openai-chat-completions",
+            ),
+        ],
+    );
+    assert!(fixed_ipv6.status.success(), "{fixed_ipv6:?}");
+    assert_clean(&fixed_ipv6, &sandbox);
+
+    let envs_ipv6 = routed_envs("http://[::1]:9/");
+    let routed_ipv6 = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            rules.to_str().expect("utf8"),
+            "--relay-settings",
+            settings.to_str().expect("utf8"),
+        ],
+        &as_refs(&envs_ipv6),
+    );
+    assert!(routed_ipv6.status.success(), "{routed_ipv6:?}");
+    assert_clean(&routed_ipv6, &sandbox);
+
+    let bad_ipv6 = sandbox.run(
+        &["--check-config", "--mode", "fixed"],
+        &[
+            (
+                "CODING_AGENT_MANAGER_RELAY_UPSTREAM_URL",
+                "http://[2001:db8::1]:9/",
+            ),
+            (
+                "CODING_AGENT_MANAGER_RELAY_UPSTREAM_DIALECT",
+                "openai-chat-completions",
+            ),
+        ],
+    );
+    assert_failure(
+        &bad_ipv6,
+        1,
+        "cam-relay: i/o error: relay upstream endpoint must use HTTPS (HTTP is allowed only on loopback)\n",
+    );
+    assert_clean(&bad_ipv6, &sandbox);
 }
 
 // On Unix, `directories::ProjectDirs` honors `HOME` and `XDG_DATA_HOME`, so

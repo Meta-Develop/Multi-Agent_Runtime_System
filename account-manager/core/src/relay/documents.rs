@@ -5,6 +5,7 @@
 //! reject unknown fields and unsupported versions, repeat rule validation, and
 //! never put file content or filesystem paths into an error.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -29,6 +30,8 @@ const ROUTE_RULES_SCHEMA_VERSION: u32 = 1;
 const RELAY_SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// Both documents are small, non-secret metadata; anything larger is refused.
 const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
+/// Maximum symlink hops followed during step-by-step path resolution.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -146,26 +149,9 @@ fn field_category(field: RouteRuleField) -> &'static str {
 /// credential store, or standard vendor home directory, and must be a regular
 /// file opened nonblocking on Unix so a FIFO can never stall the loader.
 fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
-    // Reject any requested path whose logical ancestry traverses a protected
-    // directory or file (for example, an intermediate directory symlink below a
-    // vendor home that points outside it), as well as any resolved target.
-    if requested_path_traverses_forbidden_root(path) {
-        return Err(read_error(
-            provider,
-            "relay documents may not resolve into managed vendor or credential paths",
-        ));
-    }
-    let canonical = match fs::canonicalize(path) {
-        Ok(canonical) => canonical,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(read_error(provider, "the file could not be read")),
+    let Some(canonical) = resolve_document_path(path, provider)? else {
+        return Ok(None);
     };
-    if is_forbidden_document_path(&canonical) {
-        return Err(read_error(
-            provider,
-            "relay documents may not resolve into managed vendor or credential paths",
-        ));
-    }
     let metadata = match fs::metadata(&canonical) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -194,7 +180,7 @@ fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
         return Err(read_error(provider, "the file is too large"));
     }
     // Bind protected-path validation to the opened file handle before reading
-    // any bytes so a concurrent swap between canonicalization and open cannot
+    // any bytes so a concurrent swap between path resolution and open cannot
     // smuggle a forbidden file into the loader.
     verify_open_document_handle(&file, path, &opened, provider)?;
     let mut bytes = Vec::new();
@@ -264,14 +250,9 @@ fn verify_open_document_handle_with(
             "relay documents may not resolve into managed vendor or credential paths",
         ));
     }
-    let rechecked = fs::canonicalize(requested_path)
-        .map_err(|_| read_error(provider, "the file could not be read"))?;
-    if is_forbidden_document_path(&rechecked) {
-        return Err(read_error(
-            provider,
-            "relay documents may not resolve into managed vendor or credential paths",
-        ));
-    }
+    let Some(rechecked) = resolve_document_path(requested_path, provider)? else {
+        return Err(read_error(provider, "the file could not be read"));
+    };
     if !open_handle_matches_canonical_path(file, opened, &rechecked)
         .map_err(|_| read_error(provider, "the file could not be read"))?
     {
@@ -442,17 +423,89 @@ fn open_handle_matches_canonical_path(
     }
 }
 
-fn requested_path_traverses_forbidden_root(path: &Path) -> bool {
-    let cwd = std::env::current_dir().ok();
-    let roots = resolve_forbidden_roots(forbidden_document_roots());
-    requested_path_traverses_roots(path, cwd.as_deref(), &roots)
+#[derive(Clone)]
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
 }
 
-fn requested_path_traverses_roots(
+fn owned_components(path: &Path) -> Vec<OwnedComponent> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                out.push(OwnedComponent::Prefix(prefix.as_os_str().into()))
+            }
+            Component::RootDir => out.push(OwnedComponent::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => out.push(OwnedComponent::ParentDir),
+            Component::Normal(part) => out.push(OwnedComponent::Normal(part.into())),
+        }
+    }
+    out
+}
+
+fn is_windows_verbatim_path(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\")
+}
+
+/// Apply Win32 non-verbatim relative-component evaluation (`GetFullPathNameW`
+/// semantics): `.` and `..` are collapsed lexically before filesystem lookup
+/// unless the path uses a verbatim (`\\?\` or `\\.\`) prefix.
+fn normalize_lexical_parent_components(path: &Path) -> Vec<OwnedComponent> {
+    if is_windows_verbatim_path(path) {
+        return owned_components(path);
+    }
+    let mut out: Vec<OwnedComponent> = Vec::new();
+    for component in owned_components(path) {
+        match component {
+            OwnedComponent::ParentDir => {
+                if matches!(out.last(), Some(OwnedComponent::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.last(),
+                    Some(OwnedComponent::RootDir | OwnedComponent::Prefix(_))
+                ) {
+                    out.push(OwnedComponent::ParentDir);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn resolve_document_path(path: &Path, provider: &str) -> Result<Option<PathBuf>> {
+    let cwd = std::env::current_dir().ok();
+    let resolved_roots = resolve_forbidden_roots(forbidden_document_roots());
+    resolve_document_path_with(
+        path,
+        cwd.as_deref(),
+        &resolved_roots,
+        cfg!(windows),
+        provider,
+    )
+}
+
+/// Resolve `path` one component and one symlink hop at a time, checking every
+/// traversed directory, every intermediate symlink expansion hop, and the final
+/// canonical target against `resolved_roots`.
+///
+/// The exact same resolved path is used for opening and post-open verification,
+/// so validation and file opening never diverge. When `lexical_parent_collapse`
+/// is true (Windows), ordinary non-verbatim `..` segments are normalized
+/// lexically before lookup to match Win32 path normalization; when false
+/// (POSIX), symlinks are expanded before stepping to `..`.
+fn resolve_document_path_with(
     path: &Path,
     cwd: Option<&Path>,
     resolved_roots: &[PathBuf],
-) -> bool {
+    lexical_parent_collapse: bool,
+    provider: &str,
+) -> Result<Option<PathBuf>> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else if let Some(cwd) = cwd {
@@ -460,40 +513,169 @@ fn requested_path_traverses_roots(
     } else {
         path.to_path_buf()
     };
+    let initial = if lexical_parent_collapse {
+        normalize_lexical_parent_components(&absolute)
+    } else {
+        owned_components(&absolute)
+    };
+    let mut queue: VecDeque<OwnedComponent> = initial.into();
     let mut current = PathBuf::new();
-    for component in absolute.components() {
+    let mut hops = 0usize;
+
+    while let Some(component) = queue.pop_front() {
         match component {
-            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-            Component::RootDir => current.push(component.as_os_str()),
-            Component::CurDir => continue,
-            Component::ParentDir => {
-                // Match kernel path resolution: resolve symlinks in `current`
-                // before stepping up `..` so `<symlink>/..` resolves from the
-                // symlink target's parent rather than lexically popping the link.
-                // Once canonicalized, `pop()` steps cleanly on both POSIX and
-                // Windows verbatim (`\\?\`) paths.
-                if let Ok(resolved) = fs::canonicalize(&current) {
-                    if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
-                        return true;
-                    }
-                    current = resolved;
+            OwnedComponent::Prefix(prefix) => current.push(prefix),
+            OwnedComponent::RootDir => current.push(Component::RootDir.as_os_str()),
+            OwnedComponent::ParentDir => {
+                if path_matches_resolved_roots(&current, resolved_roots) {
+                    return Err(forbidden_path_error(provider));
+                }
+                if !current.as_os_str().is_empty() {
                     current.pop();
-                } else {
-                    current.push(Component::ParentDir.as_os_str());
+                }
+                if path_matches_resolved_roots(&current, resolved_roots) {
+                    return Err(forbidden_path_error(provider));
                 }
             }
-            Component::Normal(part) => {
+            OwnedComponent::Normal(part) => {
                 current.push(part);
+                if path_matches_resolved_roots(&current, resolved_roots) {
+                    return Err(forbidden_path_error(provider));
+                }
+                let metadata = match fs::symlink_metadata(&current) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(_) => return Err(read_error(provider, "the file could not be read")),
+                };
+                if let Some(target) = read_link_target(&current, &metadata, provider)? {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(read_error(provider, "the file could not be read"));
+                    }
+                    let target_components = if target.is_absolute() {
+                        current = PathBuf::new();
+                        if lexical_parent_collapse {
+                            normalize_lexical_parent_components(&target)
+                        } else {
+                            owned_components(&target)
+                        }
+                    } else if target.has_root() {
+                        let prefix = current.components().find_map(|c| match c {
+                            Component::Prefix(p) => Some(PathBuf::from(p.as_os_str())),
+                            _ => None,
+                        });
+                        current = prefix.unwrap_or_default();
+                        if lexical_parent_collapse {
+                            normalize_lexical_parent_components(&target)
+                        } else {
+                            owned_components(&target)
+                        }
+                    } else {
+                        current.pop();
+                        owned_components(&target)
+                    };
+                    for item in target_components.into_iter().rev() {
+                        queue.push_front(item);
+                    }
+                    continue;
+                }
+                if let Ok(canonical_step) = fs::canonicalize(&current) {
+                    current = canonical_step;
+                }
+                if path_matches_resolved_roots(&current, resolved_roots) {
+                    return Err(forbidden_path_error(provider));
+                }
             }
-        }
-        if let Ok(resolved) = fs::canonicalize(&current) {
-            if resolved_roots.iter().any(|root| resolved.starts_with(root)) {
-                return true;
-            }
-            current = resolved;
         }
     }
-    false
+
+    let canonical = match fs::canonicalize(&current) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(read_error(provider, "the file could not be read")),
+    };
+    if path_matches_resolved_roots(&canonical, resolved_roots) {
+        return Err(forbidden_path_error(provider));
+    }
+    Ok(Some(canonical))
+}
+
+fn read_link_target(
+    path: &Path,
+    metadata: &fs::Metadata,
+    provider: &str,
+) -> Result<Option<PathBuf>> {
+    if metadata.file_type().is_symlink() {
+        return fs::read_link(path)
+            .map(Some)
+            .map_err(|_| read_error(provider, "the file could not be read"));
+    }
+    #[cfg(windows)]
+    {
+        // NTFS directory junctions report `is_symlink() == false` in `std`,
+        // yet `fs::read_link` resolves them directly.
+        if let Ok(target) = fs::read_link(path) {
+            return Ok(Some(target));
+        }
+    }
+    Ok(None)
+}
+
+fn forbidden_path_error(provider: &str) -> Error {
+    read_error(
+        provider,
+        "relay documents may not resolve into managed vendor or credential paths",
+    )
+}
+
+fn path_matches_resolved_roots(candidate: &Path, resolved_roots: &[PathBuf]) -> bool {
+    if candidate.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        resolved_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+    }
+    #[cfg(windows)]
+    {
+        let candidate_norm = normalize_windows_for_compare(candidate);
+        resolved_roots.iter().any(|root| {
+            let root_norm = normalize_windows_for_compare(root);
+            windows_components_start_with(&candidate_norm, &root_norm)
+        })
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_for_compare(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn windows_components_start_with(candidate: &Path, root: &Path) -> bool {
+    let mut cand_iter = candidate.components();
+    for root_comp in root.components() {
+        let Some(cand_comp) = cand_iter.next() else {
+            return false;
+        };
+        if !cand_comp
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&root_comp.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn forbidden_document_roots() -> Vec<PathBuf> {
@@ -528,7 +710,8 @@ fn resolve_forbidden_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn is_forbidden_document_path(canonical: &Path) -> bool {
-    matches_any_forbidden_root(canonical, forbidden_document_roots())
+    let resolved = resolve_forbidden_roots(forbidden_document_roots());
+    path_matches_resolved_roots(canonical, &resolved)
 }
 
 fn push_dir_and_files(roots: &mut Vec<PathBuf>, dir: PathBuf, files: &[&str]) {
@@ -678,11 +861,10 @@ fn forbidden_document_roots_with(
     roots
 }
 
+#[cfg(test)]
 fn matches_any_forbidden_root(canonical: &Path, roots: Vec<PathBuf>) -> bool {
-    roots.into_iter().any(|root| {
-        let resolved = fs::canonicalize(&root).unwrap_or(root);
-        canonical.starts_with(&resolved)
-    })
+    let resolved = resolve_forbidden_roots(roots);
+    path_matches_resolved_roots(canonical, &resolved)
 }
 
 fn read_error(provider: &str, reason: &str) -> Error {
@@ -1049,25 +1231,53 @@ mod tests {
             std::os::unix::fs::symlink(&outside_dir, &dir_link).expect("symlink dir");
             let via_protected_dir_link = dir_link.join(ROUTE_RULES_FILE);
             let resolved_vendor_roots = resolve_forbidden_roots(vendor_leaf_roots);
-            assert!(requested_path_traverses_roots(
+            assert!(resolve_document_path_with(
                 &via_protected_dir_link,
                 Some(dir.path()),
                 &resolved_vendor_roots,
-            ));
-            assert!(!requested_path_traverses_roots(
-                &outside_rules,
+                false,
+                "router",
+            )
+            .is_err());
+            assert_eq!(
+                resolve_document_path_with(
+                    &outside_rules,
+                    Some(dir.path()),
+                    &resolved_vendor_roots,
+                    false,
+                    "router",
+                )
+                .expect("outside direct"),
+                Some(fs::canonicalize(&outside_rules).expect("canon outside"))
+            );
+
+            // A symlink chain whose intermediate hop crosses a protected root
+            // and ends outside it must still be refused during hop-by-hop
+            // expansion (`chain_entry -> protected/escape -> outside/rules.json`).
+            let chain_entry = dir.path().join("chain-entry.json");
+            let mid_escape = claude_override.join("mid-escape.json");
+            std::os::unix::fs::symlink(&outside_rules, &mid_escape).expect("symlink mid");
+            std::os::unix::fs::symlink(&mid_escape, &chain_entry).expect("symlink chain");
+            assert!(resolve_document_path_with(
+                &chain_entry,
                 Some(dir.path()),
                 &resolved_vendor_roots,
-            ));
+                false,
+                "router",
+            )
+            .is_err());
 
-            // `<symlink>/..` must step from the symlink target's parent (as the
-            // kernel does) rather than lexically popping the symlink name.
+            // `<symlink>/..` must step from the symlink target's parent under
+            // POSIX semantics (`lexical_parent_collapse = false`), and collapse
+            // lexically before lookup under Windows Win32 semantics
+            // (`lexical_parent_collapse = true`).
             let sibling_root = dir.path().join("dotdot-tree");
             let safe_sibling = sibling_root.join("safe-sibling");
             let protected_sibling = sibling_root.join("protected-vendor");
+            let protected_sub = protected_sibling.join("sub");
             let allowed_sibling = sibling_root.join("allowed-sibling");
             fs::create_dir_all(&safe_sibling).expect("mkdir safe");
-            fs::create_dir_all(&protected_sibling).expect("mkdir protected");
+            fs::create_dir_all(&protected_sub).expect("mkdir protected/sub");
             fs::create_dir_all(&allowed_sibling).expect("mkdir allowed");
             let allowed_sibling_rules = write(
                 &allowed_sibling,
@@ -1087,21 +1297,135 @@ mod tests {
                 .join("..")
                 .join("allowed-sibling")
                 .join(ROUTE_RULES_FILE);
-            let dotdot_roots = resolve_forbidden_roots(vec![protected_sibling]);
-            assert!(requested_path_traverses_roots(
+            let dotdot_roots = resolve_forbidden_roots(vec![protected_sibling.clone()]);
+            assert!(resolve_document_path_with(
                 &via_symlink_dotdot,
                 Some(dir.path()),
                 &dotdot_roots,
-            ));
-            assert!(!requested_path_traverses_roots(
-                &allowed_via_symlink_dotdot,
+                false,
+                "router",
+            )
+            .is_err());
+            assert_eq!(
+                resolve_document_path_with(
+                    &allowed_via_symlink_dotdot,
+                    Some(dir.path()),
+                    &dotdot_roots,
+                    false,
+                    "router",
+                )
+                .expect("posix allowed"),
+                Some(fs::canonicalize(&allowed_sibling_rules).expect("canon target"))
+            );
+
+            // Win32 lexical `..` semantics (`lexical_parent_collapse = true`):
+            // `<link-to-protected/sub>/../allowed/rules.json` collapses to
+            // `<sibling_root>/allowed-sibling/rules.json` (allowed), while
+            // `<link-to-safe>/../protected-vendor/rules.json` collapses to
+            // `<sibling_root>/protected-vendor/rules.json` (refused).
+            let link_into_protected = sibling_root.join("link-into-protected");
+            std::os::unix::fs::symlink(&protected_sub, &link_into_protected)
+                .expect("symlink protected/sub");
+            let win_allowed_path = link_into_protected
+                .join("..")
+                .join("allowed-sibling")
+                .join(ROUTE_RULES_FILE);
+            assert_eq!(
+                resolve_document_path_with(
+                    &win_allowed_path,
+                    Some(dir.path()),
+                    &dotdot_roots,
+                    true,
+                    "router",
+                )
+                .expect("win32 lexical collapse avoids protected target"),
+                Some(fs::canonicalize(&allowed_sibling_rules).expect("canon allowed"))
+            );
+            let link_to_safe_in_root = sibling_root.join("link-to-safe");
+            std::os::unix::fs::symlink(&safe_sibling, &link_to_safe_in_root).expect("symlink safe");
+            let _protected_direct_file = write(
+                &protected_sibling,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let win_refused_path = link_to_safe_in_root
+                .join("..")
+                .join("protected-vendor")
+                .join(ROUTE_RULES_FILE);
+            assert!(resolve_document_path_with(
+                &win_refused_path,
                 Some(dir.path()),
                 &dotdot_roots,
-            ));
-            assert_eq!(
-                fs::canonicalize(&allowed_via_symlink_dotdot).expect("canon allowed"),
-                fs::canonicalize(&allowed_sibling_rules).expect("canon target")
+                true,
+                "router",
+            )
+            .is_err());
+        }
+
+        #[cfg(windows)]
+        {
+            // Native Windows coverage using NTFS directory junctions (which work
+            // without administrator or Developer Mode privileges).
+            let win_root = dir.path().join("win-junction-tree");
+            let protected_vendor = win_root.join("protected-vendor");
+            let protected_sub = protected_vendor.join("sub");
+            let safe_sibling = win_root.join("safe-sibling");
+            let allowed_sibling = win_root.join("allowed-sibling");
+            fs::create_dir_all(&protected_sub).expect("mkdir protected/sub");
+            fs::create_dir_all(&safe_sibling).expect("mkdir safe");
+            fs::create_dir_all(&allowed_sibling).expect("mkdir allowed");
+            let _protected_rules = write(
+                &protected_vendor,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
             );
+            let allowed_rules = write(
+                &allowed_sibling,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let junction_to_protected = win_root.join("junction-to-protected");
+            let junction_to_safe = win_root.join("junction-to-safe");
+            for (link, target) in [
+                (&junction_to_protected, &protected_sub),
+                (&junction_to_safe, &safe_sibling),
+            ] {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .expect("mklink /J");
+                assert!(status.success(), "mklink /J failed for {}", link.display());
+            }
+            let win_roots = resolve_forbidden_roots(vec![protected_vendor]);
+            let win_allowed = junction_to_protected
+                .join("..")
+                .join("allowed-sibling")
+                .join(ROUTE_RULES_FILE);
+            assert_eq!(
+                resolve_document_path_with(
+                    &win_allowed,
+                    Some(dir.path()),
+                    &win_roots,
+                    true,
+                    "router"
+                )
+                .expect("win32 lexical collapse allows sibling"),
+                Some(fs::canonicalize(&allowed_rules).expect("canon allowed"))
+            );
+            let win_refused = junction_to_safe
+                .join("..")
+                .join("protected-vendor")
+                .join(ROUTE_RULES_FILE);
+            assert!(resolve_document_path_with(
+                &win_refused,
+                Some(dir.path()),
+                &win_roots,
+                true,
+                "router"
+            )
+            .is_err());
         }
         let empty_codex_roots = forbidden_document_roots_with(
             Some(&data_dir),

@@ -460,8 +460,12 @@ fn endpoint_host_is_loopback(endpoint: &reqwest::Url) -> bool {
     let Some(host) = endpoint.host_str() else {
         return false;
     };
-    host.eq_ignore_ascii_case("localhost")
-        || host
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
 }
@@ -2512,5 +2516,22 @@ mod tests {
             rate_limit_deadline(&long_retry, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(691_200)
         );
+    }
+
+    #[test]
+    fn ipv6_loopback_http_upstream_is_allowed_and_non_loopback_rejected() {
+        let loopback = RelayTarget::new("http://[::1]:8080/", WireFormat::OpenAiChatCompletions)
+            .expect("IPv6 loopback HTTP upstream is allowed");
+        assert_eq!(loopback.base_url.as_str(), "http://[::1]:8080/");
+        assert!(RelayTarget::new(
+            "http://[2001:db8::1]:8080/",
+            WireFormat::OpenAiChatCompletions,
+        )
+        .is_err());
+        assert!(RelayTarget::new(
+            "https://[2001:db8::1]:8443/",
+            WireFormat::OpenAiChatCompletions,
+        )
+        .is_ok());
     }
 }
