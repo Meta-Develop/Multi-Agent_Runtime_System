@@ -1018,16 +1018,21 @@ State as of 2026-12-16:
 
 ### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
 
-- `mars doctor` stays strictly offline and read-only. On macOS it adds only the
-  optional `storage.observations.macos_route.embedded_vm` observation via
-  in-process `sysctlbyname`, root-to-target ancestry-checked bounded
-  non-symlink file reads, and static `Security.framework` inspection invoked
-  with `kSecCSNoNetworkAccess` (`1 << 29`) only on helper paths bound by a
-  cryptographically verified manifest. It launches no helper or subprocess,
-  attaches no disk, boots no VM, creates no state, and performs no network or
-  trust-server lookup. Schema v2, all 11 host checks, all 10 storage checks,
-  the 24-line text layout, native `platform=FAIL`, and the failing exit status
-  remain unchanged.
+- Native (unbridged) `mars doctor` on macOS — reached when no Option A Lima
+  `mars-linux` bridge (`src/macos_vm_bridge.rs`) is active or when
+  `MARS_MACOS_NO_VM_BRIDGE=1` is set — stays strictly offline and read-only. It
+  adds only the optional `storage.observations.macos_route.embedded_vm`
+  observation via in-process `sysctlbyname`, root-to-target ancestry-checked
+  bounded non-symlink file reads, and static `Security.framework` inspection
+  invoked with `kSecCSNoNetworkAccess` (`1 << 29`) only on helper paths bound
+  by a cryptographically verified manifest. That native path launches no helper
+  or subprocess, attaches no disk, boots no VM, creates no state, and performs
+  no network or trust-server lookup; Schema v2, all 11 host checks, all 10
+  storage checks, the 24-line text layout, native `platform=FAIL`, and the
+  failing exit status remain unchanged. (When `limactl` and a configured
+  `mars-linux` VM exist and `MARS_MACOS_NO_VM_BRIDGE` is unset, `mars doctor`
+  routes through `src/macos_vm_bridge.rs` to execute the guest Linux
+  `mars doctor` inside Lima instead of emitting the native macOS report.)
 - Qualification and production authorities stay cryptographically separated:
   qualification permits and receipts use the `Qualification` Ed25519 trust root
   and single-use consumption records held under an exclusive host-wide lock;

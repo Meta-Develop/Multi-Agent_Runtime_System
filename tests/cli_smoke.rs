@@ -299,7 +299,14 @@ fn init_doctor_repo() -> Result<TempDir> {
 
 fn run_doctor(repo_path: &Path, json: bool) -> Result<Output> {
     let mut command = cli_without_machine_global_bindings();
-    command.arg("doctor").arg("--repo").arg(repo_path);
+    // Explicitly opt out of the macOS Option A Lima VM bridge so doctor smoke
+    // tests always exercise the native host diagnostic surface rather than
+    // depending on HOME removal to suppress bridge auto-detection.
+    command
+        .env("MARS_MACOS_NO_VM_BRIDGE", "1")
+        .arg("doctor")
+        .arg("--repo")
+        .arg(repo_path);
     if json {
         command.arg("--json");
     }
