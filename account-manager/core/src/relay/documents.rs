@@ -5,14 +5,15 @@
 //! reject unknown fields and unsupported versions, repeat rule validation, and
 //! never put file content or filesystem paths into an error.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
 use crate::model::{RelaySettings, RouteRule};
+use crate::paths;
 use crate::providers;
 use crate::router::{self, RouteError, RouteRuleField};
 
@@ -137,11 +138,23 @@ fn field_category(field: RouteRuleField) -> &'static str {
 
 /// Read a bounded regular file. `Ok(None)` means the path does not exist.
 ///
-/// Symlinks are followed (container secret/config mounts commonly are links),
-/// but the final target must be a regular file so a device or FIFO can never
-/// block or exhaust the loader.
+/// Symlinks are followed (container config mounts commonly are links), but the
+/// resolved target must never point into a managed vendor home, backup tree,
+/// credential store, or standard vendor home directory, and must be a regular
+/// file opened nonblocking on Unix so a FIFO can never stall the loader.
 fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
-    let metadata = match fs::metadata(path) {
+    let canonical = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(read_error(provider, "the file could not be read")),
+    };
+    if is_forbidden_document_path(&canonical) {
+        return Err(read_error(
+            provider,
+            "relay documents may not resolve into managed vendor or credential paths",
+        ));
+    }
+    let metadata = match fs::metadata(&canonical) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(read_error(provider, "the file could not be read")),
@@ -152,7 +165,7 @@ fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
     if metadata.len() > MAX_DOCUMENT_BYTES {
         return Err(read_error(provider, "the file is too large"));
     }
-    let file = File::open(path).map_err(|error| {
+    let file = open_nonblocking(&canonical).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             read_error(provider, "the file does not exist")
         } else {
@@ -176,6 +189,57 @@ fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
         return Err(read_error(provider, "the file is too large"));
     }
     Ok(Some(bytes))
+}
+
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+fn is_forbidden_document_path(canonical: &Path) -> bool {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dirs) = paths::project_dirs() {
+        let data_dir = dirs.data_dir();
+        roots.push(data_dir.join("accounts"));
+        roots.push(data_dir.join("backups"));
+        roots.push(data_dir.join("credentials.enc"));
+        roots.push(paths::stored_accounts_path(data_dir));
+    }
+    if let Some(base) = directories::BaseDirs::new() {
+        let home = base.home_dir();
+        for name in [
+            ".codex",
+            ".claude",
+            ".claude.json",
+            ".grok",
+            ".gemini",
+            ".cursor",
+        ] {
+            roots.push(home.join(name));
+        }
+    }
+    for env_name in [
+        "CODEX_HOME",
+        "GROK_HOME",
+        "GEMINI_CLI_HOME",
+        "CLAUDE_CONFIG_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(env_name) {
+            if !value.is_empty() {
+                roots.push(PathBuf::from(value));
+            }
+        }
+    }
+    roots.into_iter().any(|root| {
+        let resolved = fs::canonicalize(&root).unwrap_or(root);
+        canonical.starts_with(&resolved)
+    })
 }
 
 fn read_error(provider: &str, reason: &str) -> Error {

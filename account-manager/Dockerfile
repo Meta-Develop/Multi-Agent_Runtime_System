@@ -11,11 +11,16 @@
 # configuration. Supply those at run time (environment variables and a mounted,
 # read-only configuration directory). The relay listens on loopback by default,
 # which is unreachable from outside a container, so a published port needs
-# `--bind 0.0.0.0 --allow-non-loopback` plus a non-empty
-# CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN, for example:
+# `--bind 0.0.0.0 --allow-non-loopback`, a non-empty RFC 6750 bearer token in
+# CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN, and one CODING_AGENT_MANAGER_RELAY_TARGET_*
+# group per provider referenced by route-rules.json, for example:
 #
 #   docker run --rm -p 127.0.0.1:8787:8787 \
 #     -e CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN \
+#     -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_URL \
+#     -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_DIALECT \
+#     -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_ACCOUNT_ID \
+#     -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_TOKEN \
 #     -v "$PWD/relay-config:/config:ro" \
 #     cam-relay --bind 0.0.0.0 --allow-non-loopback \
 #       --route-rules /config/route-rules.json \
@@ -24,18 +29,30 @@
 FROM rust:1.94.1-slim-bookworm AS builder
 WORKDIR /src
 
-# Workspace manifests and the sources cargo needs to load the workspace. Only
-# `account-manager/core` is compiled.
+# Linux native build prerequisites required by libdbus-sys and aws-lc-rs.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        libdbus-1-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+# Exact workspace manifests and build inputs needed to compile `cam-relay`.
 COPY Cargo.toml Cargo.lock build.rs ./
-COPY src ./src
-COPY benches ./benches
-COPY account-manager/core ./account-manager/core
+COPY src/lib.rs src/main.rs ./src/
+COPY src/bin/mars.rs ./src/bin/
+COPY benches/coordination.rs ./benches/
+COPY account-manager/core/Cargo.toml account-manager/core/LICENSE ./account-manager/core/
+COPY account-manager/core/src ./account-manager/core/src
 
 RUN cargo build --manifest-path account-manager/core/Cargo.toml --locked --release --bin cam-relay
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libdbus-1-3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /home/relay --shell /usr/sbin/nologin relay
 
