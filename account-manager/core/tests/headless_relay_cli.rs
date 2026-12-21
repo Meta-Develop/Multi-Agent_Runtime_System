@@ -1443,6 +1443,7 @@ fn quota_gated_rules_exclude_statically_unforwardable_image_seeds() {
     let default_budget_settings = sandbox.file("default-budget-settings.json", SETTINGS);
     let default_budget_settings_arg = default_budget_settings.to_str().expect("utf8");
     const QUOTA_GATED_ERR: &str = "cam-relay: a route rule sets maxUtilization but is shadowed or its provider lacks a reachable ungated seed route; standalone cam-relay populates quota observations only from forwarded upstream response headers\n";
+    const UNFORWARDABLE_GATED_IMAGE_ERR: &str = "cam-relay: a route rule sets maxUtilization on an openai-images-generations target with an effective reasoning budget; image generation rejects reasoning budgets before forwarding\n";
 
     let image_envs = vec![
         (
@@ -1483,8 +1484,8 @@ fn quota_gated_rules_exclude_statically_unforwardable_image_seeds() {
     assert_failure(&refused_per_route, 1, QUOTA_GATED_ERR);
     assert_clean(&refused_per_route, &sandbox);
 
-    // 2. Global `defaultReasoningBudget` in relay-settings.json also makes
-    // every ungated image route statically unforwardable.
+    // 2. Global `defaultReasoningBudget` in relay-settings.json makes any
+    // gated image route statically unforwardable before forwarding.
     let image_rules_no_per_route_budget = sandbox.file(
         "image-no-per-route-budget.json",
         r#"{"schemaVersion":1,"rules":[{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8},{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1"}]}"#,
@@ -1499,10 +1500,34 @@ fn quota_gated_rules_exclude_statically_unforwardable_image_seeds() {
         ],
         &as_refs(&image_envs),
     );
-    assert_failure(&refused_default_budget, 1, QUOTA_GATED_ERR);
+    assert_failure(&refused_default_budget, 1, UNFORWARDABLE_GATED_IMAGE_ERR);
     assert_clean(&refused_default_budget, &sandbox);
 
-    // 3. An earlier unforwardable catch-all image rule still shadows a later
+    // 3. A gated image rule with a per-route reasoning budget placed before a
+    // budget-free ungated seed would start failing every request with HTTP 400
+    // as soon as quota is seeded; reject it during configuration validation.
+    let gated_image_with_per_route_budget = sandbox.file(
+        "image-gated-per-route-budget.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8,"reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1"}]}"#,
+    );
+    let refused_gated_image_budget = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            gated_image_with_per_route_budget.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&image_envs),
+    );
+    assert_failure(
+        &refused_gated_image_budget,
+        1,
+        UNFORWARDABLE_GATED_IMAGE_ERR,
+    );
+    assert_clean(&refused_gated_image_budget, &sandbox);
+
+    // 4. An earlier unforwardable catch-all image rule still shadows a later
     // forwardable ungated image rule on the same provider.
     let unforwardable_shadows_seed = sandbox.file(
         "image-unforwardable-shadows-seed.json",
@@ -1521,7 +1546,7 @@ fn quota_gated_rules_exclude_statically_unforwardable_image_seeds() {
     assert_failure(&refused_shadowed_seed, 1, QUOTA_GATED_ERR);
     assert_clean(&refused_shadowed_seed, &sandbox);
 
-    // 4. An earlier catch-all unforwardable rule on a provider that can never
+    // 5. An earlier catch-all unforwardable rule on a provider that can never
     // forward (and therefore can never be 429-throttled) permanently shadows
     // covered routes even on later providers.
     let mut cross_provider_envs = image_envs.clone();
@@ -1560,7 +1585,67 @@ fn quota_gated_rules_exclude_statically_unforwardable_image_seeds() {
     assert_failure(&refused_cross_provider, 1, QUOTA_GATED_ERR);
     assert_clean(&refused_cross_provider, &sandbox);
 
-    // 5. Positive control: with no default reasoning budget and a reachable
+    // 6. Circular cross-provider shadowing deadlock: provider A's only seed is
+    // preceded by an unforwardable B rule on `x`, and provider B's only seed is
+    // preceded by an unforwardable A rule on `y`. Neither can send the first
+    // upstream request at cold start, so a gated rule for A is unreachable.
+    let mut circular_image_envs = image_envs.clone();
+    circular_image_envs.extend([
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_DIALECT".to_owned(),
+            "openai-images-generations".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_ACCOUNT_ID".to_owned(),
+            "acct-img-2".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ]);
+    let circular_deadlock = sandbox.file(
+        "circular-image-deadlock.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"x","providerId":"claude-code","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"x","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"y","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"y","providerId":"claude-code","targetModel":"gpt-image-1"},{"matchModel":"z","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8}]}"#,
+    );
+    let refused_circular = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            circular_deadlock.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&circular_image_envs),
+    );
+    assert_failure(&refused_circular, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_circular, &sandbox);
+
+    // 7. Positive control (acyclic cold-start reachability): if provider B has
+    // an unshadowed cold-start seed (`seed-b`), B can be throttled, unblocking
+    // A's seed on `x` and allowing A's gated rule on `z`.
+    let acyclic_cross_provider = sandbox.file(
+        "acyclic-image-reachability.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"x","providerId":"claude-code","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"x","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"z","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8},{"matchModel":"seed-b","providerId":"claude-code","targetModel":"gpt-image-1"}]}"#,
+    );
+    let allowed_acyclic = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            acyclic_cross_provider.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&circular_image_envs),
+    );
+    assert!(allowed_acyclic.status.success(), "{allowed_acyclic:?}");
+    assert_clean(&allowed_acyclic, &sandbox);
+
+    // 8. Positive control: with no default reasoning budget and a reachable
     // forwardable ungated image route (even alongside an unrelated
     // unforwardable rule on a disjoint model pattern), `--check-config` passes.
     let valid_image_with_seed = sandbox.file(

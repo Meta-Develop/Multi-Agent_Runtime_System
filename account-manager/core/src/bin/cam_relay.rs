@@ -67,8 +67,8 @@ OPTIONS:
                                 starts with an empty in-memory quota cache populated only from
                                 forwarded upstream response headers, so every provider with a
                                 maxUtilization rule must have a reachable, forwardable ungated
-                                route (and the gated rule must not be permanently shadowed by
-                                an earlier ungated route).
+                                route (and the gated rule itself must be forwardable and not
+                                permanently shadowed by an earlier ungated route).
     --relay-settings <path>     relay-settings.json (env CODING_AGENT_MANAGER_RELAY_SETTINGS),
                                 same missing-file rules.
     --check-config              Validate everything without binding a socket, then exit
@@ -413,6 +413,14 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                     "a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration",
                 ));
             }
+            if rules.iter().any(|rule| {
+                rule.max_utilization.is_some()
+                    && rule_is_statically_unforwardable(rule, &target_dialects, &relay_settings)
+            }) {
+                return Err(fail(
+                    "a route rule sets maxUtilization on an openai-images-generations target with an effective reasoning budget; image generation rejects reasoning budgets before forwarding",
+                ));
+            }
             let reachable_ungated_providers =
                 reachable_ungated_seed_providers(&rules, &target_dialects, &relay_settings);
             if rules.iter().enumerate().any(|(index, rule)| {
@@ -433,41 +441,41 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
     }
 }
 
-/// Compute the providers that have at least one reachable, forwardable ungated
-/// route capable of seeding standalone `cam-relay`'s empty in-memory quota
-/// cache from upstream response headers.
+/// Compute the providers that can reach at least one forwardable ungated route
+/// from a cold start (empty quota cache and no active 429 throttles) so they
+/// can seed standalone `cam-relay`'s in-memory quota cache from upstream
+/// response headers.
 ///
-/// Iterates to a fixed point because an earlier ungated rule on a provider that
-/// can never forward a request can never trigger a 429 throttle, so it
-/// permanently shadows covered rules even on later providers.
+/// Computes the least fixed point outward from `∅`: a provider becomes
+/// reachable (and therefore capable of receiving a 429 throttle that allows
+/// fallthrough past its ungated rules to later providers) only once it has a
+/// forwardable ungated rule that is not shadowed by the same provider or by an
+/// earlier ungated rule whose provider is not yet reachable. This rejects
+/// circular cross-provider shadowing where neither provider can send the first
+/// upstream request at cold start.
 fn reachable_ungated_seed_providers<'a>(
     rules: &'a [coding_agent_manager_lib::model::RouteRule],
     target_dialects: &HashMap<&'a str, WireFormat>,
     relay_settings: &RelaySettings,
 ) -> HashSet<&'a str> {
-    let mut reachable: HashSet<&'a str> = rules
-        .iter()
-        .filter(|rule| {
-            rule.max_utilization.is_none()
-                && !rule_is_statically_unforwardable(rule, target_dialects, relay_settings)
-        })
-        .map(|rule| rule.provider_id.as_str())
-        .collect();
+    let mut reachable: HashSet<&'a str> = HashSet::new();
     loop {
-        let next: HashSet<&'a str> = rules
-            .iter()
-            .enumerate()
-            .filter(|(index, rule)| {
-                rule.max_utilization.is_none()
-                    && !rule_is_statically_unforwardable(rule, target_dialects, relay_settings)
-                    && !is_permanently_shadowed(rules, *index, &reachable)
-            })
-            .map(|(_, rule)| rule.provider_id.as_str())
-            .collect();
-        if next == reachable {
+        let mut grew = false;
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.max_utilization.is_some()
+                || reachable.contains(rule.provider_id.as_str())
+                || rule_is_statically_unforwardable(rule, target_dialects, relay_settings)
+            {
+                continue;
+            }
+            if !is_permanently_shadowed(rules, index, &reachable) {
+                reachable.insert(rule.provider_id.as_str());
+                grew = true;
+            }
+        }
+        if !grew {
             return reachable;
         }
-        reachable = next;
     }
 }
 
