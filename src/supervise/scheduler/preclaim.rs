@@ -610,7 +610,7 @@ fn requested_researcher_source_contract(
         || assignment.role != AgentRole::Researcher
         || assignment.category_is_operator_override()
         || super::super::researcher::validate_researcher_assignment(assignment).is_err()
-        || runtime != Some(SupervisorRuntime::Codex)
+        || !runtime.is_some_and(SupervisorRuntime::supports_researcher_source_inputs)
         || !assignment.semantic_symbols.is_empty()
         || !assignment.semantic_modules.is_empty()
     {

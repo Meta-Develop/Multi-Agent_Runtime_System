@@ -1,5 +1,5 @@
 //! Native custody of session routes. Discovery never executes a guest command.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use crate::session_client::capture;
 use crate::session_client::{failure, ssh_program, SessionError, SSH_ARGS};
 use serde::{Deserialize, Serialize};
@@ -9,27 +9,67 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use std::time::Duration;
 
 #[cfg(any(windows, test))]
 const WSL_LIST: &[&str] = &["--list", "--quiet"];
+#[cfg(any(target_os = "macos", test))]
+const LIMA_MAX_INSTANCES: usize = 64;
+#[cfg(any(target_os = "macos", test))]
+const FORBIDDEN_MACOS_MOUNT_PREFIXES: &[&str] = &["/Users", "/mnt/mac", "/Volumes"];
+#[cfg(any(target_os = "macos", test))]
+const FORBIDDEN_SHARED_FSTYPES: &[&str] = &[
+    "virtiofs",
+    "9p",
+    "fuse.sshfs",
+    "vboxsf",
+    "cifs",
+    "nfs",
+    "nfs4",
+];
+#[cfg(target_os = "macos")]
+const LIMA_ISOLATION_PROBE: &str = concat!(
+    "import json,os,sys\n",
+    "mid=open('/etc/machine-id','r',encoding='utf-8').read().strip()\n",
+    "mounts=[]\n",
+    "for line in open('/proc/mounts','r',encoding='utf-8'):\n",
+    " p=line.split()\n",
+    " if len(p)>=3: mounts.append({'mount_point':p[1],'fstype':p[2]})\n",
+    "sys.stdout.write(json.dumps({'machine_id':mid,'ssh_auth_sock':os.environ.get('SSH_AUTH_SOCK'),'mounts':mounts}))\n"
+);
 const MAX_LIST: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteKind {
+    Ssh,
+    Wsl,
+    Lima,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Identity {
     Ssh,
     Wsl { distribution: String },
+    Lima { instance: String },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Execution {
     pub(crate) identity: Identity,
-    executable: PathBuf,
+    pub(crate) executable: PathBuf,
 }
 impl Execution {
     pub(crate) fn is_ssh(&self) -> bool {
         matches!(self.identity, Identity::Ssh)
+    }
+    pub(crate) fn route_kind(&self) -> RouteKind {
+        match &self.identity {
+            Identity::Ssh => RouteKind::Ssh,
+            Identity::Wsl { .. } => RouteKind::Wsl,
+            Identity::Lima { .. } => RouteKind::Lima,
+        }
     }
     pub(crate) fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
@@ -40,6 +80,9 @@ impl Execution {
             Identity::Wsl { distribution } => {
                 crate::session_prepared::wsl_command(&mut command, distribution);
             }
+            Identity::Lima { instance } => {
+                crate::session_prepared::lima_command(&mut command, instance);
+            }
         }
         command
     }
@@ -47,7 +90,7 @@ impl Execution {
         if self.is_ssh() {
             return Err(failure(
                 "setup_route_required",
-                "Choose an installed WSL distribution for setup.",
+                "Choose an installed local WSL distribution or Lima VM for setup.",
                 false,
             ));
         }
@@ -55,10 +98,18 @@ impl Execution {
         command.arg("prepare");
         Ok(command)
     }
+    pub(crate) fn verify_before_exec(&self) -> Result<Option<String>, SessionError> {
+        #[cfg(target_os = "macos")]
+        if let Identity::Lima { instance } = &self.identity {
+            return verify_lima_guest_isolation(&self.executable, instance).map(Some);
+        }
+        Ok(None)
+    }
     fn label(&self) -> String {
         match &self.identity {
             Identity::Ssh => "Remote SSH · mars-workbench".into(),
             Identity::Wsl { distribution } => format!("Local WSL · {distribution}"),
+            Identity::Lima { instance } => format!("Local Lima · {instance}"),
         }
     }
 }
@@ -83,6 +134,7 @@ pub struct RouteHandle {
 pub struct RouteChoice {
     pub route: RouteHandle,
     pub label: String,
+    pub route_kind: RouteKind,
     pub setup_available: bool,
 }
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -121,17 +173,14 @@ impl Discovery for SystemDiscovery {
             }
             _ => Availability::Unavailable,
         };
-        let local = match registered_distributions() {
-            Ok((executable, names)) => {
-                let availability = if names.is_empty() {
+        let local = match registered_local_guests() {
+            Ok(guests) => {
+                let availability = if guests.is_empty() {
                     Availability::NotConfigured
                 } else {
                     Availability::Available
                 };
-                executions.extend(names.into_iter().map(|distribution| Execution {
-                    identity: Identity::Wsl { distribution },
-                    executable: executable.clone(),
-                }));
+                executions.extend(guests);
                 availability
             }
             Err(_) => Availability::Unavailable,
@@ -145,7 +194,7 @@ impl Discovery for SystemDiscovery {
 }
 
 #[cfg(windows)]
-fn registered_distributions() -> Result<(PathBuf, Vec<String>), SessionError> {
+fn registered_local_guests() -> Result<Vec<Execution>, SessionError> {
     // Reuse the existing account transport's Win32 system-directory resolver.
     // Never consult PATH, renderer paths, registry guesses, or the online catalog.
     let path = crate::authority_client::system_wsl_path().map_err(|_| unavailable())?;
@@ -153,11 +202,293 @@ fn registered_distributions() -> Result<(PathBuf, Vec<String>), SessionError> {
         return Err(unavailable());
     }
     let output = capture(list_command(&path), Vec::new(), Duration::from_secs(5))?;
-    Ok((path, parse_listing(output)?))
+    let names = parse_listing(output)?;
+    Ok(names
+        .into_iter()
+        .map(|distribution| Execution {
+            identity: Identity::Wsl { distribution },
+            executable: path.clone(),
+        })
+        .collect())
 }
-#[cfg(not(windows))]
-fn registered_distributions() -> Result<(PathBuf, Vec<String>), SessionError> {
+#[cfg(target_os = "macos")]
+fn trusted_limactl_path() -> Result<PathBuf, SessionError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let euid = unsafe { libc::geteuid() };
+    for candidate in ["/opt/homebrew/bin/limactl", "/usr/local/bin/limactl"] {
+        let Ok(canonical) = std::fs::canonicalize(candidate) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+        let mode = meta.permissions().mode();
+        if meta.is_file()
+            && (meta.uid() == 0 || meta.uid() == euid)
+            && (mode & 0o111 != 0)
+            && (mode & 0o022 == 0)
+        {
+            return Ok(canonical);
+        }
+    }
     Err(unavailable())
+}
+#[cfg(target_os = "macos")]
+fn registered_local_guests() -> Result<Vec<Execution>, SessionError> {
+    let path = trusted_limactl_path()?;
+    let mut command = Command::new(&path);
+    command.args(["list", "--json"]);
+    let output = capture(command, Vec::new(), Duration::from_secs(5))?;
+    if output.exit != Some(0) {
+        return Err(unavailable());
+    }
+    let instances = parse_lima_instances(&output.stdout)?;
+    let mut guests = Vec::new();
+    for instance in instances {
+        if read_vm_record(&instance).is_ok() {
+            guests.push(Execution {
+                identity: Identity::Lima { instance },
+                executable: path.clone(),
+            });
+        }
+    }
+    Ok(guests)
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn registered_local_guests() -> Result<Vec<Execution>, SessionError> {
+    Err(unavailable())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn valid_lima_instance(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn valid_machine_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && value != "00000000000000000000000000000000"
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_lima_instances(bytes: &[u8]) -> Result<Vec<String>, SessionError> {
+    if bytes.len() > MAX_LIST {
+        return Err(unavailable());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| unavailable())?;
+    let mut seen = HashSet::new();
+    let mut running = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total += 1;
+        if total > LIMA_MAX_INSTANCES {
+            return Err(unavailable());
+        }
+        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| unavailable())?;
+        let obj = value.as_object().ok_or_else(unavailable)?;
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(unavailable)?;
+        if !valid_lima_instance(name) || !seen.insert(name.to_owned()) {
+            return Err(unavailable());
+        }
+        let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if status != "Running" {
+            continue;
+        }
+        let Some(config) = obj.get("config").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let mounts_empty = match config.get("mounts") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::Array(arr)) => arr.is_empty(),
+            _ => false,
+        };
+        let forward_agent_disabled = config
+            .get("ssh")
+            .and_then(|v| v.as_object())
+            .and_then(|s| s.get("forwardAgent"))
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        if mounts_empty && forward_agent_disabled {
+            running.push(name.to_owned());
+        }
+    }
+    Ok(running)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_vm_record(text: &str, expected_instance: &str) -> Result<String, SessionError> {
+    let mut created_by: Option<&str> = None;
+    let mut created_at: Option<&str> = None;
+    let mut provider: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut machine_id: Option<&str> = None;
+    for line in text.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        let slot = match key.trim() {
+            "created_by" => &mut created_by,
+            "created_at" => &mut created_at,
+            "provider" => &mut provider,
+            "name" => &mut name,
+            "machine_id" => &mut machine_id,
+            _ => continue,
+        };
+        if slot.replace(val).is_some() {
+            return Err(unavailable());
+        }
+    }
+    if created_by != Some("mars-macos-setup")
+        || provider != Some("lima")
+        || name != Some(expected_instance)
+    {
+        return Err(unavailable());
+    }
+    let mid = machine_id.ok_or_else(unavailable)?;
+    if !valid_machine_id(mid) {
+        return Err(unavailable());
+    }
+    Ok(mid.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn read_vm_record(instance: &str) -> Result<String, SessionError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if !valid_lima_instance(instance) {
+        return Err(unavailable());
+    }
+    let home = std::env::var_os("HOME").ok_or_else(unavailable)?;
+    let path = PathBuf::from(home).join(format!("{instance}.vm-record"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|_| unavailable())?;
+    let meta = file.metadata().map_err(|_| unavailable())?;
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != euid
+        || (meta.permissions().mode() & 0o022 != 0)
+        || meta.len() > MAX_LIST as u64
+    {
+        return Err(unavailable());
+    }
+    let bytes = crate::session_client::read_capped(file, MAX_LIST).map_err(|_| unavailable())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+    parse_vm_record(text, instance)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestMount {
+    mount_point: String,
+    fstype: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimaIsolationSnapshot {
+    machine_id: String,
+    ssh_auth_sock: Option<String>,
+    mounts: Vec<GuestMount>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_lima_guest_isolation(
+    bytes: &[u8],
+    expected_machine_id: &str,
+) -> Result<(), SessionError> {
+    if bytes.len() > MAX_LIST {
+        return Err(unavailable());
+    }
+    let snap: LimaIsolationSnapshot = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+    if !valid_machine_id(&snap.machine_id) || snap.machine_id != expected_machine_id {
+        return Err(failure(
+            "lima_isolation_failed",
+            "The Lima VM machine identity does not match its verified ownership record.",
+            false,
+        ));
+    }
+    if snap.ssh_auth_sock.as_deref().is_some_and(|v| !v.is_empty()) {
+        return Err(failure(
+            "lima_isolation_failed",
+            "The Lima VM has SSH agent forwarding active, which violates mount-free isolation.",
+            false,
+        ));
+    }
+    for mount in &snap.mounts {
+        if FORBIDDEN_SHARED_FSTYPES.contains(&mount.fstype.as_str()) {
+            return Err(failure(
+                "lima_isolation_failed",
+                "The Lima VM has a forbidden shared filesystem mounted.",
+                false,
+            ));
+        }
+        if FORBIDDEN_MACOS_MOUNT_PREFIXES.iter().any(|prefix| {
+            mount.mount_point == *prefix
+                || mount
+                    .mount_point
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            return Err(failure(
+                "lima_isolation_failed",
+                "The Lima VM has a forbidden macOS host path mounted.",
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_lima_guest_isolation(
+    executable: &std::path::Path,
+    instance: &str,
+) -> Result<String, SessionError> {
+    let expected_machine_id = read_vm_record(instance)?;
+    let mut command = Command::new(executable);
+    command.args([
+        "shell",
+        "--workdir",
+        "/",
+        instance,
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        LIMA_ISOLATION_PROBE,
+    ]);
+    let output = capture(command, Vec::new(), Duration::from_secs(10))?;
+    if output.exit != Some(0) {
+        return Err(failure(
+            "lima_isolation_failed",
+            "Could not verify Lima VM ownership and isolation.",
+            false,
+        ));
+    }
+    validate_lima_guest_isolation(&output.stdout, &expected_machine_id)?;
+    Ok(expected_machine_id)
 }
 fn unavailable() -> SessionError {
     failure(
@@ -255,6 +586,20 @@ impl Default for SessionState {
     }
 }
 impl SessionState {
+    #[cfg(test)]
+    pub(crate) fn for_test(executions: Vec<Execution>) -> Self {
+        struct StaticDiscovery(Vec<Execution>);
+        impl Discovery for StaticDiscovery {
+            fn snapshot(&self) -> Snapshot {
+                Snapshot {
+                    executions: self.0.clone(),
+                    local: Availability::Available,
+                    remote: Availability::Unavailable,
+                }
+            }
+        }
+        Self::new(Arc::new(StaticDiscovery(executions)), None)
+    }
     fn new(discovery: Arc<dyn Discovery>, preference: Option<PathBuf>) -> Self {
         Self {
             registry: Arc::new(Mutex::new(Registry {
@@ -310,6 +655,7 @@ impl SessionState {
             routes.push(RouteChoice {
                 route: route.clone(),
                 label: execution.label(),
+                route_kind: execution.route_kind(),
                 setup_available: !execution.is_ssh(),
             });
             registry.entries.push((route, execution));
@@ -875,5 +1221,164 @@ print(json.dumps(body))
                 .code,
             "timeout"
         );
+    }
+
+    #[test]
+    fn parse_lima_instances_enforces_ndjson_isolation_and_bounds() {
+        let valid = concat!(
+            r#"{"name":"mars-linux","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+            "\n",
+            r#"{"name":"stopped-vm","status":"Stopped","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+            "\n",
+            r#"{"name":"mounted-vm","status":"Running","config":{"mounts":[{"location":"~"}],"ssh":{"forwardAgent":false}}}"#,
+            "\n",
+            r#"{"name":"agent-vm","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":true}}}"#,
+            "\n"
+        );
+        assert_eq!(
+            parse_lima_instances(valid.as_bytes()).unwrap(),
+            vec!["mars-linux".to_string()]
+        );
+        // Duplicate names must be rejected even if one is stopped.
+        let dup = concat!(
+            r#"{"name":"mars-linux","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+            "\n",
+            r#"{"name":"mars-linux","status":"Stopped","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#,
+            "\n"
+        );
+        assert!(parse_lima_instances(dup.as_bytes()).is_err());
+        // Malformed JSON and invalid names are rejected.
+        assert!(parse_lima_instances(b"{not-json\n").is_err());
+        assert!(parse_lima_instances(
+            br#"{"name":"-bad","status":"Running","config":{"mounts":[],"ssh":{"forwardAgent":false}}}"#
+        )
+        .is_err());
+        // Oversized input is rejected.
+        let oversized = vec![b' '; MAX_LIST + 1];
+        assert!(parse_lima_instances(&oversized).is_err());
+    }
+
+    #[test]
+    fn parse_vm_record_rejects_duplicates_wrong_fields_and_zero_machine_id() {
+        let mid = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let good = format!(
+            "created_by=mars-macos-setup\ncreated_at=2026-12-18T02:36:04Z\nprovider=lima\nname=mars-linux\nmachine_id={mid}\nNAME STATUS\n"
+        );
+        assert_eq!(parse_vm_record(&good, "mars-linux").unwrap(), mid);
+        // Duplicate field rejected.
+        let dup = format!(
+            "created_by=mars-macos-setup\ncreated_by=mars-macos-setup\nprovider=lima\nname=mars-linux\nmachine_id={mid}\n"
+        );
+        assert!(parse_vm_record(&dup, "mars-linux").is_err());
+        // Duplicate created_at rejected.
+        let dup_created_at = format!(
+            "created_by=mars-macos-setup\ncreated_at=2026-12-18T02:36:04Z\ncreated_at=2026-12-18T02:36:05Z\nprovider=lima\nname=mars-linux\nmachine_id={mid}\n"
+        );
+        assert!(parse_vm_record(&dup_created_at, "mars-linux").is_err());
+        // Duplicate ownership field after a non-'=' separator line rejected.
+        let dup_after_sep = format!(
+            "created_by=mars-macos-setup\nprovider=lima\nname=mars-linux\nmachine_id={mid}\nNAME STATUS\nmachine_id={mid}\n"
+        );
+        assert!(parse_vm_record(&dup_after_sep, "mars-linux").is_err());
+        // All-zero machine_id rejected.
+        let zero = "created_by=mars-macos-setup\nprovider=lima\nname=mars-linux\nmachine_id=00000000000000000000000000000000\n";
+        assert!(parse_vm_record(zero, "mars-linux").is_err());
+        // Mismatched instance name rejected.
+        assert!(parse_vm_record(&good, "other-vm").is_err());
+    }
+
+    #[test]
+    fn validate_lima_guest_isolation_rejects_shared_fstypes_host_paths_and_agent_sock() {
+        let mid = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let ok = serde_json::json!({
+            "machine_id": mid,
+            "ssh_auth_sock": null,
+            "mounts": [
+                {"mount_point": "/", "fstype": "ext4"},
+                {"mount_point": "/run/user/501", "fstype": "tmpfs"}
+            ]
+        });
+        assert!(validate_lima_guest_isolation(&serde_json::to_vec(&ok).unwrap(), mid).is_ok());
+
+        // Mismatched machine_id rejected.
+        assert!(validate_lima_guest_isolation(
+            &serde_json::to_vec(&ok).unwrap(),
+            "11111111111111111111111111111111"
+        )
+        .is_err());
+
+        // Forwarded SSH agent rejected.
+        let agent = serde_json::json!({
+            "machine_id": mid,
+            "ssh_auth_sock": "/tmp/ssh-agent.sock",
+            "mounts": [{"mount_point": "/", "fstype": "ext4"}]
+        });
+        assert!(validate_lima_guest_isolation(&serde_json::to_vec(&agent).unwrap(), mid).is_err());
+
+        // All seven forbidden shared filesystem types rejected regardless of mount point.
+        for fstype in FORBIDDEN_SHARED_FSTYPES {
+            let bad = serde_json::json!({
+                "machine_id": mid,
+                "ssh_auth_sock": null,
+                "mounts": [{"mount_point": "/srv/data", "fstype": fstype}]
+            });
+            assert!(
+                validate_lima_guest_isolation(&serde_json::to_vec(&bad).unwrap(), mid).is_err(),
+                "expected rejection for fstype {fstype}"
+            );
+        }
+
+        // Forbidden macOS host mount paths rejected.
+        for path in [
+            "/Users",
+            "/Users/operator",
+            "/mnt/mac/share",
+            "/Volumes/Data",
+        ] {
+            let bad = serde_json::json!({
+                "machine_id": mid,
+                "ssh_auth_sock": null,
+                "mounts": [{"mount_point": path, "fstype": "ext4"}]
+            });
+            assert!(
+                validate_lima_guest_isolation(&serde_json::to_vec(&bad).unwrap(), mid).is_err(),
+                "expected rejection for mount_point {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn lima_execution_command_label_and_setup_are_configured() {
+        let exec = Execution {
+            identity: Identity::Lima {
+                instance: "mars-linux".into(),
+            },
+            executable: PathBuf::from("/opt/homebrew/bin/limactl"),
+        };
+        assert_eq!(exec.route_kind(), RouteKind::Lima);
+        assert_eq!(exec.label(), "Local Lima · mars-linux");
+        assert!(!exec.is_ssh());
+        let cmd = exec.command();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..6],
+            &[
+                "shell",
+                "--workdir",
+                "/",
+                "mars-linux",
+                "--",
+                "/usr/bin/python3"
+            ]
+        );
+        let setup = exec.setup_command().unwrap();
+        let setup_args: Vec<_> = setup
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(setup_args.last().map(String::as_str), Some("prepare"));
     }
 }

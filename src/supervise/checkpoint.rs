@@ -22,6 +22,8 @@ const PHASE_FINAL_REPORT_PLANNED: &str = "final_report_planned";
 const PHASE_FINAL_REPORT_COMMITTED: &str = "final_report_committed";
 const PHASE_FINALIZATION_STARTED: &str = "artifact_finalization_started";
 const PHASE_FINALIZED: &str = "artifact_finalized";
+const PHASE_RUN_LANE_RETIREMENT_DISPOSITION: &str = "run_lane_retirement_disposition";
+const PHASE_PLAN_REVISION_ADMITTED: &str = "plan_revision_admitted";
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -136,6 +138,34 @@ struct FinalReportPlannedCheckpoint {
     budget: Option<RunBudgetReport>,
     report_json: String,
     publish_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retirement_incarnations: Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunLaneRetirementDispositionCheckpoint {
+    version: u32,
+    lane_name: String,
+    generation: u64,
+    nonce: String,
+    settled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DynamicAssignmentCheckpointEntry {
+    pub(super) assignment_id: String,
+    pub(super) index: usize,
+    pub(super) claim_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanRevisionAdmittedCheckpoint {
+    version: u32,
+    revision: super::dynamic_replan::PlanRevision,
+    added_assignments: Vec<DynamicAssignmentCheckpointEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +212,7 @@ pub(super) struct FinalReportResumePlan {
     pub(super) artifact: ArtifactRunResumeBinding,
     pub(super) artifact_committed: bool,
     pub(super) publish_requested: bool,
+    pub(super) retirement_incarnations: Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
 }
 
 #[derive(Debug)]
@@ -192,6 +223,10 @@ pub(super) struct SupervisorCheckpointSnapshot {
     pub(super) final_report: Option<FinalReportResumePlan>,
     pub(super) finalization_started: bool,
     pub(super) finalized: bool,
+    pub(super) settled_retirement_incarnations: BTreeSet<(String, u64, String)>,
+    pub(super) plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
+    assignment_count: usize,
+    scheduler_closed: bool,
     pub(super) run_budget: RunBudgetReport,
     live_reservations: BTreeMap<u64, BudgetReservation>,
     primary_base: Oid,
@@ -305,6 +340,9 @@ pub(super) struct SupervisorCheckpointWriter {
     journal: StateJournal,
     append_recovery_failed: bool,
     assignment_states: BTreeMap<String, AssignmentResumeState>,
+    next_plan_revision: u32,
+    next_assignment_index: usize,
+    scheduler_closed: bool,
 }
 
 pub(super) struct SupervisorCheckpointPreparation<'a> {
@@ -375,6 +413,9 @@ impl SupervisorCheckpointWriter {
             journal: StateJournal::create(authenticator, run_id.as_str())?,
             assignment_states,
             append_recovery_failed: false,
+            next_plan_revision: 1,
+            next_assignment_index: assignment_ids.len(),
+            scheduler_closed: false,
         };
         let assignment_claim_paths = plan
             .assignments
@@ -398,6 +439,81 @@ impl SupervisorCheckpointWriter {
             },
         )?;
         Ok(writer)
+    }
+
+    pub(super) fn plan_revision_admitted(
+        &mut self,
+        revision: &super::dynamic_replan::PlanRevision,
+        added_assignments: &[DynamicAssignmentCheckpointEntry],
+    ) -> Result<()> {
+        if self.scheduler_closed {
+            bail!("plan revision checkpoint cannot be written after scheduler close");
+        }
+        if revision.revision != self.next_plan_revision {
+            bail!(
+                "plan revision checkpoint revision {} is out of order (expected {})",
+                revision.revision,
+                self.next_plan_revision
+            );
+        }
+        if added_assignments.is_empty()
+            || added_assignments.len() != revision.added_o1_assignment_ids.len()
+        {
+            bail!("plan revision checkpoint requires non-empty added_assignments matching added_o1_assignment_ids");
+        }
+        let mut seen = BTreeSet::new();
+        for (offset, (entry, expected_id)) in added_assignments
+            .iter()
+            .zip(revision.added_o1_assignment_ids.iter())
+            .enumerate()
+        {
+            let expected_index = self
+                .next_assignment_index
+                .checked_add(offset)
+                .context("plan revision checkpoint assignment index overflowed")?;
+            if entry.assignment_id != *expected_id
+                || entry.assignment_id.trim().is_empty()
+                || entry.index != expected_index
+                || !seen.insert(entry.assignment_id.as_str())
+                || self.assignment_states.contains_key(&entry.assignment_id)
+            {
+                bail!(
+                    "plan revision checkpoint assignment '{}' has invalid index or duplicate identity",
+                    entry.assignment_id
+                );
+            }
+            if entry.claim_paths.is_empty()
+                || entry.claim_paths.iter().collect::<BTreeSet<_>>().len()
+                    != entry.claim_paths.len()
+            {
+                bail!(
+                    "plan revision checkpoint assignment '{}' requires non-empty unique claim_paths",
+                    entry.assignment_id
+                );
+            }
+        }
+        self.append(
+            PHASE_PLAN_REVISION_ADMITTED,
+            None,
+            &PlanRevisionAdmittedCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                revision: revision.clone(),
+                added_assignments: added_assignments.to_vec(),
+            },
+        )?;
+        for entry in added_assignments {
+            self.assignment_states
+                .insert(entry.assignment_id.clone(), AssignmentResumeState::Pending);
+        }
+        self.next_plan_revision = self
+            .next_plan_revision
+            .checked_add(1)
+            .context("plan revision checkpoint counter overflowed")?;
+        self.next_assignment_index = self
+            .next_assignment_index
+            .checked_add(added_assignments.len())
+            .context("plan revision checkpoint assignment count overflowed")?;
+        Ok(())
     }
 
     pub(super) fn assignment_started(
@@ -520,14 +636,27 @@ impl SupervisorCheckpointWriter {
                 budget,
                 pending_assignments,
             },
-        )
+        )?;
+        self.scheduler_closed = true;
+        Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn final_report_planned(
         &mut self,
         report: &SupervisorFinalReport,
         report_bytes: &[u8],
         artifact: ArtifactRunResumeBinding,
+    ) -> Result<()> {
+        self.final_report_planned_with_retirements(report, report_bytes, artifact, &[])
+    }
+
+    pub(super) fn final_report_planned_with_retirements(
+        &mut self,
+        report: &SupervisorFinalReport,
+        report_bytes: &[u8],
+        artifact: ArtifactRunResumeBinding,
+        retirement_incarnations: &[crate::worktree::ManagedWorktreeIncarnationBinding],
     ) -> Result<()> {
         let report_json = String::from_utf8(report_bytes.to_vec())
             .context("normalized supervisor final report is not UTF-8")?;
@@ -540,6 +669,7 @@ impl SupervisorCheckpointWriter {
                 budget: report.run_budget.clone(),
                 report_json,
                 publish_requested: report.publishable,
+                retirement_incarnations: retirement_incarnations.to_vec(),
             },
         )
     }
@@ -593,6 +723,24 @@ impl SupervisorCheckpointWriter {
                 report_sha256: crate::artifacts::state_auth::sha256_hex(report_bytes),
                 budget: report.run_budget.clone(),
                 publish_requested: report.publishable,
+            },
+        )
+    }
+
+    pub(super) fn record_run_lane_retirement_disposition(
+        &mut self,
+        incarnation: &crate::worktree::ManagedWorktreeIncarnationBinding,
+        settled: bool,
+    ) -> Result<()> {
+        self.append(
+            PHASE_RUN_LANE_RETIREMENT_DISPOSITION,
+            Some(&incarnation.name),
+            &RunLaneRetirementDispositionCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                lane_name: incarnation.name.clone(),
+                generation: incarnation.generation,
+                nonce: incarnation.nonce.clone(),
+                settled,
             },
         )
     }
@@ -1044,11 +1192,18 @@ fn checkpoint_writer_and_snapshot(
                 .map(|id| (id.clone(), AssignmentResumeState::Started)),
         )
         .collect();
+    let next_plan_revision = u32::try_from(snapshot.plan_revisions.len() + 1)
+        .context("checkpoint plan revision counter overflowed")?;
+    let next_assignment_index = snapshot.assignment_count;
+    let scheduler_closed = snapshot.scheduler_closed;
     Ok((
         SupervisorCheckpointWriter {
             journal,
             assignment_states,
             append_recovery_failed: false,
+            next_plan_revision,
+            next_assignment_index,
+            scheduler_closed,
         },
         snapshot,
     ))
@@ -1102,7 +1257,7 @@ fn analyze_checkpoint_records(
     if first.phase != PHASE_PREPARED || first.subject.is_some() {
         bail!("authenticated journal is not a supervise checkpoint");
     }
-    let prepared: PreparedCheckpoint = decode_payload(first)?;
+    let mut prepared: PreparedCheckpoint = decode_payload(first)?;
     validate_version(prepared.version)?;
     let primary_base = Oid::from_str(&prepared.primary_base)
         .context("authenticated supervise primary base is malformed")?;
@@ -1148,8 +1303,67 @@ fn analyze_checkpoint_records(
     let mut final_report_committed = false;
     let mut finalization_started = false;
     let mut finalized = false;
+    let mut settled_retirement_incarnations: BTreeSet<(String, u64, String)> = BTreeSet::new();
+    let mut plan_revisions: Vec<super::dynamic_replan::PlanRevision> = Vec::new();
     for record in records.iter().skip(1) {
         match record.phase.as_str() {
+            PHASE_PLAN_REVISION_ADMITTED => {
+                if record.subject.is_some() || scheduler_closed {
+                    bail!("checkpoint plan revision admission is invalid or late");
+                }
+                let payload: PlanRevisionAdmittedCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                let expected_revision = u32::try_from(plan_revisions.len() + 1)
+                    .context("checkpoint plan revision counter overflowed")?;
+                if payload.revision.revision != expected_revision {
+                    bail!(
+                        "checkpoint plan revision {} is out of order (expected {expected_revision})",
+                        payload.revision.revision
+                    );
+                }
+                if payload.added_assignments.is_empty()
+                    || payload.added_assignments.len()
+                        != payload.revision.added_o1_assignment_ids.len()
+                {
+                    bail!(
+                        "checkpoint plan revision added_assignments do not match revision metadata"
+                    );
+                }
+                for (entry, expected_id) in payload
+                    .added_assignments
+                    .iter()
+                    .zip(payload.revision.added_o1_assignment_ids.iter())
+                {
+                    if entry.assignment_id != *expected_id
+                        || entry.assignment_id.trim().is_empty()
+                        || entry.index != prepared.assignment_ids.len()
+                        || assignments.contains_key(&entry.assignment_id)
+                        || prepared
+                            .assignment_claim_paths
+                            .contains_key(&entry.assignment_id)
+                    {
+                        bail!(
+                            "checkpoint plan revision assignment '{}' has invalid index or duplicate identity",
+                            entry.assignment_id
+                        );
+                    }
+                    if entry.claim_paths.is_empty()
+                        || entry.claim_paths.iter().collect::<BTreeSet<_>>().len()
+                            != entry.claim_paths.len()
+                    {
+                        bail!(
+                            "checkpoint plan revision assignment '{}' has empty or duplicate claim_paths",
+                            entry.assignment_id
+                        );
+                    }
+                    prepared.assignment_ids.push(entry.assignment_id.clone());
+                    prepared
+                        .assignment_claim_paths
+                        .insert(entry.assignment_id.clone(), entry.claim_paths.clone());
+                    assignments.insert(entry.assignment_id.clone(), AssignmentResumeState::Pending);
+                }
+                plan_revisions.push(payload.revision);
+            }
             PHASE_ASSIGNMENT_STARTED => {
                 let subject = required_subject(record)?;
                 let payload: AssignmentCheckpoint = decode_payload(record)?;
@@ -1386,6 +1600,7 @@ fn analyze_checkpoint_records(
                     artifact: payload.artifact,
                     artifact_committed: false,
                     publish_requested: payload.publish_requested,
+                    retirement_incarnations: payload.retirement_incarnations,
                 });
             }
             PHASE_FINAL_REPORT_COMMITTED => {
@@ -1437,6 +1652,38 @@ fn analyze_checkpoint_records(
                     finalized = true;
                 }
             }
+            PHASE_RUN_LANE_RETIREMENT_DISPOSITION => {
+                if !finalized {
+                    bail!(
+                        "checkpoint run lane retirement disposition recorded before finalization"
+                    );
+                }
+                let payload: RunLaneRetirementDispositionCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                if record.subject.as_deref() != Some(payload.lane_name.as_str()) {
+                    bail!(
+                        "checkpoint run lane retirement subject does not match payload lane_name"
+                    );
+                }
+                let plan = final_report
+                    .as_ref()
+                    .context("checkpoint run lane retirement disposition has no planned report")?;
+                let matches_planned = plan.retirement_incarnations.iter().any(|inc| {
+                    inc.name == payload.lane_name
+                        && inc.generation == payload.generation
+                        && inc.nonce == payload.nonce
+                });
+                if !matches_planned {
+                    bail!("checkpoint run lane retirement disposition does not match any planned incarnation");
+                }
+                if payload.settled {
+                    settled_retirement_incarnations.insert((
+                        payload.lane_name,
+                        payload.generation,
+                        payload.nonce,
+                    ));
+                }
+            }
             _ => bail!("authenticated supervise checkpoint contains an unknown transition"),
         }
     }
@@ -1465,6 +1712,10 @@ fn analyze_checkpoint_records(
         final_report,
         finalization_started,
         finalized,
+        settled_retirement_incarnations,
+        plan_revisions,
+        assignment_count: prepared.assignment_ids.len(),
+        scheduler_closed,
         run_budget,
         live_reservations,
         primary_base,
@@ -1995,6 +2246,149 @@ mod auditor_failure_probes {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_revision_admitted_checkpoint_persists_and_replays_dynamic_assignments() -> Result<()> {
+        let mut fixture = prepare("plan-revision-replay")?;
+        fixture.ledger.release(fixture.id)?;
+        let budget = fixture.ledger.report()?;
+        fixture.checkpoint.assignment_completed(
+            &fixture.plan.assignments[0],
+            0,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+        let revision = super::super::dynamic_replan::PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-sec".to_string()],
+            added_o1_assignment_ids: vec!["o1-replan-r1-1-esc-sec".to_string()],
+            added_dependency_edges: vec![(
+                "o1-replan-r1-1-esc-sec".to_string(),
+                fixture.plan.assignments[0].id.clone(),
+            )],
+            rationale: "Admit security O1".to_string(),
+        };
+        let dynamic_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "o1-replan-r1-1-esc-sec",
+            "phase": "execution",
+            "task": "Security audit",
+            "assigned_paths": ["src/auth"]
+        }))?;
+        // Out-of-order revision number and bad index must be rejected by writer before append.
+        let mut wrong_rev = revision.clone();
+        wrong_rev.revision = 2;
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &wrong_rev,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 1,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 2,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+
+        fixture.checkpoint.plan_revision_admitted(
+            &revision,
+            &[DynamicAssignmentCheckpointEntry {
+                assignment_id: dynamic_assignment.id.clone(),
+                index: 1,
+                claim_paths: dynamic_assignment.assigned_paths.clone(),
+            }],
+        )?;
+        // Duplicate dynamic assignment or repeated revision number must be rejected fail-closed.
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 2,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+
+        fixture.checkpoint.assignment_started(
+            &dynamic_assignment,
+            1,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+        )?;
+        fixture.checkpoint.assignment_completed(
+            &dynamic_assignment,
+            1,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+        fixture
+            .checkpoint
+            .scheduler_closed(fixture.writer.resume_binding()?, budget)?;
+        // Writing a plan revision after scheduler_closed must be rejected fail-closed.
+        let late_revision = super::super::dynamic_replan::PlanRevision {
+            revision: 2,
+            trigger_proposal_ids: vec!["esc-late".to_string()],
+            added_o1_assignment_ids: vec!["o1-replan-r2-1-esc-late".to_string()],
+            added_dependency_edges: Vec::new(),
+            rationale: "Late revision".to_string(),
+        };
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &late_revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: "o1-replan-r2-1-esc-late".to_string(),
+                    index: 2,
+                    claim_paths: vec![PathBuf::from("src/late.rs")],
+                }],
+            )
+            .is_err());
+        drop(fixture.checkpoint);
+        drop(fixture.writer);
+
+        let (reopened, snapshot) = open_supervisor_checkpoint(&fixture.repo, &fixture.run_id)?;
+        assert_eq!(snapshot.plan_revisions, vec![revision]);
+        assert_eq!(snapshot.completed_assignments.len(), 2);
+        assert!(snapshot
+            .completed_assignments
+            .contains(&"o1-replan-r1-1-esc-sec".to_string()));
+        assert!(snapshot.pending_assignments.is_empty());
+        assert!(snapshot.uncertain_assignments.is_empty());
+
+        // Tampering with revision sequence or index fails closed on replay.
+        let mut out_of_order = reopened.journal.records().to_vec();
+        let rev_record = out_of_order
+            .iter_mut()
+            .find(|r| r.phase == PHASE_PLAN_REVISION_ADMITTED)
+            .expect("plan_revision_admitted record present");
+        rev_record.payload["revision"]["revision"] = json!(2);
+        assert!(analyze_checkpoint_records(&out_of_order, &fixture.run_id).is_err());
+
+        let mut bad_index = reopened.journal.records().to_vec();
+        let rev_record = bad_index
+            .iter_mut()
+            .find(|r| r.phase == PHASE_PLAN_REVISION_ADMITTED)
+            .expect("plan_revision_admitted record present");
+        rev_record.payload["added_assignments"][0]["index"] = json!(2);
+        assert!(analyze_checkpoint_records(&bad_index, &fixture.run_id).is_err());
         Ok(())
     }
 }

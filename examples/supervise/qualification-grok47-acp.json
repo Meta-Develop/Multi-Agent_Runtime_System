@@ -71,12 +71,34 @@
       },
       "objective": {
         "accepted_cycle_cost_weight": 1,
-        "effort_distance_weight": 1,
-        "rejected_attempt_weight": 1,
+        "effort_distance_weight": 40000,
+        "rejected_attempt_weight": 25000,
         "unknown_evidence_penalty": 1000000
       },
       "policy_id": "standard-routing-v1",
-      "role_preferences": {},
+      "role_preferences": {
+        "auditor": {
+          "minimum_effort": "high",
+          "minimum_quality_basis_points": 6000,
+          "minimum_samples": 1,
+          "preferred_effort": null,
+          "require_measured_quality": false
+        },
+        "gate_classifier": {
+          "minimum_effort": "high",
+          "minimum_quality_basis_points": 6000,
+          "minimum_samples": 1,
+          "preferred_effort": null,
+          "require_measured_quality": false
+        },
+        "supervisor": {
+          "minimum_effort": "high",
+          "minimum_quality_basis_points": 6000,
+          "minimum_samples": 1,
+          "preferred_effort": null,
+          "require_measured_quality": false
+        }
+      },
       "schema_version": 1,
       "task_estimation": {
         "boundedness_bands": [
@@ -256,7 +278,7 @@
       },
       "unknown_access_policy": "unknown_access_for_productive_attempt"
     },
-    "sha256": "b36e669327e729d9cee22480ff20f0b60415f4144ac26f70e4a6e116e4c10c08",
+    "sha256": "2e6677b5701098e85608076ca1f6d08459e486e5e6cb602701c891b4fcbfb074",
     "source": "bundled-routing-policy"
   },
   "task_routing_assessment": {
@@ -304,7 +326,7 @@
       "horizon": 1780,
       "context_tokens": 1887
     },
-    "policy_sha256": "b36e669327e729d9cee22480ff20f0b60415f4144ac26f70e4a6e116e4c10c08",
+    "policy_sha256": "2e6677b5701098e85608076ca1f6d08459e486e5e6cb602701c891b4fcbfb074",
     "provenance": "policy_heuristic"
   }
 }

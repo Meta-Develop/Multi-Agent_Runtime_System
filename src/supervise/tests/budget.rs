@@ -616,7 +616,7 @@ fn install_budget_fixture_models() -> InstalledModelCapabilityPolicy {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_priced_budget_fixture_prior(
+pub(super) fn bind_priced_budget_fixture_prior(
     repo: &Path,
 ) -> Result<crate::supervise::prior_input::OperatorPriorDataGuard> {
     use crate::supervise::{
@@ -670,7 +670,7 @@ fn bind_priced_budget_fixture_prior(
 }
 
 #[cfg(target_os = "linux")]
-fn priced_budget_fixture_profile() -> Result<(&'static str, ReasoningEffort)> {
+pub(super) fn priced_budget_fixture_profile() -> Result<(&'static str, ReasoningEffort)> {
     let lenses = single_parent_acceptance_review_lenses();
     let effort = lenses
         .first()
@@ -5170,6 +5170,308 @@ fn observed_auditor_effort_gate_reaches_parent_verdict_without_losing_accounting
             10
         );
     }
+}
+
+#[test]
+fn cursor_settlement_uses_verified_actual_model_and_downgrades_incomplete_usage() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let command = ExternalAgentCommand::codex(
+        "cursor-agent",
+        temp.path(),
+        temp.path().join("prompt.md"),
+        temp.path().join("capture.jsonl"),
+        temp.path().join("report.json"),
+        Duration::from_secs(1),
+    )
+    .with_runtime_adapter(
+        SupervisorRuntime::Cursor,
+        crate::runtime_adapter::RuntimeAdapterConfig::defaults(SupervisorRuntime::Cursor),
+    )
+    .with_model_selection(Some("requested-cursor-model".into()), Some("high".into()));
+
+    let settle = |evidence: crate::runtime_adapter::CursorManagedParentEvidence| -> Result<DispatchUsageSettlement> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(1000),
+            ..Default::default()
+        })?;
+        let BudgetAdmission::Admitted { reservation, .. } = ledger.reserve(
+            BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 50,
+                cost_usd: None,
+            },
+        )?
+        else {
+            bail!("expected budget admission")
+        };
+        let mut reservation = DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation,
+            pricing: None,
+            pricing_model: command.model.clone(),
+            state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Cursor),
+        };
+        let mut run = injected_verified_run_without_journals(&command);
+        run.program_trust = ExternalProgramTrust::ExplicitCustom;
+        run.codex_permissions = None;
+        run.side_effects = Some(SideEffectConfinementEvidence::Verified(
+            SideEffectConfinementProfileKind::ExternalCursor,
+        ));
+        run.cursor_managed_parent_evidence = Some(evidence);
+        reservation.settle_bound_runtime(&run, &command)
+    };
+
+    // Complete usage without actual_provider_model never promotes requested model to served.
+    let without_model = settle(crate::runtime_adapter::CursorManagedParentEvidence {
+        peer_verified: true,
+        admitted_attempts: 1,
+        completed_attempts: 1,
+        usage_attempts_covered: 1,
+        usage_attempts_incomplete: 0,
+        usage_is_incomplete: Some(false),
+        input_tokens: Some(14),
+        output_tokens: Some(6),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        actual_provider_model: None,
+        ..Default::default()
+    })?;
+    assert_eq!(
+        without_model.reliability,
+        DispatchUsageReliability::Reliable
+    );
+    assert_eq!(
+        without_model.observed_usage.map(|u| u.total_tokens),
+        Some(20)
+    );
+    assert_eq!(without_model.model, None);
+
+    // Complete usage with verified actual_provider_model attributes the observed model.
+    let with_model = settle(crate::runtime_adapter::CursorManagedParentEvidence {
+        peer_verified: true,
+        admitted_attempts: 1,
+        completed_attempts: 1,
+        usage_attempts_covered: 1,
+        usage_attempts_incomplete: 0,
+        usage_is_incomplete: Some(false),
+        input_tokens: Some(14),
+        output_tokens: Some(6),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        actual_provider_model: Some("served-cursor-model".into()),
+        ..Default::default()
+    })?;
+    assert_eq!(with_model.reliability, DispatchUsageReliability::Reliable);
+    assert_eq!(with_model.model.as_deref(), Some("served-cursor-model"));
+
+    // Incomplete usage preserves the lower-bound count as Estimated rather than Reliable.
+    let partial = settle(crate::runtime_adapter::CursorManagedParentEvidence {
+        peer_verified: true,
+        admitted_attempts: 1,
+        completed_attempts: 1,
+        usage_attempts_covered: 1,
+        usage_attempts_incomplete: 1,
+        usage_is_incomplete: Some(true),
+        input_tokens: Some(14),
+        output_tokens: Some(6),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        actual_provider_model: Some("served-cursor-model".into()),
+        ..Default::default()
+    })?;
+    assert_eq!(partial.reliability, DispatchUsageReliability::Estimated);
+    assert_eq!(partial.observed_usage.map(|u| u.total_tokens), Some(20));
+    Ok(())
+}
+
+#[test]
+fn antigravity_settlement_keeps_served_model_unknown_and_refuses_truncated_or_missing() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let mut command = ExternalAgentCommand::codex(
+        "agy",
+        temp.path(),
+        temp.path().join("prompt.md"),
+        temp.path().join("capture.jsonl"),
+        temp.path().join("report.json"),
+        Duration::from_secs(1),
+    )
+    .with_runtime_adapter(
+        SupervisorRuntime::Antigravity,
+        crate::runtime_adapter::RuntimeAdapterConfig::defaults(SupervisorRuntime::Antigravity)
+            .with_antigravity_writable_template(),
+    )
+    .with_model_selection(Some("gemini-2.5-pro".into()), None);
+    command.invocation = crate::external_agent::ExternalAgentInvocation::Antigravity;
+
+    let cwd_str = temp.path().to_string_lossy();
+    let complete_stream = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "init",
+            "conversation_id": "conv-ag-1",
+            "init": {"model": "gemini-2.5-pro", "cwd": cwd_str}
+        }),
+        json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-ag-1",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25}
+            }
+        })
+    );
+    let missing_usage_stream = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "init",
+            "conversation_id": "conv-ag-2",
+            "init": {"model": "gemini-2.5-pro", "cwd": cwd_str}
+        }),
+        json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-ag-2",
+                "status": "SUCCESS",
+                "response": "ok"
+            }
+        })
+    );
+
+    let settle = |stream: &str, truncated: bool| -> Result<(DispatchUsageSettlement, bool)> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(1000),
+            ..Default::default()
+        })?;
+        let BudgetAdmission::Admitted { reservation, .. } =
+            ledger.reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 50,
+                cost_usd: None,
+            })?
+        else {
+            bail!("expected budget admission")
+        };
+        let mut reservation = DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation,
+            pricing: None,
+            pricing_model: command.model.clone(),
+            state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Antigravity),
+        };
+        let mut run = injected_verified_run_without_journals(&command);
+        run.program_trust = ExternalProgramTrust::ExplicitCustom;
+        run.codex_permissions = None;
+        run.stdout = CapturedOutput::from_captured_bytes_for_test(
+            &crate::process_runner::CapturedBytes::from_bytes_with_truncation_for_test(
+                stream.as_bytes().to_vec(),
+                truncated,
+            ),
+        );
+        run.stdout.target_launch_attempted = true;
+        let completed = external_process_completed(&run, SupervisorRuntime::Antigravity);
+        let settlement = reservation.settle_bound_runtime(&run, &command)?;
+        Ok((settlement, completed))
+    };
+
+    let (ok, ok_completed) = settle(&complete_stream, false)?;
+    assert!(ok_completed);
+    assert_eq!(ok.reliability, DispatchUsageReliability::Reliable);
+    assert_eq!(ok.observed_usage.map(|u| u.total_tokens), Some(25));
+    // `init.model` lacks backend served-model provenance; served model stays unknown.
+    assert_eq!(ok.model, None);
+    let sample = ok
+        .role_sample(AgentRole::Worker, None)
+        .expect("reliable Antigravity role sample");
+    assert_eq!(sample.model, None);
+    // Live invocation telemetry retains the known requested model from the launch
+    // command while leaving served/resolved identity unobserved.
+    let live_record = selection_bridge::record_supervisor_invocation_observation(
+        selection_bridge::LiveInvocationObservation {
+            run_id: "antigravity-telemetry-check",
+            assignment_id: "worker-1",
+            attempt: 1,
+            role: AgentRole::Worker,
+            runtime: SupervisorRuntime::Antigravity,
+            model: command.model.as_deref(),
+            effort: command.reasoning_effort.as_deref(),
+            worktree_id: "worker-1",
+            usage: Some(&sample.usage),
+            duration_ms: Some(100),
+            started_at_unix_millis: 1_000,
+        },
+    )?;
+    assert_eq!(
+        live_record
+            .requested_model
+            .as_ref()
+            .map(crate::optimizer::ids::RuntimeSlug::as_str),
+        Some("gemini-2.5-pro")
+    );
+    assert!(live_record.resolved_model.is_none());
+    selection_bridge::reset_live_switch_cost_session();
+
+    let (missing, missing_completed) = settle(&missing_usage_stream, false)?;
+    assert!(missing_completed);
+    assert_eq!(missing.reliability, DispatchUsageReliability::Missing);
+    assert_eq!(missing.observed_usage, None);
+    assert_eq!(missing.model, None);
+
+    let (trunc, trunc_completed) = settle(&complete_stream, true)?;
+    assert!(!trunc_completed);
+    assert_eq!(trunc.reliability, DispatchUsageReliability::Missing);
+    assert_eq!(trunc.observed_usage, None);
+    assert_eq!(trunc.model, None);
+
+    // Stream identifying a different workspace must never settle as Reliable or attest model.
+    let other_workspace = tempfile::tempdir()?;
+    let wrong_cwd_stream = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "init",
+            "conversation_id": "conv-ag-3",
+            "init": {"model": "gemini-2.5-pro", "cwd": other_workspace.path().to_string_lossy()}
+        }),
+        json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-ag-3",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25}
+            }
+        })
+    );
+    let (wrong_cwd, wrong_cwd_completed) = settle(&wrong_cwd_stream, false)?;
+    assert!(!wrong_cwd_completed);
+    assert_eq!(wrong_cwd.reliability, DispatchUsageReliability::Missing);
+    assert_eq!(wrong_cwd.observed_usage, None);
+    assert_eq!(wrong_cwd.model, None);
+
+    // Stream with a contradicted model must never settle as Reliable or attest model.
+    let contradicted_stream = format!(
+        "{}\n{}\n",
+        json!({
+            "event": "init",
+            "conversation_id": "conv-ag-4",
+            "init": {"model": "gemini-2.5-flash", "cwd": cwd_str}
+        }),
+        json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-ag-4",
+                "status": "SUCCESS",
+                "response": "ok",
+                "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25}
+            }
+        })
+    );
+    let (contradicted, _) = settle(&contradicted_stream, false)?;
+    assert_eq!(contradicted.reliability, DispatchUsageReliability::Missing);
+    assert_eq!(contradicted.observed_usage, None);
+    assert_eq!(contradicted.model, None);
+    Ok(())
 }
 
 #[test]

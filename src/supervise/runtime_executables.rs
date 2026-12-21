@@ -1,7 +1,10 @@
-//! Run-scoped explicit executable bindings for ordinary supervise.
+//! Run-scoped executable bindings for ordinary supervise.
 //! A binding is frozen before reservation, archived as private authenticated
-//! evidence, and copied into assignment threads. Without an opt-in binding,
-//! single-runtime dispatch retains its existing behavior.
+//! evidence, and copied into assignment threads. On Linux, `mars run`
+//! automatically discovers and binds installed, authenticated secondary
+//! runtimes unless restricted with `--only-runtime` or an explicit
+//! `--additional-runtime-bin` allowlist; direct library callers without a
+//! binding retain single-runtime dispatch.
 
 use super::{plan_api, SupervisorRunOptions, SupervisorRuntime};
 use crate::{
@@ -124,10 +127,7 @@ pub(super) fn validate_executable(path: &Path) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(path)?.permissions().mode() & 0o111 == 0 {
-            bail!("runtime executable is not executable: {}", path.display());
-        }
+        crate::external_agent::validate_external_program_identity(path, false)?;
     }
     Ok(())
 }
@@ -161,6 +161,22 @@ pub(crate) fn bind_new(
     Ok(install(Some(bound_from_allowlist(
         &repo, run_id, allowlist,
     ))))
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn bind_allowlist_for_test(
+    repo: &Path,
+    run_id: &RunId,
+    primary_runtime: SupervisorRuntime,
+    primary_executable: &Path,
+    additional: &[(SupervisorRuntime, PathBuf)],
+) -> Result<RuntimeExecutableGuard> {
+    let allowlist = plan_api::freeze_supervise_runtime_allowlist(
+        primary_runtime,
+        primary_executable,
+        additional,
+    )?;
+    Ok(install(Some(bound_from_allowlist(repo, run_id, allowlist))))
 }
 
 /// Restore only from a finalized authenticated run. An unfinished source with
@@ -809,6 +825,47 @@ mod tests {
         assert!(bind_resume(&repo, &run, SupervisorRuntime::Codex, None, &[]).is_err());
         std::fs::rename(repo.join(".mars"), repo.join(".maco"))?;
         assert!(bind_resume(&repo, &run, SupervisorRuntime::Codex, None, &[]).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod executable_validation_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn validate_executable_rejects_group_world_writable_non_executable_and_symlinks() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))?;
+        let canonical_dir = std::fs::canonicalize(temp.path())?;
+        let bin = canonical_dir.join("claude");
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n")?;
+
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        validate_executable(&bin)?;
+
+        // Group-writable and world-writable archived executables must fail closed on resume
+        // even when --runtime-bin is omitted.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775))?;
+        assert!(
+            validate_executable(&bin).is_err(),
+            "group-writable executable must be rejected"
+        );
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o757))?;
+        assert!(
+            validate_executable(&bin).is_err(),
+            "world-writable executable must be rejected"
+        );
+
+        // Non-executable and symlinked paths remain rejected.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644))?;
+        assert!(validate_executable(&bin).is_err());
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        let link = canonical_dir.join("claude-link");
+        symlink(&bin, &link)?;
+        assert!(validate_executable(&link).is_err());
         Ok(())
     }
 }

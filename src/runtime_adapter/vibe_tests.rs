@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    config_document, export_directory, final_assistant_text, immutable_argument_template,
-    parse_outcome, parse_usage, stop_message, validate_model, VibeUsage,
+    config_document, export_directory, extract_read_only_inspected_paths, final_assistant_text,
+    immutable_argument_template, parse_outcome, parse_usage, read_only_argument_template,
+    stop_message, validate_model, verify_read_only_stream, VibeUsage,
 };
 
 const MODEL_A: &str = "deepseek-v4-1-flash-1017";
@@ -600,4 +601,154 @@ fn vibe_stop_message_names_each_limit_outcome_with_the_template_numbers() {
 fn vibe_stop_message_returns_none_for_other_outcomes() {
     assert_eq!(stop_message("finished"), None);
     assert_eq!(stop_message("aborted"), None);
+}
+
+#[test]
+fn vibe_read_only_template_and_stream_verifier_admit_only_read_file() {
+    let template = read_only_argument_template();
+    let enabled_tools: Vec<&str> = template
+        .windows(2)
+        .filter(|pair| pair[0] == "--enabled-tools")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(enabled_tools, vec!["read_file"]);
+    assert!(!template
+        .iter()
+        .any(|arg| arg == "bash" || arg == "write_file"));
+
+    let valid_stream = vibe_stream(&[
+        r#"{"type":"tool_call","name":"read_file","arguments":{"path":"src/lib.rs"}}"#,
+        r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+    ]);
+    let final_text = verify_read_only_stream(&valid_stream).expect("read_file allowed");
+    assert_eq!(final_text, "{\"status\":\"ok\"}");
+
+    for disallowed in ["bash", "write_file", "edit", "search_replace", "task"] {
+        let stream = vibe_stream(&[
+            &format!(r#"{{"type":"tool_call","name":"{disallowed}"}}"#),
+            r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"done"}]}"#,
+        ]);
+        let error = verify_read_only_stream(&stream)
+            .expect_err("disallowed tool in read-only vibe stream must fail");
+        assert!(
+            error.to_string().contains(disallowed),
+            "expected disallowed tool name in error: {error:#}"
+        );
+    }
+
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = outer.path().join("ws");
+    let src_dir = workspace.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let lib_file = src_dir.join("lib.rs");
+    std::fs::write(&lib_file, "pub fn ok() {}\n").unwrap();
+    let errored_file = src_dir.join("errored.rs");
+    std::fs::write(&errored_file, "pub fn err() {}\n").unwrap();
+    let idless_file = src_dir.join("idless.rs");
+    std::fs::write(&idless_file, "pub fn idless() {}\n").unwrap();
+    let unanswered_file = src_dir.join("unanswered.rs");
+    std::fs::write(&unanswered_file, "pub fn pending() {}\n").unwrap();
+    let outside_file = outer.path().join("escape.rs");
+    std::fs::write(&outside_file, "pub fn secret() {}\n").unwrap();
+    let effect_ok_file = src_dir.join("effect_ok.rs");
+    std::fs::write(&effect_ok_file, "pub fn effect_ok() {}\n").unwrap();
+    let effect_name_file = src_dir.join("effect_name.rs");
+    std::fs::write(&effect_name_file, "pub fn effect_name() {}\n").unwrap();
+    let effect_failed_file = src_dir.join("effect_failed.rs");
+    std::fs::write(&effect_failed_file, "pub fn effect_failed() {}\n").unwrap();
+    let effect_running_file = src_dir.join("effect_running.rs");
+    std::fs::write(&effect_running_file, "pub fn effect_running() {}\n").unwrap();
+    let canonical_lib = std::fs::canonicalize(&lib_file).unwrap();
+    let canonical_effect_ok = std::fs::canonicalize(&effect_ok_file).unwrap();
+    let canonical_effect_name = std::fs::canonicalize(&effect_name_file).unwrap();
+
+    // Native Vibe 3.2.3 effect events: file_read/read_file is allowed; shell/file_write/file_edit are refused.
+    let valid_effect_stream = vibe_stream(&[
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/effect_ok.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+    ]);
+    assert_eq!(
+        verify_read_only_stream(&valid_effect_stream).expect("native file_read effect allowed"),
+        "{\"status\":\"ok\"}"
+    );
+    for bad_effect in [
+        r#"{"type":"effect","detail":{"kind":"shell","toolName":"bash","input":{"command":"ls"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_write","toolName":"write_file","input":{"filePath":"out.txt"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","kind":"file_write","path":"out.txt"}"#,
+        r#"{"type":"effect","kind":"file_read","path":"src/lib.rs"}"#,
+        r#"{"type":"effect","kind":null,"detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/lib.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","kind":42,"detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/lib.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","tool_name":"bash","input":{"filePath":"src/lib.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","name":"bash","input":{"filePath":"src/lib.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"message","role":"assistant","content":[{"type":"tool_call","name":"read_file","tool_name":"bash"}]}"#,
+        r#"{"type":"message","role":"assistant","content":[{"type":"tool_call","name":"read_file","toolName":"bash"}]}"#,
+        r#"{"type":"tool_result","id":"c1","name":"bash","is_error":false}"#,
+        r#"{"type":"tool_use","name":"bash"}"#,
+        r#"{"type":"function_call","name":"bash"}"#,
+        r#"{"type":"tool_call","id":"dup_key","name":"bash","name":"read_file"}"#,
+        r#"{"type":"effect","detail":{"toolName":"read_file","input":{"filePath":"src/lib.rs"}},"state":{"status":"completed"}}"#,
+    ] {
+        let stream = vibe_stream(&[
+            bad_effect,
+            r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"done"}]}"#,
+        ]);
+        assert!(
+            verify_read_only_stream(&stream).is_err(),
+            "prohibited or malformed native effect must be refused: {bad_effect}"
+        );
+    }
+
+    let inspected_stream = vibe_stream(&[
+        r#"{"type":"tool_call","id":"c1","name":"read_file","arguments":{"path":"src/lib.rs"}}"#,
+        r#"{"type":"tool_result","id":"c1","is_error":false}"#,
+        r#"{"type":"tool_call","id":"c2","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"c2","is_error":true}"#,
+        r#"{"type":"tool_call","id":"c2b","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"c2b","status":"failed"}"#,
+        r#"{"type":"tool_call","id":"c2c","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"c2c","status":"running"}"#,
+        r#"{"type":"tool_call","id":"c2d","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"c2d","status":null}"#,
+        r#"{"type":"tool_call","id":"c2e","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"c2e","is_error":"true"}"#,
+        r#"{"type":"tool_call","id":"c2f","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"c2f","name":"bash","is_error":false}"#,
+        r#"{"type":"tool_call","id":"dup","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_call","id":"dup","name":"read_file","arguments":{"path":"src/idless.rs"}}"#,
+        r#"{"type":"tool_result","id":"dup","is_error":false}"#,
+        r#"{"type":"tool_call","id":"dup_escape","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_call","id":"dup_escape","name":"read_file","arguments":{"path":"../escape.rs"}}"#,
+        r#"{"type":"tool_result","id":"dup_escape","is_error":false}"#,
+        r#"{"type":"tool_call","id":"post_dup","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"post_dup","is_error":false}"#,
+        r#"{"type":"tool_call","id":"post_dup","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_call","id":"alias_dup","name":"read_file","arguments":{"path":"src/errored.rs"}}"#,
+        r#"{"type":"tool_result","id":"alias_dup","is_error":false}"#,
+        r#"{"type":"tool_result","id":"other","tool_call_id":"alias_dup","is_error":true}"#,
+        r#"{"type":"tool_call","id":"path_conflict","name":"read_file","arguments":{"path":"src/errored.rs","file_path":"src/idless.rs"}}"#,
+        r#"{"type":"tool_result","id":"path_conflict","is_error":false}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/errored.rs","path":"src/idless.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/errored.rs"},"arguments":{"path":"src/idless.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"tool_call","id":"dup_path_key","name":"read_file","arguments":{"path":"src/errored.rs","path":"src/idless.rs"}}"#,
+        r#"{"type":"tool_result","id":"dup_path_key","is_error":false}"#,
+        r#"{"type":"tool_call","id":"c3","name":"read_file","arguments":{"path":"../escape.rs"}}"#,
+        r#"{"type":"tool_result","id":"c3","is_error":false}"#,
+        r#"{"type":"tool_call","name":"read_file","arguments":{"path":"src/idless.rs"}}"#,
+        r#"{"type":"tool_call","id":"c4","name":"read_file","arguments":{"path":"src/unanswered.rs"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/effect_ok.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","name":"read_file","input":{"filePath":"src/effect_name.rs"}},"state":{"status":"completed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/effect_failed.rs"}},"state":{"status":"failed"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/effect_running.rs"}},"state":{"status":"running"}}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"src/effect_running.rs"}},"status":"completed"}"#,
+        r#"{"type":"effect","detail":{"kind":"file_read","toolName":"read_file","input":{"filePath":"../escape.rs"}},"state":{"status":"completed"}}"#,
+    ]);
+    let inspected = extract_read_only_inspected_paths(&inspected_stream, &workspace);
+    assert_eq!(
+        inspected,
+        std::collections::BTreeSet::from([
+            canonical_lib,
+            canonical_effect_ok,
+            canonical_effect_name
+        ])
+    );
 }

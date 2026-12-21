@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::model::{
@@ -32,7 +33,7 @@ pub mod leased_launch;
 pub use leased_launch::{spawn_selected_launch, LeasedChild};
 pub mod launch_lifecycle;
 pub mod observe;
-pub use observe::observe_selected_account;
+pub use observe::{observe_selected_account, observe_selected_account_with_deadline};
 
 pub(crate) mod catalog_refresh;
 pub mod claude_code;
@@ -185,6 +186,13 @@ impl LaunchSpec {
     }
 }
 
+/// Verified active owner `(account_id, account_incarnation)` for an ambient
+/// plan observation.
+pub type AmbientPlanOwner = (String, Option<String>);
+
+/// Ambient plan label paired with its atomically verified active owner.
+pub type AmbientPlanWithOwner = (Option<String>, Option<AmbientPlanOwner>);
+
 /// The contract every managed tool must satisfy.
 ///
 /// Implementations must be side-effect free except in [`activate_account`],
@@ -253,6 +261,13 @@ pub trait ProviderAdapter: Send + Sync {
         Err(Error::NotImplemented("provision_stored_account"))
     }
 
+    /// Validate that a pre-existing unregistered legacy OAuth slot on disk
+    /// contains structurally usable OAuth credential material before legacy
+    /// enrollment promotes it to a `Complete` stored account.
+    fn validate_legacy_oauth_enrollment(&self, _account_id: &str) -> Result<()> {
+        Err(Error::NotImplemented("validate_legacy_oauth_enrollment"))
+    }
+
     /// Read-only refusal/gating hook run before deletion becomes durable.
     ///
     /// A vendor-home implementation may check locks or active sessions, but
@@ -309,16 +324,63 @@ pub trait ProviderAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// Ambient plan label paired with its atomically verified active owner
+    /// `(account_id, account_incarnation)`.
+    ///
+    /// Adapters exposing an ambient plan label must revalidate live identity
+    /// around collection and discard the plan when ownership changes or cannot
+    /// be established.
+    fn ambient_plan_with_owner(&self) -> Result<AmbientPlanWithOwner> {
+        let plan = self.plan_label()?;
+        Ok((plan, None))
+    }
+
     /// Account-scoped quota read. Defaults to the legacy provider-wide hook.
     fn quota_for_account(&self, account: &StoredAccountMetadata) -> Result<Vec<QuotaSnapshot>> {
         let _ = account;
         self.quota()
     }
 
-    /// Account-scoped plan label. Defaults to the legacy provider-wide hook.
+    /// Account-scoped plan label. Fail closed (`Ok(None)`) unless the adapter
+    /// explicitly reads the selected managed account's own metadata rather than
+    /// falling back to the user's ambient home.
     fn plan_label_for_account(&self, account: &StoredAccountMetadata) -> Result<Option<String>> {
         let _ = account;
-        self.plan_label()
+        Ok(None)
+    }
+
+    /// Collect quota snapshots and optional plan label together for a single stored
+    /// account within an optional absolute deadline, avoiding duplicate probes
+    /// and preserving explicit errors from either field.
+    fn quota_and_plan_for_account_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<QuotaSnapshot>, Option<String>)> {
+        let _ = deadline;
+        let snapshots = self.quota_for_account(account)?;
+        if snapshots.is_empty() {
+            return Ok((snapshots, None));
+        }
+        let plan_label = self.plan_label_for_account(account)?;
+        Ok((snapshots, plan_label))
+    }
+
+    /// Observe the exact selected binding within an optional request deadline.
+    ///
+    /// Preserves binding-aware adapter overrides (`observe_account_for_binding`)
+    /// by default; adapters with deadline-bounded probes (such as Codex) override
+    /// this method to honor `deadline` while keeping binding validation intact.
+    fn observe_account_for_binding_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        binding: &SelectedAccountBinding,
+        categories: &BTreeSet<ObserveCategory>,
+        credential_store: Option<&dyn CredentialStore>,
+        deadline: Option<Instant>,
+    ) -> Result<observe::AdapterObservePayload> {
+        let _ = deadline;
+        self.observe_account_for_binding(account, binding, categories, credential_store)
     }
 
     /// Observe the exact selected binding, preserving legacy adapter overrides.
@@ -339,6 +401,18 @@ pub trait ProviderAdapter: Send + Sync {
         categories: &BTreeSet<ObserveCategory>,
         credential_store: Option<&dyn CredentialStore>,
     ) -> Result<observe::AdapterObservePayload> {
+        self.observe_account_with_deadline(account, categories, credential_store, None)
+    }
+
+    /// Read-only observations for one stored account with an optional absolute
+    /// request deadline covering spawning, probing, and cleanup.
+    fn observe_account_with_deadline(
+        &self,
+        account: &StoredAccountMetadata,
+        categories: &BTreeSet<ObserveCategory>,
+        credential_store: Option<&dyn CredentialStore>,
+        deadline: Option<Instant>,
+    ) -> Result<observe::AdapterObservePayload> {
         let mut payload = observe::AdapterObservePayload::empty();
         if categories.contains(&ObserveCategory::Auth) {
             payload.auth = Some(self.observe_auth_for_account(account, credential_store)?);
@@ -347,27 +421,60 @@ pub trait ProviderAdapter: Send + Sync {
             payload.models = Some(self.observe_models_for_account(account)?);
         }
         if categories.contains(&ObserveCategory::Quota) {
-            payload.quota = Some(match self.quota_for_account(account) {
-                Ok(snapshots) if snapshots.is_empty() => CategoryObservation::unknown(),
-                Ok(snapshots) => {
-                    if let Some(message) = observe::invalid_quota_snapshot_message(&snapshots) {
-                        CategoryObservation::failed(ObservationError {
+            const RESPONSE_IO_RESERVE: Duration = Duration::from_millis(350);
+            let probe_deadline = match deadline {
+                Some(deadline) => {
+                    let Some(bounded) = deadline.checked_sub(RESPONSE_IO_RESERVE) else {
+                        payload.quota = Some(CategoryObservation::failed(ObservationError {
                             kind: ObservationErrorKind::Other,
-                            message: message.to_string(),
-                        })
-                    } else {
-                        let plan_label = self.plan_label_for_account(account).unwrap_or(None);
-                        CategoryObservation::observed(QuotaObservation {
-                            snapshots,
-                            plan_label,
-                        })
+                            message: "account observation deadline exceeded".to_string(),
+                        }));
+                        return Ok(payload);
+                    };
+                    if Instant::now() >= bounded {
+                        payload.quota = Some(CategoryObservation::failed(ObservationError {
+                            kind: ObservationErrorKind::Other,
+                            message: "account observation deadline exceeded".to_string(),
+                        }));
+                        return Ok(payload);
                     }
+                    Some(bounded)
                 }
-                Err(Error::NotImplemented(_)) => CategoryObservation::unavailable(),
-                Err(error) => {
-                    CategoryObservation::failed(observe::observation_error_from_core(&error))
-                }
-            });
+                None => None,
+            };
+            payload.quota = Some(
+                match self.quota_and_plan_for_account_with_deadline(account, probe_deadline) {
+                    Ok((snapshots, _)) if snapshots.is_empty() => CategoryObservation::unknown(),
+                    Ok((snapshots, plan_label)) => {
+                        if let Some(message) = observe::invalid_quota_snapshot_message(&snapshots) {
+                            CategoryObservation::failed(ObservationError {
+                                kind: ObservationErrorKind::Other,
+                                message: message.to_string(),
+                            })
+                        } else {
+                            let now = time::OffsetDateTime::now_utc();
+                            let fresh: Vec<QuotaSnapshot> = snapshots
+                                .into_iter()
+                                .filter(|snap| {
+                                    !crate::quota_cache::snapshot_is_expired_at(snap, now)
+                                })
+                                .collect();
+                            if fresh.is_empty() {
+                                CategoryObservation::unknown()
+                            } else {
+                                CategoryObservation::observed(QuotaObservation {
+                                    snapshots: fresh,
+                                    plan_label,
+                                })
+                            }
+                        }
+                    }
+                    Err(Error::NotImplemented(_)) => CategoryObservation::unavailable(),
+                    Err(error) => {
+                        CategoryObservation::failed(observe::observation_error_from_core(&error))
+                    }
+                },
+            );
         }
         Ok(payload)
     }
@@ -505,15 +612,54 @@ pub fn select_launch_account(
     adapter: &dyn ProviderAdapter,
     account_id: &str,
 ) -> Result<()> {
-    let target = registry.complete(adapter.id(), account_id)?;
-    if let Some(current) = registry.selected(adapter.id())? {
+    select_launch_account_fenced(registry, adapter, account_id, None)
+}
+
+/// Validate an environment-driven selection and commit it atomically while
+/// fencing on an optional confirmed `expected_incarnation` so a replacement
+/// occupying the same `account_id` cannot be selected under a stale confirmation.
+pub fn select_launch_account_fenced(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = expected_incarnation {
+        if expected.trim().is_empty() {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+    }
+    let target = match registry.complete(adapter.id(), account_id) {
+        Ok(account) => account,
+        Err(Error::UnknownAccount(_)) if expected_incarnation.is_some() => {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(expected) = expected_incarnation {
+        if target.account_incarnation != expected {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_string(),
+            });
+        }
+    }
+    let (current, initial_revision) = registry.selected_with_revision(adapter.id())?;
+    if let Some(current) = current {
         if current.id != target.id {
             let _validated_current = launch_spec_for(adapter, &current)?;
         }
     }
     let _validated_target = launch_spec_for(adapter, &target)?;
-    let current_revision = registry.selection_revision(adapter.id())?;
-    registry.select_complete_revision(adapter.id(), account_id, Some(current_revision))?;
+    registry.select_complete_fenced(
+        adapter.id(),
+        account_id,
+        Some(target.account_incarnation.as_str()),
+        Some(initial_revision),
+    )?;
     Ok(())
 }
 
@@ -550,7 +696,7 @@ pub fn add_managed_account_for(
             .managed_account_plan()
             .ok_or(Error::NotImplemented("add_managed_account"))?,
     };
-    let account = registry.begin_add(
+    let (account, _pending_lease) = registry.begin_add_with_lease(
         adapter.id(),
         account_id,
         label,
@@ -558,14 +704,14 @@ pub fn add_managed_account_for(
         plan.material,
     )?;
     let provisioned = adapter.provision_stored_account(&account)?;
-    match (plan.material, provisioned) {
+    let secret_to_store = match (plan.material, provisioned) {
         (StoredAccountMaterial::CredentialStore, Some(secret)) => {
-            let store = credential_store.ok_or_else(|| {
-                Error::CredentialStoreUnavailable(
+            if credential_store.is_none() {
+                return Err(Error::CredentialStoreUnavailable(
                     "adding this account requires a credential store".to_string(),
-                )
-            })?;
-            store.put(&SecretRef::for_account(adapter.id(), account_id), &secret)?;
+                ));
+            }
+            Some(secret)
         }
         (StoredAccountMaterial::CredentialStore, None) => {
             return Err(metadata_write_error(
@@ -573,15 +719,32 @@ pub fn add_managed_account_for(
                 "provider did not return required credential material",
             ));
         }
-        (StoredAccountMaterial::VendorHome, None) => {}
+        (StoredAccountMaterial::VendorHome, None) => None,
         (StoredAccountMaterial::VendorHome, Some(_secret)) => {
             return Err(metadata_write_error(
                 adapter.id(),
                 "provider returned credential material for a vendor-home account",
             ));
         }
-    }
-    registry.complete_add(adapter.id(), account_id)
+    };
+    registry.complete_pending_with_commit(
+        adapter.id(),
+        account_id,
+        &account.account_incarnation,
+        plan.auth_kind,
+        plan.material,
+        |_| {
+            if let Some(secret) = secret_to_store.as_ref() {
+                let store = credential_store.ok_or_else(|| {
+                    Error::CredentialStoreUnavailable(
+                        "adding this account requires a credential store".to_string(),
+                    )
+                })?;
+                store.put(&SecretRef::for_account(adapter.id(), account_id), secret)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Complete a pending managed account after provider login succeeded.
@@ -621,27 +784,63 @@ pub fn delete_managed_account(
     account_id: &str,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<()> {
-    let account = registry.account(adapter.id(), account_id)?;
-    let plan = adapter
-        .managed_account_plan_for(account.auth_kind)
-        .ok_or(Error::NotImplemented("delete_managed_account"))?;
-    if account.material != plan.material || account.auth_kind != plan.auth_kind {
-        return Err(metadata_write_error(
-            adapter.id(),
-            "stored account metadata does not match the adapter lifecycle",
-        ));
-    }
-    adapter.validate_stored_account_delete(&account)?;
-    registry.begin_delete(adapter.id(), account_id)?;
-    if account.material == StoredAccountMaterial::CredentialStore {
+    let _ = delete_managed_account_impl(registry, adapter, account_id, None, || {
         let store = credential_store.ok_or_else(|| {
             Error::CredentialStoreUnavailable(
                 "deleting this account requires a credential store".to_string(),
             )
         })?;
-        store.delete(&SecretRef::for_account(adapter.id(), account_id))?;
-    }
-    registry.finish_delete(adapter.id(), account_id)
+        store.delete(&SecretRef::for_account(adapter.id(), account_id))
+    })?;
+    Ok(())
+}
+
+/// Run the provider-neutral delete transaction in one incarnation-fenced locked
+/// registry transaction while retaining vendor homes, loading a credential store
+/// lazily only when needed and returning the deleted account's `account_incarnation`.
+pub fn delete_managed_account_fenced(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+    load_store: impl FnOnce() -> Result<Box<dyn CredentialStore>>,
+) -> Result<String> {
+    delete_managed_account_impl(registry, adapter, account_id, expected_incarnation, || {
+        let store = load_store()?;
+        store.delete(&SecretRef::for_account(adapter.id(), account_id))
+    })
+}
+
+fn delete_managed_account_impl(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    expected_incarnation: Option<&str>,
+    delete_secret: impl FnOnce() -> Result<()>,
+) -> Result<String> {
+    registry.delete_hybrid_under_lock(
+        adapter.id(),
+        account_id,
+        expected_incarnation,
+        |account| {
+            let plan = adapter
+                .managed_account_plan_for(account.auth_kind)
+                .ok_or(Error::NotImplemented("delete_managed_account"))?;
+            if account.material != plan.material || account.auth_kind != plan.auth_kind {
+                return Err(metadata_write_error(
+                    adapter.id(),
+                    "stored account metadata does not match the adapter lifecycle",
+                ));
+            }
+            adapter.validate_stored_account_delete(account)
+        },
+        |account| {
+            if account.material == StoredAccountMaterial::CredentialStore {
+                delete_secret()?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn environment_name_is_safe(name: &str) -> bool {
@@ -729,12 +928,198 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
 }
 
-/// `true` when the named executable resolves on `PATH`.
+/// `true` when the named executable resolves on `PATH` (including `PATHEXT`
+/// extensions such as `.exe` and `.cmd` on Windows).
 pub(crate) fn binary_on_path(binary: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
+    resolve_binary_on_path(binary).is_some()
+}
+
+/// Resolve an executable on `PATH`, honoring `PATHEXT` on Windows.
+pub(crate) fn resolve_binary_on_path(binary: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let pathext = std::env::var_os("PATHEXT");
+    resolve_binary_in_path_list(binary, &path, pathext.as_deref(), cfg!(windows))
+}
+
+fn resolve_binary_in_path_list(
+    binary: &str,
+    path_env: &std::ffi::OsStr,
+    pathext_env: Option<&std::ffi::OsStr>,
+    windows_mode: bool,
+) -> Option<PathBuf> {
+    if binary.is_empty() {
+        return None;
+    }
+    let extensions: Vec<String> = if windows_mode && Path::new(binary).extension().is_none() {
+        let raw = pathext_env
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        raw.split(';')
+            .map(str::trim)
+            .filter(|ext| ext.starts_with('.') && ext.len() > 1)
+            .map(|ext| ext.to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
     };
-    std::env::split_paths(&path).any(|dir| dir.join(binary).is_file())
+
+    for dir in std::env::split_paths(path_env) {
+        if windows_mode && !extensions.is_empty() {
+            for ext in &extensions {
+                let lower = dir.join(format!("{binary}{ext}"));
+                if lower.is_file() {
+                    return Some(lower);
+                }
+                let upper = dir.join(format!("{binary}{}", ext.to_ascii_uppercase()));
+                if upper.is_file() {
+                    return Some(upper);
+                }
+            }
+        }
+        let direct = dir.join(binary);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    None
+}
+
+/// Non-secret opaque observation identity for an unregistered live/ambient
+/// account on disk, shared across account listings, quota snapshots, and plan
+/// ownership so independent UI IPC loads cannot cross-attribute a live switch.
+pub(crate) fn ambient_identity_token(domain: &str, parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"cam-ambient-identity-v1\0");
+    hasher.update(domain.as_bytes());
+    for part in parts {
+        hasher.update(b"\0part:");
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(Sha256::digest(part));
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("ambient:{hex}")
+}
+
+/// One consistent observation of an unregistered legacy disk slot: the exact
+/// credential file bytes read alongside the non-secret filesystem identity
+/// token derived from that same observation.
+pub(crate) struct ObservedLegacySlot {
+    pub(crate) files: Vec<Option<Vec<u8>>>,
+    pub(crate) token: String,
+}
+
+pub(crate) fn observe_legacy_slot_once(
+    dir: &Path,
+    credential_files: &[&str],
+) -> Option<ObservedLegacySlot> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"cam-legacy-slot-v1\0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(dir_meta.dev().to_le_bytes());
+        hasher.update(dir_meta.ino().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        let canonical = std::fs::canonicalize(dir).ok()?;
+        hasher.update(canonical.to_string_lossy().as_bytes());
+        if let Ok(created) = dir_meta.created() {
+            if let Ok(dur) = created.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(dur.as_nanos().to_le_bytes());
+            }
+        }
+        if let Ok(modified) = dir_meta.modified() {
+            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                hasher.update(dur.as_nanos().to_le_bytes());
+            }
+        }
+    }
+
+    let mut files = Vec::with_capacity(credential_files.len());
+    for rel in credential_files {
+        hasher.update(b"\0file:");
+        hasher.update(rel.as_bytes());
+        let file_path = dir.join(rel);
+        match std::fs::symlink_metadata(&file_path) {
+            Ok(link_meta) if !link_meta.file_type().is_symlink() && link_meta.is_file() => {
+                let mut open_options = std::fs::OpenOptions::new();
+                open_options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_options.custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut file = open_options.open(&file_path).ok()?;
+                let fd_meta = file.metadata().ok()?;
+                if !fd_meta.is_file() {
+                    return None;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+                        return None;
+                    }
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).ok()?;
+                hasher.update(b":present:");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    hasher.update(fd_meta.dev().to_le_bytes());
+                    hasher.update(fd_meta.ino().to_le_bytes());
+                }
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                let file_digest = Sha256::digest(&bytes);
+                hasher.update(file_digest);
+                files.push(Some(bytes));
+            }
+            Ok(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(b":absent");
+                files.push(None);
+            }
+            Err(_) => return None,
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(ObservedLegacySlot {
+        files,
+        token: format!("legacy:{hex}"),
+    })
+}
+
+/// Non-secret filesystem identity token for an unregistered legacy disk slot.
+///
+/// Captures both directory identity (`(dev, ino)` on Unix, canonical path and
+/// timestamps elsewhere) and the SHA-256 digests of its credential files without
+/// exposing or retaining secret bytes. Re-evaluated under the registry lock at
+/// deletion time so a deleted-and-recreated legacy slot fails closed with
+/// [`Error::StaleAccount`].
+pub fn legacy_slot_identity_token(dir: &Path, credential_files: &[&str]) -> Option<String> {
+    observe_legacy_slot_once(dir, credential_files).map(|observed| observed.token)
 }
 
 /// Directory that holds one managed account's vendor-issued files.
@@ -743,7 +1128,7 @@ pub(crate) fn binary_on_path(binary: &str) -> bool {
 /// `paths::project_dirs().data_dir()` in production so the identity triple
 /// is never spelled a second time. The live tool home (`~/.codex` and
 /// friends) is not one of these directories.
-pub(crate) fn managed_account_dir(data_dir: &Path, provider_id: &str, account_id: &str) -> PathBuf {
+pub fn managed_account_dir(data_dir: &Path, provider_id: &str, account_id: &str) -> PathBuf {
     data_dir.join("accounts").join(provider_id).join(account_id)
 }
 
@@ -888,5 +1273,333 @@ mod tests {
     #[test]
     fn process_named_is_running_cannot_tell_off_linux() {
         assert!(process_named_is_running("codex").is_err());
+    }
+
+    #[test]
+    fn resolve_binary_in_path_list_honors_windows_pathext_and_unix_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cmd_path = dir.path().join("codex.cmd");
+        std::fs::write(&cmd_path, b"@echo off\r\n").expect("write codex.cmd");
+        let path_env = std::env::join_paths([dir.path()]).expect("join paths");
+
+        assert_eq!(
+            resolve_binary_in_path_list("codex", &path_env, None, false),
+            None,
+            "Unix discovery requires literal name"
+        );
+        assert_eq!(
+            resolve_binary_in_path_list(
+                "codex",
+                &path_env,
+                Some(std::ffi::OsStr::new(".EXE;.CMD")),
+                true,
+            ),
+            Some(cmd_path.clone()),
+            "Windows discovery must find codex.cmd via PATHEXT"
+        );
+
+        // Coexistence with an extensionless POSIX shell shim: Windows must still
+        // select PATHEXT executables (.cmd / .exe) before the extensionless shim.
+        let shim_path = dir.path().join("codex");
+        std::fs::write(&shim_path, b"#!/bin/sh\n").expect("write extensionless codex shim");
+        assert_eq!(
+            resolve_binary_in_path_list("codex", &path_env, None, false),
+            Some(shim_path.clone()),
+            "Unix discovery selects literal codex"
+        );
+        assert_eq!(
+            resolve_binary_in_path_list(
+                "codex",
+                &path_env,
+                Some(std::ffi::OsStr::new(".EXE;.CMD")),
+                true,
+            ),
+            Some(cmd_path),
+            "Windows discovery must select codex.cmd before extensionless codex shim"
+        );
+
+        let exe_bin = dir.path().join("codex.exe");
+        std::fs::write(&exe_bin, b"MZ").expect("write codex.exe");
+        assert_eq!(
+            resolve_binary_in_path_list(
+                "codex",
+                &path_env,
+                Some(std::ffi::OsStr::new(".EXE;.CMD")),
+                true,
+            ),
+            Some(exe_bin),
+            "Windows discovery must honor PATHEXT precedence (.exe before .cmd and extensionless shim)"
+        );
+        assert_eq!(
+            resolve_binary_in_path_list("codex", &path_env, None, false),
+            Some(shim_path),
+            "Unix discovery continues to resolve literal codex when all three files coexist"
+        );
+    }
+
+    #[test]
+    fn select_launch_account_fenced_rejects_concurrent_selection_change_during_validation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RacingValidationAdapter {
+            registry_path: PathBuf,
+            switched: AtomicBool,
+        }
+        impl ProviderAdapter for RacingValidationAdapter {
+            fn id(&self) -> &'static str {
+                "race-provider"
+            }
+            fn activation_mechanism(&self) -> ActivationMechanism {
+                ActivationMechanism::LaunchEnvironment
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Installed
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+                if account.id == "acct-a" && !self.switched.swap(true, Ordering::SeqCst) {
+                    // Simulate another actor changing selection from A -> C while A is being validated.
+                    let reg = StoredAccountRegistry::new(self.registry_path.clone());
+                    reg.select_complete("race-provider", "acct-c")
+                        .expect("concurrent select c");
+                }
+                let cwd = std::env::current_dir().expect("cwd");
+                Ok(LaunchSpec::new("echo").current_dir(cwd))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg_path = dir.path().join("stored-accounts.json");
+        let registry = StoredAccountRegistry::new(reg_path.clone());
+        for id in ["acct-a", "acct-b", "acct-c"] {
+            registry
+                .begin_add(
+                    "race-provider",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            registry
+                .complete_add("race-provider", id)
+                .expect("complete");
+        }
+        registry
+            .select_complete("race-provider", "acct-a")
+            .expect("select a");
+        let inc_b = registry
+            .account("race-provider", "acct-b")
+            .expect("acct b")
+            .account_incarnation;
+
+        let adapter = RacingValidationAdapter {
+            registry_path: reg_path,
+            switched: AtomicBool::new(false),
+        };
+        let err = select_launch_account_fenced(&registry, &adapter, "acct-b", Some(&inc_b))
+            .expect_err("concurrent selection change during validation must fail closed");
+        assert!(
+            matches!(err, Error::StaleSelection { .. }),
+            "expected StaleSelection, got {err:?}"
+        );
+        // Selection must remain at `acct-c`, never silently overwritten without validating C.
+        let selected = registry
+            .selected("race-provider")
+            .expect("selected")
+            .expect("some");
+        assert_eq!(selected.id, "acct-c");
+    }
+
+    #[test]
+    fn select_launch_account_fenced_with_none_incarnation_rejects_target_replacement_during_validation(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TargetReplacingAdapter {
+            registry_path: PathBuf,
+            replaced: AtomicBool,
+        }
+        impl ProviderAdapter for TargetReplacingAdapter {
+            fn id(&self) -> &'static str {
+                "replace-provider"
+            }
+            fn activation_mechanism(&self) -> ActivationMechanism {
+                ActivationMechanism::LaunchEnvironment
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Installed
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn launch_spec(&self, account: &StoredAccountMetadata) -> Result<LaunchSpec> {
+                if account.id == "acct-b" && !self.replaced.swap(true, Ordering::SeqCst) {
+                    // Delete and recreate unselected `acct-b` during validation so the
+                    // provider's selection_revision remains unchanged while `acct-b`
+                    // receives a brand-new unvalidated incarnation.
+                    let reg = StoredAccountRegistry::new(self.registry_path.clone());
+                    reg.begin_delete("replace-provider", "acct-b")
+                        .expect("begin delete old acct-b");
+                    reg.finish_delete("replace-provider", "acct-b")
+                        .expect("finish delete old acct-b");
+                    reg.begin_add(
+                        "replace-provider",
+                        "acct-b",
+                        "acct-b-replacement",
+                        AuthKind::OAuth,
+                        StoredAccountMaterial::VendorHome,
+                    )
+                    .expect("re-add acct-b");
+                    reg.complete_add("replace-provider", "acct-b")
+                        .expect("complete replacement acct-b");
+                }
+                let cwd = std::env::current_dir().expect("cwd");
+                Ok(LaunchSpec::new("echo").current_dir(cwd))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg_path = dir.path().join("stored-accounts.json");
+        let registry = StoredAccountRegistry::new(reg_path.clone());
+        for id in ["acct-a", "acct-b"] {
+            registry
+                .begin_add(
+                    "replace-provider",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            registry
+                .complete_add("replace-provider", id)
+                .expect("complete");
+        }
+        registry
+            .select_complete("replace-provider", "acct-a")
+            .expect("select a");
+
+        let adapter = TargetReplacingAdapter {
+            registry_path: reg_path,
+            replaced: AtomicBool::new(false),
+        };
+        let err = select_launch_account_fenced(&registry, &adapter, "acct-b", None).expect_err(
+            "target replacement during validation must fail even when expected_incarnation is None",
+        );
+        assert!(
+            matches!(err, Error::StaleAccount { ref account_id } if account_id == "acct-b"),
+            "expected StaleAccount for acct-b, got {err:?}"
+        );
+        let selected = registry
+            .selected("replace-provider")
+            .expect("selected")
+            .expect("some");
+        assert_eq!(selected.id, "acct-a");
+    }
+
+    #[test]
+    fn observe_account_quota_filters_expired_and_stale_resetless_snapshots_to_unknown() {
+        use crate::account_authority::ObservationOutcome;
+        use crate::model::QuotaSource;
+        use time::format_description::well_known::Rfc3339;
+        use time::{Duration as TimeDuration, OffsetDateTime};
+
+        struct ExpiredQuotaAdapter;
+        impl ProviderAdapter for ExpiredQuotaAdapter {
+            fn id(&self) -> &'static str {
+                "expired-quota-provider"
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> InstallState {
+                InstallState::Unknown
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn quota_for_account(
+                &self,
+                account: &StoredAccountMetadata,
+            ) -> Result<Vec<QuotaSnapshot>> {
+                let now = OffsetDateTime::now_utc();
+                let expired_reset = (now - TimeDuration::seconds(30))
+                    .format(&Rfc3339)
+                    .expect("fmt");
+                let old_captured = (now - TimeDuration::minutes(20))
+                    .format(&Rfc3339)
+                    .expect("fmt");
+                let recent_captured = (now - TimeDuration::minutes(1))
+                    .format(&Rfc3339)
+                    .expect("fmt");
+                Ok(vec![
+                    QuotaSnapshot {
+                        account_id: account.id.clone(),
+                        model: None,
+                        utilization: 0.9,
+                        window_label: Some("5h".to_owned()),
+                        resets_at: Some(expired_reset),
+                        captured_at: recent_captured,
+                        source: QuotaSource::Api,
+                        account_incarnation: Some(account.account_incarnation.clone()),
+                    },
+                    QuotaSnapshot {
+                        account_id: account.id.clone(),
+                        model: None,
+                        utilization: 0.8,
+                        window_label: Some("requests".to_owned()),
+                        resets_at: None,
+                        captured_at: old_captured,
+                        source: QuotaSource::Header,
+                        account_incarnation: Some(account.account_incarnation.clone()),
+                    },
+                ])
+            }
+        }
+
+        let account = StoredAccountMetadata {
+            id: "work".to_owned(),
+            provider_id: "expired-quota-provider".to_owned(),
+            label: "Work".to_owned(),
+            auth_kind: AuthKind::OAuth,
+            material: StoredAccountMaterial::VendorHome,
+            state: StoredAccountState::Complete,
+            is_selected: true,
+            account_incarnation: "inc-1".to_owned(),
+        };
+        let categories = BTreeSet::from([ObserveCategory::Quota]);
+        let payload = ExpiredQuotaAdapter
+            .observe_account(&account, &categories, None)
+            .expect("observe");
+        let quota = payload.quota.expect("quota category");
+        assert_eq!(quota.outcome, ObservationOutcome::Unknown);
+        assert!(quota.content.is_none());
     }
 }

@@ -2842,6 +2842,23 @@ fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritab
                 .is_err(),
             "the journal carrier parent must remain nonwritable"
         );
+        assert!(
+            fs::read_link("/proc/self/exe").is_ok()
+                && fs::read_dir("/proc/self/fd").is_ok()
+                && fs::read_dir("/proc/self/fdinfo").is_ok(),
+            "nested Codex profile must keep /proc/self/{{exe,fd,fdinfo}} readable"
+        );
+        assert!(
+            OpenOptions::new()
+                .write(true)
+                .open("/proc/sys/kernel/hostname")
+                .is_err(),
+            "outer ProtectKernelTunables must keep /proc/sys nonwritable"
+        );
+        assert!(
+            File::open("/proc/kmsg").is_err(),
+            "outer ProtectKernelLogs must keep /proc/kmsg unreadable"
+        );
         return;
     }
 
@@ -2891,7 +2908,7 @@ fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritab
     .expect("trusted Codex executable");
     let test_binary = env::current_exe().expect("current test executable");
     let filesystem_permissions = format!(
-        "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"write\"}},{}=\"write\",{}=\"read\"}}",
+        "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"write\"}},\"/proc\"=\"read\",{}=\"write\",{}=\"read\"}}",
         toml_test_string(&journal_parent),
         toml_test_string(&test_binary)
     );

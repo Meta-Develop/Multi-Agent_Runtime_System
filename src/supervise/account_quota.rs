@@ -356,7 +356,7 @@ impl SharedAccountDispatch {
         );
     }
 
-    fn constrain_weekly_pools(
+    pub(super) fn constrain_weekly_pools(
         &self,
         pools: &mut [crate::selection::RuntimePoolState],
         quota_source: Option<&crate::optimizer::quota_pools::PoolReference>,

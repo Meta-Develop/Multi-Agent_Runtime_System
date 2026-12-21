@@ -15,7 +15,12 @@ pub(super) fn validate_researcher_assignment(assignment: &OrchestratorAssignment
     if assignment.runtime.is_some_and(|runtime| {
         !matches!(
             runtime,
-            SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli | SupervisorRuntime::DeepSeek
+            SupervisorRuntime::Codex
+                | SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::DeepSeek
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
         )
     }) {
         bail!("researcher requires a supported strict Linux read-only runtime");
@@ -30,7 +35,12 @@ pub(super) fn configure_researcher_command(
     if !cfg!(target_os = "linux")
         || !matches!(
             runtime,
-            SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli | SupervisorRuntime::DeepSeek
+            SupervisorRuntime::Codex
+                | SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::DeepSeek
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
         )
     {
         bail!("researcher requires a supported strict Linux read-only runtime");
@@ -618,6 +628,8 @@ mod tests {
             configure_researcher_command(gemini(), SupervisorRuntime::GeminiCli);
         let configured_deepseek =
             configure_researcher_command(command(), SupervisorRuntime::DeepSeek);
+        let configured_antigravity =
+            configure_researcher_command(command(), SupervisorRuntime::Antigravity);
         let configured = configure_researcher_command(command(), SupervisorRuntime::Codex);
         if cfg!(target_os = "linux") {
             let configured_deepseek = configured_deepseek?;
@@ -628,6 +640,19 @@ mod tests {
             let wrong_role =
                 command().with_agent_lifecycle(".", "worker", "research-run", "research");
             assert!(configure_researcher_command(wrong_role, SupervisorRuntime::DeepSeek).is_err());
+            let configured_antigravity = configured_antigravity?;
+            assert_eq!(
+                configured_antigravity.workspace_access,
+                WorkspaceAccess::ReadOnly
+            );
+            assert!(configured_antigravity
+                .worktree_control_exceptions
+                .is_empty());
+            let wrong_role =
+                command().with_agent_lifecycle(".", "worker", "research-run", "research");
+            assert!(
+                configure_researcher_command(wrong_role, SupervisorRuntime::Antigravity).is_err()
+            );
             let configured_gemini = configured_gemini?;
             assert_eq!(
                 configured_gemini.workspace_access,
@@ -649,8 +674,21 @@ mod tests {
         } else {
             assert!(configured_gemini.is_err());
             assert!(configured_deepseek.is_err());
+            assert!(configured_antigravity.is_err());
             assert!(configured.is_err());
         }
+        let mut antigravity_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "antigravity-researcher",
+            "phase": "execution",
+            "role": "researcher",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_researcher",
+            "runtime": "antigravity",
+            "worker_assignments": []
+        }))?;
+        validate_researcher_assignment(&antigravity_assignment)?;
+        antigravity_assignment.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        assert!(validate_researcher_assignment(&antigravity_assignment).is_err());
         Ok(())
     }
 

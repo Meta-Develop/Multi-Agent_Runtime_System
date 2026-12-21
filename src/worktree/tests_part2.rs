@@ -3032,6 +3032,24 @@
             .expect("staging root");
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
         let lock = store.lock().expect("lock");
+        let commit = repo.find_commit(oid).expect("commit");
+        let unique_token = "mars-branch-incarnation:1:test-agent-crash";
+        let _branch = create_branch_with_unique_reflog(
+            &repo,
+            "mars/agent-crash",
+            &commit,
+            Some(unique_token),
+        )
+        .expect("create branch before crash");
+        let created_stamp =
+            capture_loose_branch_ref_stamp(&repo, "mars/agent-crash").expect("branch stamp");
+        let created_reflog = capture_branch_creation_reflog_entry_for_token(
+            &repo,
+            "mars/agent-crash",
+            oid,
+            unique_token,
+        )
+        .expect("branch reflog");
         let mut registry = store.load(&lock).expect("registry");
         let name = "agent-crash".to_string();
         registry.operations.insert(
@@ -3055,6 +3073,8 @@
                 branch_preexisting_oid: None,
                 branch_ownership: ManagedBranchOwnership::CreatedByMars,
                 owned_branch_oid: Some(oid.to_string()),
+                created_branch_ref_stamp: created_stamp,
+                created_branch_reflog_first_line: created_reflog,
                 binding: None,
                 delete_branch: false,
                 force: false,
@@ -3068,9 +3088,6 @@
             },
         );
         store.save(&lock, &mut registry).expect("save prepare");
-        let commit = repo.find_commit(oid).expect("commit");
-        repo.branch("mars/agent-crash", &commit, false)
-            .expect("create branch before crash");
 
         recover_pending_operations(&repo, &store, &lock, &mut registry).expect("recover create");
         assert!(registry.operations.is_empty());
@@ -3124,6 +3141,8 @@
                 branch_preexisting_oid: None,
                 branch_ownership: ManagedBranchOwnership::Unknown,
                 owned_branch_oid: None,
+                created_branch_ref_stamp: None,
+                created_branch_reflog_first_line: None,
                 binding: None,
                 delete_branch: false,
                 force: true,
@@ -3190,6 +3209,8 @@
                     branch_preexisting_oid: None,
                     branch_ownership: ManagedBranchOwnership::Unknown,
                     owned_branch_oid: None,
+                    created_branch_ref_stamp: None,
+                    created_branch_reflog_first_line: None,
                     binding: None,
                     delete_branch: false,
                     force: true,
@@ -3254,6 +3275,8 @@
                 branch_preexisting_oid: None,
                 branch_ownership: ManagedBranchOwnership::Unknown,
                 owned_branch_oid: None,
+                created_branch_ref_stamp: None,
+                created_branch_reflog_first_line: None,
                 binding: None,
                 delete_branch: false,
                 force: false,
@@ -3672,6 +3695,8 @@
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::Unknown,
             owned_branch_oid: None,
+            created_branch_ref_stamp: None,
+            created_branch_reflog_first_line: None,
             binding: None,
             delete_branch: false,
             force: false,
@@ -3784,6 +3809,8 @@
                 owned_branch_oid: binding
                     .branch_created_by_mars
                     .then(|| binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
                 binding: Some(binding.clone()),
                 delete_branch: true,
                 force: true,
@@ -4149,6 +4176,8 @@
                 owned_branch_oid: binding
                     .branch_created_by_mars
                     .then(|| binding.created_branch_oid.clone()),
+                created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+                created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
                 binding: Some(binding.clone()),
                 delete_branch: true,
                 force: true,

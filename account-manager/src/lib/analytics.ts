@@ -1,3 +1,7 @@
+import {
+  normalizeRegisteredIncarnation,
+  snapshotExpiryMs,
+} from '@/lib/quotaExpiry'
 import type { SessionRun } from '@/lib/sessions'
 import type { ProviderId, ProviderQuotaList } from '@/types'
 
@@ -67,6 +71,9 @@ export interface ReviewOutcomeBreakdown {
 export interface QuotaUtilizationEntry {
   key: string
   providerId: ProviderId
+  accountId: string
+  accountIncarnation: string | null
+  incarnationTag: string | null
   planLabel: string | null
   model: string | null
   windowLabel: string | null
@@ -408,8 +415,17 @@ export function computeRunAndReviewOutcomes(runs: readonly SessionRun[]): {
  * Project provider quota lists into sorted utilization bars plus honest
  * `no-signal` and `failed` provider notices.
  */
+/**
+ * Summarize provider quota lists into sortable utilization entries and explicit
+ * no-signal / failed diagnostics without fabricating zero-usage bars.
+ *
+ * Excludes expired or out-of-range snapshots (`FR-5`, `NFR-8`), distinguishes
+ * entries by `(providerId, accountId, accountIncarnation, model, window)`, and
+ * attaches `planLabel` only to its verified owner account.
+ */
 export function computeQuotaUtilizationSummary(
   quotaLists: readonly ProviderQuotaList[],
+  nowMs = Date.now(),
 ): QuotaUtilizationSummary {
   const entries: QuotaUtilizationEntry[] = []
   const issues: ProviderQuotaIssue[] = []
@@ -431,16 +447,64 @@ export function computeQuotaUtilizationSummary(
       })
       continue
     }
-    provider.snapshots.forEach((snap, idx) => {
-      const clamped = Number.isFinite(snap.utilization)
-        ? Math.max(0, Math.min(1, snap.utilization))
-        : 0
-      const usedPercent = Math.round(clamped * 1000) / 10
+    const freshSnapshots = provider.snapshots.filter((snap) => {
+      if (
+        !Number.isFinite(snap.utilization) ||
+        snap.utilization < 0 ||
+        snap.utilization > 1
+      ) {
+        return false
+      }
+      const expiryMs = snapshotExpiryMs(snap)
+      return Number.isFinite(expiryMs) && expiryMs > nowMs
+    })
+    const distinctOwners = new Set(
+      provider.snapshots.map(
+        (snap) =>
+          `${snap.accountId}\0${normalizeRegisteredIncarnation(snap.accountIncarnation) ?? ''}`,
+      ),
+    )
+    const planOwnerInc = normalizeRegisteredIncarnation(
+      provider.planAccountIncarnation,
+    )
+    const incarnationsByAccount = new Map<string, Set<string | null>>()
+    for (const snap of freshSnapshots) {
+      const snapInc = normalizeRegisteredIncarnation(snap.accountIncarnation)
+      const set = incarnationsByAccount.get(snap.accountId) ?? new Set()
+      set.add(snapInc)
+      incarnationsByAccount.set(snap.accountId, set)
+    }
+    const tagsByAccount = new Map<string, Map<string | null, string>>()
+    for (const [accountId, incSet] of incarnationsByAccount.entries()) {
+      if (incSet.size > 1) {
+        tagsByAccount.set(accountId, buildIncarnationTags(incSet))
+      }
+    }
+    freshSnapshots.forEach((snap, idx) => {
+      const snapInc = normalizeRegisteredIncarnation(snap.accountIncarnation)
+      const incarnationTag =
+        tagsByAccount.get(snap.accountId)?.get(snapInc) ?? null
+      const planLabel =
+        provider.planLabel === null
+          ? null
+          : provider.planAccountId !== undefined &&
+              provider.planAccountId !== null
+            ? snap.accountId === provider.planAccountId &&
+              snapInc === planOwnerInc
+              ? provider.planLabel
+              : null
+            : snapInc === null && distinctOwners.size === 1
+              ? provider.planLabel
+              : null
+      const usedPercent = Math.round(snap.utilization * 1000) / 10
       const remainingPercent = Math.round((100 - usedPercent) * 10) / 10
       entries.push({
-        key: `${provider.providerId}:${snap.model ?? 'default'}:${snap.windowLabel ?? idx}`,
+        key: `${provider.providerId}:${snap.accountId}:${snapInc ?? 'ambient'}:${snap.model ?? 'default'}:${snap.windowLabel ?? idx}:${idx}`,
         providerId: provider.providerId,
-        planLabel: provider.planLabel,
+        accountId: snap.accountId,
+        accountIncarnation: snapInc,
+        incarnationTag,
+        planLabel,
         model: snap.model,
         windowLabel: snap.windowLabel,
         usedPercent,
@@ -472,6 +536,43 @@ export function computeQuotaUtilizationSummary(
   })
 
   return { entries, issues }
+}
+
+function formatShortIncarnation(incarnation: string | null): string {
+  if (incarnation === null) return 'unregistered'
+  for (const prefix of ['legacy:', 'ambient:']) {
+    if (incarnation.startsWith(prefix)) {
+      const rest = incarnation.slice(prefix.length)
+      return `${prefix}${rest.slice(0, 8)}`
+    }
+  }
+  return incarnation.length <= 12
+    ? `#${incarnation}`
+    : `#${incarnation.slice(0, 8)}`
+}
+
+function buildIncarnationTags(
+  incarnations: ReadonlySet<string | null>,
+): Map<string | null, string> {
+  const tags = new Map<string | null, string>()
+  const counts = new Map<string, number>()
+  for (const inc of incarnations) {
+    const tag = formatShortIncarnation(inc)
+    tags.set(inc, tag)
+    counts.set(tag, (counts.get(tag) ?? 0) + 1)
+  }
+  // Disambiguate any prefix collision with a short non-secret tail slice.
+  for (const inc of incarnations) {
+    const current = tags.get(inc)
+    if (
+      inc !== null &&
+      current !== undefined &&
+      (counts.get(current) ?? 0) > 1
+    ) {
+      tags.set(inc, `#${inc.slice(0, 6)}…${inc.slice(-4)}`)
+    }
+  }
+  return tags
 }
 
 /**

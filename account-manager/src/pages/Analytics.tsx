@@ -9,6 +9,7 @@ import {
   computeRunAndReviewOutcomes,
   computeRuntimeSelectionShare,
 } from '@/lib/analytics'
+import { useQuotaListsExpiryClock } from '@/lib/quotaExpiry'
 import {
   discoverSessionRoutes,
   sessionRequest,
@@ -149,7 +150,8 @@ export default function Analytics() {
   const costSummary = computeCostAndTokenSummary(runs)
   const { runs: runOutcomes, reviews: reviewOutcomes } =
     computeRunAndReviewOutcomes(runs)
-  const quotaSummary = computeQuotaUtilizationSummary(quota)
+  const quotaNowMs = useQuotaListsExpiryClock(quota)
+  const quotaSummary = computeQuotaUtilizationSummary(quota, quotaNowMs)
 
   const hasObservedRuns = !runsLoading && runSource.kind !== 'unavailable'
 
@@ -628,7 +630,10 @@ export default function Analytics() {
                   <li key={entry.key} className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-medium text-ink">
-                        {entry.providerId}
+                        {entry.providerId} · {entry.accountId}
+                        {entry.incarnationTag
+                          ? ` (${entry.incarnationTag})`
+                          : ''}
                         {entry.planLabel ? ` · ${entry.planLabel}` : ''}
                         {entry.model ? ` · ${entry.model}` : ''}
                         {entry.windowLabel ? ` (${entry.windowLabel})` : ''}
@@ -643,7 +648,16 @@ export default function Analytics() {
                     </div>
                     <div
                       role="progressbar"
-                      aria-label={`${entry.providerId} quota utilization`}
+                      aria-label={[
+                        entry.providerId,
+                        entry.accountId,
+                        entry.incarnationTag,
+                        entry.model,
+                        entry.windowLabel,
+                        'quota utilization',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                       aria-valuenow={entry.usedPercent}
                       aria-valuemin={0}
                       aria-valuemax={100}
