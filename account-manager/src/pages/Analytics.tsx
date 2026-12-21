@@ -522,10 +522,10 @@ export default function Analytics() {
             </p>
           ) : (
             <div className="mt-4 space-y-4">
-              <dl className="grid grid-cols-2 gap-2 text-xs">
-                <div className="rounded border border-border-subtle bg-surface px-3 py-2">
+              <dl className="grid gap-2 text-xs sm:grid-cols-2">
+                <div className="min-w-0 rounded border border-border-subtle bg-surface px-3 py-2">
                   <dt className="text-ink-muted">Observed Cost (USD)</dt>
-                  <dd className="mt-0.5 font-mono text-base font-semibold text-ink">
+                  <dd className="mt-0.5 break-all font-mono text-base font-semibold text-ink">
                     {costSummary.totalCostUsd !== null
                       ? formatUsd(costSummary.totalCostUsd)
                       : 'Unavailable'}
@@ -535,9 +535,9 @@ export default function Analytics() {
                     run(s) observed
                   </p>
                 </div>
-                <div className="rounded border border-border-subtle bg-surface px-3 py-2">
+                <div className="min-w-0 rounded border border-border-subtle bg-surface px-3 py-2">
                   <dt className="text-ink-muted">Observed Tokens</dt>
-                  <dd className="mt-0.5 font-mono text-base font-semibold text-ink">
+                  <dd className="mt-0.5 break-all font-mono text-base font-semibold text-ink">
                     {costSummary.totalTokens !== null
                       ? costSummary.totalTokens.toLocaleString('en-US')
                       : 'Unavailable'}
@@ -564,12 +564,12 @@ export default function Analytics() {
                     {costSummary.roleBreakdown.map((role) => (
                       <li
                         key={role.role}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded bg-surface px-2.5 py-1.5"
+                        className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded bg-surface px-2.5 py-1.5"
                       >
                         <span className="font-mono font-medium text-ink">
                           {role.role}
                         </span>
-                        <span className="font-mono text-ink-muted">
+                        <span className="min-w-0 break-all font-mono text-ink-muted">
                           {role.totalCostUsd !== null
                             ? formatUsd(role.totalCostUsd)
                             : 'cost n/a'}{' '}
