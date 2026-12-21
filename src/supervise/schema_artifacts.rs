@@ -763,6 +763,14 @@ fn supervisor_report_properties_value(run_lifecycle: &str) -> serde_json::Value 
               "items": supervisor_final_decomposition_completion_object_schema_value()
           },
           "generated_follow_up_tasks": generated_follow_up_tasks_schema_value(),
+          "escalation_records": {
+              "type": "array",
+              "items": escalation_record_schema_value()
+          },
+          "plan_revisions": {
+              "type": "array",
+              "items": plan_revision_schema_value()
+          },
           "assignment_traceability": {
               "type": "array",
               "items": assignment_traceability_schema_value()
@@ -2467,6 +2475,10 @@ fn orchestrator_report_schema_value_with_decomposition(
             "files_changed": {"type": "array", "items": {"type": "string"}},
             "validation_results": {"type": "array", "items": validation_result_schema_value()},
             "findings": {"type": "array", "items": finding_schema_value()},
+            "escalation_proposals": {
+                "type": "array",
+                "items": escalation_proposal_schema_value()
+            },
             "field_guide_entries": field_guide_entries_schema_value(),
             "worker_reports": {"type": "array", "items": worker_report_schema},
             "audit_reports": {"type": "array", "items": auditor_report_schema_value()},
@@ -3888,6 +3900,10 @@ pub(super) fn auditor_report_schema_value() -> serde_json::Value {
             "environment_failures": {"type": "array", "items": environment_failure_schema_value()},
             "validation_results": {"type": "array", "items": validation_result_schema_value()},
             "findings": {"type": "array", "items": finding_schema_value()},
+            "escalation_proposals": {
+                "type": "array",
+                "items": escalation_proposal_schema_value()
+            },
             "rejection_kind": {
                 "type": ["string", "null"],
                 "enum": ["implementation_defect", "evidence_quality", null]
@@ -3979,6 +3995,10 @@ fn worker_report_schema_value_with_decomposition(
             "files_changed": {"type": "array", "items": {"type": "string"}},
             "validation_results": {"type": "array", "items": validation_result_schema_value()},
             "findings": {"type": "array", "items": finding_schema_value()},
+            "escalation_proposals": {
+                "type": "array",
+                "items": escalation_proposal_schema_value()
+            },
             "field_guide_entries": field_guide_entries_schema_value(),
             "bloated_file_flags": {
                 "type": "array",
@@ -3995,6 +4015,152 @@ fn worker_report_schema_value_with_decomposition(
             "next_safe_action": {"type": "string"}
         },
         "allOf": [environment_failure_outcome_schema_value()]
+    })
+}
+
+fn escalation_proposal_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "proposal_id",
+            "origin_assignment_id",
+            "origin_role",
+            "kind",
+            "summary",
+            "evidence",
+            "suggested_paths",
+            "blocking"
+        ],
+        "properties": {
+            "proposal_id": {"type": "string", "minLength": 1},
+            "origin_assignment_id": {"type": "string", "minLength": 1},
+            "origin_role": agent_role_schema_value(),
+            "kind": {
+                "type": "string",
+                "enum": [
+                    "new_domain_needed",
+                    "scope_expansion",
+                    "architecture_conflict",
+                    "human_decision_required"
+                ]
+            },
+            "summary": {"type": "string", "minLength": 1},
+            "evidence": {"type": "array", "items": {"type": "string"}},
+            "suggested_paths": {"type": "array", "items": {"type": "string"}},
+            "blocking": {"type": "boolean"}
+        }
+    })
+}
+
+fn escalation_disposition_state_schema_value() -> serde_json::Value {
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status"],
+                "properties": {
+                    "status": {"type": "string", "const": "pending"}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "replan_round", "spawned_assignment_ids"],
+                "properties": {
+                    "status": {"type": "string", "const": "approved_replan"},
+                    "replan_round": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "spawned_assignment_ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1}
+                    }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "question"],
+                "properties": {
+                    "status": {"type": "string", "const": "awaiting_human"},
+                    "question": {"type": "string", "minLength": 1}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "rationale"],
+                "properties": {
+                    "status": {"type": "string", "const": "rejected"},
+                    "rationale": {"type": "string", "minLength": 1}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "resolution_summary", "resolved_by_assignment_ids"],
+                "properties": {
+                    "status": {"type": "string", "const": "resolved"},
+                    "resolution_summary": {"type": "string", "minLength": 1},
+                    "resolved_by_assignment_ids": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1}
+                    }
+                }
+            }
+        ]
+    })
+}
+
+fn escalation_record_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["proposal", "state"],
+        "properties": {
+            "proposal": escalation_proposal_schema_value(),
+            "state": escalation_disposition_state_schema_value()
+        }
+    })
+}
+
+fn plan_revision_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "revision",
+            "trigger_proposal_ids",
+            "added_o1_assignment_ids",
+            "rationale"
+        ],
+        "properties": {
+            "revision": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+            "trigger_proposal_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1}
+            },
+            "added_o1_assignment_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1}
+            },
+            "added_dependency_edges": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "prefixItems": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "string", "minLength": 1}
+                    ],
+                    "minItems": 2,
+                    "maxItems": 2
+                }
+            },
+            "rationale": {"type": "string", "minLength": 1}
+        }
     })
 }
 
@@ -5653,6 +5819,7 @@ mod selection_schema_tests {
             message: Some("representative failure".to_string()),
         };
         let worker_report = WorkerReport {
+            escalation_proposals: Vec::new(),
             id: "worker-schema".to_string(),
             role: AgentRole::Worker,
             assignment_kind: AssignmentKind::Ordinary,
@@ -5678,6 +5845,7 @@ mod selection_schema_tests {
             next_safe_action: "correct the environment".to_string(),
         };
         let auditor_report = AuditorReport {
+            escalation_proposals: Vec::new(),
             id: "auditor-schema".to_string(),
             role: AgentRole::Auditor,
             reviewed_worker_ids: vec![worker_report.id.clone()],

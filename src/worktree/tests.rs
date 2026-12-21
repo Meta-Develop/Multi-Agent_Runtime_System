@@ -1846,6 +1846,8 @@ fn pending_inspection_is_read_only_and_force_cleanup_is_explicit() {
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::Unknown,
             owned_branch_oid: None,
+            created_branch_ref_stamp: None,
+            created_branch_reflog_first_line: None,
             binding: None,
             delete_branch: false,
             force: false,
@@ -4978,6 +4980,7 @@ fn explicit_force_remove_recovery_still_refuses_live_or_unknown_target() {
     let manager = WorktreeManager::new(&repo_path);
     let created = create_gc_worktree(&manager, "recovery-live", &worktree_root);
     fs::create_dir_all(created.path.join("target/debug")).expect("target");
+    let _ = SyncStore::open(&repo_path).expect("sync store");
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
     let lock = store.lock().expect("lock");
     let mut registry = store.load(&lock).expect("registry");
@@ -5050,6 +5053,7 @@ fn remove_prepared_gc_recovery_refuses_changed_dirtiness_snapshot() {
     let manager = WorktreeManager::new(&repo_path);
     let created = create_gc_worktree(&manager, "recovery-dirty", &worktree_root);
     fs::create_dir_all(created.path.join("target/debug")).expect("target");
+    let _ = SyncStore::open(&repo_path).expect("sync store");
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
     let lock = store.lock().expect("lock");
     let mut registry = store.load(&lock).expect("registry");
@@ -5118,6 +5122,7 @@ fn gc_recovery_refuses_target_presence_and_identity_changes_before_liveness() {
         if replacement {
             fs::create_dir_all(created.path.join("target/debug")).expect("original target");
         }
+        let _ = SyncStore::open(&repo_path).expect("sync store");
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
         let lock = store.lock().expect("lock");
         let mut registry = store.load(&lock).expect("registry");
@@ -5446,6 +5451,7 @@ fn gc_dirtiness_snapshot_preserves_non_utf8_paths_and_detects_exact_change() {
         commit_readme(&repo).expect("initial commit");
         let manager = WorktreeManager::new(&repo_path);
         create_gc_worktree(&manager, "non-utf8-snapshot", &worktree_root);
+        let _ = SyncStore::open(&repo_path).expect("sync store");
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("store");
         let lock = store.lock().expect("lock");
         let mut registry = store.load(&lock).expect("registry");
@@ -5733,6 +5739,8 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
             branch_preexisting_oid: Some(oid.to_string()),
             branch_ownership: ManagedBranchOwnership::Preexisting,
             owned_branch_oid: None,
+            created_branch_ref_stamp: None,
+            created_branch_reflog_first_line: None,
             binding: None,
             delete_branch: false,
             force: false,
@@ -6242,6 +6250,8 @@ fn cross_process_create_lease_blocks_pending_recovery() {
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::CreatedByMars,
             owned_branch_oid: Some(oid.to_string()),
+            created_branch_ref_stamp: None,
+            created_branch_reflog_first_line: None,
             binding: None,
             delete_branch: false,
             force: false,
@@ -6403,6 +6413,8 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::CreatedByMars,
             owned_branch_oid: Some(oid.to_string()),
+            created_branch_ref_stamp: None,
+            created_branch_reflog_first_line: None,
             binding: None,
             delete_branch: false,
             force: false,
@@ -6679,6 +6691,8 @@ fn intent_bystander(
         branch_preexisting_oid: None,
         branch_ownership: ManagedBranchOwnership::Unknown,
         owned_branch_oid: None,
+        created_branch_ref_stamp: None,
+        created_branch_reflog_first_line: None,
         binding: None,
         delete_branch: false,
         force: false,
