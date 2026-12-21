@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use coding_agent_manager_lib::model::RelaySettings;
+use coding_agent_manager_lib::model::{ReasoningBudgetConfig, RelaySettings};
 use coding_agent_manager_lib::paths;
 use coding_agent_manager_lib::quota_cache::global_observed_quota_cache;
 use coding_agent_manager_lib::relay::{
@@ -541,9 +541,100 @@ fn rule_is_statically_unforwardable(
         && (rule.reasoning_budget.is_some() || relay_settings.default_reasoning_budget.is_some())
 }
 
-/// True when at least one inbound model matching `rules[index]` can flow
-/// through the full prefix `rules[..index]` and reach `rules[index]` under
-/// `reachable_providers`.
+/// Finite set of inbound request profiles covering every distinct set of
+/// `(target_dialect, effective_reasoning_budget)` rules that a single HTTP
+/// request body and inbound endpoint can simultaneously translate to in
+/// `relay::translate_request`.
+#[derive(Clone, Copy)]
+enum RequestProfile {
+    /// OpenAI Chat/Responses, Anthropic Messages, or Gemini with
+    /// `maxOutputTokens` and no inbound reasoning field.
+    ChatPlain,
+    /// OpenAI Chat/Responses or Gemini carrying an inbound categorical
+    /// reasoning effort (overriding rule/default budgets).
+    ChatWithEffort,
+    /// Anthropic Messages or Gemini carrying an inbound numeric thinking
+    /// budget (`>= 1024`, overriding rule/default budgets).
+    ChatWithBudget,
+    /// Gemini `generateContent` with one text prompt and no `generationConfig`
+    /// (translates to Gemini, OpenAI Chat/Responses, and OpenAI Images, but not
+    /// Anthropic Messages which requires `max_tokens`).
+    GeminiMinimal,
+    /// OpenAI `/v1/images/generations` (translates to OpenAI Images and Gemini
+    /// only when no effective reasoning budget applies).
+    OpenAiImage,
+}
+
+const REQUEST_PROFILES: [RequestProfile; 5] = [
+    RequestProfile::ChatPlain,
+    RequestProfile::ChatWithEffort,
+    RequestProfile::ChatWithBudget,
+    RequestProfile::GeminiMinimal,
+    RequestProfile::OpenAiImage,
+];
+
+impl RequestProfile {
+    fn can_forward_rule(
+        self,
+        rule: &coding_agent_manager_lib::model::RouteRule,
+        target_dialects: &HashMap<&str, WireFormat>,
+        relay_settings: &RelaySettings,
+    ) -> bool {
+        let Some(&dialect) = target_dialects.get(rule.provider_id.as_str()) else {
+            return false;
+        };
+        let effective_budget = rule
+            .reasoning_budget
+            .as_ref()
+            .or(relay_settings.default_reasoning_budget.as_ref());
+        match self {
+            Self::ChatPlain => match dialect {
+                WireFormat::OpenAiChatCompletions | WireFormat::OpenAiResponses => matches!(
+                    effective_budget,
+                    None | Some(ReasoningBudgetConfig::Effort { .. })
+                ),
+                WireFormat::AnthropicMessages => match effective_budget {
+                    None => true,
+                    Some(ReasoningBudgetConfig::BudgetTokens { budget_tokens }) => {
+                        *budget_tokens >= 1024
+                    }
+                    Some(ReasoningBudgetConfig::Effort { .. }) => false,
+                },
+                WireFormat::GeminiGenerateContent => true,
+                WireFormat::OpenAiImagesGenerations => false,
+            },
+            Self::ChatWithEffort => matches!(
+                dialect,
+                WireFormat::OpenAiChatCompletions
+                    | WireFormat::OpenAiResponses
+                    | WireFormat::GeminiGenerateContent
+            ),
+            Self::ChatWithBudget => matches!(
+                dialect,
+                WireFormat::AnthropicMessages | WireFormat::GeminiGenerateContent
+            ),
+            Self::GeminiMinimal => match dialect {
+                WireFormat::OpenAiImagesGenerations => effective_budget.is_none(),
+                WireFormat::OpenAiChatCompletions | WireFormat::OpenAiResponses => matches!(
+                    effective_budget,
+                    None | Some(ReasoningBudgetConfig::Effort { .. })
+                ),
+                WireFormat::GeminiGenerateContent => true,
+                WireFormat::AnthropicMessages => false,
+            },
+            Self::OpenAiImage => {
+                matches!(
+                    dialect,
+                    WireFormat::OpenAiImagesGenerations | WireFormat::GeminiGenerateContent
+                ) && effective_budget.is_none()
+            }
+        }
+    }
+}
+
+/// True when at least one concrete `(inbound_profile, witness_model)` request
+/// can flow through the full prefix `rules[..index]` and translate into
+/// `rules[index]` under `reachable_providers`.
 fn rule_is_reachable(
     rules: &[coding_agent_manager_lib::model::RouteRule],
     index: usize,
@@ -552,40 +643,46 @@ fn rule_is_reachable(
     reachable_providers: &HashSet<&str>,
     witness_char: char,
 ) -> bool {
-    witness_models(rules, index, witness_char)
-        .into_iter()
-        .any(|model| {
-            witness_reaches_rule(
-                rules,
-                index,
-                &model,
-                target_dialects,
-                relay_settings,
-                reachable_providers,
-            )
-        })
+    let witnesses = witness_models(rules, index, witness_char);
+    REQUEST_PROFILES.into_iter().any(|profile| {
+        profile.can_forward_rule(&rules[index], target_dialects, relay_settings)
+            && witnesses.iter().any(|model| {
+                witness_reaches_rule(
+                    rules,
+                    index,
+                    model,
+                    profile,
+                    target_dialects,
+                    relay_settings,
+                    reachable_providers,
+                )
+            })
+    })
 }
 
-/// Simulate one concrete witness model `model` matching `rules[index]` in order
-/// through `rules[..index]`, tracking the minimal antichain of provider sets
-/// that must remain simultaneously 429-throttled to reach each step without
-/// terminating early:
+/// Simulate one concrete `(profile, model)` request matching `rules[index]` in
+/// order through `rules[..index]`, tracking the minimal antichain of provider
+/// sets that must remain simultaneously 429-throttled to reach each step
+/// without terminating early:
 /// - An earlier matching rule that cannot be skipped by quota on a provider
 ///   outside `reachable_providers` can never forward or be 429-throttled, so
 ///   execution always stops there.
 /// - If a matching rule's provider is already throttled in the current pass,
 ///   `select_next` skips it in-memory with zero upstream I/O and zero clock
-///   advancement (even if the rule itself is forwardable).
-/// - If an unforwardable matching rule cannot be skipped by quota, bypassing it
-///   requires its provider to already be throttled (adding it to the current
-///   throttle set without advancing the clock).
-/// - Executing a forwardable matching rule whose provider is reachable and not
-///   yet throttled in the current pass can receive a slow HTTP 429, allowing
-///   all prior cooldowns to expire and collapsing the throttle set to `{prov}`.
+///   advancement (even if the rule itself is forwardable under `profile`).
+/// - If a matching rule cannot translate `profile` (for example, an
+///   incompatible target dialect or incompatible reasoning budget) and cannot
+///   be skipped by quota, bypassing it requires its provider to already be
+///   throttled without advancing the clock.
+/// - Executing a matching rule that CAN translate `profile` on a reachable
+///   provider not yet throttled in the current pass can receive a slow HTTP 429,
+///   allowing all prior cooldowns to expire and collapsing the throttle set to
+///   `{prov}`.
 fn witness_reaches_rule<'a>(
     rules: &'a [coding_agent_manager_lib::model::RouteRule],
     index: usize,
     model: &str,
+    profile: RequestProfile,
     target_dialects: &HashMap<&str, WireFormat>,
     relay_settings: &RelaySettings,
     reachable_providers: &HashSet<&str>,
@@ -598,8 +695,7 @@ fn witness_reaches_rule<'a>(
         }
         let prov = earlier.provider_id.as_str();
         let prov_reachable = reachable_providers.contains(prov);
-        let unforwardable =
-            rule_is_statically_unforwardable(earlier, target_dialects, relay_settings);
+        let unforwardable = !profile.can_forward_rule(earlier, target_dialects, relay_settings);
         let quota_can_skip = match earlier.max_utilization {
             None => false,
             Some(earlier_ceiling) => {

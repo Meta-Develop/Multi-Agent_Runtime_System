@@ -516,14 +516,21 @@ fn endpoint_targets_listener(
     listener_ip: IpAddr,
     listener_port: u16,
 ) -> bool {
-    endpoint_targets_listener_with_local_ips(endpoint, listener_ip, listener_port, &[])
+    endpoint_targets_listener_with_options(
+        endpoint,
+        listener_ip,
+        listener_port,
+        default_ipv6_accepts_ipv4(),
+        None,
+    )
 }
 
-fn endpoint_targets_listener_with_local_ips(
+fn endpoint_targets_listener_with_options(
     endpoint: &reqwest::Url,
     listener_ip: IpAddr,
     listener_port: u16,
-    explicit_local_ips: &[IpAddr],
+    ipv6_accepts_ipv4: bool,
+    explicit_local_ips: Option<&[IpAddr]>,
 ) -> bool {
     let Some(target_port) = endpoint.port_or_known_default() else {
         return false;
@@ -551,7 +558,10 @@ fn endpoint_targets_listener_with_local_ips(
     if listener_ip.is_unspecified() {
         let family_matches = match listener_ip {
             IpAddr::V4(_) => matches!(target_ip, IpAddr::V4(_)),
-            IpAddr::V6(_) => true,
+            IpAddr::V6(_) => match target_ip {
+                IpAddr::V6(_) => true,
+                IpAddr::V4(_) => ipv6_accepts_ipv4,
+            },
         };
         if !family_matches {
             return false;
@@ -559,11 +569,8 @@ fn endpoint_targets_listener_with_local_ips(
         if target_ip.is_loopback() || target_ip.is_unspecified() {
             return true;
         }
-        if explicit_local_ips
-            .iter()
-            .any(|ip| canonical_ip(*ip) == target_ip)
-        {
-            return true;
+        if let Some(explicit) = explicit_local_ips {
+            return explicit.iter().any(|ip| canonical_ip(*ip) == target_ip);
         }
         return is_local_interface_ip(target_ip);
     }
@@ -576,20 +583,122 @@ fn endpoint_targets_listener_with_local_ips(
     target_ip == listener_ip
 }
 
-#[cfg(unix)]
+fn default_ipv6_accepts_ipv4() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only") {
+            Ok(value) => value.trim() == "0",
+            Err(_) => true,
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        let mut v6only: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: `v6only` and `len` are valid initialized stack storage for a
+        // read-only `sysctlbyname` query of `net.inet6.ip6.v6only`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"net.inet6.ip6.v6only".as_ptr(),
+                (&mut v6only as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<libc::c_int>() {
+            v6only == 0
+        } else {
+            true
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        // Winsock and OpenBSD IPv6 wildcard listeners default to IPV6_V6ONLY=1.
+        false
+    }
+}
+
+fn listener_ipv6_accepts_ipv4(listener: &TcpListener) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut v6only: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `listener` owns a live IPv6 socket descriptor and `v6only`/`len`
+        // are valid initialized storage for `IPV6_V6ONLY`.
+        let rc = unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&mut v6only as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<libc::c_int>() as libc::socklen_t {
+            v6only == 0
+        } else {
+            default_ipv6_accepts_ipv4()
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const IPPROTO_IPV6: i32 = 41;
+        const IPV6_V6ONLY: i32 = 27;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn getsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *mut u8,
+                optlen: *mut i32,
+            ) -> i32;
+        }
+        let mut v6only: i32 = 1;
+        let mut len = std::mem::size_of::<i32>() as i32;
+        // SAFETY: `listener` owns a live Winsock IPv6 socket and `v6only`/`len`
+        // are valid initialized storage for `IPV6_V6ONLY`.
+        let rc = unsafe {
+            getsockopt(
+                listener.as_raw_socket() as usize,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&mut v6only as *mut i32).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<i32>() as i32 {
+            v6only == 0
+        } else {
+            default_ipv6_accepts_ipv4()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = listener;
+        default_ipv6_accepts_ipv4()
+    }
+}
+
 fn is_local_interface_ip(target_ip: IpAddr) -> bool {
-    local_interface_ips().contains(&canonical_ip(target_ip))
+    let target_ip = canonical_ip(target_ip);
+    // Fail closed if OS interface enumeration fails rather than assuming a
+    // same-port literal IP under a wildcard bind is remote.
+    local_interface_ips().is_none_or(|ips| ips.contains(&target_ip))
 }
 
 #[cfg(unix)]
-fn local_interface_ips() -> Vec<IpAddr> {
-    let mut result = Vec::new();
+fn local_interface_ips() -> Option<Vec<IpAddr>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `getifaddrs` writes a valid linked list pointer (or null on error)
     // to `head`, and `freeifaddrs` frees the list before returning.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
-        return result;
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return None;
     }
+    let mut result = Vec::new();
     let mut current = head;
     while !current.is_null() {
         // SAFETY: `current` points to a live `ifaddrs` node owned by `head`.
@@ -611,14 +720,123 @@ fn local_interface_ips() -> Vec<IpAddr> {
         }
         current = node.ifa_next;
     }
-    // SAFETY: `head` was allocated by `getifaddrs` above.
-    unsafe { libc::freeifaddrs(head) };
-    result
+    if !head.is_null() {
+        // SAFETY: `head` was allocated by `getifaddrs` above.
+        unsafe { libc::freeifaddrs(head) };
+    }
+    Some(result)
 }
 
-#[cfg(not(unix))]
-fn is_local_interface_ip(target_ip: IpAddr) -> bool {
-    std::net::UdpSocket::bind((target_ip, 0)).is_ok()
+#[cfg(windows)]
+fn local_interface_ips() -> Option<Vec<IpAddr>> {
+    const AF_UNSPEC: u32 = 0;
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x0002;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x0004;
+    const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x0008;
+    const GAA_FLAG_SKIP_FRIENDLY_NAME: u32 = 0x0020;
+    const FLAGS: u32 = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const ERROR_NO_DATA: u32 = 232;
+
+    #[repr(C)]
+    struct SocketAddress {
+        lp_sockaddr: *const u8,
+        i_sockaddr_length: i32,
+    }
+
+    #[repr(C)]
+    struct IpAdapterUnicastAddressHeader {
+        _alignment: u64,
+        next: *const Self,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    struct IpAdapterAddressesHeader {
+        _alignment: u64,
+        next: *const Self,
+        _adapter_name: *const u8,
+        first_unicast_address: *const IpAdapterUnicastAddressHeader,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut std::ffi::c_void,
+            adapter_addresses: *mut u8,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64>;
+    for _ in 0..4 {
+        let words = (size as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+        buffer = vec![0u64; words];
+        size = u32::try_from(words * std::mem::size_of::<u64>()).ok()?;
+        // SAFETY: `buffer` is 8-byte aligned and writable for `size` bytes.
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC,
+                FLAGS,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_NO_DATA {
+            return Some(Vec::new());
+        }
+        if rc == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let mut result = Vec::new();
+        let mut adapter = buffer.as_ptr().cast::<IpAdapterAddressesHeader>();
+        while !adapter.is_null() {
+            // SAFETY: `adapter` points to a valid `IP_ADAPTER_ADDRESSES_LH` prefix in `buffer`.
+            let adapter_ref = unsafe { &*adapter };
+            let mut unicast = adapter_ref.first_unicast_address;
+            while !unicast.is_null() {
+                // SAFETY: `unicast` points to a valid `IP_ADAPTER_UNICAST_ADDRESS_LH` prefix in `buffer`.
+                let unicast_ref = unsafe { &*unicast };
+                let addr = &unicast_ref.address;
+                if !addr.lp_sockaddr.is_null() && addr.i_sockaddr_length >= 2 {
+                    let len = addr.i_sockaddr_length as usize;
+                    // SAFETY: `lp_sockaddr` points to `i_sockaddr_length` readable bytes.
+                    let bytes = unsafe { std::slice::from_raw_parts(addr.lp_sockaddr, len) };
+                    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+                    if family == AF_INET && len >= 8 {
+                        let ip = IpAddr::V4(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]));
+                        result.push(canonical_ip(ip));
+                    } else if family == AF_INET6 && len >= 24 {
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(&bytes[8..24]);
+                        result.push(canonical_ip(IpAddr::V6(Ipv6Addr::from(octets))));
+                    }
+                }
+                unicast = unicast_ref.next;
+            }
+            adapter = adapter_ref.next;
+        }
+        return Some(result);
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_interface_ips() -> Option<Vec<IpAddr>> {
+    None
 }
 
 fn parse_dialect(value: &str) -> Result<WireFormat> {
@@ -909,7 +1127,17 @@ impl RelayServer {
         let bind_address = validate_listener_config(&config)?;
         let listener = TcpListener::bind((bind_address, config.port)).await?;
         let local_address = listener.local_addr()?;
-        reject_self_targeting_mode(&mode, local_address.ip(), local_address.port())?;
+        let ipv6_accepts_ipv4 = if local_address.is_ipv6() {
+            listener_ipv6_accepts_ipv4(&listener)
+        } else {
+            false
+        };
+        reject_self_targeting_mode(
+            &mode,
+            local_address.ip(),
+            local_address.port(),
+            ipv6_accepts_ipv4,
+        )?;
         let via_pseudonym = generate_via_pseudonym()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1620,11 +1848,19 @@ fn reject_self_targeting_mode(
     mode: &RelayRequestMode,
     listener_ip: IpAddr,
     listener_port: u16,
+    ipv6_accepts_ipv4: bool,
 ) -> Result<()> {
+    let targets_self = |target: &RelayTarget| {
+        endpoint_targets_listener_with_options(
+            &target.base_url,
+            listener_ip,
+            listener_port,
+            ipv6_accepts_ipv4,
+            None,
+        )
+    };
     let self_targeted = match mode {
-        RelayRequestMode::Fixed(Some(target)) => {
-            target.targets_listener(listener_ip, listener_port)
-        }
+        RelayRequestMode::Fixed(Some(target)) => targets_self(target),
         RelayRequestMode::Fixed(None) => false,
         RelayRequestMode::Routed(routed) => {
             let active_providers: HashSet<&str> = routed
@@ -1636,7 +1872,7 @@ fn reject_self_targeting_mode(
                 .targets
                 .iter()
                 .filter(|((provider_id, _), _)| active_providers.contains(provider_id.as_str()))
-                .any(|(_, target)| target.targets_listener(listener_ip, listener_port))
+                .any(|(_, target)| targets_self(target))
         }
     };
     if self_targeted {
@@ -1670,24 +1906,37 @@ fn via_received_protocol(version: Version) -> &'static str {
     }
 }
 
-/// Split an RFC 9110 §7.6.3 `Via` field value on commas outside nested
-/// `(...)` comments (honoring `\` quoted-pairs inside comments).
-fn split_via_entries(raw: &str) -> Vec<&str> {
+fn trim_ows(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !matches!(byte, b' ' | b'\t'))
+        .map_or(start, |index| index + 1);
+    &bytes[start..end]
+}
+
+/// Split an RFC 9110 §7.6.3 `Via` field value as raw bytes on commas outside
+/// nested `(...)` comments (honoring `\` quoted-pairs and `obs-text` bytes
+/// `0x80..=0xFF` inside comments per RFC 9110 §5.6.5).
+fn split_via_entries(raw: &[u8]) -> Vec<&[u8]> {
     let mut entries = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
     let mut escaped = false;
-    for (idx, ch) in raw.char_indices() {
+    for (idx, &byte) in raw.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        match ch {
-            '\\' if depth > 0 => escaped = true,
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            ',' if depth == 0 => {
-                let entry = raw[start..idx].trim();
+        match byte {
+            b'\\' if depth > 0 => escaped = true,
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b',' if depth == 0 => {
+                let entry = trim_ows(&raw[start..idx]);
                 if !entry.is_empty() {
                     entries.push(entry);
                 }
@@ -1696,68 +1945,69 @@ fn split_via_entries(raw: &str) -> Vec<&str> {
             _ => {}
         }
     }
-    let tail = raw[start..].trim();
+    let tail = trim_ows(&raw[start..]);
     if !tail.is_empty() {
         entries.push(tail);
     }
     entries
 }
 
-/// Extract `(received-protocol, received-by pseudonym)` from one RFC 9110
-/// §7.6.3 `Via` entry (`received-protocol RWS received-by [ RWS comment ]`).
-fn parse_via_entry(entry: &str) -> Option<(&str, &str)> {
-    let trimmed = entry.trim();
-    let proto_end = trimmed.find([' ', '\t'])?;
+/// Extract `(received-protocol, received-by pseudonym)` as ASCII byte slices
+/// from one RFC 9110 §7.6.3 `Via` entry (`received-protocol RWS received-by
+/// [ RWS comment ]`), ignoring any `obs-text` bytes inside the comment.
+fn parse_via_entry(entry: &[u8]) -> Option<(&[u8], &[u8])> {
+    let trimmed = trim_ows(entry);
+    let proto_end = trimmed
+        .iter()
+        .position(|byte| matches!(byte, b' ' | b'\t'))?;
     let proto = &trimmed[..proto_end];
-    if proto.is_empty() {
+    if proto.is_empty() || !proto.iter().all(|byte| (0x21..=0x7E).contains(byte)) {
         return None;
     }
-    let rest = trimmed[proto_end..].trim_start_matches([' ', '\t']);
-    if rest.is_empty() {
-        return None;
-    }
-    let by_end = rest.find([' ', '\t', '(']).unwrap_or(rest.len());
+    let rest_start = trimmed[proto_end..]
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))?
+        + proto_end;
+    let rest = &trimmed[rest_start..];
+    let by_end = rest
+        .iter()
+        .position(|byte| matches!(byte, b' ' | b'\t' | b'('))
+        .unwrap_or(rest.len());
     let received_by = &rest[..by_end];
-    if received_by.is_empty() {
+    if received_by.is_empty() || !received_by.iter().all(|byte| (0x21..=0x7E).contains(byte)) {
         return None;
     }
-    let host_or_pseudonym = if received_by.starts_with('[') {
+    let host_or_pseudonym = if received_by.starts_with(b"[") {
         received_by
-    } else {
-        match received_by.rsplit_once(':') {
-            Some((host, port))
-                if !host.is_empty()
-                    && !port.is_empty()
-                    && port.bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                host
-            }
-            _ => received_by,
+    } else if let Some(colon) = received_by.iter().rposition(|byte| *byte == b':') {
+        let host = &received_by[..colon];
+        let port = &received_by[colon + 1..];
+        if !host.is_empty() && !port.is_empty() && port.iter().all(u8::is_ascii_digit) {
+            host
+        } else {
+            received_by
         }
+    } else {
+        received_by
     };
     Some((proto, host_or_pseudonym))
 }
 
-fn is_relay_pseudonym(pseudonym: &str) -> bool {
-    let Some(rest) = pseudonym.get(10..) else {
-        return false;
-    };
-    pseudonym[..10].eq_ignore_ascii_case("cam-relay-")
-        && rest.len() == 32
-        && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn is_relay_pseudonym(pseudonym: &[u8]) -> bool {
+    pseudonym.len() == 42
+        && pseudonym[..10].eq_ignore_ascii_case(b"cam-relay-")
+        && pseudonym[10..].iter().all(u8::is_ascii_hexdigit)
 }
 
 fn has_forwarding_loop(headers: &HeaderMap, own_pseudonym: &str) -> bool {
+    let own_bytes = own_pseudonym.as_bytes();
     let mut relay_hops = 0usize;
     for value in headers.get_all(VIA) {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        for entry in split_via_entries(raw) {
+        for entry in split_via_entries(value.as_bytes()) {
             let Some((_, pseudonym)) = parse_via_entry(entry) else {
                 continue;
             };
-            if pseudonym.eq_ignore_ascii_case(own_pseudonym) {
+            if pseudonym.eq_ignore_ascii_case(own_bytes) {
                 return true;
             }
             if is_relay_pseudonym(pseudonym) {
@@ -1778,30 +2028,36 @@ fn outbound_via_header(
     own_pseudonym: &str,
     preserve_non_relay_entries: bool,
 ) -> Result<HeaderValue> {
-    let mut entries: Vec<String> = Vec::new();
+    let mut entries: Vec<Vec<u8>> = Vec::new();
     // Honor RFC 9110 §7.6.1: when `Connection` nominates `Via`, remove all
     // inbound `Via` entries rather than forwarding them onward.
     if !connection_scoped.contains(&VIA) {
         for value in inbound.get_all(VIA) {
-            let Ok(raw) = value.to_str() else {
-                continue;
-            };
-            for entry in split_via_entries(raw) {
+            for entry in split_via_entries(value.as_bytes()) {
                 if preserve_non_relay_entries {
-                    entries.push(entry.to_owned());
+                    entries.push(entry.to_vec());
                 } else if let Some((proto, pseudonym)) = parse_via_entry(entry) {
                     if is_relay_pseudonym(pseudonym) {
-                        entries.push(format!("{proto} {}", pseudonym.to_ascii_lowercase()));
+                        let mut canonical = Vec::with_capacity(proto.len() + 1 + pseudonym.len());
+                        canonical.extend_from_slice(proto);
+                        canonical.push(b' ');
+                        canonical.extend(pseudonym.iter().map(u8::to_ascii_lowercase));
+                        entries.push(canonical);
                     }
                 }
             }
         }
     }
-    entries.push(format!(
-        "{} {own_pseudonym}",
-        via_received_protocol(inbound_version)
-    ));
-    HeaderValue::from_str(&entries.join(", "))
+    entries
+        .push(format!("{} {own_pseudonym}", via_received_protocol(inbound_version)).into_bytes());
+    let mut joined = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            joined.extend_from_slice(b", ");
+        }
+        joined.extend_from_slice(entry);
+    }
+    HeaderValue::from_bytes(&joined)
         .map_err(|_| relay_error("relay Via header could not be constructed"))
 }
 
@@ -3225,6 +3481,40 @@ mod tests {
         );
         assert!(has_forwarding_loop(&formatted_via, pseudonym));
 
+        // RFC 9110 §5.6.5 / §7.6.3 `Via` parsing must parse raw header bytes so
+        // `obs-text` bytes (> 0x7F) inside comments never blind loop detection
+        // or drop relay hops from outbound `Via`.
+        let mut obs_text_via = HeaderMap::new();
+        obs_text_via.insert(
+            VIA,
+            HeaderValue::from_bytes(
+                b"HTTP/1.1 other-proxy (caf\xe9, note), 1.0 CAM-RELAY-0123456789ABCDEF0123456789ABCDEF:8787 (r\xe9sum\xe9)",
+            )
+            .expect("obs-text Via header"),
+        );
+        assert!(has_forwarding_loop(&obs_text_via, pseudonym));
+        let mut obs_text_peer = HeaderMap::new();
+        obs_text_peer.insert(
+            VIA,
+            HeaderValue::from_bytes(
+                b"1.1 other (caf\xe9), 1.0 cam-relay-fedcba9876543210fedcba9876543210 (r\xe9sum\xe9)",
+            )
+            .expect("peer obs-text Via"),
+        );
+        let propagated_routed = routed_outbound_headers(
+            &obs_text_peer,
+            Version::HTTP_11,
+            &anthropic_target,
+            pseudonym,
+        )
+        .expect("propagated routed");
+        assert_eq!(
+            propagated_routed.get(VIA).and_then(|v| v.to_str().ok()),
+            Some(
+                format!("1.0 cam-relay-fedcba9876543210fedcba9876543210, 1.1 {pseudonym}").as_str()
+            )
+        );
+
         let mut max_hops_via = HeaderMap::new();
         let hops = (0..MAX_RELAY_HOPS)
             .map(|i| format!("HTTP/1.0  cam-relay-{i:032x}:8080 (hop {i})"))
@@ -3313,38 +3603,83 @@ mod tests {
             RelayTarget::new("http://127.0.0.1:8787/", WireFormat::OpenAiChatCompletions)
                 .expect("target");
         assert!(wildcard_target.targets_listener(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787));
-        assert!(wildcard_target.targets_listener(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8787));
+        assert_eq!(
+            wildcard_target.targets_listener(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8787),
+            default_ipv6_accepts_ipv4()
+        );
+        let wildcard_v6_target =
+            RelayTarget::new("http://[::1]:8787/", WireFormat::OpenAiChatCompletions)
+                .expect("v6 target");
+        assert!(wildcard_v6_target.targets_listener(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8787));
 
         // Wildcard binds must catch same-port HTTPS targets using a local
-        // non-loopback interface IP while still allowing remote hosts on the
-        // same port.
+        // non-loopback interface IP while respecting actual IPv6-only vs
+        // dual-stack address-family coverage and allowing remote hosts.
         let local_lan = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let remote_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
         let lan_url = reqwest::Url::parse("https://192.0.2.10:8787/").expect("lan url");
+        let v4_loopback_url = reqwest::Url::parse("http://127.0.0.1:8787/").expect("v4 loopback");
+        let v6_loopback_url = reqwest::Url::parse("http://[::1]:8787/").expect("v6 loopback");
         let remote_url = reqwest::Url::parse("https://203.0.113.5:8787/").expect("remote url");
-        assert!(endpoint_targets_listener_with_local_ips(
+        assert!(endpoint_targets_listener_with_options(
             &lan_url,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             8787,
-            &[local_lan],
+            false,
+            Some(&[local_lan]),
         ));
-        assert!(endpoint_targets_listener_with_local_ips(
+        // Dual-stack `::` listener (`ipv6_accepts_ipv4 = true`) covers local IPv4.
+        assert!(endpoint_targets_listener_with_options(
             &lan_url,
             IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             8787,
-            &[local_lan],
+            true,
+            Some(&[local_lan]),
         ));
-        assert!(!endpoint_targets_listener_with_local_ips(
+        assert!(endpoint_targets_listener_with_options(
+            &v4_loopback_url,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            8787,
+            true,
+            Some(&[local_lan]),
+        ));
+        // IPv6-only `::` listener (`ipv6_accepts_ipv4 = false`, e.g. Windows
+        // default) allows distinct same-port IPv4 upstreams while still
+        // rejecting IPv6 loopback self-targets.
+        assert!(!endpoint_targets_listener_with_options(
+            &v4_loopback_url,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            8787,
+            false,
+            Some(&[local_lan]),
+        ));
+        assert!(!endpoint_targets_listener_with_options(
+            &lan_url,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            8787,
+            false,
+            Some(&[local_lan]),
+        ));
+        assert!(endpoint_targets_listener_with_options(
+            &v6_loopback_url,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            8787,
+            false,
+            Some(&[local_lan]),
+        ));
+        assert!(!endpoint_targets_listener_with_options(
             &remote_url,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             8787,
-            &[local_lan],
+            true,
+            Some(&[local_lan]),
         ));
-        assert!(!endpoint_targets_listener_with_local_ips(
+        assert!(!endpoint_targets_listener_with_options(
             &lan_url,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             8788,
-            &[local_lan],
+            true,
+            Some(&[local_lan]),
         ));
         assert_ne!(local_lan, remote_ip);
 
