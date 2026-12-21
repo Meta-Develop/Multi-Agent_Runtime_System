@@ -439,6 +439,7 @@ fn failed_preflight_retains_selected_decisions_without_sealing_them() -> Result<
         .map(|entry| {
             Ok(SupervisorSelectionEvent {
                 assignment_id: None,
+                parent_assignment_id: None,
                 attempt: 0,
                 role: entry.role,
                 primary_cause: SupervisorSelectionEventCause::Initial,

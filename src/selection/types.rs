@@ -616,9 +616,10 @@ pub struct OutcomeRecord {
     pub fixed_cause_relaunch: Option<FixedCauseRelaunchEvidence>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetSignal {
+    #[default]
     Continue,
     Degrade,
     OwnerEscalation,
@@ -670,6 +671,11 @@ pub struct DynamicSignals {
     pub retry_count: u32,
     pub budget_signal: BudgetSignal,
     pub previous_choice: Option<CandidateKey>,
+    /// Earlier candidates that already failed during the current retry chain
+    /// (in addition to `previous_choice`), so sequential retries escalate
+    /// monotonically rather than ping-ponging back to a cheaper failed effort.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_failed_choices: Vec<CandidateKey>,
     pub previous_catalog_digest: Option<String>,
     pub environment_rejections: Vec<EnvironmentRejectionState>,
     /// Runtime family that authored the diff under review/audit, enabling

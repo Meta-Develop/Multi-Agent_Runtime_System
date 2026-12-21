@@ -239,8 +239,7 @@ pub(super) fn record_child_attempt_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_child_attempt_outcome_with_account_observe(
-    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+pub(super) fn build_child_attempt_outcome_evidence(
     run_id: &RunId,
     assignment_id: &str,
     attempt: usize,
@@ -252,7 +251,6 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     requested_effort: Option<&str>,
     verified_execution: bool,
     retried: bool,
-    execution_runtime: SupervisorExecutionRuntime,
     external_run: Option<&ExternalAgentRun>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
     parent_phase_continuation: Option<AttemptParentPhaseContinuation>,
@@ -305,7 +303,7 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     let environment_cost_microunits = account_observe.and_then(|(kind, microunits)| {
         environment_cost_microunits_from_account_observe(kind, microunits)
     });
-    let mut evidence = AttemptOutcomeEvidence {
+    Ok(AttemptOutcomeEvidence {
         pricing,
         version: ATTEMPT_EVIDENCE_VERSION,
         run_id: run_id.as_str().to_string(),
@@ -338,7 +336,48 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
             ..AttemptAttributableCosts::default()
         },
         parent_phase_continuation,
-    };
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_child_attempt_outcome_with_account_observe(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    run_id: &RunId,
+    assignment_id: &str,
+    attempt: usize,
+    role: AgentRole,
+    events: &[SupervisorSelectionEvent],
+    initial_events: &[SupervisorSelectionEvent],
+    requested_runtime: &str,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    verified_execution: bool,
+    retried: bool,
+    execution_runtime: SupervisorExecutionRuntime,
+    external_run: Option<&ExternalAgentRun>,
+    dated_plan_pricing: &BTreeMap<String, ModelPricing>,
+    parent_phase_continuation: Option<AttemptParentPhaseContinuation>,
+    account_observe: Option<(AccountObserveOutcomeKind, Option<u64>)>,
+    settlement: Option<(&RunBudgetLedger, BudgetReservationId)>,
+) -> Result<AttemptOutcomeEvidence> {
+    let mut evidence = build_child_attempt_outcome_evidence(
+        run_id,
+        assignment_id,
+        attempt,
+        role,
+        events,
+        initial_events,
+        requested_runtime,
+        requested_model,
+        requested_effort,
+        verified_execution,
+        retried,
+        external_run,
+        dated_plan_pricing,
+        parent_phase_continuation,
+        account_observe,
+        settlement,
+    )?;
     write_attempt_evidence(artifacts, &evidence)?;
     if worker_attempt_proven_no_environment_native_spend(
         execution_runtime,
@@ -2239,6 +2278,7 @@ mod tests {
         let provenance = crate::selection::select(&input)?;
         let event = SupervisorSelectionEvent {
             assignment_id: Some("assignment-1".into()),
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -2354,6 +2394,7 @@ mod tests {
         let initial_event = SupervisorSelectionEvent {
             assignment_id: (mode == AuthenticatedFixtureMode::AssignmentDegrade)
                 .then(|| "assignment-1".to_string()),
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: match mode {
@@ -3560,6 +3601,7 @@ mod tests {
         }
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -3581,6 +3623,7 @@ mod tests {
         }
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,

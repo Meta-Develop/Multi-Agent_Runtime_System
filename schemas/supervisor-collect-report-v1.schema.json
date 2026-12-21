@@ -19150,6 +19150,17 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "parent_assignment_id": {
+                    "oneOf": [
+                      {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "primary_cause": {
                     "enum": [
                       "initial",
@@ -22947,6 +22958,41 @@
                                     "type": "null"
                                   }
                                 ]
+                              },
+                              "prior_failed_choices": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "effort": {
+                                      "enum": [
+                                        "none",
+                                        "minimal",
+                                        "low",
+                                        "medium",
+                                        "high",
+                                        "xhigh",
+                                        "max",
+                                        "ultra"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "model": {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "runtime": {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "runtime",
+                                    "model",
+                                    "effort"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
                               },
                               "retry_count": {
                                 "minimum": 0,
