@@ -36,6 +36,7 @@ use super::{
     StreamTranslator as CoreStreamTranslator, TranslatedEvent, TranslatedRequest,
     TranslationContext, WireFormat,
 };
+use crate::account_authority::{validate_account_incarnation, SelectedUseLease};
 use crate::error::{Error, Result};
 use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule};
 use crate::providers;
@@ -253,6 +254,8 @@ impl RelayTarget {
 pub struct RoutedRelayTarget {
     provider_id: String,
     account_id: String,
+    account_incarnation: Option<String>,
+    selected_use_lease: Option<SelectedUseLease>,
     target: Arc<RelayTarget>,
 }
 
@@ -272,8 +275,34 @@ impl RoutedRelayTarget {
         Ok(Self {
             provider_id,
             account_id,
+            account_incarnation: None,
+            selected_use_lease: None,
             target: Arc::new(target),
         })
+    }
+
+    /// Bind this target to one exact managed-account incarnation so quota
+    /// reads, live response-header snapshots, and HTTP 429 cooldown deadlines
+    /// stay scoped strictly to that incarnation.
+    pub fn with_account_incarnation(mut self, incarnation: impl Into<String>) -> Result<Self> {
+        let incarnation = incarnation.into();
+        validate_account_incarnation(&incarnation).map_err(|_| {
+            relay_error(
+                "routed relay target account incarnation must be a valid 32-character lowercase hex identifier",
+            )
+        })?;
+        self.account_incarnation = Some(incarnation);
+        Ok(self)
+    }
+
+    pub(crate) fn with_selected_use_lease(mut self, lease: SelectedUseLease) -> Result<Self> {
+        if self.account_incarnation.is_none() {
+            return Err(relay_error(
+                "selected-use lease requires an incarnation-bound routed relay target",
+            ));
+        }
+        self.selected_use_lease = Some(lease);
+        Ok(self)
     }
 
     pub fn provider_id(&self) -> &str {
@@ -282,6 +311,10 @@ impl RoutedRelayTarget {
 
     pub fn account_id(&self) -> &str {
         &self.account_id
+    }
+
+    pub fn account_incarnation(&self) -> Option<&str> {
+        self.account_incarnation.as_deref()
     }
 
     pub fn dialect(&self) -> WireFormat {
@@ -472,7 +505,7 @@ fn validate_upstream_endpoint(endpoint: &reqwest::Url) -> Result<()> {
     }
 }
 
-fn endpoint_host_is_loopback(endpoint: &reqwest::Url) -> bool {
+pub(crate) fn endpoint_host_is_loopback(endpoint: &reqwest::Url) -> bool {
     let Some(host) = endpoint.host_str() else {
         return false;
     };
@@ -924,11 +957,17 @@ enum RelayRequestMode {
     Routed(RoutedServerState),
 }
 
+struct BoundRoutedTarget {
+    target: Arc<RelayTarget>,
+    account_incarnation: Option<String>,
+}
+
 struct RoutedServerState {
     rules: Vec<RouteRule>,
     settings: RelaySettings,
     accounts: Vec<RouteAccount>,
-    targets: HashMap<(String, String), Arc<RelayTarget>>,
+    targets: HashMap<(String, String), BoundRoutedTarget>,
+    _selected_use_leases: Vec<SelectedUseLease>,
     quota_source: Arc<dyn RelayQuotaSource>,
     observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
@@ -958,14 +997,24 @@ impl RoutedServerState {
             }
         }
 
+        let active_providers: HashSet<&str> =
+            rules.iter().map(|rule| rule.provider_id.as_str()).collect();
         let mut providers = HashSet::new();
         let mut accounts = Vec::with_capacity(targets.len());
         let mut target_map = HashMap::with_capacity(targets.len());
+        let mut leases = Vec::new();
         for binding in targets {
             if !providers.insert(binding.provider_id.clone()) {
                 return Err(relay_error(
                     "routed relay target configuration is ambiguous",
                 ));
+            }
+            // Only retain selected-use leases for providers actually referenced
+            // by routing rules so inert extra targets never block account mutations.
+            if active_providers.contains(binding.provider_id.as_str()) {
+                if let Some(lease) = binding.selected_use_lease {
+                    leases.push(lease);
+                }
             }
             let account = RouteAccount {
                 provider_id: binding.provider_id,
@@ -973,7 +1022,10 @@ impl RoutedServerState {
             };
             target_map.insert(
                 (account.provider_id.clone(), account.account_id.clone()),
-                binding.target,
+                BoundRoutedTarget {
+                    target: binding.target,
+                    account_incarnation: binding.account_incarnation,
+                },
             );
             accounts.push(account);
         }
@@ -992,26 +1044,34 @@ impl RoutedServerState {
             settings,
             accounts,
             targets: target_map,
+            _selected_use_leases: leases,
             quota_source,
             observed_quotas,
             router: Mutex::new(RouterState::default()),
         })
     }
 
-    fn target(&self, selection: &RouteSelection) -> Option<&RelayTarget> {
+    fn target_with_incarnation(
+        &self,
+        selection: &RouteSelection,
+    ) -> Option<(&RelayTarget, Option<&str>)> {
         self.targets
             .get(&(selection.provider_id.clone(), selection.account_id.clone()))
-            .map(Arc::as_ref)
+            .map(|bound| (bound.target.as_ref(), bound.account_incarnation.as_deref()))
     }
 
     fn bound_accounts_with_incarnations(&self) -> Vec<(String, String, Option<String>)> {
         self.accounts
             .iter()
             .map(|account| {
+                let incarnation = self
+                    .targets
+                    .get(&(account.provider_id.clone(), account.account_id.clone()))
+                    .and_then(|bound| bound.account_incarnation.clone());
                 (
                     account.provider_id.clone(),
                     account.account_id.clone(),
-                    None,
+                    incarnation,
                 )
             })
             .collect()
@@ -1268,6 +1328,18 @@ pub async fn start_routed_relay_with_settings(
     rules: Vec<RouteRule>,
     settings: RelaySettings,
 ) -> Result<RelayStatus> {
+    let targets = routed_targets_from_environment(&rules)?;
+    start_routed_relay_with_managed_targets(rules, settings, targets).await
+}
+
+/// Start the desktop-core relay in explicit rule-driven mode using caller-resolved
+/// [`RoutedRelayTarget`] bindings (for example from explicit environment groups
+/// or opt-in [`super::resolve_managed_account_relay_targets`]).
+pub async fn start_routed_relay_with_managed_targets(
+    rules: Vec<RouteRule>,
+    settings: RelaySettings,
+    targets: Vec<RoutedRelayTarget>,
+) -> Result<RelayStatus> {
     let mut relay = relay_instance().lock().await;
     if let Some(server) = relay.as_ref() {
         if !server.task.is_finished() {
@@ -1280,7 +1352,6 @@ pub async fn start_routed_relay_with_settings(
         drop(stopped);
     }
 
-    let targets = routed_targets_from_environment(&rules)?;
     let cache = global_observed_quota_cache();
     let server = RelayServer::start_routed_with_settings(
         RelayConfig::default(),
@@ -1507,13 +1578,12 @@ async fn handle_routed_request(
                 return last_rate_limit.unwrap_or_else(|| routed_selection_error(error));
             }
         };
-        let Some(target) = routed.target(&selection) else {
+        let Some((target, incarnation)) = routed.target_with_incarnation(&selection) else {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "selected routing target is unavailable",
             );
         };
-        let incarnation: Option<&str> = None;
         if let Some(throttle_until) = routed.observed_quotas.throttle_until_for_incarnation_at(
             &selection.provider_id,
             &selection.account_id,
@@ -1883,7 +1953,7 @@ fn reject_self_targeting_mode(
                 .targets
                 .iter()
                 .filter(|((provider_id, _), _)| active_providers.contains(provider_id.as_str()))
-                .any(|(_, target)| targets_self(target))
+                .any(|(_, bound)| targets_self(&bound.target))
         }
     };
     if self_targeted {
@@ -2408,8 +2478,10 @@ where
                     }
                     continue;
                 }
-                if state.upstream_dialect == WireFormat::GeminiGenerateContent
-                    && !state.terminal_seen
+                if matches!(
+                    state.upstream_dialect,
+                    WireFormat::GeminiGenerateContent | WireFormat::OpenAiResponses
+                ) && !state.terminal_seen
                 {
                     state.terminal_seen = true;
                     let terminal = ParsedSseEvent {
