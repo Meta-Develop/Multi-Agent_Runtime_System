@@ -50,11 +50,6 @@ without the flag restores the publishable fixture.
 
 ## Historical MACO reproduction
 
-The retired same-state regression used the registry-backed
-`<previous-pinned-mars>` wrapper at SHA-256
-`0000000000000000000000000000000000000000000000000000000000000000` and
-package checkout `0000000000000000000000000000000000000000`.
-
 The MARS regression uses this pinned journal in the MARS state directory.
 Repository authentication retains the original v1 frame and claim domain bytes.
 The attested import still uses the pinned `legacy-claims-v1.json` bytes,
