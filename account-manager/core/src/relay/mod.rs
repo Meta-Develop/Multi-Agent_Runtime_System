@@ -94,6 +94,7 @@ use serde_json::{json, Map, Value};
 use crate::error::{Error, Result};
 
 mod documents;
+mod managed_targets;
 mod server;
 mod stream;
 mod translate;
@@ -102,11 +103,16 @@ pub use documents::{
     load_relay_settings, load_route_rules, require_relay_settings, require_route_rules,
     RELAY_SETTINGS_FILE, ROUTE_RULES_FILE,
 };
+pub use managed_targets::{
+    resolve_managed_account_relay_targets, resolve_routed_targets_preferring_environment,
+    ManagedRelayEndpointPolicy, GEMINI_OFFICIAL_API_BASE_URL,
+};
 pub use server::routed_targets_from_environment;
 pub use server::{
-    relay_status, start_relay, start_routed_relay, start_routed_relay_with_settings, stop_relay,
-    AdapterQuotaSource, CoreTranslator, RelayQuotaSource, RelayServer, RelayStreamTranslator,
-    RelayTarget, RelayTranslator, RelayUpstreamAuth, RoutedRelayTarget,
+    relay_status, start_relay, start_routed_relay, start_routed_relay_with_managed_targets,
+    start_routed_relay_with_settings, stop_relay, AdapterQuotaSource, CoreTranslator,
+    RelayQuotaSource, RelayServer, RelayStreamTranslator, RelayTarget, RelayTranslator,
+    RelayUpstreamAuth, RoutedRelayTarget,
 };
 pub use stream::{SourceEvent, StreamTranslator, TranslatedEvent};
 pub use translate::{

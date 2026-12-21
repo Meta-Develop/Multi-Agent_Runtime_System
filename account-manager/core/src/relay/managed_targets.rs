@@ -1,0 +1,229 @@
+//! Explicit opt-in resolution of routed relay targets from selected managed
+//! accounts stored in [`StoredAccountRegistry`] + [`CredentialStore`].
+//!
+//! Security boundaries (`docs/SECURITY_MODEL.md`, `docs/ARCHITECTURE.md`):
+//! - Strictly opt-in: headless `cam-relay` and `routed_targets_from_environment`
+//!   never invoke this module and never read `CredentialStore` or vendor homes.
+//! - Only `Complete`, selected `CredentialStore`-backed `ApiKey` accounts with
+//!   a verified wire profile (currently `gemini-cli`) are resolved here.
+//! - Vendor-written OAuth homes (`StoredAccountMaterial::VendorHome`, e.g.
+//!   Grok CLI, Codex CLI, Claude Code) are explicitly refused without ever
+//!   reading, parsing, or extracting files from those directories.
+//! - Resolution acquires a [`SelectedUseLease`] bound to the exact
+//!   `account_incarnation` and `selection_revision`, attaches both the
+//!   incarnation and lease to the resulting [`RoutedRelayTarget`], and never
+//!   copies secret bytes into logs, diagnostics, or error strings.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crate::account_authority::StoredAccountRegistry;
+use crate::error::{Error, Result};
+use crate::model::{AuthKind, RouteRule, StoredAccountMaterial, StoredAccountState};
+use crate::router::validate_rules;
+use crate::storage::{CredentialStore, SecretRef};
+
+use super::{
+    routed_targets_from_environment, RelayTarget, RelayUpstreamAuth, RoutedRelayTarget, WireFormat,
+};
+
+/// Pinned official HTTPS base URL for Gemini API-key relay targets.
+pub const GEMINI_OFFICIAL_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/";
+
+/// Explicit endpoint policy for opt-in managed-account relay target resolution.
+///
+/// Defaults to pinned official HTTPS endpoints per supported API-key provider.
+/// Callers (and hermetic tests) may register explicit per-provider overrides
+/// validated by [`RelayTarget::new`] (HTTPS or loopback HTTP only, trailing `/`,
+/// no credentials, query, or fragment).
+#[derive(Debug, Clone, Default)]
+pub struct ManagedRelayEndpointPolicy {
+    overrides: BTreeMap<String, String>,
+}
+
+impl ManagedRelayEndpointPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an explicit base URL override for `provider_id`, validating
+    /// immediately that the URL obeys the relay's HTTPS / loopback-HTTP rules.
+    pub fn with_endpoint_override(
+        mut self,
+        provider_id: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) -> Result<Self> {
+        let provider_id = provider_id.into();
+        let endpoint = endpoint.into();
+        let profile = managed_api_key_profile(&provider_id)?;
+        let _ = RelayTarget::new(&endpoint, profile.dialect)?;
+        self.overrides.insert(provider_id, endpoint);
+        Ok(self)
+    }
+
+    fn endpoint_for<'a>(&'a self, provider_id: &str, default_url: &'a str) -> &'a str {
+        self.overrides
+            .get(provider_id)
+            .map(String::as_str)
+            .unwrap_or(default_url)
+    }
+}
+
+struct ManagedApiKeyProfile {
+    dialect: WireFormat,
+    default_base_url: &'static str,
+    auth_header: Option<&'static str>,
+}
+
+fn managed_api_key_profile(provider_id: &str) -> Result<ManagedApiKeyProfile> {
+    match provider_id {
+        "gemini-cli" => Ok(ManagedApiKeyProfile {
+            dialect: WireFormat::GeminiGenerateContent,
+            default_base_url: GEMINI_OFFICIAL_API_BASE_URL,
+            auth_header: Some("x-goog-api-key"),
+        }),
+        _ => Err(managed_relay_error(format!(
+            "provider `{provider_id}` does not support direct managed-account relay credential binding; configure an explicit runtime target environment group"
+        ))),
+    }
+}
+
+fn managed_relay_error(message: impl Into<String>) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        message.into(),
+    ))
+}
+
+/// Resolve one incarnation-bound, lease-backed [`RoutedRelayTarget`] per unique
+/// provider named by `rules` from the selected complete `CredentialStore`-backed
+/// API-key accounts in `registry`.
+///
+/// Fails closed if any rule provider has no selected complete account, uses a
+/// vendor-written home rather than `CredentialStore`, uses a non-API-key auth
+/// mode, has a missing/empty/malformed secret in `credential_store`, or lacks
+/// a verified API-key relay wire profile.
+pub fn resolve_managed_account_relay_targets(
+    rules: &[RouteRule],
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+) -> Result<Vec<RoutedRelayTarget>> {
+    validate_rules(rules)
+        .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
+
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for rule in rules {
+        if !seen.insert(rule.provider_id.as_str()) {
+            continue;
+        }
+        let target = resolve_single_managed_provider(
+            &rule.provider_id,
+            registry,
+            credential_store,
+            endpoints,
+        )?;
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+/// Resolve routed relay targets preferring explicit
+/// `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` environment groups when
+/// configured for a provider, and resolving any remaining rule providers via
+/// [`resolve_managed_account_relay_targets`].
+///
+/// Partial or malformed environment groups still fail closed immediately rather
+/// than silently falling back to a managed account.
+pub fn resolve_routed_targets_preferring_environment(
+    rules: &[RouteRule],
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+) -> Result<Vec<RoutedRelayTarget>> {
+    validate_rules(rules)
+        .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
+
+    let mut targets = routed_targets_from_environment(rules)?;
+    let covered: HashSet<String> = targets
+        .iter()
+        .map(|target| target.provider_id().to_owned())
+        .collect();
+    let remaining_rules: Vec<RouteRule> = rules
+        .iter()
+        .filter(|rule| !covered.contains(&rule.provider_id))
+        .cloned()
+        .collect();
+    if !remaining_rules.is_empty() {
+        let managed = resolve_managed_account_relay_targets(
+            &remaining_rules,
+            registry,
+            credential_store,
+            endpoints,
+        )?;
+        targets.extend(managed);
+    }
+    Ok(targets)
+}
+
+fn resolve_single_managed_provider(
+    provider_id: &str,
+    registry: &StoredAccountRegistry,
+    credential_store: &dyn CredentialStore,
+    endpoints: &ManagedRelayEndpointPolicy,
+) -> Result<RoutedRelayTarget> {
+    let profile = managed_api_key_profile(provider_id)?;
+    let binding = registry
+        .selected_binding(provider_id)?
+        .ok_or_else(|| Error::NoSelectedAccount(provider_id.to_owned()))?;
+    let (lease, account) = registry.acquire_selected_use_snapshot(&binding)?;
+
+    if account.state != StoredAccountState::Complete
+        || account.provider_id != provider_id
+        || account.id != binding.account_id
+        || account.account_incarnation != binding.account_incarnation
+    {
+        return Err(Error::StaleAccount {
+            account_id: binding.account_id,
+        });
+    }
+
+    if account.material != StoredAccountMaterial::CredentialStore {
+        return Err(managed_relay_error(format!(
+            "selected account for `{provider_id}` is backed by a vendor home, which the relay refuses to extract; select a CredentialStore API-key account or configure an explicit runtime target environment group"
+        )));
+    }
+    if account.auth_kind != AuthKind::ApiKey {
+        return Err(managed_relay_error(format!(
+            "selected account for `{provider_id}` does not use API-key credentials supported by direct relay binding"
+        )));
+    }
+
+    let secret = credential_store
+        .get(&SecretRef::for_account(&account.provider_id, &account.id))?
+        .ok_or_else(|| {
+            Error::CredentialStoreUnavailable(format!(
+                "stored credential for selected `{provider_id}` account is missing"
+            ))
+        })?;
+    let raw = secret.expose();
+    if raw.is_empty()
+        || raw.iter().all(u8::is_ascii_whitespace)
+        || raw.first().is_some_and(u8::is_ascii_whitespace)
+        || raw.last().is_some_and(u8::is_ascii_whitespace)
+    {
+        return Err(managed_relay_error(format!(
+            "stored credential for selected `{provider_id}` account is empty or has surrounding whitespace"
+        )));
+    }
+
+    let auth = match profile.auth_header {
+        Some(header_name) => RelayUpstreamAuth::header(header_name, secret)?,
+        None => RelayUpstreamAuth::bearer(secret),
+    };
+    let endpoint = endpoints.endpoint_for(provider_id, profile.default_base_url);
+    let target = RelayTarget::new(endpoint, profile.dialect)?.with_auth(auth)?;
+    RoutedRelayTarget::new(provider_id.to_owned(), account.id, target)?
+        .with_account_incarnation(account.account_incarnation)?
+        .with_selected_use_lease(lease)
+}
