@@ -224,8 +224,9 @@ pub(super) struct SupervisorCheckpointSnapshot {
     pub(super) finalization_started: bool,
     pub(super) finalized: bool,
     pub(super) settled_retirement_incarnations: BTreeSet<(String, u64, String)>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
+    assignment_count: usize,
+    scheduler_closed: bool,
     pub(super) run_budget: RunBudgetReport,
     live_reservations: BTreeMap<u64, BudgetReservation>,
     primary_base: Oid,
@@ -339,6 +340,9 @@ pub(super) struct SupervisorCheckpointWriter {
     journal: StateJournal,
     append_recovery_failed: bool,
     assignment_states: BTreeMap<String, AssignmentResumeState>,
+    next_plan_revision: u32,
+    next_assignment_index: usize,
+    scheduler_closed: bool,
 }
 
 pub(super) struct SupervisorCheckpointPreparation<'a> {
@@ -409,6 +413,9 @@ impl SupervisorCheckpointWriter {
             journal: StateJournal::create(authenticator, run_id.as_str())?,
             assignment_states,
             append_recovery_failed: false,
+            next_plan_revision: 1,
+            next_assignment_index: assignment_ids.len(),
+            scheduler_closed: false,
         };
         let assignment_claim_paths = plan
             .assignments
@@ -439,23 +446,39 @@ impl SupervisorCheckpointWriter {
         revision: &super::dynamic_replan::PlanRevision,
         added_assignments: &[DynamicAssignmentCheckpointEntry],
     ) -> Result<()> {
+        if self.scheduler_closed {
+            bail!("plan revision checkpoint cannot be written after scheduler close");
+        }
+        if revision.revision != self.next_plan_revision {
+            bail!(
+                "plan revision checkpoint revision {} is out of order (expected {})",
+                revision.revision,
+                self.next_plan_revision
+            );
+        }
         if added_assignments.is_empty()
             || added_assignments.len() != revision.added_o1_assignment_ids.len()
         {
             bail!("plan revision checkpoint requires non-empty added_assignments matching added_o1_assignment_ids");
         }
         let mut seen = BTreeSet::new();
-        for (entry, expected_id) in added_assignments
+        for (offset, (entry, expected_id)) in added_assignments
             .iter()
             .zip(revision.added_o1_assignment_ids.iter())
+            .enumerate()
         {
+            let expected_index = self
+                .next_assignment_index
+                .checked_add(offset)
+                .context("plan revision checkpoint assignment index overflowed")?;
             if entry.assignment_id != *expected_id
                 || entry.assignment_id.trim().is_empty()
+                || entry.index != expected_index
                 || !seen.insert(entry.assignment_id.as_str())
                 || self.assignment_states.contains_key(&entry.assignment_id)
             {
                 bail!(
-                    "plan revision checkpoint assignment '{}' is duplicate or mismatched",
+                    "plan revision checkpoint assignment '{}' has invalid index or duplicate identity",
                     entry.assignment_id
                 );
             }
@@ -482,6 +505,14 @@ impl SupervisorCheckpointWriter {
             self.assignment_states
                 .insert(entry.assignment_id.clone(), AssignmentResumeState::Pending);
         }
+        self.next_plan_revision = self
+            .next_plan_revision
+            .checked_add(1)
+            .context("plan revision checkpoint counter overflowed")?;
+        self.next_assignment_index = self
+            .next_assignment_index
+            .checked_add(added_assignments.len())
+            .context("plan revision checkpoint assignment count overflowed")?;
         Ok(())
     }
 
@@ -605,7 +636,9 @@ impl SupervisorCheckpointWriter {
                 budget,
                 pending_assignments,
             },
-        )
+        )?;
+        self.scheduler_closed = true;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1159,11 +1192,18 @@ fn checkpoint_writer_and_snapshot(
                 .map(|id| (id.clone(), AssignmentResumeState::Started)),
         )
         .collect();
+    let next_plan_revision = u32::try_from(snapshot.plan_revisions.len() + 1)
+        .context("checkpoint plan revision counter overflowed")?;
+    let next_assignment_index = snapshot.assignment_count;
+    let scheduler_closed = snapshot.scheduler_closed;
     Ok((
         SupervisorCheckpointWriter {
             journal,
             assignment_states,
             append_recovery_failed: false,
+            next_plan_revision,
+            next_assignment_index,
+            scheduler_closed,
         },
         snapshot,
     ))
@@ -1674,6 +1714,8 @@ fn analyze_checkpoint_records(
         finalized,
         settled_retirement_incarnations,
         plan_revisions,
+        assignment_count: prepared.assignment_ids.len(),
+        scheduler_closed,
         run_budget,
         live_reservations,
         primary_base,
@@ -2236,6 +2278,32 @@ mod auditor_failure_probes {
             "task": "Security audit",
             "assigned_paths": ["src/auth"]
         }))?;
+        // Out-of-order revision number and bad index must be rejected by writer before append.
+        let mut wrong_rev = revision.clone();
+        wrong_rev.revision = 2;
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &wrong_rev,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 1,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 2,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+
         fixture.checkpoint.plan_revision_admitted(
             &revision,
             &[DynamicAssignmentCheckpointEntry {
@@ -2244,7 +2312,7 @@ mod auditor_failure_probes {
                 claim_paths: dynamic_assignment.assigned_paths.clone(),
             }],
         )?;
-        // Duplicate dynamic assignment must be rejected fail-closed.
+        // Duplicate dynamic assignment or repeated revision number must be rejected fail-closed.
         assert!(fixture
             .checkpoint
             .plan_revision_admitted(
@@ -2274,6 +2342,25 @@ mod auditor_failure_probes {
         fixture
             .checkpoint
             .scheduler_closed(fixture.writer.resume_binding()?, budget)?;
+        // Writing a plan revision after scheduler_closed must be rejected fail-closed.
+        let late_revision = super::super::dynamic_replan::PlanRevision {
+            revision: 2,
+            trigger_proposal_ids: vec!["esc-late".to_string()],
+            added_o1_assignment_ids: vec!["o1-replan-r2-1-esc-late".to_string()],
+            added_dependency_edges: Vec::new(),
+            rationale: "Late revision".to_string(),
+        };
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &late_revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: "o1-replan-r2-1-esc-late".to_string(),
+                    index: 2,
+                    claim_paths: vec![PathBuf::from("src/late.rs")],
+                }],
+            )
+            .is_err());
         drop(fixture.checkpoint);
         drop(fixture.writer);
 
