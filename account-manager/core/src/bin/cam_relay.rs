@@ -567,21 +567,23 @@ fn rule_is_reachable(
 }
 
 /// Simulate one concrete witness model `model` matching `rules[index]` in order
-/// through `rules[..index]`:
-/// - An earlier matching ungated rule on a provider outside
-///   `reachable_providers` can never forward or be 429-throttled, so execution
-///   always stops there.
-/// - An earlier matching rule on the same provider that is eligible whenever
-///   `rules[index]` would be (either ungated, or a gated rule on the same
-///   normalized target model with ceiling `>= rules[index]`'s ceiling) can only
-///   be bypassed while that provider is 429-throttled.
-/// - A subsequent matching forwardable rule on a different reachable provider
-///   can take an upstream round-trip long enough for that short cooldown to
-///   expire before later rules on the original provider are evaluated, unless a
-///   still-later matching blocker on the original provider intercepts `model`
-///   again before `rules[index]`.
-fn witness_reaches_rule(
-    rules: &[coding_agent_manager_lib::model::RouteRule],
+/// through `rules[..index]`, tracking the minimal antichain of provider sets
+/// that must remain simultaneously 429-throttled to reach each step without
+/// terminating early:
+/// - An earlier matching rule that cannot be skipped by quota on a provider
+///   outside `reachable_providers` can never forward or be 429-throttled, so
+///   execution always stops there.
+/// - If a matching rule's provider is already throttled in the current pass,
+///   `select_next` skips it in-memory with zero upstream I/O and zero clock
+///   advancement (even if the rule itself is forwardable).
+/// - If an unforwardable matching rule cannot be skipped by quota, bypassing it
+///   requires its provider to already be throttled (adding it to the current
+///   throttle set without advancing the clock).
+/// - Executing a forwardable matching rule whose provider is reachable and not
+///   yet throttled in the current pass can receive a slow HTTP 429, allowing
+///   all prior cooldowns to expire and collapsing the throttle set to `{prov}`.
+fn witness_reaches_rule<'a>(
+    rules: &'a [coding_agent_manager_lib::model::RouteRule],
     index: usize,
     model: &str,
     target_dialects: &HashMap<&str, WireFormat>,
@@ -589,35 +591,72 @@ fn witness_reaches_rule(
     reachable_providers: &HashSet<&str>,
 ) -> bool {
     let candidate = &rules[index];
-    let mut blocked_same_provider = false;
+    let mut states: Vec<HashSet<&'a str>> = vec![HashSet::new()];
     for earlier in &rules[..index] {
         if !model_matches(&earlier.match_model, model) {
             continue;
         }
-        if earlier.max_utilization.is_none()
-            && !reachable_providers.contains(earlier.provider_id.as_str())
-        {
+        let prov = earlier.provider_id.as_str();
+        let prov_reachable = reachable_providers.contains(prov);
+        let unforwardable =
+            rule_is_statically_unforwardable(earlier, target_dialects, relay_settings);
+        let quota_can_skip = match earlier.max_utilization {
+            None => false,
+            Some(earlier_ceiling) => {
+                !(prov == candidate.provider_id
+                    && candidate.max_utilization.is_some_and(|candidate_ceiling| {
+                        earlier.target_model.trim() == candidate.target_model.trim()
+                            && earlier_ceiling >= candidate_ceiling
+                    }))
+            }
+        };
+
+        let mut next_states: Vec<HashSet<&'a str>> = Vec::new();
+        let mut can_attempt_upstream = false;
+        if quota_can_skip {
+            for state in &states {
+                if !state.contains(prov) {
+                    can_attempt_upstream = true;
+                }
+                insert_minimal_state(&mut next_states, state.clone());
+            }
+        } else {
+            if !prov_reachable {
+                return false;
+            }
+            for state in &states {
+                if state.contains(prov) {
+                    insert_minimal_state(&mut next_states, state.clone());
+                } else if unforwardable {
+                    let mut updated = state.clone();
+                    updated.insert(prov);
+                    insert_minimal_state(&mut next_states, updated);
+                } else {
+                    can_attempt_upstream = true;
+                }
+            }
+        }
+        if can_attempt_upstream && prov_reachable && !unforwardable {
+            let mut singleton = HashSet::new();
+            singleton.insert(prov);
+            insert_minimal_state(&mut next_states, singleton);
+        }
+        if next_states.is_empty() {
             return false;
         }
-        if earlier.provider_id == candidate.provider_id {
-            let forces_throttle = match (earlier.max_utilization, candidate.max_utilization) {
-                (None, _) => true,
-                (Some(earlier_ceiling), Some(candidate_ceiling)) => {
-                    earlier.target_model.trim() == candidate.target_model.trim()
-                        && earlier_ceiling >= candidate_ceiling
-                }
-                (Some(_), None) => false,
-            };
-            if forces_throttle {
-                blocked_same_provider = true;
-            }
-        } else if reachable_providers.contains(earlier.provider_id.as_str())
-            && !rule_is_statically_unforwardable(earlier, target_dialects, relay_settings)
-        {
-            blocked_same_provider = false;
-        }
+        states = next_states;
     }
-    !blocked_same_provider
+    states
+        .iter()
+        .any(|throttled| !throttled.contains(candidate.provider_id.as_str()))
+}
+
+fn insert_minimal_state<'a>(states: &mut Vec<HashSet<&'a str>>, candidate: HashSet<&'a str>) {
+    if states.iter().any(|existing| existing.is_subset(&candidate)) {
+        return;
+    }
+    states.retain(|existing| !candidate.is_subset(existing));
+    states.push(candidate);
 }
 
 /// Pick a non-whitespace Unicode scalar that does not appear in any rule's
