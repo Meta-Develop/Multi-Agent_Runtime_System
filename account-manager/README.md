@@ -184,11 +184,24 @@ protected in transit (RFC 6750 §5.2). A missing default rules or settings file
 means no rules or default settings, while an explicitly named file that is
 missing, invalid, or points into a managed vendor home or credential store is an
 error. `--check-config` validates everything without opening a socket and prints
-a secret-free summary. The process stops gracefully on `SIGINT` and `SIGTERM`
-(and `Ctrl+C` / `Ctrl+Break` on Windows). In a container, mount the rules and
-settings read-only, supply one `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` group
-for every provider named in `route-rules.json`, and bind `0.0.0.0` only together
-with `--allow-non-loopback` and an auth token:
+a secret-free summary. Standalone `cam-relay` starts with an empty in-memory
+quota cache and records quota observations only from forwarded upstream response
+headers scoped to `(providerId, targetModel)`. If every route for a given
+`(providerId, targetModel)` sets `maxUtilization`, no request can seed that
+observation, so validation rejects such permanently ineligible rules unless an
+ungated route exists for the same provider and target model. The process stops
+gracefully on `SIGINT` and `SIGTERM` (and `Ctrl+C` / `Ctrl+Break` on Windows).
+In a container, copy only the non-secret `route-rules.json` and
+`relay-settings.json` into a dedicated staging directory (never bind-mount the
+desktop application data directory itself) and make the staged copies readable
+by the non-root `relay` user (UID `10001`)—for example with `chmod 0644` or
+`chown 10001` on the staged copies, or by running the container with
+`--user "$(id -u):$(id -g)"`—because desktop-saved files use Unix mode `0600`
+and Linux bind mounts preserve host ownership and permissions. Mount that
+staging directory read-only, supply one
+`CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` group for every provider named in
+`route-rules.json`, and bind `0.0.0.0` only together with `--allow-non-loopback`
+and an auth token:
 
 ```sh
 docker run --rm -p 127.0.0.1:8787:8787 \

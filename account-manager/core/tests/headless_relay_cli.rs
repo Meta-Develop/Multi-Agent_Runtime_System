@@ -1308,7 +1308,57 @@ fn routed_rule_without_target_fails_closed() {
         ],
         &[],
     );
-    assert!(!output.status.success());
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration\n",
+    );
+}
+
+#[test]
+fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model() {
+    let sandbox = Sandbox::new();
+    let (_, empty_settings) = sandbox.empty_documents();
+    let settings_arg = empty_settings.to_str().expect("utf8");
+    let envs = routed_envs("http://127.0.0.1:9/");
+
+    let gated_only = sandbox.file(
+        "gated-only.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8}]}"#,
+    );
+    let refused = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            gated_only.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert_failure(
+        &refused,
+        1,
+        "cam-relay: a route rule sets maxUtilization without an ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n",
+    );
+    assert_clean(&refused, &sandbox);
+
+    let gated_with_seed = sandbox.file(
+        "gated-with-seed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let allowed = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            gated_with_seed.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_clean(&allowed, &sandbox);
 }
 
 #[test]

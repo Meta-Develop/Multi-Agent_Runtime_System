@@ -63,7 +63,10 @@ OPTIONS:
                                 There is never an implicit fallback between them.
     --route-rules <path>        route-rules.json (env CODING_AGENT_MANAGER_RELAY_ROUTE_RULES).
                                 Default: the data-directory file; a missing default means no
-                                rules, a missing explicit path is an error.
+                                rules, a missing explicit path is an error. Standalone cam-relay
+                                starts with an empty in-memory quota cache populated only from
+                                forwarded upstream response headers, so every (provider, model)
+                                pair with a maxUtilization rule must also have an ungated rule.
     --relay-settings <path>     relay-settings.json (env CODING_AGENT_MANAGER_RELAY_SETTINGS),
                                 same missing-file rules.
     --check-config              Validate everything without binding a socket, then exit
@@ -403,6 +406,20 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
             {
                 return Err(fail(
                     "a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration",
+                ));
+            }
+            let ungated_pairs: HashSet<(&str, &str)> = rules
+                .iter()
+                .filter(|rule| rule.max_utilization.is_none())
+                .map(|rule| (rule.provider_id.as_str(), rule.target_model.as_str()))
+                .collect();
+            if rules.iter().any(|rule| {
+                rule.max_utilization.is_some()
+                    && !ungated_pairs
+                        .contains(&(rule.provider_id.as_str(), rule.target_model.as_str()))
+            }) {
+                return Err(fail(
+                    "a route rule sets maxUtilization without an ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers",
                 ));
             }
             Ok(Plan::Routed {
