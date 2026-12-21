@@ -4,7 +4,8 @@ use super::*;
 #[test]
 fn deepseek_cited_capture_to_researcher_acceptance_requires_successful_exact_read() {
     use crate::external_agent::deepseek_tests::{capture, command, fixture_events, stream};
-    let (temp, repo_path) = injected_repository();
+    let (_temp, repo_path) = injected_repository();
+    let canonical_temp = repo_path.parent().expect("canonical parent").to_path_buf();
     for root in [".mars", ".mars-cache", ".codex", ".agents"] {
         fs::create_dir_all(repo_path.join(root)).unwrap();
     }
@@ -41,7 +42,7 @@ fn deepseek_cited_capture_to_researcher_acceptance_requires_successful_exact_rea
         "claimed-shell",
         "truncated-progress",
     ] {
-        let root = temp.path().join(case);
+        let root = canonical_temp.join(case);
         fs::create_dir(&root).unwrap();
         let mut command = command(&root).unwrap();
         command.cwd = repo_path.clone();

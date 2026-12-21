@@ -1194,6 +1194,12 @@ mod tests {
     const COORDINATOR_SECRET: &str = "coordinator-secret-known-only-to-this-test";
     const WORKER_SECRET: &str = "worker-secret-known-only-to-this-test";
 
+    fn canonical_tempdir() -> Result<(tempfile::TempDir, PathBuf)> {
+        let temporary = tempfile::tempdir()?;
+        let canonical = fs::canonicalize(temporary.path())?;
+        Ok((temporary, canonical))
+    }
+
     fn hierarchy() -> HierarchyLedgerSnapshot {
         let mut hierarchy = HierarchyLedgerSnapshot::default();
         hierarchy.effective_categories.insert(
@@ -1234,8 +1240,8 @@ mod tests {
 
     #[test]
     fn ledger_snapshot_is_the_only_broker_authority_binding() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let factory = factory_with_known_secrets(temporary.path())?;
+        let (_temporary, temp_root) = canonical_tempdir()?;
+        let factory = factory_with_known_secrets(&temp_root)?;
         let coordinator = factory.capability_for("coordinator")?;
         let mut broker = factory.open_or_create()?;
 
@@ -1243,7 +1249,7 @@ mod tests {
         assert_eq!(envelope.sender_role, RoleCategory::DelegatingCoordinator);
         drop(broker);
 
-        let durable = fs::read_to_string(temporary.path().join(SUPERVISOR_MESSAGING_STORE_NAME))?;
+        let durable = fs::read_to_string(temp_root.join(SUPERVISOR_MESSAGING_STORE_NAME))?;
         assert!(durable.contains("researcher"));
         assert!(durable.contains("read_only_researcher"));
         assert!(factory.capability_for("researcher").is_err());
@@ -1252,8 +1258,8 @@ mod tests {
 
     #[test]
     fn each_launched_agent_receives_one_unique_memory_only_handle() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let factory = factory_with_known_secrets(temporary.path())?;
+        let (_temporary, temp_root) = canonical_tempdir()?;
+        let factory = factory_with_known_secrets(&temp_root)?;
 
         let coordinator = factory.capability_for("coordinator")?;
         let worker = factory.capability_for("worker")?;
@@ -1268,8 +1274,8 @@ mod tests {
 
     #[test]
     fn one_factory_can_resume_the_same_durable_store() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let factory = factory_with_known_secrets(temporary.path())?;
+        let (_temporary, temp_root) = canonical_tempdir()?;
+        let factory = factory_with_known_secrets(&temp_root)?;
         let coordinator = factory.capability_for("coordinator")?;
         let worker = factory.capability_for("worker")?;
 
@@ -1293,7 +1299,7 @@ mod tests {
 
     #[test]
     fn unknown_duplicate_and_role_disagreeing_identities_are_refused_before_secrets() {
-        let temporary = tempfile::tempdir().expect("temporary directory");
+        let (_temporary, temp_root) = canonical_tempdir().expect("temporary directory");
         let hierarchy = hierarchy();
 
         for identities in [
@@ -1312,7 +1318,7 @@ mod tests {
         ] {
             let calls = Cell::new(0);
             let error = SupervisorMessagingSessionFactory::new_with_secret_generator(
-                temporary.path(),
+                &temp_root,
                 &hierarchy,
                 &identities,
                 |_| {
@@ -1327,8 +1333,8 @@ mod tests {
 
     #[test]
     fn durable_and_debug_surfaces_contain_no_credential_secrets() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let factory = factory_with_known_secrets(temporary.path())?;
+        let (_temporary, temp_root) = canonical_tempdir()?;
+        let factory = factory_with_known_secrets(&temp_root)?;
         let coordinator = factory.capability_for("coordinator")?;
         let worker = factory.capability_for("worker")?;
         let broker = factory.open_or_create()?;
@@ -1337,7 +1343,7 @@ mod tests {
         let debug = format!("{factory:?} {coordinator:?} {worker:?}");
         for secret in [COORDINATOR_SECRET, WORKER_SECRET] {
             assert!(!debug.contains(secret));
-            for entry in fs::read_dir(temporary.path())? {
+            for entry in fs::read_dir(&temp_root)? {
                 let bytes = fs::read(entry?.path())?;
                 assert!(!bytes
                     .windows(secret.len())
@@ -1350,8 +1356,7 @@ mod tests {
 
     #[test]
     fn start_assignment_messaging_rejects_authenticated_run_id_mismatch() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let run_directory = temporary.path().to_path_buf();
+        let (_temporary, run_directory) = canonical_tempdir()?;
         let factory = factory_with_known_secrets(&run_directory)?;
         let authenticated_run_id = run_directory
             .file_name()
@@ -1376,8 +1381,7 @@ mod tests {
 
     #[test]
     fn dispatch_rejects_unknown_operation_fields_before_broker_mutation() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let run_directory = temporary.path().to_path_buf();
+        let (_temporary, run_directory) = canonical_tempdir()?;
         let factory = factory_with_known_secrets(&run_directory)?;
         {
             let mut sessions = run_sessions().lock().map_err(|_| {
@@ -1399,8 +1403,8 @@ mod tests {
 
     #[test]
     fn unsafe_store_directories_and_path_escape_are_refused() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let file = temporary.path().join("not-a-directory");
+        let (_temporary, temp_root) = canonical_tempdir()?;
+        let file = temp_root.join("not-a-directory");
         fs::write(&file, b"not a directory")?;
         assert!(SupervisorMessagingSessionFactory::new(
             &file,
@@ -1409,13 +1413,13 @@ mod tests {
         )
         .is_err());
 
-        let escaped = temporary.path().join("inside").join("..").join("outside");
+        let escaped = temp_root.join("inside").join("..").join("outside");
         let error =
             SupervisorMessagingSessionFactory::new(&escaped, &hierarchy(), &launched_identities())
                 .expect_err("parent-directory escape must be refused");
         assert!(format!("{error:#}").contains("path escape"));
 
-        let directory_store_root = temporary.path().join("directory-store-root");
+        let directory_store_root = temp_root.join("directory-store-root");
         fs::create_dir(&directory_store_root)?;
         fs::create_dir(directory_store_root.join(SUPERVISOR_MESSAGING_STORE_NAME))?;
         let directory_store = SupervisorMessagingSessionFactory::new(
@@ -1429,8 +1433,8 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            let real = temporary.path().join("real-directory");
-            let alias = temporary.path().join("symlink-directory");
+            let real = temp_root.join("real-directory");
+            let alias = temp_root.join("symlink-directory");
             fs::create_dir(&real)?;
             symlink(&real, &alias)?;
             assert!(SupervisorMessagingSessionFactory::new(
@@ -1440,8 +1444,8 @@ mod tests {
             )
             .is_err());
 
-            let symlink_store_root = temporary.path().join("symlink-store-root");
-            let outside_store = temporary.path().join("outside-store.jsonl");
+            let symlink_store_root = temp_root.join("symlink-store-root");
+            let outside_store = temp_root.join("outside-store.jsonl");
             fs::create_dir(&symlink_store_root)?;
             fs::write(&outside_store, b"outside")?;
             symlink(
@@ -1460,8 +1464,7 @@ mod tests {
 
     #[test]
     fn remaining_credential_capacity_decrements_with_dynamic_o1_admissions() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let canonical = std::fs::canonicalize(temporary.path())?;
+        let (_temporary, canonical) = canonical_tempdir()?;
         let initial_hierarchy = hierarchy();
         let initial_identities = launched_identities();
         let mut factory = SupervisorMessagingSessionFactory::new(
