@@ -4350,6 +4350,175 @@ fn resolve_collected_attempt_outcome_identity_fields<'budget>(
     }
 }
 
+struct SettledContinuationAttemptIdentity<'budget> {
+    attempt: usize,
+    model_provenance: CompletedLaunchModelProvenance,
+    requested_effort: Option<String>,
+    settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    external_run: ExternalAgentRun,
+}
+
+fn resolve_failed_attempt_outcome_identity<'budget>(
+    outer_attempt: usize,
+    continuation_adopted_this_attempt: bool,
+    initial_model_provenance: CompletedLaunchModelProvenance,
+    initial_requested_effort: Option<String>,
+    initial_settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    settled_continuation: Option<SettledContinuationAttemptIdentity<'budget>>,
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> (
+    CollectedAttemptOutcomeIdentity<'budget>,
+    Option<ExternalAgentRun>,
+) {
+    match settled_continuation {
+        Some(settled) => (
+            resolve_collected_attempt_outcome_identity_fields(
+                outer_attempt,
+                continuation_adopted_this_attempt,
+                settled.attempt,
+                settled.model_provenance,
+                settled.requested_effort,
+                settled.settlement,
+                active_budget_policy,
+            ),
+            Some(settled.external_run),
+        ),
+        None => {
+            let account_observe = active_budget_policy
+                .account_observe_environment_decision_for_runtime(
+                    initial_model_provenance.launch_runtime,
+                );
+            (
+                CollectedAttemptOutcomeIdentity {
+                    outcome_attempt: outer_attempt,
+                    model_provenance: initial_model_provenance,
+                    requested_effort: initial_requested_effort,
+                    settlement: initial_settlement,
+                    account_observe,
+                },
+                None,
+            )
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::type_complexity)]
+pub(super) fn verify_failed_continuation_account_observe_for_test(
+    repo: &Path,
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> Result<(
+    (
+        usize,
+        SupervisorRuntime,
+        Option<(
+            super::environment_observation::AccountObserveOutcomeKind,
+            Option<u64>,
+        )>,
+    ),
+    (
+        usize,
+        SupervisorRuntime,
+        Option<(
+            super::environment_observation::AccountObserveOutcomeKind,
+            Option<u64>,
+        )>,
+    ),
+)> {
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+    let BudgetAdmission::Admitted {
+        reservation: codex_res,
+        ..
+    } = ledger.reserve(BudgetReservationRequest {
+        role: AgentRole::ChildOrchestrator,
+        tokens: 100,
+        cost_usd: None,
+    })?
+    else {
+        bail!("Codex reservation refused");
+    };
+    let BudgetAdmission::Admitted {
+        reservation: grok_res,
+        ..
+    } = ledger.reserve(BudgetReservationRequest {
+        role: AgentRole::ChildOrchestrator,
+        tokens: 100,
+        cost_usd: None,
+    })?
+    else {
+        bail!("Grok reservation refused");
+    };
+    let codex_provenance = CompletedLaunchModelProvenance {
+        launch_runtime: SupervisorRuntime::Codex,
+        configured_model: Some("gpt-6.3-astra".to_string()),
+        launched_model: Some("gpt-6.3-astra".to_string()),
+        resolution_observation: ModelResolutionObservation::RuntimeDefault,
+    };
+    let grok_provenance = CompletedLaunchModelProvenance {
+        launch_runtime: SupervisorRuntime::Grok,
+        configured_model: Some("grok-code-fast-1".to_string()),
+        launched_model: Some("grok-code-fast-1".to_string()),
+        resolution_observation: ModelResolutionObservation::RuntimeDefault,
+    };
+    let grok_command = ExternalAgentCommand::for_supervised_launch(
+        repo.join("grok"),
+        repo.to_path_buf(),
+        repo.join("prompt.txt"),
+        repo.join("events.jsonl"),
+        repo.join("last.json"),
+        Duration::from_secs(60),
+    );
+    let grok_run = super::tests::injected_verified_run(&grok_command);
+    let (settled_id, settled_run) = resolve_failed_attempt_outcome_identity(
+        1,
+        true,
+        codex_provenance.clone(),
+        Some("medium".to_string()),
+        (&ledger, codex_res.id),
+        Some(SettledContinuationAttemptIdentity {
+            attempt: 2,
+            model_provenance: grok_provenance,
+            requested_effort: Some("low".to_string()),
+            settlement: (&ledger, grok_res.id),
+            external_run: grok_run,
+        }),
+        active_budget_policy,
+    );
+    if settled_id.settlement.1 != grok_res.id || settled_run.is_none() {
+        bail!("settled continuation error did not retain Grok settlement and run");
+    }
+    let (predispatch_id, predispatch_run) = resolve_failed_attempt_outcome_identity(
+        1,
+        true,
+        codex_provenance,
+        Some("medium".to_string()),
+        (&ledger, codex_res.id),
+        None,
+        active_budget_policy,
+    );
+    if predispatch_id.settlement.1 != codex_res.id || predispatch_run.is_some() {
+        bail!("pre-dispatch refusal did not retain Codex attempt 1 settlement");
+    }
+    Ok((
+        (
+            settled_id.outcome_attempt,
+            settled_id.model_provenance.launch_runtime,
+            settled_id.account_observe,
+        ),
+        (
+            predispatch_id.outcome_attempt,
+            predispatch_id.model_provenance.launch_runtime,
+            predispatch_id.account_observe,
+        ),
+    ))
+}
+
 fn resolve_collected_attempt_outcome_identity<'budget>(
     outer_attempt: usize,
     continuation_adopted_this_attempt: bool,
@@ -10247,16 +10416,13 @@ fn execute_supervisor_assignment_inner(
                     prepared.budget_reservation.reservation.id,
                 );
                 let requested_effort = prepared.command.reasoning_effort.clone();
-                let account_observe = active_budget_policy
-                    .account_observe_environment_decision_for_runtime(
-                        attempted_launch_model_provenance.launch_runtime,
-                    );
                 let mut this_attempt_adopted_continuation = false;
+                let mut settled_continuation = None;
                 let collected = match if managed_parent_cycle {
                     let pre_dispatch_retry_count =
                         active_budget_policy.current_retry_count_for_role(assignment.role);
                     let dispatched =
-                        managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
+                        managed_parent_controller::dispatch_and_collect_managed_parent_attempt_with_settled_identity(
                             context,
                             outcome,
                             &preflight,
@@ -10264,6 +10430,7 @@ fn execute_supervisor_assignment_inner(
                             attempt,
                             prepared,
                             &mut active_budget_policy,
+                            &mut settled_continuation,
                             max_attempts,
                             &schema_path,
                             &worker_schema_path,
@@ -10288,27 +10455,37 @@ fn execute_supervisor_assignment_inner(
                 } {
                     Ok(collected) => collected,
                     Err(error) => {
+                        let (error_identity, error_external_run) =
+                            resolve_failed_attempt_outcome_identity(
+                                attempt,
+                                this_attempt_adopted_continuation,
+                                attempted_launch_model_provenance,
+                                requested_effort,
+                                attempt_settlement,
+                                settled_continuation,
+                                &active_budget_policy,
+                            );
                         record_child_attempt_outcome_with_account_observe(
                             artifacts,
                             &options.run_id,
                             &assignment.id,
-                            attempt,
+                            error_identity.outcome_attempt,
                             assignment.role,
                             &outcome.selection_decisions,
                             &active_budget_policy.initial_selector_decisions,
-                            runtime_name(attempted_launch_model_provenance.launch_runtime),
-                            attempted_launch_model_provenance.launched_model.as_deref(),
-                            requested_effort.as_deref(),
+                            runtime_name(error_identity.model_provenance.launch_runtime),
+                            error_identity.model_provenance.launched_model.as_deref(),
+                            error_identity.requested_effort.as_deref(),
                             context.execution_runtime == SupervisorExecutionRuntime::Verified,
                             false,
                             context.execution_runtime,
-                            None,
+                            error_external_run.as_ref(),
                             &plan.model_pricing,
                             Some(attempt_parent_phase_continuation_from_count(
                                 completed_parent_review_cycles,
                             )),
-                            account_observe,
-                            Some(attempt_settlement),
+                            error_identity.account_observe,
+                            Some(error_identity.settlement),
                         )?;
                         let mut report = stopped_isolated_worker_batch_report(
                             assignment,
@@ -23553,6 +23730,121 @@ done
             .is_none(),
             "mismatched attempt-1 selection vs replacement Grok candidate must fail numeric history projection"
         );
+
+        // P2-2 settled post-return error vs pre-dispatch refusal distinction:
+        // when a replacement Grok continuation launches and settles before
+        // hitting a post-return error (e.g. checkpoint failure), outcome
+        // recording must retain Grok's attempt 2, Low effort, reservation, and
+        // external_run rather than reverting to attempt 1 Codex Medium; a
+        // refusal before dispatch (settled_continuation = None) retains Codex
+        // attempt 1.
+        let codex_provenance = CompletedLaunchModelProvenance {
+            launch_runtime: SupervisorRuntime::Codex,
+            configured_model: Some(choice_a.model.clone()),
+            launched_model: Some(choice_a.model.clone()),
+            resolution_observation: ModelResolutionObservation::RuntimeDefault,
+        };
+        let (settled_err_identity, settled_err_run) =
+            super::resolve_failed_attempt_outcome_identity(
+                1,
+                true,
+                codex_provenance.clone(),
+                Some(choice_a.effort.as_str().to_string()),
+                (&ledger, codex_attempt1_reservation.id),
+                Some(super::SettledContinuationAttemptIdentity {
+                    attempt: 2,
+                    model_provenance: grok_provenance.clone(),
+                    requested_effort: Some(continuation_choice.effort.as_str().to_string()),
+                    settlement: (&ledger, grok_attempt2_reservation.id),
+                    external_run: grok_external_run.clone(),
+                }),
+                &pre_policy,
+            );
+        assert_eq!(settled_err_identity.outcome_attempt, 2);
+        assert_eq!(
+            settled_err_identity.model_provenance.launch_runtime,
+            SupervisorRuntime::Grok
+        );
+        assert_eq!(
+            settled_err_identity.requested_effort.as_deref(),
+            Some(continuation_choice.effort.as_str())
+        );
+        assert_eq!(
+            settled_err_identity.settlement.1,
+            grok_attempt2_reservation.id
+        );
+        assert!(settled_err_run.is_some());
+        let settled_err_evidence =
+            super::super::outcome_history::build_child_attempt_outcome_evidence(
+                &options.run_id,
+                "parent-a",
+                settled_err_identity.outcome_attempt,
+                AgentRole::ChildOrchestrator,
+                &full_continuation_history,
+                &initial_events,
+                runtime_name(settled_err_identity.model_provenance.launch_runtime),
+                settled_err_identity
+                    .model_provenance
+                    .launched_model
+                    .as_deref(),
+                settled_err_identity.requested_effort.as_deref(),
+                true,
+                false,
+                settled_err_run.as_ref(),
+                &plan.model_pricing,
+                Some(
+                    super::super::outcome_history::attempt_parent_phase_continuation_from_count(
+                        Some(0),
+                    ),
+                ),
+                settled_err_identity.account_observe,
+                Some(settled_err_identity.settlement),
+            )?;
+        assert_eq!(settled_err_evidence.attempt, 2);
+        assert_eq!(settled_err_evidence.requested_runtime, "grok");
+        assert_eq!(
+            settled_err_evidence
+                .selection
+                .as_ref()
+                .map(|binding| &binding.requested_candidate),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            settled_err_evidence.observed_candidate.as_ref(),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            settled_err_evidence
+                .pricing
+                .first()
+                .map(|entry| entry.reservation_id),
+            Some(grok_attempt2_reservation.id.get())
+        );
+
+        let (predispatch_err_identity, predispatch_err_run) =
+            super::resolve_failed_attempt_outcome_identity(
+                1,
+                true,
+                codex_provenance,
+                Some(choice_a.effort.as_str().to_string()),
+                (&ledger, codex_attempt1_reservation.id),
+                None,
+                &pre_policy,
+            );
+        assert_eq!(predispatch_err_identity.outcome_attempt, 1);
+        assert_eq!(
+            predispatch_err_identity.model_provenance.launch_runtime,
+            SupervisorRuntime::Codex
+        );
+        assert_eq!(
+            predispatch_err_identity.requested_effort.as_deref(),
+            Some(choice_a.effort.as_str())
+        );
+        assert_eq!(
+            predispatch_err_identity.settlement.1,
+            codex_attempt1_reservation.id
+        );
+        assert!(predispatch_err_run.is_none());
 
         // Subsequent corrective cycle (attempt 3) on adopted active_budget_policy chains from B.
         let corrective_events = pre_policy.reselect(

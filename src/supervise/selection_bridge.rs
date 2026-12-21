@@ -3515,11 +3515,9 @@ fn evaluate_whole_plan_normal_intake_feasibility(
         .iter()
         .filter_map(|(candidate, feasible)| feasible.then_some(*candidate))
         .collect();
-    if !feasible_primaries.is_empty() {
-        for (candidate, feasible) in feasibility {
-            if !feasible {
-                forbidden.insert(runtime_name(candidate).to_string());
-            }
+    for (candidate, feasible) in feasibility {
+        if !feasible {
+            forbidden.insert(runtime_name(candidate).to_string());
         }
     }
     Ok(NormalIntakeFeasibility {
@@ -17905,7 +17903,7 @@ pub(super) mod tests {
                 "dataset_id": "whole-plan-mixed-split-fixture",
                 "revision": "synthetic-v3",
                 "published_on": "2026-12-19",
-                "models": [no_worker_codex, no_auditor_claude],
+                "models": [&no_worker_codex, &no_auditor_claude],
                 "capability_policy": default_model_capability_policy(),
             }))?,
         )?;
@@ -17932,11 +17930,63 @@ pub(super) mod tests {
             .forbidden_runtimes
             .contains("claude-code"));
 
+        // Case 6 (P2-1 all evaluated primaries infeasible): additionally
+        // prohibit Codex from `ReviewAuditor` alongside Claude Code so neither
+        // surviving runtime set can satisfy the mandatory Auditor requirement.
+        // Even though Claude Code remains eligible for Worker, normal intake
+        // must fail closed rather than admitting an infeasible primary.
+        let mut no_worker_or_auditor_codex = no_worker_codex;
+        no_worker_or_auditor_codex
+            .prohibited_authority_roles
+            .insert(AuthorityRole::ReviewAuditor);
+        std::fs::write(
+            repo.join("all-infeasible-priors.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "dataset_id": "whole-plan-all-infeasible-fixture",
+                "revision": "synthetic-v4",
+                "published_on": "2026-12-19",
+                "models": [no_worker_or_auditor_codex, no_auditor_claude],
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _all_infeasible_priors = super::super::prior_input::bind_operator_prior_data(
+            &repo,
+            "all-infeasible-priors.json",
+        )?;
+        let (selected_infeasible, infeasible_decision) =
+            select_normal_account_intake_with_assessment(
+                &worker_plan,
+                &frozen,
+                &observations_both_high,
+                &test_admission(),
+                &default_resolved_profile(),
+                None,
+                Some(&worker_assessment),
+            )?;
+        assert!(
+            selected_infeasible.is_none(),
+            "whole-plan infeasible intake must fail closed when neither primary can satisfy mandatory Auditor"
+        );
+        assert_eq!(infeasible_decision.status, DecisionStatus::FailClosed);
+        assert!(infeasible_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("codex"));
+        assert!(infeasible_decision
+            .normalized_input
+            .constraints
+            .forbidden_runtimes
+            .contains("claude-code"));
+
         // P2-2 per-runtime account observation lookup: when both Codex
         // (`Observed`) and Grok (`Unavailable`) observations are frozen in the
         // automatic selection state, `account_observe_environment_decision_for_runtime`
         // resolves each runtime's own observation rather than retaining the
-        // primary's observation across cross-runtime switches.
+        // primary's observation across cross-runtime switches, including on
+        // settled post-return continuation errors vs pre-dispatch refusals.
+        drop(_all_infeasible_priors);
         drop(_mixed_split_priors);
         drop(_prohibited_auditor_priors);
         let _policy_guard = bind_routing_policy(Some(frozen.clone()))?;
@@ -17993,6 +18043,33 @@ pub(super) mod tests {
                 .account_observe_environment_decision_for_runtime(SupervisorRuntime::Vibe),
             None,
             "non-CAM runtime must not inherit primary Codex account observation"
+        );
+        let multi_obs_policy = AssignmentBudgetPolicy::from_selector_state_for_test(
+            multi_obs_state,
+            SupervisorRuntime::Codex,
+        )?;
+        let (settled_err, predispatch_err) =
+            super::super::assignment_execution::verify_failed_continuation_account_observe_for_test(
+                &repo,
+                &multi_obs_policy,
+            )?;
+        assert_eq!(
+            settled_err,
+            (
+                2,
+                SupervisorRuntime::Grok,
+                Some((AccountObserveOutcomeKind::Unavailable, None))
+            ),
+            "settled post-return continuation error must carry Grok's attempt 2 and Unavailable account observation"
+        );
+        assert_eq!(
+            predispatch_err,
+            (
+                1,
+                SupervisorRuntime::Codex,
+                Some((AccountObserveOutcomeKind::Observed, None))
+            ),
+            "pre-dispatch continuation refusal must retain Codex's attempt 1 and Observed account observation"
         );
         Ok(())
     }
