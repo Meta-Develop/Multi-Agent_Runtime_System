@@ -72,6 +72,20 @@
         ];
       };
 
+      # Separate fileset for the Linux guest VM image derivation (`nix/` and
+      # `packaging/`) so the existing `mars` package fileset and Darwin package
+      # evaluation stay completely independent of VM image and Xcode assets.
+      darwinVmImageSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./nix
+          ./packaging
+          ./flake.nix
+          ./flake.lock
+          ./Cargo.lock
+        ];
+      };
+
       marsPackageFor = system:
         let
           pkgs = pkgsFor system;
@@ -327,9 +341,12 @@
     in
     {
       packages = forEachSystem (system:
-        let pkgs = pkgsFor system;
-        in rec {
+        let
+          pkgs = pkgsFor system;
           mars = marsPackageFor system;
+        in
+        {
+          inherit mars;
           default = mars;
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           runtime-test-helpers = pkgs.runCommand "mars-runtime-test-helpers" { } ''
@@ -340,6 +357,13 @@
             ln -s ${pkgs.coreutils}/bin/stat "$out/bin/stat"
             ln -s ${lib.getBin pkgs.util-linux}/bin/findmnt "$out/bin/findmnt"
           '';
+          darwin-vm-image = import ./nix/darwin-vm-image.nix {
+            inherit pkgs lib marsSourceIdentity;
+            marsPackage = mars;
+            imageSrc = darwinVmImageSrc;
+            flakeLockPath = ./flake.lock;
+            cargoLockPath = ./Cargo.lock;
+          };
         });
 
       apps = forEachSystem (system: rec {

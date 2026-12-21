@@ -1,0 +1,683 @@
+{
+  pkgs,
+  lib,
+  marsPackage,
+  marsSourceIdentity,
+  imageSrc,
+  flakeLockPath,
+  cargoLockPath,
+}:
+
+assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux
+  "darwin-vm-image is a Linux guest image derivation (aarch64-linux or x86_64-linux)";
+
+let
+  kernelPackages = pkgs.linuxPackages;
+  kernel = kernelPackages.kernel;
+  kernelTarget = pkgs.stdenv.hostPlatform.linux-kernel.target;
+  kernelFileName =
+    if pkgs.stdenv.hostPlatform.isAarch64 then "Image" else "vmlinuz";
+  nixSystem = pkgs.stdenv.hostPlatform.system;
+
+  # Require an actual kernel configfile; never accept a placeholder.
+  kernelConfigFile =
+    assert lib.assertMsg (kernel ? configfile)
+      "darwin-vm-image requires kernel.configfile to verify guest kernel features";
+    kernel.configfile;
+
+  # Static BusyBox for early initrd userspace (verified static ELF at build time),
+  # paired with kmod + its complete Nix store closure for compressed .ko loading.
+  initrdBusybox = pkgs.pkgsStatic.busybox;
+  initrdKmodClosure = pkgs.closureInfo { rootPaths = [ pkgs.kmod ]; };
+
+  # Phase 5v-a guest package set: Linux mars closure + systemd (delegated user
+  # manager + cgroup v2), D-Bus, namespaces, Git, ripgrep, and bubblewrap.
+  # Guest service wiring, firewall rules, Codex CLI, and gh land in 5v-b..5v-d.
+  guestPackages = [
+    marsPackage
+    pkgs.systemd
+    pkgs.dbus
+    pkgs.git
+    pkgs.ripgrep
+    pkgs.bubblewrap
+    pkgs.coreutils
+    pkgs.bashInteractive
+    pkgs.util-linux
+    pkgs.iproute2
+    pkgs.procps
+    pkgs.kmod
+    pkgs.shadow
+    pkgs.cacert
+  ];
+
+  closure = pkgs.closureInfo { rootPaths = guestPackages; };
+
+  licenseRecord = pkg:
+    let
+      meta = pkg.meta or { };
+      rawLicense = meta.license or "unknown";
+      formatOne = lic:
+        if builtins.isAttrs lic then
+          lic.spdxId or lic.shortName or lic.fullName or "unknown"
+        else
+          toString lic;
+      licenses =
+        if builtins.isList rawLicense then
+          map formatOne rawLicense
+        else
+          [ (formatOne rawLicense) ];
+    in
+    {
+      name = pkg.name or (pkg.pname or "unknown");
+      licenses = licenses;
+    };
+
+  licensesJson = pkgs.writeText "mars-darwin-vm-licenses.json" (
+    builtins.toJSON {
+      schema_version = 1;
+      nix_system = nixSystem;
+      packages = map licenseRecord (guestPackages ++ [ kernel initrdBusybox ]);
+    }
+  );
+
+  initrdInitScript = pkgs.writeScript "mars-vm-initrd-init" ''
+    #!/bin/sh
+    set -eu
+    export PATH=/sbin:/bin
+
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    if [ ! -c /dev/null ]; then
+      mount -t devtmpfs devtmpfs /dev
+    fi
+    if [ ! -c /dev/null ]; then
+      echo "mars-vm-initrd: /dev/null unavailable after mounting devtmpfs" >&2
+      exit 1
+    fi
+
+    # Load every required virtio/ext4 module built as =m; fail loudly on error.
+    if [ -s /etc/required-modules ]; then
+      while IFS= read -r mod; do
+        [ -n "$mod" ] || continue
+        if ! /sbin/modprobe "$mod"; then
+          echo "mars-vm-initrd: failed to load required kernel module: $mod" >&2
+          exit 1
+        fi
+      done < /etc/required-modules
+    fi
+
+    attempts=0
+    while [ ! -b /dev/vda ]; do
+      attempts=$((attempts + 1))
+      if [ "$attempts" -ge 50 ]; then
+        echo "mars-vm-initrd: root block device /dev/vda did not appear" >&2
+        exit 1
+      fi
+      /bin/sleep 0.1 2>/dev/null || /bin/sleep 1
+    done
+
+    mkdir -p /newroot
+    mount -t ext4 -o ro /dev/vda /newroot
+    if [ -L /newroot/sbin/init ]; then
+      init_target="$(/bin/readlink /newroot/sbin/init)"
+      case "$init_target" in
+        /*)
+          if [ ! -x "/newroot''${init_target}" ]; then
+            echo "mars-vm-initrd: /newroot/sbin/init target '/newroot''${init_target}' is missing or not executable" >&2
+            exit 1
+          fi
+          ;;
+        *)
+          if [ ! -x "/newroot/sbin/''${init_target}" ]; then
+            echo "mars-vm-initrd: /newroot/sbin/init relative target '/newroot/sbin/''${init_target}' is missing or not executable" >&2
+            exit 1
+          fi
+          ;;
+      esac
+    elif [ ! -x /newroot/sbin/init ]; then
+      echo "mars-vm-initrd: /newroot/sbin/init is missing or not executable" >&2
+      exit 1
+    fi
+    exec /bin/switch_root /newroot /sbin/init
+  '';
+in
+pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
+  {
+    # Deliberately exclude busybox from nativeBuildInputs so BusyBox applets
+    # can never shadow GNU cpio, findutils, coreutils, or gzip.
+    nativeBuildInputs = [
+      pkgs.coreutils
+      pkgs.cpio
+      pkgs.e2fsprogs
+      pkgs.findutils
+      pkgs.gzip
+      pkgs.python3
+    ];
+    passthru = {
+      inherit kernel kernelPackages marsPackage closure initrdBusybox;
+      inherit nixSystem kernelFileName;
+    };
+    meta = {
+      description = "Immutable Linux micro-VM kernel, initrd, and ext4 rootfs for MARS on macOS";
+      license = lib.licenses.agpl3Plus;
+      platforms = [
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+    };
+  }
+  ''
+    set -euo pipefail
+
+    # 0. Reject dirty or unknown source identities before producing any artifacts.
+    if [ "${marsSourceIdentity.state}" != "clean" ]; then
+      echo "error: darwin-vm-image requires marsSourceIdentity.state=clean (got '${marsSourceIdentity.state}')" >&2
+      exit 1
+    fi
+    case "${marsSourceIdentity.revision}" in
+      [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+        ;;
+      *)
+        echo "error: darwin-vm-image requires a 40-hex clean Git revision (got '${marsSourceIdentity.revision}')" >&2
+        exit 1
+        ;;
+    esac
+
+    ${pkgs.coreutils}/bin/mkdir -p "$out/guest"
+
+    # 1. Native architecture kernel image (Image on arm64, vmlinuz on x86_64)
+    #    and real kernel configuration (verified below).
+    kernel_src="${kernel}/${kernelTarget}"
+    test -f "$kernel_src"
+    test -f "${kernelConfigFile}"
+    ${pkgs.coreutils}/bin/cp "$kernel_src" "$out/guest/${kernelFileName}"
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/guest/${kernelFileName}"
+    ${pkgs.coreutils}/bin/cp "${kernelConfigFile}" "$out/kernel-config.txt"
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/kernel-config.txt"
+
+    # 2. Initrd with verified static BusyBox, complete kmod closure, and
+    #    verified virtio/ext4 kernel modules.
+    initrd_dir="$TMPDIR/initrd"
+    ${pkgs.coreutils}/bin/mkdir -p \
+      "$initrd_dir/bin" \
+      "$initrd_dir/sbin" \
+      "$initrd_dir/etc" \
+      "$initrd_dir/nix/store" \
+      "$initrd_dir/proc" \
+      "$initrd_dir/sys" \
+      "$initrd_dir/dev" \
+      "$initrd_dir/newroot" \
+      "$initrd_dir/lib/modules"
+
+    ${pkgs.coreutils}/bin/cp "${initrdBusybox}/bin/busybox" "$initrd_dir/bin/busybox"
+    ${pkgs.coreutils}/bin/chmod 0755 "$initrd_dir/bin/busybox"
+    for applet in sh mount mkdir switch_root readlink test sleep echo true; do
+      ${pkgs.coreutils}/bin/ln -s busybox "$initrd_dir/bin/$applet"
+    done
+
+    while IFS= read -r store_path; do
+      ${pkgs.coreutils}/bin/cp -a "$store_path" "$initrd_dir/nix/store/"
+    done < "${initrdKmodClosure}/store-paths"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.kmod}/bin/modprobe" "$initrd_dir/sbin/modprobe"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.kmod}/bin/depmod" "$initrd_dir/sbin/depmod"
+
+    ${pkgs.coreutils}/bin/cp "${initrdInitScript}" "$initrd_dir/init"
+    ${pkgs.coreutils}/bin/chmod 0755 "$initrd_dir/init"
+    if [ -d "${kernel.modules or kernel}/lib/modules" ]; then
+      ${pkgs.coreutils}/bin/cp -a "${kernel.modules or kernel}/lib/modules/." "$initrd_dir/lib/modules/"
+    fi
+
+    # Validate kernel config requirements, required module availability,
+    # static ELF invariants for BusyBox, and complete closure for kmod.
+    ${pkgs.python3}/bin/python3 - \
+      "$out/kernel-config.txt" \
+      "$initrd_dir" \
+      "${pkgs.kmod}/bin/modprobe" <<'PY'
+    import pathlib
+    import struct
+    import sys
+
+    config_path = pathlib.Path(sys.argv[1])
+    initrd_dir = pathlib.Path(sys.argv[2])
+    modprobe_path = pathlib.Path(sys.argv[3])
+
+    cfg: dict[str, str] = {}
+    for line in config_path.read_text(encoding="utf-8", errors="strict").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k.strip()] = v.strip()
+
+    if len(cfg) < 100:
+        raise SystemExit(
+            f"error: kernel-config.txt contains only {len(cfg)} entries; refusing incomplete config"
+        )
+
+    required_builtin = [
+        "CONFIG_CGROUPS",
+        "CONFIG_MEMCG",
+        "CONFIG_CGROUP_PIDS",
+        "CONFIG_FAIR_GROUP_SCHED",
+        "CONFIG_CFS_BANDWIDTH",
+        "CONFIG_NAMESPACES",
+        "CONFIG_USER_NS",
+        "CONFIG_PID_NS",
+        "CONFIG_NET_NS",
+        "CONFIG_IPC_NS",
+        "CONFIG_UTS_NS",
+        "CONFIG_DEVTMPFS",
+        "CONFIG_TMPFS",
+    ]
+    missing_builtin = [opt for opt in required_builtin if cfg.get(opt) != "y"]
+    if missing_builtin:
+        raise SystemExit(
+            f"error: kernel-config.txt missing required built-in options (=y): {', '.join(missing_builtin)}"
+        )
+
+    # Virtio transport must support PCI or MMIO; core virtio/ext4/vsock/rng must be =y or =m.
+    if cfg.get("CONFIG_VIRTIO") not in ("y", "m"):
+        raise SystemExit("error: kernel-config.txt missing CONFIG_VIRTIO=y|m")
+    if cfg.get("CONFIG_VIRTIO_PCI") not in ("y", "m") and cfg.get("CONFIG_VIRTIO_MMIO") not in ("y", "m"):
+        raise SystemExit("error: kernel-config.txt requires CONFIG_VIRTIO_PCI or CONFIG_VIRTIO_MMIO")
+
+    driver_specs = [
+        ("CONFIG_VIRTIO_PCI", "virtio_pci", False),
+        ("CONFIG_VIRTIO_MMIO", "virtio_mmio", False),
+        ("CONFIG_VIRTIO_BLK", "virtio_blk", True),
+        ("CONFIG_VIRTIO_VSOCKETS", "vmw_vsock_virtio_transport", True),
+        ("CONFIG_HW_RANDOM_VIRTIO", "virtio_rng", True),
+        ("CONFIG_EXT4_FS", "ext4", True),
+    ]
+    required_modules: list[str] = []
+    for opt, mod_name, mandatory in driver_specs:
+        state = cfg.get(opt)
+        if mandatory and state not in ("y", "m"):
+            raise SystemExit(f"error: kernel-config.txt missing {opt}=y|m (got {state!r})")
+        if state == "m":
+            required_modules.append(mod_name)
+
+    modules_root = initrd_dir / "lib/modules"
+    if required_modules:
+        ko_names: set[str] = set()
+        for p in modules_root.rglob("*.ko*"):
+            if p.is_file():
+                stem = p.name.split(".ko", 1)[0].replace("-", "_")
+                ko_names.add(stem)
+        missing_mods = [m for m in required_modules if m.replace("-", "_") not in ko_names]
+        if missing_mods:
+            raise SystemExit(
+                f"error: initrd /lib/modules missing required =m kernel modules: {', '.join(missing_mods)}"
+            )
+
+    (initrd_dir / "etc/required-modules").write_text(
+        "".join(f"{m}\n" for m in required_modules), encoding="utf-8"
+    )
+    (initrd_dir / "etc/required-modules").chmod(0o644)
+
+    def inspect_elf(path: pathlib.Path) -> tuple[bool, bool, str | None]:
+        data = path.read_bytes()
+        if len(data) < 64 or data[:4] != b"\x7fELF":
+            raise SystemExit(f"error: {path} is not a valid ELF binary")
+        ei_class = data[4]
+        ei_data = data[5]
+        endian = "<" if ei_data == 1 else ">" if ei_data == 2 else None
+        if endian is None:
+            raise SystemExit(f"error: {path} has unsupported ELF endianness {ei_data}")
+        if ei_class == 2:  # ELF64
+            e_phoff, = struct.unpack_from(endian + "Q", data, 32)
+            e_phentsize, e_phnum = struct.unpack_from(endian + "HH", data, 54)
+        elif ei_class == 1:  # ELF32
+            e_phoff, = struct.unpack_from(endian + "I", data, 28)
+            e_phentsize, e_phnum = struct.unpack_from(endian + "HH", data, 42)
+        else:
+            raise SystemExit(f"error: {path} has unsupported ELF class {ei_class}")
+        has_dynamic = False
+        has_interp = False
+        interp_path = None
+        for idx in range(e_phnum):
+            off = e_phoff + idx * e_phentsize
+            if ei_class == 2:
+                p_type, _p_flags, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from(
+                    endian + "IIQQQQ", data, off
+                )
+            else:
+                p_type, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from(
+                    endian + "IIIII", data, off
+                )
+            if p_type == 2:  # PT_DYNAMIC
+                has_dynamic = True
+            elif p_type == 3:  # PT_INTERP
+                has_interp = True
+                raw = data[p_offset : p_offset + p_filesz].split(b"\x00", 1)[0]
+                interp_path = raw.decode("utf-8", errors="strict")
+        return has_interp, has_dynamic, interp_path
+
+    bb_interp, bb_dynamic, bb_interp_path = inspect_elf(initrd_dir / "bin/busybox")
+    if bb_interp or bb_dynamic:
+        raise SystemExit(
+            f"error: initrd /bin/busybox is not statically linked (PT_INTERP={bb_interp_path!r}, PT_DYNAMIC={bb_dynamic})"
+        )
+
+    mp_interp, _, mp_interp_path = inspect_elf(modprobe_path)
+    if mp_interp and mp_interp_path:
+        staged_interp = initrd_dir / mp_interp_path.lstrip("/")
+        if not staged_interp.exists():
+            raise SystemExit(
+                f"error: initrd missing dynamic loader {mp_interp_path} required by kmod"
+            )
+    PY
+
+    (
+      cd "$initrd_dir"
+      ${pkgs.findutils}/bin/find . -print0 \
+        | LC_ALL=C ${pkgs.coreutils}/bin/sort -z \
+        | ${pkgs.cpio}/bin/cpio --null -o -H newc --reproducible \
+        | ${pkgs.gzip}/bin/gzip -n -9 > "$out/guest/initrd.img"
+    )
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/guest/initrd.img"
+
+    # 3. Immutable ext4 root filesystem (< 5 GiB strictly enforced) with
+    #    systemd, delegated user manager, D-Bus, and guest prerequisites.
+    rootfs_dir="$TMPDIR/rootfs"
+    ${pkgs.coreutils}/bin/mkdir -p \
+      "$rootfs_dir/bin" \
+      "$rootfs_dir/sbin" \
+      "$rootfs_dir/usr/bin" \
+      "$rootfs_dir/etc/systemd/system/user@.service.d" \
+      "$rootfs_dir/etc/dbus-1" \
+      "$rootfs_dir/root" \
+      "$rootfs_dir/home/mars" \
+      "$rootfs_dir/nix/store" \
+      "$rootfs_dir/proc" \
+      "$rootfs_dir/sys" \
+      "$rootfs_dir/dev" \
+      "$rootfs_dir/run" \
+      "$rootfs_dir/tmp" \
+      "$rootfs_dir/var/tmp"
+
+    ${pkgs.coreutils}/bin/chmod 1777 "$rootfs_dir/tmp" "$rootfs_dir/var/tmp"
+    ${pkgs.coreutils}/bin/chmod 0700 "$rootfs_dir/root" "$rootfs_dir/home/mars"
+
+    while IFS= read -r store_path; do
+      ${pkgs.coreutils}/bin/cp -a "$store_path" "$rootfs_dir/nix/store/"
+    done < "${closure}/store-paths"
+
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.bashInteractive}/bin/sh" "$rootfs_dir/bin/sh"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.coreutils}/bin/env" "$rootfs_dir/usr/bin/env"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.coreutils}/bin/sleep" "$rootfs_dir/usr/bin/sleep"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.coreutils}/bin/stat" "$rootfs_dir/usr/bin/stat"
+    ${pkgs.coreutils}/bin/ln -s "${lib.getBin pkgs.util-linux}/bin/findmnt" "$rootfs_dir/usr/bin/findmnt"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.systemd}/lib/systemd/systemd" "$rootfs_dir/sbin/init"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.systemd}/bin/systemd-run" "$rootfs_dir/usr/bin/systemd-run"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.systemd}/bin/systemctl" "$rootfs_dir/usr/bin/systemctl"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.dbus}/bin/dbus-daemon" "$rootfs_dir/usr/bin/dbus-daemon"
+    ${pkgs.coreutils}/bin/ln -s "${marsPackage}/bin/mars" "$rootfs_dir/usr/bin/mars"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.git}/bin/git" "$rootfs_dir/usr/bin/git"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.ripgrep}/bin/rg" "$rootfs_dir/usr/bin/rg"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.bubblewrap}/bin/bwrap" "$rootfs_dir/usr/bin/bwrap"
+    ${pkgs.coreutils}/bin/ln -s "/proc/self/mounts" "$rootfs_dir/etc/mtab"
+
+    test -f "${pkgs.dbus}/share/dbus-1/system.conf"
+    test -f "${pkgs.dbus}/share/dbus-1/session.conf"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.dbus}/share/dbus-1/system.conf" "$rootfs_dir/etc/dbus-1/system.conf"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.dbus}/share/dbus-1/session.conf" "$rootfs_dir/etc/dbus-1/session.conf"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/os-release" <<'EOF'
+    NAME="MARS Embedded Linux Guest"
+    ID=mars-vm
+    PRETTY_NAME="MARS Embedded Linux Guest (${nixSystem})"
+    EOF
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/passwd" <<'EOF'
+    root:x:0:0:root:/root:/bin/sh
+    dbus:x:81:81:System message bus:/:/bin/false
+    mars:x:1000:1000:MARS Guest Runner:/home/mars:/bin/sh
+    EOF
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/group" <<'EOF'
+    root:x:0:
+    dbus:x:81:
+    systemd-journal:x:998:
+    mars:x:1000:
+    EOF
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/nsswitch.conf" <<'EOF'
+    passwd: files
+    group: files
+    shadow: files
+    hosts: files
+    EOF
+
+    : > "$rootfs_dir/etc/machine-id"
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/machine-id"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system.conf" <<'EOF'
+    [Manager]
+    DefaultAccounting=yes
+    DefaultCPUAccounting=yes
+    DefaultIOAccounting=yes
+    DefaultMemoryAccounting=yes
+    DefaultTasksAccounting=yes
+    EOF
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" <<'EOF'
+    [Service]
+    Delegate=cpu cpuset io memory pids
+    EOF
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/user.conf" <<'EOF'
+    [Manager]
+    DefaultCPUAccounting=yes
+    DefaultIOAccounting=yes
+    DefaultMemoryAccounting=yes
+    DefaultTasksAccounting=yes
+    EOF
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/logind.conf" <<'EOF'
+    [Login]
+    RuntimeDirectorySize=20%
+    EOF
+
+    # Verify required guest prerequisites and concrete systemd target exist inside rootfs
+    # before formatting rootfs.ext4.
+    test -x "$rootfs_dir${pkgs.systemd}/lib/systemd/systemd"
+    for req in \
+      "$rootfs_dir/sbin/init" \
+      "$rootfs_dir/usr/bin/mars" \
+      "$rootfs_dir/usr/bin/systemd-run" \
+      "$rootfs_dir/usr/bin/systemctl" \
+      "$rootfs_dir/usr/bin/dbus-daemon" \
+      "$rootfs_dir/etc/systemd/system.conf" \
+      "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" \
+      "$rootfs_dir/etc/systemd/user.conf" \
+      "$rootfs_dir/etc/dbus-1/system.conf" \
+      "$rootfs_dir/etc/dbus-1/session.conf" \
+      "$rootfs_dir/etc/passwd" \
+      "$rootfs_dir/etc/group" \
+      "$rootfs_dir/etc/nsswitch.conf"; do
+      test -e "$req" || test -L "$req"
+    done
+
+    image_mb="$(${pkgs.python3}/bin/python3 - "$rootfs_dir" <<'PY'
+    import os
+    import pathlib
+    import sys
+
+    root = pathlib.Path(sys.argv[1])
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            p = pathlib.Path(dirpath) / name
+            st = p.lstat()
+            total += st.st_size
+    payload_mb = (total + (1024 * 1024 - 1)) // (1024 * 1024)
+    image_mb = (payload_mb * 135) // 100 + 64
+    max_mb = 5 * 1024
+    if image_mb >= max_mb:
+        raise SystemExit(f"error: computed rootfs size {image_mb} MiB meets or exceeds 5 GiB ceiling")
+    print(image_mb)
+    PY
+    )"
+
+    rootfs_img="$out/guest/rootfs.ext4"
+    ${pkgs.coreutils}/bin/truncate -s "''${image_mb}M" "$rootfs_img"
+    ${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F -d "$rootfs_dir" -L mars-vm-root -m 0 -O ^has_journal "$rootfs_img"
+    ${pkgs.e2fsprogs}/bin/e2fsck -fn "$rootfs_img"
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_img"
+
+    # 4. Provenance receipts and strict < 5 GiB verification.
+    ${pkgs.coreutils}/bin/cp "${closure}/store-paths" "$out/closure-paths.txt"
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/closure-paths.txt"
+    ${pkgs.coreutils}/bin/cp "${licensesJson}" "$out/licenses.json"
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/licenses.json"
+
+    ${pkgs.python3}/bin/python3 - \
+      "$out" \
+      "${nixSystem}" \
+      "${kernelFileName}" \
+      "${marsPackage.version}" \
+      "${marsSourceIdentity.revision}" \
+      "${marsSourceIdentity.state}" \
+      "${marsPackage}" \
+      "${imageSrc}" \
+      "${flakeLockPath}" \
+      "${cargoLockPath}" \
+      "${pkgs.git}/bin/git" \
+      "${pkgs.ripgrep}/bin/rg" \
+      "${pkgs.bubblewrap}/bin/bwrap" \
+      "${pkgs.systemd}/bin/systemd-run" \
+      "${pkgs.systemd}/bin/systemctl" \
+      "${pkgs.dbus}/bin/dbus-daemon" <<'PY'
+    import hashlib
+    import json
+    import pathlib
+    import re
+    import sys
+
+    MAX_ROOTFS_BYTES = 5 * 1024 * 1024 * 1024
+
+    (
+        out_s,
+        nix_system,
+        kernel_name,
+        package_version,
+        source_revision,
+        source_state,
+        mars_pkg_s,
+        image_src_s,
+        flake_lock_s,
+        cargo_lock_s,
+        git_bin_s,
+        rg_bin_s,
+        bwrap_bin_s,
+        systemd_run_s,
+        systemctl_s,
+        dbus_daemon_s,
+    ) = sys.argv[1:]
+
+    if source_state != "clean" or not re.fullmatch(r"[0-9a-f]{40}", source_revision):
+        raise SystemExit(
+            f"error: refusing guest image receipt for non-clean source ({source_state}, {source_revision})"
+        )
+
+    out = pathlib.Path(out_s)
+    mars_pkg = pathlib.Path(mars_pkg_s)
+    image_src = pathlib.Path(image_src_s)
+
+    def digest_and_size(path: pathlib.Path) -> tuple[str, int]:
+        h = hashlib.sha256()
+        size = 0
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                size += len(chunk)
+        return h.hexdigest(), size
+
+    def tree_digest(root: pathlib.Path) -> str:
+        entries = []
+        for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
+            rel = p.relative_to(root).as_posix()
+            if p.is_file() and not p.is_symlink():
+                sha, sz = digest_and_size(p)
+                entries.append({"path": rel, "sha256": sha, "size": sz})
+        raw = json.dumps(
+            entries, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    kernel_sha, kernel_size = digest_and_size(out / "guest" / kernel_name)
+    initrd_sha, initrd_size = digest_and_size(out / "guest/initrd.img")
+    rootfs_sha, rootfs_size = digest_and_size(out / "guest/rootfs.ext4")
+    if rootfs_size >= MAX_ROOTFS_BYTES:
+        raise SystemExit(f"error: rootfs.ext4 size {rootfs_size} >= {MAX_ROOTFS_BYTES}")
+
+    mars_sha, mars_size = digest_and_size(mars_pkg / "bin/mars")
+    source_manifest_sha, _ = digest_and_size(mars_pkg / "share/mars/source-manifest.json")
+    closure_sha, _ = digest_and_size(out / "closure-paths.txt")
+    kernel_config_sha, _ = digest_and_size(out / "kernel-config.txt")
+    licenses_sha, _ = digest_and_size(out / "licenses.json")
+    flake_lock_sha, _ = digest_and_size(pathlib.Path(flake_lock_s))
+    cargo_lock_sha, _ = digest_and_size(pathlib.Path(cargo_lock_s))
+
+    inventory = [
+        {"relative_path": "usr/bin/mars", "sha256": mars_sha, "size_bytes": mars_size},
+    ]
+    for rel, bin_path in [
+        ("usr/bin/git", pathlib.Path(git_bin_s)),
+        ("usr/bin/rg", pathlib.Path(rg_bin_s)),
+        ("usr/bin/bwrap", pathlib.Path(bwrap_bin_s)),
+        ("usr/bin/systemd-run", pathlib.Path(systemd_run_s)),
+        ("usr/bin/systemctl", pathlib.Path(systemctl_s)),
+        ("usr/bin/dbus-daemon", pathlib.Path(dbus_daemon_s)),
+    ]:
+        sha, sz = digest_and_size(bin_path)
+        inventory.append({"relative_path": rel, "sha256": sha, "size_bytes": sz})
+
+    receipt = {
+        "schema_version": 1,
+        "builder_role": "guest_image_builder",
+        "nix_system": nix_system,
+        "package_version": package_version,
+        "source_revision": source_revision,
+        "source_state": source_state,
+        "flake_lock_sha256": flake_lock_sha,
+        "cargo_lock_sha256": cargo_lock_sha,
+        "image_fileset_sha256": tree_digest(image_src),
+        "kernel": {
+            "relative_path": f"guest/{kernel_name}",
+            "sha256": kernel_sha,
+            "size_bytes": kernel_size,
+        },
+        "initrd": {
+            "relative_path": "guest/initrd.img",
+            "sha256": initrd_sha,
+            "size_bytes": initrd_size,
+        },
+        "rootfs": {
+            "relative_path": "guest/rootfs.ext4",
+            "encoded_sha256": rootfs_sha,
+            "encoded_bytes": rootfs_size,
+            "expanded_sha256": rootfs_sha,
+            "expanded_bytes": rootfs_size,
+            "filesystem": "ext4",
+            "read_only": True,
+        },
+        "guest_mars_sha256": mars_sha,
+        "guest_source_manifest_sha256": source_manifest_sha,
+        "nix_closure_sha256": closure_sha,
+        "kernel_config_sha256": kernel_config_sha,
+        "executable_inventory": inventory,
+        "license_provenance_sha256": licenses_sha,
+    }
+    receipt_path = out / "image-receipt.json"
+    receipt_path.write_text(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    receipt_path.chmod(0o444)
+    PY
+  ''

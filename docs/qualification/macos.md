@@ -1004,16 +1004,57 @@ Limitations and release rules for script-created VMs:
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-14:
+State as of 2026-12-16:
 
 | Item | State |
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
+| Embedded Darwin VM Phase 5v-a contracts (manifest, permits, policy verifier, offline doctor observation, Swift helper compile/preflight, Linux Nix image derivation) | Implemented in 5v-a; portable Rust tests and Swift helper ad-hoc compile/no-boot preflight configured in CI; no live VM boot or physical Mac qualification yet |
 | VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open |
+| Linux guest containment on a Mac (arm64 or x86_64) | Open (5v-b through 5v-e physical qualification required) |
 | Supervised SSH executor | Candidate-only, not qualified |
-| Native Darwin writable containment | Refused; open (later work) |
+| Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
+
+### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
+
+- Native (unbridged) `mars doctor` on macOS — reached when no Option A Lima
+  `mars-linux` bridge (`src/macos_vm_bridge.rs`) is active or when
+  `MARS_MACOS_NO_VM_BRIDGE=1` is set — stays strictly offline and read-only. It
+  adds only the optional `storage.observations.macos_route.embedded_vm`
+  observation via in-process `sysctlbyname`, root-to-target ancestry-checked
+  bounded non-symlink file reads, and static `Security.framework` inspection
+  invoked with `kSecCSNoNetworkAccess` (`1 << 29`) only on helper paths bound
+  by a cryptographically verified manifest. That native path launches no helper
+  or subprocess, attaches no disk, boots no VM, creates no state, and performs
+  no network or trust-server lookup; Schema v2, all 11 host checks, all 10
+  storage checks, the 24-line text layout, native `platform=FAIL`, and the
+  failing exit status remain unchanged. (When `limactl` and a configured
+  `mars-linux` VM exist and `MARS_MACOS_NO_VM_BRIDGE` is unset, `mars doctor`
+  routes through `src/macos_vm_bridge.rs` to execute the guest Linux
+  `mars doctor` inside Lima instead of emitting the native macOS report.)
+- Qualification and production authorities stay cryptographically separated:
+  qualification permits and receipts use the `Qualification` Ed25519 trust root
+  and single-use consumption records held under an exclusive host-wide lock;
+  detached production policies and monotonic revocations use the separate
+  `Production` Ed25519 trust root (with distinct key material enforced across
+  purposes) and deny admission by default when absent.
+- `QualificationHelperIdentity` requires an invocation-bound consumed
+  qualification permit token (`ConsumedQualificationPermit`) and accepts only
+  the permit's declared signing mode (`ad_hoc` or pinned `developer_id`).
+  `ProductionHelperIdentity` requires a verified detached production policy,
+  pinned Developer ID Team ID, pinned designated requirement, Hardened Runtime,
+  and `com.apple.security.virtualization=true` (rejecting any presence of
+  `com.apple.vm.networking`), and explicitly refuses
+  `SecCodeSignatureFlags::adhoc`. Running-helper checks verify both an
+  on-disk `VerifiedOnDiskHelper` witness and the expected supervised PID and
+  high-resolution creation timestamp.
+- GitHub-hosted `macos-latest` (arm64) runners do not support nested
+  virtualization, so CI validates portable Rust compilation, signature/policy
+  fixtures, offline doctor contracts, and `Helper.swift` compilation/no-boot
+  preflight only. Live VM boot, seed destruction, six-class teardown, Linux
+  cgroup v2 enforcement, protected-session freeze/thaw, and signed release
+  activation require physical Mac qualification in Phases 5v-b through 5v-e.
 
 On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
 no live MARS containment run on it is recorded here. Distribution restrictions

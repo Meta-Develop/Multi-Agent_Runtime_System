@@ -21,6 +21,7 @@ pub(crate) mod codex_catalog;
 pub mod consult;
 #[doc(hidden)]
 pub mod containment_probe;
+pub mod darwin_vm;
 pub mod decision_claim;
 pub mod decision_provider;
 pub mod decision_ref;
