@@ -193,13 +193,16 @@ partial argument assembly are also rejected. Image translation is limited to
 OpenAI Images and Gemini; Anthropic image endpoints are rejected.
 
 Opt-in managed-account target resolution (`resolve_managed_account_relay_targets`)
-bridges `Complete`, selected `CredentialStore`-backed API-key accounts (such as
-`gemini-cli` API-key accounts) into incarnation-bound, `SelectedUseLease`-backed
-`RoutedRelayTarget` instances so live response-header quota observations and 429
-cooldowns stay scoped to the exact account incarnation. Vendor-written OAuth
-homes (`StoredAccountMaterial::VendorHome`) are explicitly refused without
-extraction, and headless `cam-relay` / default environment-routed startup stay
-strictly isolated from `CredentialStore`.
+bridges `Complete`, selected `CredentialStore`-backed API-key accounts
+(`gemini-cli` pinned to `https://generativelanguage.googleapis.com/` and
+`claude-code` pinned to `https://api.anthropic.com/`) into incarnation-bound,
+`SelectedUseLease`-backed `RoutedRelayTarget` instances so live response-header
+quota observations and 429 cooldowns stay scoped to the exact account
+incarnation. Desktop users opt in explicitly via `allowManagedApiKeyTargets` in
+`relay-settings.json` (exposed as a default-off checkbox on the Relay page,
+restricted to local in-process account authorities); vendor-written OAuth homes
+(`StoredAccountMaterial::VendorHome`) are explicitly refused without extraction,
+and headless `cam-relay` fails closed if `allowManagedApiKeyTargets` is enabled.
 
 `FR-9` is implemented in the core relay and both UI surfaces: a persisted user
 default reasoning budget (`relay-settings.json`, edited on the Relay page) and
@@ -211,9 +214,6 @@ the next relay start. Coverage is local fake-upstream tests only.
 
 Still open:
 
-- Desktop UI/IPC toggle to opt into managed API-key account targets alongside
-  runtime environment groups, and vendor-supported API-key profiles for other
-  providers beyond `gemini-cli`.
 - A real AI agent driven through the relay against another provider. This
   check is deferred because it requires real accounts.
 

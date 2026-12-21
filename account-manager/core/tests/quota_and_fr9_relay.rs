@@ -553,6 +553,7 @@ async fn routed_relay_captures_rate_limit_headers_and_applies_fr9_defaults_and_o
         default_reasoning_budget: Some(ReasoningBudgetConfig::Effort {
             effort: ReasoningEffort::Low,
         }),
+        ..RelaySettings::default()
     };
 
     let server = RelayServer::start_routed_with_settings(
