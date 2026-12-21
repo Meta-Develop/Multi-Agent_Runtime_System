@@ -2324,6 +2324,7 @@ struct SupervisorPlanMetadata {
     execution_target: Option<SupervisorExecutionTarget>,
     path_proposal: planning::TaskPathProposalDiagnostics,
     router: SupervisorRouterConfig,
+    dynamic_o1_expansion: Option<DynamicO1ExpansionPolicy>,
 }
 
 #[derive(Debug, Clone)]

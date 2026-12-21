@@ -1329,6 +1329,23 @@ impl RunBudgetLedger {
         Ok(())
     }
 
+    pub(super) fn append_planned_dispatches(
+        &self,
+        mut dispatches: Vec<PlannedBudgetDispatch>,
+    ) -> Result<()> {
+        let mut state = self.lock_state()?;
+        if self.limits.hard_tokens.is_none()
+            || dispatches
+                .iter()
+                .any(|dispatch| dispatch.estimate_tokens == 0)
+        {
+            return Err(BudgetError::InconsistentState);
+        }
+        dispatches.retain(|dispatch| !state.retired_dispatch_owners.contains(&dispatch.owner));
+        state.planned_dispatches.extend(dispatches);
+        Ok(())
+    }
+
     pub(super) fn has_planned_dispatches(&self) -> Result<bool> {
         let state = self.lock_state()?;
         Ok(!state.planned_dispatches.is_empty()
