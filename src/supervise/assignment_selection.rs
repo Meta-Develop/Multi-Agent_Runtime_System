@@ -107,6 +107,45 @@ impl AssignmentSelectionShapes {
         self.top_level_assignment_ids.get(index).map(String::as_str)
     }
 
+    pub(in crate::supervise) fn register_dynamic_assignment(
+        &mut self,
+        assignment: &OrchestratorAssignment,
+        entry: AssignmentScheduleEntry,
+    ) -> Result<()> {
+        if !self.top_level_assignments.insert(assignment.id.clone()) {
+            bail!(
+                "dynamic assignment '{}' collides with an existing assignment selection shape",
+                assignment.id
+            );
+        }
+        self.top_level_assignment_ids.push(assignment.id.clone());
+        if assignment.role == AgentRole::ChildOrchestrator {
+            let workers = self
+                .nested_workers_by_parent
+                .entry(assignment.id.clone())
+                .or_default();
+            for worker in &assignment.worker_assignments {
+                if worker.role == AgentRole::Worker {
+                    workers.insert(worker.id.clone());
+                }
+            }
+            if assignment
+                .worker_assignments
+                .iter()
+                .any(|worker| worker.role == AgentRole::Worker)
+                && !self.entries.is_empty()
+            {
+                self.nested_worker_parents.insert(assignment.id.clone());
+            }
+        }
+        if !self.entries.is_empty() {
+            self.entries
+                .insert(assignment.id.clone(), (assignment.role, None));
+            self.schedule.push(entry);
+        }
+        Ok(())
+    }
+
     pub(in crate::supervise) fn is_nested_worker_of(
         &self,
         parent_id: &str,

@@ -376,8 +376,16 @@ fn prepare_semantic_warn_assignments(
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
 ) -> Result<Vec<PreparedSemanticAssignment>> {
-    let mut prepared = plan
-        .assignments
+    prepare_semantic_warn_assignments_slice(store, plan, schedule, 0)
+}
+
+fn prepare_semantic_warn_assignments_slice(
+    store: &SemanticIntentStore,
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    start_index: usize,
+) -> Result<Vec<PreparedSemanticAssignment>> {
+    let mut prepared = plan.assignments[start_index..]
         .iter()
         .map(|_| PreparedSemanticAssignment::default())
         .collect::<Vec<_>>();
@@ -386,7 +394,8 @@ fn prepare_semantic_warn_assignments(
     }
 
     let mut planned_preview_intents = Vec::<(usize, SemanticIntent)>::new();
-    for (index, assignment) in plan.assignments.iter().enumerate() {
+    for (offset, assignment) in plan.assignments[start_index..].iter().enumerate() {
+        let index = start_index + offset;
         let additional_active =
             semantic_preview_intents_for_assignment(index, schedule, &planned_preview_intents);
         let report = match store.preview_with_additional_active(
@@ -395,10 +404,10 @@ fn prepare_semantic_warn_assignments(
         ) {
             Ok(report) => report,
             Err(error) if semantic_resolution_error(&error) => {
-                prepared[index]
+                prepared[offset]
                     .findings
                     .push(semantic_resolution_finding(assignment, &error));
-                prepared[index].assignment_failed = true;
+                prepared[offset].assignment_failed = true;
                 continue;
             }
             Err(error) => return Err(error),
@@ -407,7 +416,7 @@ fn prepare_semantic_warn_assignments(
             let conflict_count = report
                 .blocking_conflict_count
                 .saturating_add(report.advisory_conflict_count);
-            prepared[index].findings.push(Finding {
+            prepared[offset].findings.push(Finding {
                 severity: FindingSeverity::Warning,
                 message: format!(
                     "semantic coordination warn-mode preview for assignment '{}' found {} conflict(s)",
@@ -416,13 +425,13 @@ fn prepare_semantic_warn_assignments(
                 ),
                 paths: assignment.assigned_paths.clone(),
             });
-            prepared[index]
+            prepared[offset]
                 .health_signals
                 .push(SwarmHealthSignal::SemanticConflictWarned {
                     conflicts: conflict_count,
                 });
         }
-        prepared[index].token = Some(report.intent.token.get());
+        prepared[offset].token = Some(report.intent.token.get());
         planned_preview_intents.push((index, report.intent));
     }
     Ok(prepared)
@@ -531,6 +540,61 @@ pub(super) fn configure_coordinator_dispatch_budget<'a>(
         }
     }
     ledger.configure_planned_dispatches(dispatches)?;
+    Ok(())
+}
+
+fn append_dynamic_o1_planned_dispatches<'a>(
+    ledger: &RunBudgetLedger,
+    budget: &SupervisorBudgetConfig,
+    assignments: impl Iterator<Item = &'a OrchestratorAssignment>,
+    review_lens_count: usize,
+    planned_dispatches_enabled: bool,
+) -> Result<()> {
+    use crate::supervise_budget::PlannedBudgetDispatch;
+
+    if !planned_dispatches_enabled || ledger.effective_limits().hard_tokens.is_none() {
+        return Ok(());
+    }
+    let collected_assignments: Vec<&OrchestratorAssignment> = assignments.collect();
+    let has_concurrent_wave_scope = collected_assignments.len() >= 2
+        || collected_assignments.iter().any(|assignment| {
+            is_managed_execution_coordinator(assignment) && assignment.worker_assignments.len() > 1
+        });
+    if !has_concurrent_wave_scope {
+        return Ok(());
+    }
+    let mut dispatches = Vec::new();
+    let mut add = |owner: &str, role: AgentRole, task_id: String| -> Result<()> {
+        let estimate_tokens = budget.reservation_tokens(role).with_context(|| {
+            format!("run budget has no token reservation for {}", role.as_str())
+        })?;
+        dispatches.push(PlannedBudgetDispatch {
+            owner: owner.to_owned(),
+            task_id,
+            role,
+            estimate_tokens,
+        });
+        Ok(())
+    };
+    for assignment in collected_assignments {
+        add(&assignment.id, assignment.role, assignment.id.clone())?;
+        if is_managed_execution_coordinator(assignment) {
+            add(&assignment.id, assignment.role, assignment.id.clone())?;
+            for worker in &assignment.worker_assignments {
+                add(&assignment.id, worker.role, worker.id.clone())?;
+            }
+        }
+        for index in 0..review_lens_count {
+            add(
+                &assignment.id,
+                AgentRole::Auditor,
+                review_lens_auditor_id(assignment, index),
+            )?;
+        }
+    }
+    if !dispatches.is_empty() {
+        ledger.append_planned_dispatches(dispatches)?;
+    }
     Ok(())
 }
 
@@ -685,6 +749,12 @@ impl SchedulerProgress {
         }
         self.prepared_preclaim_decisions = Some(decisions);
         Ok(())
+    }
+
+    fn push_preclaim_decision(&mut self, decision: PreclaimDecision) {
+        if let Some(decisions) = self.prepared_preclaim_decisions.as_mut() {
+            decisions.push(decision);
+        }
     }
 
     fn prepared_preclaim_decision(&self, index: usize) -> Result<Option<PreclaimDecision>> {
@@ -1084,6 +1154,17 @@ impl BudgetDegradationController {
             next_selection_commit_index: 0,
             dispatched_worker_choices: BTreeMap::new(),
         })
+    }
+
+    fn register_dynamic_assignment(
+        &mut self,
+        assignment: &OrchestratorAssignment,
+        entry: AssignmentScheduleEntry,
+    ) -> Result<()> {
+        if let Some(state) = self.policy.selector_state.as_mut() {
+            state.register_dynamic_assignment(assignment, entry)?;
+        }
+        Ok(())
     }
 
     fn commit_completed_selection_prefix(
@@ -2035,7 +2116,6 @@ fn collect_indexed_assignment_outcomes(
 /// Appends O2-authorized dynamically expanded O1 assignments and their
 /// recorded [`super::dynamic_replan::PlanRevision`] into an active run's
 /// plan, schedule, outcomes, and pending queue.
-#[allow(dead_code)]
 fn apply_admitted_o1_plan_revision(
     plan: &mut SupervisorPlan,
     assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
@@ -2051,12 +2131,16 @@ fn apply_admitted_o1_plan_revision(
         } => {
             for assignment in admitted_assignments {
                 let index = plan.assignments.len();
-                assignment_schedule.push(AssignmentScheduleEntry {
+                let entry = AssignmentScheduleEntry {
                     assignment_id: assignment.id.clone(),
                     parent_assignment_id: None,
                     depth: 1,
                     flattened_index: index,
-                });
+                };
+                progress
+                    .budget_degradation
+                    .register_dynamic_assignment(&assignment, entry.clone())?;
+                assignment_schedule.push(entry);
                 plan.assignments.push(assignment);
                 progress.indexed_outcomes.push(None);
                 pending.insert(index);
@@ -2065,6 +2149,359 @@ fn apply_admitted_o1_plan_revision(
             Ok(Some(revision))
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicBudgetHeadroom {
+    new_dispatch_allowed: bool,
+    has_any_ceiling: bool,
+    remaining_hard_tokens: Option<usize>,
+    per_o1_estimated_tokens: Option<usize>,
+}
+
+impl DynamicBudgetHeadroom {
+    fn from_ledger_and_config(
+        budget_ledger: &RunBudgetLedger,
+        budget_config: &SupervisorBudgetConfig,
+        review_lens_count: usize,
+    ) -> Self {
+        let has_any_ceiling = budget_ledger.effective_limits().has_any_ceiling();
+        let per_o1_estimated_tokens = budget_config
+            .reservation_tokens(AgentRole::ChildOrchestrator)
+            .and_then(|o1_tokens| {
+                if review_lens_count == 0 {
+                    Some(o1_tokens)
+                } else {
+                    let auditor_tokens = budget_config.reservation_tokens(AgentRole::Auditor)?;
+                    let review_tokens = auditor_tokens.checked_mul(review_lens_count)?;
+                    o1_tokens.checked_add(review_tokens)
+                }
+            });
+        match budget_ledger.report() {
+            Ok(report) => Self {
+                new_dispatch_allowed: report.new_dispatch_allowed,
+                has_any_ceiling,
+                remaining_hard_tokens: report.remaining.hard_tokens,
+                per_o1_estimated_tokens,
+            },
+            Err(_) => Self {
+                new_dispatch_allowed: false,
+                has_any_ceiling,
+                remaining_hard_tokens: Some(0),
+                per_o1_estimated_tokens,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn unbounded(allowed: bool) -> Self {
+        Self {
+            new_dispatch_allowed: allowed,
+            has_any_ceiling: false,
+            remaining_hard_tokens: None,
+            per_o1_estimated_tokens: None,
+        }
+    }
+
+    fn allows_wave(&self, candidate_count: usize) -> bool {
+        if !self.new_dispatch_allowed {
+            return false;
+        }
+        if !self.has_any_ceiling {
+            return true;
+        }
+        let Some(per_o1) = self.per_o1_estimated_tokens else {
+            return false;
+        };
+        let Some(needed) = per_o1.checked_mul(candidate_count) else {
+            return false;
+        };
+        self.remaining_hard_tokens
+            .is_none_or(|remaining| remaining >= needed)
+    }
+}
+
+#[derive(Default)]
+struct DynamicReplanWaveEvaluation {
+    admitted_revision: Option<super::dynamic_replan::PlanRevision>,
+    admitted_indices: BTreeSet<usize>,
+    added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry>,
+    escalation_ingestion_failed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_o2_dynamic_replan_wave(
+    completed_wave_indices: &BTreeSet<usize>,
+    plan: &mut SupervisorPlan,
+    requested_plan: &mut SupervisorPlan,
+    assignment_schedule: &mut Vec<AssignmentScheduleEntry>,
+    progress: &mut SchedulerProgress,
+    controller: &mut super::dynamic_replan::DynamicO1ExpansionController,
+    ledger: &mut super::escalation::RunEscalationLedger,
+    allow_new_expansion: bool,
+    budget_headroom: DynamicBudgetHeadroom,
+    primary_worktree_target: bool,
+    evidence_only_reaudit: bool,
+) -> Result<DynamicReplanWaveEvaluation> {
+    let mut evaluation = DynamicReplanWaveEvaluation::default();
+    let wave_had_scheduler_abort = completed_wave_indices.iter().any(|idx| {
+        progress
+            .indexed_outcomes
+            .get(*idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|outcome| outcome.requires_scheduler_abort())
+    });
+
+    // 1. Ingest escalation proposals emitted during the completed wave from
+    //    non-aborted, non-quarantined outcomes. Invalid/conflicting proposals
+    //    halt dynamic expansion fail-closed here and are reported once during
+    //    terminal outcome collection.
+    for &idx in completed_wave_indices {
+        let Some(outcome) = progress.indexed_outcomes.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        if outcome.requires_scheduler_abort() {
+            continue;
+        }
+        for proposal in &outcome.escalation_proposals {
+            if ledger.ingest_idempotent(proposal.clone()).is_err() {
+                evaluation.escalation_ingestion_failed = true;
+            }
+        }
+        if let Some(report) = outcome.report.as_ref() {
+            for proposal in report
+                .escalation_proposals
+                .iter()
+                .chain(
+                    report
+                        .worker_reports
+                        .iter()
+                        .flat_map(|w| w.escalation_proposals.iter()),
+                )
+                .chain(
+                    report
+                        .audit_reports
+                        .iter()
+                        .flat_map(|a| a.escalation_proposals.iter()),
+                )
+            {
+                if ledger.ingest_idempotent(proposal.clone()).is_err() {
+                    evaluation.escalation_ingestion_failed = true;
+                }
+            }
+        }
+    }
+
+    // 2. Record assignment completions so verified dynamic O1s resolve ApprovedReplan proposals.
+    for &idx in completed_wave_indices {
+        let Some(outcome) = progress.indexed_outcomes.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        let assignment_id = plan.assignments[idx].id.clone();
+        let succeeded = assignment_outcome_succeeded(outcome);
+        controller.record_assignment_completion(&assignment_id, succeeded, ledger)?;
+    }
+
+    if !allow_new_expansion || wave_had_scheduler_abort || evaluation.escalation_ingestion_failed {
+        return Ok(evaluation);
+    }
+
+    // 3. Collect remaining Pending proposals for O2 evaluation.
+    let pending_records: Vec<_> = ledger
+        .records()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.state,
+                super::escalation::EscalationDispositionState::Pending
+            )
+        })
+        .collect();
+    if pending_records.is_empty() {
+        return Ok(evaluation);
+    }
+
+    // Track already-failed assignments so we fail closed to AwaitingHuman
+    // before admitting any overlapping O1 candidate that prerequisite checks
+    // would immediately suppress.
+    let failed_assignment_ids: BTreeSet<String> = progress
+        .indexed_outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            let outcome = slot.as_ref()?;
+            (!assignment_outcome_succeeded(outcome))
+                .then(|| plan.assignments.get(idx).map(|a| a.id.clone()))
+                .flatten()
+        })
+        .collect();
+
+    // 4. Partition Pending proposals: fail closed to AwaitingHuman when human
+    //    judgment, protected paths, missing paths, failed-scope overlaps,
+    //    pre-claim non-viability, primary-worktree target, or re-audit apply.
+    let next_round = controller.next_revision_number()?;
+    let mut known_ids = controller.tracked_assignment_ids();
+    let mut trigger_proposal_ids = Vec::new();
+    let mut synthesized_assignments = Vec::new();
+    let mut ordinal = 0usize;
+    for record in pending_records {
+        let proposal = &record.proposal;
+        if primary_worktree_target {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "dynamic O1 expansion for escalation '{}' cannot expand outside an explicit primary-worktree execution target without human approval",
+                    proposal.proposal_id
+                ),
+            )?;
+            continue;
+        }
+        if evidence_only_reaudit {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "dynamic O1 expansion for escalation '{}' is disabled during evidence-only re-audit without human approval",
+                    proposal.proposal_id
+                ),
+            )?;
+            continue;
+        }
+        if proposal.kind == super::escalation::EscalationProposalKind::HumanDecisionRequired {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "human decision required for escalation '{}': {}",
+                    proposal.proposal_id,
+                    proposal.summary.trim()
+                ),
+            )?;
+            continue;
+        }
+        if proposal.suggested_paths.is_empty() {
+            ledger.request_human_decision(
+                &proposal.proposal_id,
+                format!(
+                    "escalation '{}' declared no suggested_paths; explicit human scope approval is required before dynamic O1 expansion",
+                    proposal.proposal_id
+                ),
+            )?;
+            continue;
+        }
+        ordinal = ordinal.saturating_add(1);
+        match super::dynamic_replan::synthesize_dynamic_o1_assignment(
+            next_round, ordinal, proposal, &known_ids,
+        ) {
+            Ok(assignment) => {
+                let failed_overlaps: Vec<String> = controller
+                    .overlapping_tracked_assignment_ids(&assignment)?
+                    .into_iter()
+                    .filter(|id| failed_assignment_ids.contains(id))
+                    .collect();
+                if !failed_overlaps.is_empty() {
+                    ledger.request_human_decision(
+                        &proposal.proposal_id,
+                        format!(
+                            "dynamic O1 candidate '{}' for escalation '{}' overlaps failed assignment(s) [{}]; explicit human approval is required before retrying overlapping scope",
+                            assignment.id,
+                            proposal.proposal_id,
+                            failed_overlaps.join(", ")
+                        ),
+                    )?;
+                    continue;
+                }
+                if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+                    let mut prospective_requested = Vec::with_capacity(
+                        requested_plan.assignments.len() + synthesized_assignments.len() + 1,
+                    );
+                    prospective_requested.extend(requested_plan.assignments.iter().cloned());
+                    prospective_requested.extend(synthesized_assignments.iter().cloned());
+                    prospective_requested.push(assignment.clone());
+                    let decision = evidence.evaluate(&assignment, &prospective_requested);
+                    if !decision.allows_path_claim() {
+                        ledger.request_human_decision(
+                            &proposal.proposal_id,
+                            format!(
+                                "dynamic O1 candidate '{}' for escalation '{}' failed pre-claim viability ({}); explicit human approval or narrower verifiable scope is required",
+                                assignment.id,
+                                proposal.proposal_id,
+                                decision.reason
+                            ),
+                        )?;
+                        continue;
+                    }
+                }
+                known_ids.insert(assignment.id.clone());
+                trigger_proposal_ids.push(proposal.proposal_id.clone());
+                synthesized_assignments.push(assignment);
+            }
+            Err(err) => {
+                ledger.request_human_decision(
+                    &proposal.proposal_id,
+                    format!(
+                        "escalation '{}' suggested_paths could not be synthesized safely ({err}); human scope approval is required",
+                        proposal.proposal_id
+                    ),
+                )?;
+            }
+        }
+    }
+
+    if synthesized_assignments.is_empty() {
+        return Ok(evaluation);
+    }
+
+    // 5. Admit through the Single-O2 DynamicO1ExpansionController (enforcing policy,
+    //    max_replan_rounds, max_child_assignments, remaining budget headroom for
+    //    all synthesized candidates, and overlap edges).
+    let remaining_budget_ok = budget_headroom.allows_wave(synthesized_assignments.len());
+    let rationale = format!(
+        "O2 supervisor dynamically expanded {} O1 department(s) in revision {} for escalation proposal(s): {}",
+        synthesized_assignments.len(),
+        next_round,
+        trigger_proposal_ids.join(", ")
+    );
+    let admission = controller.admit_o1_expansion(
+        AgentRole::Supervisor,
+        trigger_proposal_ids,
+        synthesized_assignments,
+        rationale,
+        ledger,
+        remaining_budget_ok,
+        None,
+    )?;
+
+    if let super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+        revision,
+        admitted_assignments,
+    } = admission
+    {
+        let start_index = plan.assignments.len();
+        let added_checkpoint_entries: Vec<DynamicAssignmentCheckpointEntry> = admitted_assignments
+            .iter()
+            .enumerate()
+            .map(|(offset, assignment)| DynamicAssignmentCheckpointEntry {
+                assignment_id: assignment.id.clone(),
+                index: start_index + offset,
+                claim_paths: assignment.assigned_paths.clone(),
+            })
+            .collect();
+        let cloned_for_requested = admitted_assignments.clone();
+        let applied = apply_admitted_o1_plan_revision(
+            plan,
+            assignment_schedule,
+            progress,
+            &mut evaluation.admitted_indices,
+            super::dynamic_replan::DynamicO1AdmissionOutcome::Admitted {
+                revision,
+                admitted_assignments,
+            },
+        )?;
+        requested_plan.assignments.extend(cloned_for_requested);
+        evaluation.admitted_revision = applied;
+        evaluation.added_checkpoint_entries = added_checkpoint_entries;
+    }
+
+    Ok(evaluation)
 }
 
 #[cfg(test)]
@@ -2270,11 +2707,28 @@ fn finish_serial_assignment(
     Ok(stored)
 }
 
+#[cfg(test)]
 fn run_serial_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+) -> Result<()> {
+    run_serial_assignment_schedule_for_pending(
+        context,
+        progress,
+        cancellation,
+        serial_semantic_warn_intents,
+        (0..context.plan.assignments.len()).collect(),
+    )
+}
+
+fn run_serial_assignment_schedule_for_pending(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress,
+    cancellation: &ProcessCancellation,
+    serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+    initial_pending: BTreeSet<usize>,
 ) -> Result<()> {
     let mut active_session = SchedulerActiveSessionGate::configured(context.artifacts);
     let result = run_serial_assignment_schedule_with_gate(
@@ -2282,6 +2736,7 @@ fn run_serial_assignment_schedule(
         progress,
         cancellation,
         serial_semantic_warn_intents,
+        initial_pending,
         active_session.as_mut(),
     );
     finish_active_session_schedule(active_session.as_ref(), result)
@@ -2292,13 +2747,13 @@ fn run_serial_assignment_schedule_with_gate(
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
+    mut pending: BTreeSet<usize>,
     mut active_session: Option<&mut SchedulerActiveSessionGate<'_, '_>>,
 ) -> Result<()> {
     let fallback_preclaim_evidence = progress
         .prepared_preclaim_decisions
         .is_none()
         .then(|| scheduler_preclaim_evidence(context));
-    let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
     while !pending.is_empty() {
         suppress_failed_schedule_descendants(context, progress, &mut pending)?;
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
@@ -2811,11 +3266,28 @@ fn poll_concurrent_admission_commit(
     Ok(())
 }
 
+#[cfg(test)]
 fn run_concurrent_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     semantic_block_gate: &SemanticBlockGate,
+) -> Result<()> {
+    run_concurrent_assignment_schedule_for_pending(
+        context,
+        progress,
+        cancellation,
+        semantic_block_gate,
+        (0..context.plan.assignments.len()).collect(),
+    )
+}
+
+fn run_concurrent_assignment_schedule_for_pending(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress,
+    cancellation: &ProcessCancellation,
+    semantic_block_gate: &SemanticBlockGate,
+    initial_pending: BTreeSet<usize>,
 ) -> Result<()> {
     let mut active_session = SchedulerActiveSessionGate::configured(context.artifacts);
     // This guard stays armed through the scope's implicit joins on unwind.
@@ -2836,7 +3308,7 @@ fn run_concurrent_assignment_schedule(
             .is_none()
             .then(|| scheduler_preclaim_evidence(context));
         let (completion_sender, completion_receiver) = mpsc::channel::<usize>();
-        let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
+        let mut pending = initial_pending;
         let mut active = BTreeMap::new();
         let mut selected_unspawned = None;
         let mut pending_admission = None;
@@ -5347,6 +5819,20 @@ fn prepare_supervisor_run(
         .map(|pricing| pricing.bind(options.run_id.as_str()))
         .transpose()?;
     plan_metadata.run_budget.limits = budget_ledger.effective_limits();
+    if plan_metadata
+        .dynamic_o1_expansion
+        .as_ref()
+        .is_some_and(|policy| policy.autonomous_within_budget)
+        && plan_metadata.run_budget.limits.has_any_ceiling()
+        && plan_metadata
+            .run_budget
+            .reservation_tokens(AgentRole::ChildOrchestrator)
+            .is_none()
+    {
+        bail!(
+            "dynamic_o1_expansion with autonomous_within_budget and effective run_budget ceilings requires a positive run_budget.role_token_reservations.child_orchestrator entry"
+        );
+    }
     super::grok_acp_qualification::archive_and_admit(
         &mut artifact_writer,
         &repo,
@@ -9100,11 +9586,11 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         super::plan_validation::refuse_writable_static_repository_conditions(&repo)?;
     }
     let PreparedSupervisorRun {
-        plan,
-        requested_plan,
+        mut plan,
+        mut requested_plan,
         consultant,
         assignment_metadata,
-        plan_metadata,
+        mut plan_metadata,
         max_concurrent_children,
         admission_policy_input,
         runtime_model_catalog,
@@ -9117,7 +9603,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         budget_ledger,
         runtime,
         repo,
-        assignment_schedule,
+        mut assignment_schedule,
         evidence_only_reaudit,
         mut artifact_writer,
         mut checkpoint_writer,
@@ -9247,11 +9733,17 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
+    let dynamic_expansion_eligible = plan_metadata
+        .dynamic_o1_expansion
+        .as_ref()
+        .is_some_and(|policy| policy.autonomous_within_budget)
+        && plan_metadata.execution_target.is_none()
+        && evidence_only_reaudit.is_none();
     let release_per_assignment = release_assignment_resources_after_completion(
         &plan,
         &assignment_schedule,
         max_concurrent_children,
-    );
+    ) || dynamic_expansion_eligible;
     let run_result = (|| -> Result<()> {
         initialize_scheduler_evidence(&mut SchedulerEvidenceInitialization {
             plan: &requested_plan,
@@ -9285,7 +9777,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             .into_iter()
             .map(|record| record.name)
             .collect::<BTreeSet<_>>();
-        let prepared_semantic_assignments = if max_concurrent_children > 1 {
+        let mut prepared_semantic_assignments = if max_concurrent_children > 1 {
             prepare_semantic_warn_assignments(semantic_store, &plan, &assignment_schedule)?
         } else {
             plan.assignments
@@ -9293,6 +9785,20 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .map(|_| PreparedSemanticAssignment::default())
                 .collect()
         };
+        let mut dynamic_controller = plan_metadata
+            .dynamic_o1_expansion
+            .clone()
+            .map(|policy| {
+                super::dynamic_replan::DynamicO1ExpansionController::new(
+                    policy,
+                    plan.max_child_assignments,
+                    plan.max_depth,
+                    &plan.assignments,
+                )
+            })
+            .transpose()?;
+        let mut live_escalation_ledger = super::escalation::RunEscalationLedger::new();
+        let mut dynamic_escalation_failed = false;
         let (scheduler_result, mut progress) = {
             let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
                 writer: &mut artifact_writer,
@@ -9315,48 +9821,195 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
             progress.install_preclaim_decisions(preclaim_decisions)?;
             progress.prepared_preclaim_evidence = Some(preclaim_evidence);
-            let scheduler_context = AssignmentSchedulerContext {
-                plan: &plan,
-                requested_plan: &requested_plan,
-                budget_config,
-                consultant: &consultant,
-                assignment_metadata: &assignment_metadata,
-                evidence_only_reaudit: evidence_only_reaudit.as_ref(),
-                options: &options,
-                repo: &repo,
-                run_dir: &run_dir,
-                dirs: &dirs,
-                execution_runtime,
-                execution_target: plan_metadata.execution_target.as_ref(),
-                worktree_creation,
-                manager: &manager,
-                existing_ids: &existing_ids,
-                sync_store,
-                semantic_store,
-                prepared_semantic_assignments: &prepared_semantic_assignments,
-                assignment_schedule: &assignment_schedule,
-                field_guide,
-                artifacts: &shared_artifacts,
-                budget_ledger: &budget_ledger,
-                runtime_model_catalog: &runtime_model_catalog,
-                external_runner,
-                release_per_assignment,
-            };
-            let scheduler_result = if max_concurrent_children == 1 {
-                run_serial_assignment_schedule(
-                    &scheduler_context,
+            let mut wave_pending: BTreeSet<usize> = (0..plan.assignments.len()).collect();
+            let mut scheduler_result = Ok(());
+            loop {
+                let completed_wave_indices = wave_pending.clone();
+                let wave_result = {
+                    let scheduler_context = AssignmentSchedulerContext {
+                        plan: &plan,
+                        requested_plan: &requested_plan,
+                        budget_config,
+                        consultant: &consultant,
+                        assignment_metadata: &assignment_metadata,
+                        evidence_only_reaudit: evidence_only_reaudit.as_ref(),
+                        options: &options,
+                        repo: &repo,
+                        run_dir: &run_dir,
+                        dirs: &dirs,
+                        execution_runtime,
+                        execution_target: plan_metadata.execution_target.as_ref(),
+                        worktree_creation,
+                        manager: &manager,
+                        existing_ids: &existing_ids,
+                        sync_store,
+                        semantic_store,
+                        prepared_semantic_assignments: &prepared_semantic_assignments,
+                        assignment_schedule: &assignment_schedule,
+                        field_guide,
+                        artifacts: &shared_artifacts,
+                        budget_ledger: &budget_ledger,
+                        runtime_model_catalog: &runtime_model_catalog,
+                        external_runner,
+                        release_per_assignment,
+                    };
+                    if max_concurrent_children == 1 {
+                        run_serial_assignment_schedule_for_pending(
+                            &scheduler_context,
+                            &mut progress,
+                            &cancellation,
+                            &serial_semantic_warn_intents,
+                            wave_pending,
+                        )
+                    } else {
+                        run_concurrent_assignment_schedule_for_pending(
+                            &scheduler_context,
+                            &mut progress,
+                            &cancellation,
+                            &semantic_block_gate,
+                            wave_pending,
+                        )
+                    }
+                };
+                let Some(controller) = dynamic_controller.as_mut() else {
+                    scheduler_result = wave_result;
+                    break;
+                };
+                let wave_aborted = completed_wave_indices.iter().any(|idx| {
+                    progress
+                        .indexed_outcomes
+                        .get(*idx)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|outcome| outcome.requires_scheduler_abort())
+                });
+                let allow_new_expansion = wave_result.is_ok()
+                    && !wave_aborted
+                    && !progress.budget_prevented_dispatch
+                    && !progress.breaker_prevented_admission
+                    && !cancellation.is_cancelled();
+                let budget_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                    &budget_ledger,
+                    budget_config,
+                    plan.review_lenses.len(),
+                );
+                let wave_eval = match evaluate_live_o2_dynamic_replan_wave(
+                    &completed_wave_indices,
+                    &mut plan,
+                    &mut requested_plan,
+                    &mut assignment_schedule,
                     &mut progress,
-                    &cancellation,
-                    &serial_semantic_warn_intents,
-                )
-            } else {
-                run_concurrent_assignment_schedule(
-                    &scheduler_context,
-                    &mut progress,
-                    &cancellation,
-                    &semantic_block_gate,
-                )
-            };
+                    controller,
+                    &mut live_escalation_ledger,
+                    allow_new_expansion,
+                    budget_headroom,
+                    plan_metadata.execution_target.is_some(),
+                    evidence_only_reaudit.is_some(),
+                ) {
+                    Ok(eval) => eval,
+                    Err(err) => {
+                        scheduler_result = wave_result.and(Err(err));
+                        break;
+                    }
+                };
+                dynamic_escalation_failed |= wave_eval.escalation_ingestion_failed;
+                if wave_result.is_err() {
+                    scheduler_result = wave_result;
+                    break;
+                }
+                let Some(revision) = wave_eval.admitted_revision else {
+                    break;
+                };
+                let start_index = prepared_semantic_assignments.len();
+                let admitted_guard_result: Result<()> = (|| {
+                    {
+                        let mut guard = shared_artifacts
+                            .lock()
+                            .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                            checkpoint.plan_revision_admitted(
+                                &revision,
+                                &wave_eval.added_checkpoint_entries,
+                            )?;
+                        }
+                    }
+                    super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                        &run_dir,
+                        revision.revision,
+                        &plan.assignments[start_index..],
+                    )?;
+                    record_shared_orchestration_event(
+                        &shared_artifacts,
+                        "supervisor",
+                        None,
+                        OrchestrationRole::Supervisor,
+                        OrchestrationEventKind::Status,
+                        json!({
+                            "status": "plan_revision_admitted",
+                            "revision": revision.revision,
+                            "trigger_proposal_ids": revision.trigger_proposal_ids,
+                            "added_o1_assignment_ids": revision.added_o1_assignment_ids,
+                            "added_dependency_edges": revision.added_dependency_edges,
+                        }),
+                    )?;
+                    if let Some(evidence) = progress.prepared_preclaim_evidence.as_ref() {
+                        let mut new_decisions = Vec::new();
+                        for index in start_index..plan.assignments.len() {
+                            let decision = preclaim_assignment(
+                                &shared_artifacts,
+                                &plan.assignments[index],
+                                &requested_plan.assignments,
+                                evidence,
+                            )?;
+                            if !decision.allows_path_claim() {
+                                collected
+                                    .preclaim_parked_assignment_ids
+                                    .insert(decision.assignment_id.clone());
+                            }
+                            new_decisions.push(decision);
+                        }
+                        for decision in new_decisions {
+                            progress.push_preclaim_decision(decision);
+                        }
+                    }
+                    if max_concurrent_children > 1 {
+                        let new_semantic = prepare_semantic_warn_assignments_slice(
+                            semantic_store,
+                            &plan,
+                            &assignment_schedule,
+                            start_index,
+                        )?;
+                        prepared_semantic_assignments.extend(new_semantic);
+                    } else {
+                        for _ in start_index..plan.assignments.len() {
+                            prepared_semantic_assignments
+                                .push(PreparedSemanticAssignment::default());
+                        }
+                    }
+                    let planned_dispatches_enabled = execution_runtime
+                        == SupervisorExecutionRuntime::Verified
+                        && plan_metadata.execution_target.is_none()
+                        && evidence_only_reaudit.is_none()
+                        && max_concurrent_children > 1
+                        && budget_ledger.effective_limits().hard_tokens.is_some();
+                    append_dynamic_o1_planned_dispatches(
+                        &budget_ledger,
+                        budget_config,
+                        plan.assignments[start_index..].iter().filter(|assignment| {
+                            !collected
+                                .preclaim_parked_assignment_ids
+                                .contains(&assignment.id)
+                        }),
+                        plan.review_lenses.len(),
+                        planned_dispatches_enabled,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(err) = admitted_guard_result {
+                    scheduler_result = Err(err);
+                    break;
+                }
+                wave_pending = wave_eval.admitted_indices;
+            }
             (scheduler_result, progress)
         };
         achieved_concurrency = progress.concurrency.finish();
@@ -9377,6 +10030,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         breaker_prevented_admission = progress.breaker_prevented_admission;
         circuit_breaker_trip = progress.circuit_breaker_trip;
 
+        if dynamic_controller.is_some() {
+            collected.escalation_ledger = live_escalation_ledger;
+        }
+        collected.assignment_execution_failed |= dynamic_escalation_failed;
         collected
             .plan_revisions
             .append(&mut progress.plan_revisions);
@@ -9391,6 +10048,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         }
         Ok(())
     })();
+    // Synchronize plan_metadata.assignment_schedule with any dynamically
+    // admitted O1 assignments so traceability and reporting include them.
+    plan_metadata.assignment_schedule = assignment_schedule.clone();
 
     if let Err(error) = &run_result {
         collected.findings.push(Finding {
@@ -16441,6 +17101,809 @@ mod run_scoped_replan_scheduler_tests {
         )
         .expect_err("missing plan-revision prerequisite must fail closed");
         assert!(format!("{err:#}").contains("missing plan-revision prerequisite"));
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_loop_admits_serializes_executes_and_resolves_escalations() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Live O2 dynamic O1 expansion wave test",
+            "max_child_assignments": 4,
+            "max_depth": 2,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Implement core auth",
+                    "assigned_paths": ["src/auth/token.rs"]
+                }
+            ]
+        }))?;
+        let mut requested_plan = plan.clone();
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 1,
+                autonomous_within_budget: true,
+            },
+            plan.max_child_assignments,
+            plan.max_depth,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+
+        // Wave 0 completes with a passing outcome emitting an overlapping escalation.
+        let mut wave0_outcome = succeeded_outcome("o1-initial");
+        if let Some(report) = wave0_outcome.report.as_mut() {
+            report.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-auth-audit".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Add dedicated auth security review department".to_string(),
+                evidence: vec!["src/auth/token.rs:42".to_string()],
+                suggested_paths: vec![PathBuf::from("src/auth")],
+                blocking: true,
+            });
+        }
+        progress.indexed_outcomes[0] = Some(wave0_outcome);
+
+        let wave0_indices: BTreeSet<usize> = [0].into_iter().collect();
+        let eval1 = evaluate_live_o2_dynamic_replan_wave(
+            &wave0_indices,
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(!eval1.escalation_ingestion_failed);
+        let rev1 = eval1
+            .admitted_revision
+            .expect("Wave 0 escalation must admit PlanRevision 1");
+        assert_eq!(rev1.revision, 1);
+        assert_eq!(rev1.trigger_proposal_ids, vec!["esc-auth-audit"]);
+        assert_eq!(rev1.added_o1_assignment_ids.len(), 1);
+        let dynamic_id = rev1.added_o1_assignment_ids[0].clone();
+        assert_eq!(
+            rev1.added_dependency_edges,
+            vec![(dynamic_id.clone(), "o1-initial".to_string())]
+        );
+        assert_eq!(eval1.admitted_indices, BTreeSet::from([1]));
+        assert_eq!(eval1.added_checkpoint_entries.len(), 1);
+        assert_eq!(eval1.added_checkpoint_entries[0].assignment_id, dynamic_id);
+        assert_eq!(eval1.added_checkpoint_entries[0].index, 1);
+        assert_eq!(
+            eval1.added_checkpoint_entries[0].claim_paths,
+            vec![PathBuf::from("src/auth")]
+        );
+        assert_eq!(plan.assignments.len(), 2);
+        assert_eq!(requested_plan.assignments.len(), 2);
+        assert_eq!(schedule.len(), 2);
+        assert!(ledger.has_unresolved());
+
+        // Wave 1 dynamic O1 succeeds and emits a second escalation that hits max_replan_rounds=1.
+        let mut wave1_outcome = succeeded_outcome(&dynamic_id);
+        if let Some(report) = wave1_outcome.report.as_mut() {
+            report.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-round-2".to_string(),
+                origin_assignment_id: dynamic_id.clone(),
+                origin_role: AgentRole::Worker,
+                kind: EscalationProposalKind::ScopeExpansion,
+                summary: "Needs another round beyond ceiling".to_string(),
+                evidence: vec!["src/crypto.rs:1".to_string()],
+                suggested_paths: vec![PathBuf::from("src/crypto.rs")],
+                blocking: true,
+            });
+        }
+        progress.indexed_outcomes[1] = Some(wave1_outcome);
+        let eval2 = evaluate_live_o2_dynamic_replan_wave(
+            &eval1.admitted_indices,
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(eval2.admitted_revision.is_none());
+        assert!(eval2.admitted_indices.is_empty());
+        // First escalation auto-resolved; second escalation paused in AwaitingHuman.
+        assert!(matches!(
+            ledger.get("esc-auth-audit").map(|r| &r.state),
+            Some(crate::supervise::escalation::EscalationDispositionState::Resolved { .. })
+        ));
+        assert!(matches!(
+            ledger.get("esc-round-2").map(|r| &r.state),
+            Some(crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. })
+        ));
+        assert!(ledger.has_awaiting_human());
+        assert!(ledger.has_unresolved());
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_loop_fails_closed_to_awaiting_human_on_guarded_proposals() -> Result<()> {
+        let cases = [
+            (
+                "human_decision_required",
+                EscalationProposalKind::HumanDecisionRequired,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "empty_suggested_paths",
+                EscalationProposalKind::NewDomainNeeded,
+                Vec::new(),
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "protected_git_path",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from(".git/config")],
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "primary_worktree_target",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                true,
+                true,
+                false,
+            ),
+            (
+                "evidence_only_reaudit",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                true,
+                false,
+                true,
+            ),
+            (
+                "budget_exhausted",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                "non_autonomous_policy",
+                EscalationProposalKind::ScopeExpansion,
+                vec![PathBuf::from("src/a.rs")],
+                false,
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        for (
+            case_name,
+            kind,
+            suggested_paths,
+            autonomous_within_budget,
+            remaining_budget_ok,
+            primary_worktree_target,
+            evidence_only_reaudit,
+        ) in cases
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": format!("Fail-closed case {case_name}"),
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut outcome = succeeded_outcome("o1-initial");
+            outcome.escalation_proposals.push(EscalationProposal {
+                proposal_id: format!("esc-{case_name}"),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::Worker,
+                kind,
+                summary: format!("Escalation for {case_name}"),
+                evidence: vec!["src/core.rs:1".to_string()],
+                suggested_paths,
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(outcome);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(remaining_budget_ok),
+                primary_worktree_target,
+                evidence_only_reaudit,
+            )?;
+            assert!(
+                eval.admitted_revision.is_none(),
+                "case {case_name} must not admit a dynamic O1 assignment"
+            );
+            assert_eq!(plan.assignments.len(), 1, "case {case_name} mutated plan");
+            assert!(
+                ledger.has_awaiting_human(),
+                "case {case_name} must transition proposal to AwaitingHuman"
+            );
+            assert!(
+                ledger.has_unresolved(),
+                "case {case_name} must remain unresolved for fail-closed completion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_loop_keeps_escalation_unresolved_when_spawned_o1_fails() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Failed dynamic O1 stays unresolved",
+            "max_child_assignments": 4,
+            "max_depth": 2,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let mut requested_plan = plan.clone();
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 2,
+                autonomous_within_budget: true,
+            },
+            4,
+            2,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+        let mut wave0 = succeeded_outcome("o1-initial");
+        wave0.escalation_proposals.push(EscalationProposal {
+            proposal_id: "esc-db".to_string(),
+            origin_assignment_id: "o1-initial".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::NewDomainNeeded,
+            summary: "Add database migration department".to_string(),
+            evidence: vec!["src/db.rs:1".to_string()],
+            suggested_paths: vec![PathBuf::from("src/db")],
+            blocking: true,
+        });
+        progress.indexed_outcomes[0] = Some(wave0);
+
+        let eval1 = evaluate_live_o2_dynamic_replan_wave(
+            &BTreeSet::from([0]),
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(eval1.admitted_revision.is_some());
+        let dynamic_id = plan.assignments[1].id.clone();
+
+        // Spawned dynamic O1 fails.
+        let mut failed_wave1 = succeeded_outcome(&dynamic_id);
+        failed_wave1.assignment_failed = true;
+        progress.indexed_outcomes[1] = Some(failed_wave1);
+        let eval2 = evaluate_live_o2_dynamic_replan_wave(
+            &eval1.admitted_indices,
+            &mut plan,
+            &mut requested_plan,
+            &mut schedule,
+            &mut progress,
+            &mut controller,
+            &mut ledger,
+            true,
+            DynamicBudgetHeadroom::unbounded(true),
+            false,
+            false,
+        )?;
+        assert!(eval2.admitted_revision.is_none());
+        assert!(matches!(
+            ledger.get("esc-db").map(|r| &r.state),
+            Some(crate::supervise::escalation::EscalationDispositionState::ApprovedReplan { .. })
+        ));
+        assert!(ledger.has_unresolved());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_o1_registers_selection_shapes_planned_dispatches_and_traceability() -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Dynamic O1 selection, budget, and traceability integration",
+            "max_child_assignments": 4,
+            "max_depth": 2,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial domain",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        }))?;
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut shapes =
+            crate::supervise::AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let dyn1 = minimal_assignment("o1-replan-r1-1-sec", &["src/auth"]);
+        let dyn2 = minimal_assignment("o1-replan-r1-2-db", &["src/db"]);
+        let entry1 = AssignmentScheduleEntry {
+            assignment_id: dyn1.id.clone(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 1,
+        };
+        let entry2 = AssignmentScheduleEntry {
+            assignment_id: dyn2.id.clone(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 2,
+        };
+        shapes.register_dynamic_assignment(&dyn1, entry1.clone())?;
+        shapes.register_dynamic_assignment(&dyn2, entry2.clone())?;
+        assert!(shapes.has_top_level_assignment("o1-replan-r1-1-sec"));
+        assert_eq!(
+            shapes.top_level_assignment_id_at(1),
+            Some("o1-replan-r1-1-sec")
+        );
+        assert_eq!(
+            shapes.top_level_assignment_id_at(2),
+            Some("o1-replan-r1-2-db")
+        );
+        // Duplicate dynamic registration must fail closed.
+        assert!(shapes
+            .register_dynamic_assignment(&dyn1, entry1.clone())
+            .is_err());
+
+        plan.assignments.push(dyn1);
+        plan.assignments.push(dyn2);
+        schedule.push(entry1);
+        schedule.push(entry2);
+
+        // Concurrent hard-token budget registers planned dispatches for multi-O1 dynamic waves.
+        let mut budget_cfg = SupervisorBudgetConfig::default();
+        budget_cfg.limits.hard_tokens = Some(100_000);
+        budget_cfg
+            .role_token_reservations
+            .insert(AgentRole::ChildOrchestrator, 2_000);
+        budget_cfg
+            .role_token_reservations
+            .insert(AgentRole::Auditor, 1_000);
+        let ledger = RunBudgetLedger::new(budget_cfg.limits)?;
+        assert!(!ledger.has_planned_dispatches()?);
+        append_dynamic_o1_planned_dispatches(
+            &ledger,
+            &budget_cfg,
+            plan.assignments[1..].iter(),
+            1,
+            true,
+        )?;
+        assert!(ledger.has_planned_dispatches()?);
+        // Protect concurrent dynamic O1 owners so headroom accounting applies to Wave 1.
+        protect_concurrent_coordinator_dispatches_with_revisions(
+            &ledger,
+            &plan,
+            &schedule,
+            &[Some(succeeded_outcome("o1-initial")), None, None],
+            BTreeSet::from([1, 2]),
+            Vec::new(),
+            2,
+            &[],
+        )?;
+
+        // Traceability includes dynamically admitted assignments once schedule is synchronized.
+        let metadata = SupervisorPlanMetadata {
+            assignment_schedule: schedule,
+            ..SupervisorPlanMetadata::default()
+        };
+        let reports = vec![
+            succeeded_outcome("o1-initial").report.expect("report"),
+            succeeded_outcome("o1-replan-r1-1-sec")
+                .report
+                .expect("report"),
+            succeeded_outcome("o1-replan-r1-2-db")
+                .report
+                .expect("report"),
+        ];
+        let (traceability, _) =
+            supervisor_assignment_traceability(&plan, &metadata, &reports, &BTreeMap::new());
+        let ids: Vec<&str> = traceability
+            .iter()
+            .map(|t| t.assignment_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["o1-initial", "o1-replan-r1-1-sec", "o1-replan-r1-2-db"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_o2_wave_blocks_expansion_on_quarantine_abort_failed_overlap_preclaim_and_headroom(
+    ) -> Result<()> {
+        // 1. P1-1: Quarantined / containment-failed or fatal outcome must NEVER admit expansion
+        //    or ingest its proposals into live dynamic planning.
+        for abort_kind in ["containment", "quiescence", "fatal"] {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": format!("Abort case {abort_kind}"),
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut aborted = succeeded_outcome("o1-initial");
+            match abort_kind {
+                "containment" => aborted.external_containment_failed = true,
+                "quiescence" => aborted.nested_quiescence_unknown = true,
+                "fatal" => aborted.fatal_error = Some("fatal scheduler error".to_string()),
+                _ => unreachable!(),
+            }
+            aborted.escalation_proposals.push(EscalationProposal {
+                proposal_id: format!("esc-{abort_kind}"),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Should not trigger expansion".to_string(),
+                evidence: vec!["src/core.rs:1".to_string()],
+                suggested_paths: vec![PathBuf::from("src/other.rs")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(aborted);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none(), "{abort_kind}");
+            assert_eq!(plan.assignments.len(), 1, "{abort_kind}");
+            assert_eq!(controller.replan_rounds_used(), 0, "{abort_kind}");
+            assert!(
+                ledger.records().is_empty(),
+                "aborted/quarantined outcome proposals must not enter live expansion ledger: {abort_kind}"
+            );
+        }
+
+        // 2. P1-3(b): Overlapping a failed tracked assignment transitions cleanly to AwaitingHuman
+        //    without burning a replan round or stranding in ApprovedReplan.
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Failed overlap pauses in AwaitingHuman",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/auth/token.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut failed_origin = succeeded_outcome("o1-initial");
+            failed_origin.assignment_failed = true;
+            failed_origin.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-overlap-failed".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::ScopeExpansion,
+                summary: "Retry overlapping failed auth scope".to_string(),
+                evidence: vec!["src/auth/token.rs:10".to_string()],
+                suggested_paths: vec![PathBuf::from("src/auth/token.rs")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(failed_origin);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            assert!(matches!(
+                ledger.get("esc-overlap-failed").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+        }
+
+        // 3. P1-3(a): Verified pre-claim rejection (e.g., Directory or unverifiable scope)
+        //    transitions cleanly to AwaitingHuman without burning a replan round.
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Verified pre-claim parks candidate into AwaitingHuman",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 1);
+            progress.prepared_preclaim_evidence = Some(PreclaimRunEvidence::missing());
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            wave0.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-dir-scope".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::Worker,
+                kind: EscalationProposalKind::NewDomainNeeded,
+                summary: "Add broad directory department".to_string(),
+                evidence: vec!["src/auth".to_string()],
+                suggested_paths: vec![PathBuf::from("src/auth")],
+                blocking: true,
+            });
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                DynamicBudgetHeadroom::unbounded(true),
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            match ledger.get("esc-dir-scope").map(|r| &r.state) {
+                Some(crate::supervise::escalation::EscalationDispositionState::AwaitingHuman {
+                    question,
+                    ..
+                }) => {
+                    assert!(question.contains("pre-claim viability"), "{question}");
+                }
+                other => panic!("expected AwaitingHuman for pre-claim failure, got {other:?}"),
+            }
+        }
+
+        // 4. P2-4: Remaining hard_tokens headroom must cover N * (child_orchestrator + lenses * auditor).
+        {
+            let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+                "task": "Budget headroom covers N dynamic O1s",
+                "max_child_assignments": 4,
+                "max_depth": 2,
+                "assignments": [
+                    {
+                        "id": "o1-initial",
+                        "phase": "execution",
+                        "task": "Initial",
+                        "assigned_paths": ["src/core.rs"]
+                    }
+                ]
+            }))?;
+            let mut requested_plan = plan.clone();
+            let mut schedule = vec![AssignmentScheduleEntry {
+                assignment_id: "o1-initial".to_string(),
+                parent_assignment_id: None,
+                depth: 1,
+                flattened_index: 0,
+            }];
+            let mut progress = SchedulerProgress::new(1, 2);
+            let mut controller = DynamicO1ExpansionController::new(
+                DynamicO1ExpansionPolicy {
+                    max_replan_rounds: 2,
+                    autonomous_within_budget: true,
+                },
+                4,
+                2,
+                &plan.assignments,
+            )?;
+            let mut ledger = RunEscalationLedger::new();
+            let mut wave0 = succeeded_outcome("o1-initial");
+            for (id, path) in [("esc-1", "src/a.rs"), ("esc-2", "src/b.rs")] {
+                wave0.escalation_proposals.push(EscalationProposal {
+                    proposal_id: id.to_string(),
+                    origin_assignment_id: "o1-initial".to_string(),
+                    origin_role: AgentRole::Worker,
+                    kind: EscalationProposalKind::NewDomainNeeded,
+                    summary: format!("Add {id}"),
+                    evidence: vec![path.to_string()],
+                    suggested_paths: vec![PathBuf::from(path)],
+                    blocking: true,
+                });
+            }
+            progress.indexed_outcomes[0] = Some(wave0);
+
+            // 5,000 tokens remaining is enough for 1 O1 (3,000), NOT 2 O1s (6,000).
+            let tight_headroom = DynamicBudgetHeadroom {
+                new_dispatch_allowed: true,
+                has_any_ceiling: true,
+                remaining_hard_tokens: Some(5_000),
+                per_o1_estimated_tokens: Some(3_000),
+            };
+            assert!(tight_headroom.allows_wave(1));
+            assert!(!tight_headroom.allows_wave(2));
+
+            let eval = evaluate_live_o2_dynamic_replan_wave(
+                &BTreeSet::from([0]),
+                &mut plan,
+                &mut requested_plan,
+                &mut schedule,
+                &mut progress,
+                &mut controller,
+                &mut ledger,
+                true,
+                tight_headroom,
+                false,
+                false,
+            )?;
+            assert!(eval.admitted_revision.is_none());
+            assert_eq!(controller.replan_rounds_used(), 0);
+            assert!(ledger.has_awaiting_human());
+            assert!(matches!(
+                ledger.get("esc-1").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+            assert!(matches!(
+                ledger.get("esc-2").map(|r| &r.state),
+                Some(
+                    crate::supervise::escalation::EscalationDispositionState::AwaitingHuman { .. }
+                )
+            ));
+        }
+
         Ok(())
     }
 }

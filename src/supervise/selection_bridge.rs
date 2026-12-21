@@ -1753,6 +1753,15 @@ impl SupervisorAutomaticSelectionState {
         self.assignment_shapes.top_level_assignment_id_at(index)
     }
 
+    pub(super) fn register_dynamic_assignment(
+        &mut self,
+        assignment: &OrchestratorAssignment,
+        entry: AssignmentScheduleEntry,
+    ) -> Result<()> {
+        self.assignment_shapes
+            .register_dynamic_assignment(assignment, entry)
+    }
+
     pub(super) fn selected_candidate_for(&self, role: AgentRole) -> Option<CandidateKey> {
         self.decisions
             .get(&role)
