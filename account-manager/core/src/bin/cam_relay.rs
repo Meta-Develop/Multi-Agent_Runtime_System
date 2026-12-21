@@ -16,7 +16,7 @@
 //! still pass through; if relay bearer auth is unset, `Authorization` also
 //! passes through).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ use coding_agent_manager_lib::quota_cache::global_observed_quota_cache;
 use coding_agent_manager_lib::relay::{
     load_relay_settings, load_route_rules, require_relay_settings, require_route_rules,
     routed_targets_from_environment, AdapterQuotaSource, CoreTranslator, RelayConfig, RelayServer,
-    RelayTarget, RELAY_SETTINGS_FILE, ROUTE_RULES_FILE,
+    RelayTarget, WireFormat, RELAY_SETTINGS_FILE, ROUTE_RULES_FILE,
 };
 
 const ENV_BIND: &str = "CODING_AGENT_MANAGER_RELAY_BIND";
@@ -66,9 +66,9 @@ OPTIONS:
                                 rules, a missing explicit path is an error. Standalone cam-relay
                                 starts with an empty in-memory quota cache populated only from
                                 forwarded upstream response headers, so every provider with a
-                                maxUtilization rule must have a reachable ungated route (and the
-                                gated rule must not be shadowed by an earlier ungated route on
-                                the same provider).
+                                maxUtilization rule must have a reachable, forwardable ungated
+                                route (and the gated rule must not be permanently shadowed by
+                                an earlier ungated route).
     --relay-settings <path>     relay-settings.json (env CODING_AGENT_MANAGER_RELAY_SETTINGS),
                                 same missing-file rules.
     --check-config              Validate everything without binding a socket, then exit
@@ -401,27 +401,23 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
             .map_err(|e| fail(e.to_string()))?;
             let targets =
                 routed_targets_from_environment(&rules).map_err(|e| fail(e.to_string()))?;
-            let configured: HashSet<&str> = targets.iter().map(|t| t.provider_id()).collect();
+            let target_dialects: HashMap<&str, WireFormat> = targets
+                .iter()
+                .map(|target| (target.provider_id(), target.dialect()))
+                .collect();
             if rules
                 .iter()
-                .any(|rule| !configured.contains(rule.provider_id.as_str()))
+                .any(|rule| !target_dialects.contains_key(rule.provider_id.as_str()))
             {
                 return Err(fail(
                     "a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration",
                 ));
             }
-            let reachable_ungated_providers: HashSet<&str> = rules
-                .iter()
-                .enumerate()
-                .filter(|(index, rule)| {
-                    rule.max_utilization.is_none()
-                        && !is_shadowed_by_earlier_same_provider_ungated(&rules, *index)
-                })
-                .map(|(_, rule)| rule.provider_id.as_str())
-                .collect();
+            let reachable_ungated_providers =
+                reachable_ungated_seed_providers(&rules, &target_dialects, &relay_settings);
             if rules.iter().enumerate().any(|(index, rule)| {
                 rule.max_utilization.is_some()
-                    && (is_shadowed_by_earlier_same_provider_ungated(&rules, index)
+                    && (is_permanently_shadowed(&rules, index, &reachable_ungated_providers)
                         || !reachable_ungated_providers.contains(rule.provider_id.as_str()))
             }) {
                 return Err(fail(
@@ -437,19 +433,79 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
     }
 }
 
-/// True when an earlier ungated rule for the same provider matches every model
-/// matched by `rules[index]`. Because 429 rate-limit throttling applies to the
-/// whole `(provider_id, account_id)` pair, such an earlier rule permanently
-/// prevents `rules[index]` from ever executing to seed quota observations.
-fn is_shadowed_by_earlier_same_provider_ungated(
+/// Compute the providers that have at least one reachable, forwardable ungated
+/// route capable of seeding standalone `cam-relay`'s empty in-memory quota
+/// cache from upstream response headers.
+///
+/// Iterates to a fixed point because an earlier ungated rule on a provider that
+/// can never forward a request can never trigger a 429 throttle, so it
+/// permanently shadows covered rules even on later providers.
+fn reachable_ungated_seed_providers<'a>(
+    rules: &'a [coding_agent_manager_lib::model::RouteRule],
+    target_dialects: &HashMap<&'a str, WireFormat>,
+    relay_settings: &RelaySettings,
+) -> HashSet<&'a str> {
+    let mut reachable: HashSet<&'a str> = rules
+        .iter()
+        .filter(|rule| {
+            rule.max_utilization.is_none()
+                && !rule_is_statically_unforwardable(rule, target_dialects, relay_settings)
+        })
+        .map(|rule| rule.provider_id.as_str())
+        .collect();
+    loop {
+        let next: HashSet<&'a str> = rules
+            .iter()
+            .enumerate()
+            .filter(|(index, rule)| {
+                rule.max_utilization.is_none()
+                    && !rule_is_statically_unforwardable(rule, target_dialects, relay_settings)
+                    && !is_permanently_shadowed(rules, *index, &reachable)
+            })
+            .map(|(_, rule)| rule.provider_id.as_str())
+            .collect();
+        if next == reachable {
+            return reachable;
+        }
+        reachable = next;
+    }
+}
+
+/// True when translation always rejects `rule` before any upstream request can
+/// be sent, regardless of the inbound payload.
+///
+/// Image generation rejects any effective reasoning budget (per-route or
+/// `relay-settings.json` default) unconditionally because image requests have
+/// no inbound reasoning field that could override it. Chat, Responses,
+/// Messages, and Gemini targets can still forward when an inbound request
+/// supplies its own dialect-native reasoning field.
+fn rule_is_statically_unforwardable(
+    rule: &coding_agent_manager_lib::model::RouteRule,
+    target_dialects: &HashMap<&str, WireFormat>,
+    relay_settings: &RelaySettings,
+) -> bool {
+    target_dialects
+        .get(rule.provider_id.as_str())
+        .is_some_and(|dialect| *dialect == WireFormat::OpenAiImagesGenerations)
+        && (rule.reasoning_budget.is_some() || relay_settings.default_reasoning_budget.is_some())
+}
+
+/// True when an earlier ungated rule matches every model matched by
+/// `rules[index]` and can never be bypassed to reach `rules[index]`: either
+/// both rules share a provider (429 rate-limit throttling applies to the whole
+/// `(provider_id, account_id)` pair), or the earlier rule's provider has no
+/// reachable forwardable route and can therefore never be throttled.
+fn is_permanently_shadowed(
     rules: &[coding_agent_manager_lib::model::RouteRule],
     index: usize,
+    reachable_providers: &HashSet<&str>,
 ) -> bool {
     let candidate = &rules[index];
     rules[..index].iter().any(|earlier| {
         earlier.max_utilization.is_none()
-            && earlier.provider_id == candidate.provider_id
             && pattern_covers(&earlier.match_model, &candidate.match_model)
+            && (earlier.provider_id == candidate.provider_id
+                || !reachable_providers.contains(earlier.provider_id.as_str()))
     })
 }
 
