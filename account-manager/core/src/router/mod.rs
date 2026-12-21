@@ -224,7 +224,7 @@ pub fn validate_rules(rules: &[RouteRule]) -> Result<(), RouteError> {
                 field: RouteRuleField::ProviderId,
             });
         }
-        if rule.target_model.trim().is_empty() || rule.target_model.trim() != rule.target_model {
+        if rule.target_model.trim().is_empty() {
             return Err(RouteError::InvalidRule {
                 rule_index,
                 field: RouteRuleField::TargetModel,
@@ -321,6 +321,7 @@ fn applicable_quota(
         return None;
     }
 
+    let target_model = target_model.trim();
     let applicable: Vec<_> = provider
         .snapshots
         .iter()
@@ -330,7 +331,7 @@ fn applicable_quota(
                 && snapshot
                     .model
                     .as_deref()
-                    .is_none_or(|model| model == target_model)
+                    .is_none_or(|model| model.trim() == target_model)
         })
         .collect();
     if applicable.is_empty() {
