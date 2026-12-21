@@ -586,7 +586,8 @@ fn quarantined_direct_child_unlink_refuses_reappeared_source_without_deleting_re
 #[test]
 fn atomic_writer_uses_private_regular_files_and_preserves_lock_inode() {
     let temp = TempDir::new().expect("tempdir");
-    let state = temp.path().join("state").join("claims.json");
+    let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+    let state = root.join("state").join("claims.json");
     AtomicStateWriter::write(&state, b"first\n").expect("first write");
     AtomicStateWriter::write(&state, b"second\n").expect("second write");
     assert_eq!(
@@ -1052,8 +1053,9 @@ fn safe_root_refuses_symlink_ancestor_and_names_the_failing_path() {
     use std::os::unix::fs::symlink;
 
     let temp = TempDir::new().expect("tempdir");
-    let real = temp.path().join("real");
-    let link = temp.path().join("link");
+    let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+    let real = root.join("real");
+    let link = root.join("link");
     fs::create_dir(&real).expect("real");
     symlink(&real, &link).expect("symlink ancestor");
     let error = SafeRoot::open_or_create(link.join("state"))

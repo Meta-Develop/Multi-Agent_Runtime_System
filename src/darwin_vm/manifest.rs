@@ -897,8 +897,12 @@ pub(crate) fn inspect_relative_under_root(
     root: &Path,
     components: &[&str],
     max_bytes: u64,
-    _require_root_owned: bool,
+    require_root_owned: bool,
 ) -> Result<InspectedArtifactFile> {
+    ensure!(
+        !require_root_owned,
+        "root-owned Darwin VM artifact inspection requires Unix/macOS"
+    );
     ensure!(!components.is_empty(), "relative path must not be empty");
     let mut cursor = root.to_path_buf();
     for dir_name in &components[..components.len() - 1] {
@@ -1097,8 +1101,12 @@ pub(crate) fn read_relative_bounded_under_root(
     root: &Path,
     components: &[&str],
     max_bytes: u64,
-    _require_root_owned: bool,
+    require_root_owned: bool,
 ) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        !require_root_owned,
+        "root-owned Darwin VM offline reads require Unix/macOS"
+    );
     ensure!(!components.is_empty(), "relative path must not be empty");
     let mut cursor = root.to_path_buf();
     for dir_name in &components[..components.len() - 1] {
@@ -1392,6 +1400,16 @@ pub(crate) mod tests {
     #[cfg(not(unix))]
     pub(crate) fn harden_test_tree(_root: &Path) {}
 
+    /// Creates a temporary directory and returns its canonicalized, hardened
+    /// physical path so macOS default `TMPDIR` (`/var/folders` -> `/private/var/folders`)
+    /// does not trigger symlink-ancestor rejections in strict `O_NOFOLLOW` tests.
+    pub(crate) fn canonical_temp_dir() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        harden_temp_root(&canonical);
+        (temp, canonical)
+    }
+
     #[test]
     fn installed_generation_verification_detects_substitution_and_symlink_ancestors() {
         let key =
@@ -1401,9 +1419,8 @@ pub(crate) mod tests {
             .verify(&[key.trusted()])
             .unwrap();
 
-        let temp = tempfile::tempdir().unwrap();
-        harden_temp_root(temp.path());
-        let real_root = temp.path().join("vm-root");
+        let (_temp, temp_root) = canonical_temp_dir();
+        let real_root = temp_root.join("vm-root");
         let gen_dir = generation_directory(&real_root, verified.manifest_sha256()).unwrap();
         fs::create_dir_all(gen_dir.join("bin")).unwrap();
         fs::create_dir_all(gen_dir.join("libexec")).unwrap();
@@ -1440,7 +1457,7 @@ pub(crate) mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let link_root = temp.path().join("symlink-root");
+            let link_root = temp_root.join("symlink-root");
             symlink(&real_root, &link_root).unwrap();
             let err = verify_installed_generation(&link_root, &verified, &inspector)
                 .unwrap_err()
