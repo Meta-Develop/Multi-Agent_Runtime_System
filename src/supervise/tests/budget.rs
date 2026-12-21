@@ -4223,6 +4223,10 @@ fn retain_attribution_fixture(
         CodexParentEvidence, CodexParentResolvedField as Field, CodexParentTurnUsage,
         CodexServerRerouteEvidence,
     };
+    let observed_effort = command
+        .reasoning_effort
+        .clone()
+        .unwrap_or_else(|| "xhigh".to_string());
     run.codex_parent_evidence = Some(CodexParentEvidence {
         codex_version: Some("0.144.4".to_string()),
         thread_id: Some("attribution-thread".to_string()),
@@ -4235,11 +4239,11 @@ fn retain_attribution_fixture(
                 .map(|model| Field::Known(model.to_string()))
                 .unwrap_or(Field::Unknown)
         },
-        rollout_effort: Field::Known("xhigh".to_string()),
+        rollout_effort: Field::Known(observed_effort.clone()),
         observed_model: observed
             .map(|model| Field::Known(model.to_string()))
             .unwrap_or(Field::Unknown),
-        observed_effort: Field::Known("xhigh".to_string()),
+        observed_effort: Field::Known(observed_effort),
         server_rerouted_model: rerouted.then(|| CodexServerRerouteEvidence {
             from: command.model.clone().unwrap(),
             to: observed.unwrap().to_string(),

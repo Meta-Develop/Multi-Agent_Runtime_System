@@ -542,6 +542,7 @@ fn ensure_no_registered_path_alias(
     Ok(())
 }
 
+#[cfg(unix)]
 fn metadata_if_exists(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::metadata(path) {
         Ok(meta) => Ok(Some(meta)),
