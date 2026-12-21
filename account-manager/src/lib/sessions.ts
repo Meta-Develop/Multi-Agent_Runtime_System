@@ -295,7 +295,22 @@ export interface SessionRun {
       | 'inspect_authenticated_checkpoint'
       | 'reconcile_external_side_effect'
       | 'inspect_final_report'
+    telemetry?: MarsTelemetry | null
   }
+}
+export interface RoleTelemetry {
+  models: string[]
+  cost_usd: number | null
+  total_tokens: string | null
+}
+export interface MarsTelemetry {
+  models: string[]
+  roles: Record<string, RoleTelemetry>
+  total_cost_usd: number | null
+  total_tokens: string | null
+  input_tokens: string | null
+  output_tokens: string | null
+  usage_complete: boolean | null
 }
 export interface Capabilities {
   start: boolean
