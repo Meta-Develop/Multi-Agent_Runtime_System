@@ -58,14 +58,40 @@ describe('Relay page FR-9 default reasoning budget', () => {
       'Thinking token budget',
     ) as HTMLInputElement
     fireEvent.change(tokensInput, { target: { value: '4096' } })
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Save default reasoning' }),
-    )
+    fireEvent.click(screen.getByRole('button', { name: 'Save relay settings' }))
 
     await waitFor(() => {
       expect(mockUpdateRelaySettings).toHaveBeenCalledWith({
         defaultReasoningBudget: { kind: 'budget-tokens', budgetTokens: 4096 },
       })
+    })
+  })
+
+  it('loads and toggles opt-in managed API-key relay targets cleanly', async () => {
+    mockGetRelaySettings.mockResolvedValueOnce({
+      defaultReasoningBudget: null,
+      allowManagedApiKeyTargets: true,
+    })
+
+    render(<Relay />)
+
+    const managedToggle = (await screen.findByLabelText(
+      /Allow managed API-key accounts as relay targets/i,
+    )) as HTMLInputElement
+    expect(managedToggle.checked).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save relay settings' }))
+    await waitFor(() => {
+      expect(mockUpdateRelaySettings).toHaveBeenCalledWith({
+        allowManagedApiKeyTargets: true,
+      })
+    })
+
+    fireEvent.click(managedToggle)
+    expect(managedToggle.checked).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Save relay settings' }))
+    await waitFor(() => {
+      expect(mockUpdateRelaySettings).toHaveBeenLastCalledWith({})
     })
   })
 
@@ -80,7 +106,7 @@ describe('Relay page FR-9 default reasoning budget', () => {
     )
     expect(alert.textContent).toContain('corrupt JSON')
     const saveButton = screen.getByRole('button', {
-      name: 'Save default reasoning',
+      name: 'Save relay settings',
     }) as HTMLButtonElement
     expect(saveButton.disabled).toBe(true)
   })

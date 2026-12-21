@@ -594,6 +594,23 @@ fn managed_relay_target_resolution_fails_closed_for_vendor_homes_missing_secrets
         .with_endpoint_override("gemini-cli", "http://[::1]:8080/")
         .is_ok());
 
+    // Claude Code API-key profile pins strictly to https://api.anthropic.com/ (port 443) or loopback.
+    assert!(ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("claude-code", "http://api.anthropic.com/")
+        .is_err());
+    assert!(ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("claude-code", "https://example.com/")
+        .is_err());
+    assert!(ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("claude-code", "https://api.anthropic.com:8443/")
+        .is_err());
+    assert!(ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("claude-code", "https://api.anthropic.com/")
+        .is_ok());
+    assert!(ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("claude-code", "http://127.0.0.1:8081/")
+        .is_ok());
+
     // 6. RoutedRelayTarget::with_account_incarnation enforces strict 32-char lowercase hex format.
     let make_dummy_target =
         || RelayTarget::new("http://127.0.0.1:8080/", WireFormat::GeminiGenerateContent).unwrap();
@@ -1096,6 +1113,15 @@ async fn live_http_sse_streaming_from_openai_responses_to_chat_anthropic_and_gem
                     "messages": [{ "role": "user", "content": "trunc" }]
                 }),
             ),
+            (
+                format!(
+                    "http://{}:{}/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                    status.bind_address, status.port
+                ),
+                json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": "trunc" }] }]
+                }),
+            ),
         ] {
             let outcome = match client.post(url).json(&payload).send().await {
                 Err(err) => Err(err),
@@ -1356,4 +1382,265 @@ fn openai_responses_to_anthropic_closes_tool_block_before_text_and_rejects_inter
         interleaved_err.to_string().contains("interleaved"),
         "{interleaved_err}"
     );
+}
+
+#[derive(Default)]
+struct CapturedAnthropicUpstream {
+    api_keys: Mutex<Vec<Option<String>>>,
+    versions: Mutex<Vec<Option<String>>>,
+    auth_headers: Mutex<Vec<Option<String>>>,
+    return_429: Mutex<bool>,
+}
+
+async fn fake_anthropic_messages(
+    State(captured): State<Arc<CapturedAnthropicUpstream>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    captured.api_keys.lock().unwrap().push(
+        headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    );
+    captured.versions.lock().unwrap().push(
+        headers
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    );
+    captured.auth_headers.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    );
+    if *captured.return_429.lock().unwrap() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                ("content-type", "application/json"),
+                ("retry-after", "45"),
+                ("anthropic-ratelimit-requests-limit", "50"),
+                ("anthropic-ratelimit-requests-remaining", "0"),
+            ],
+            json!({ "type": "error", "error": { "type": "rate_limit_error", "message": "slow down" } })
+                .to_string(),
+        );
+    }
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/json"),
+            ("retry-after", "0"),
+            ("anthropic-ratelimit-requests-limit", "50"),
+            ("anthropic-ratelimit-requests-remaining", "25"),
+        ],
+        json!({
+            "id": "msg_fake_claude_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [{ "type": "text", "text": "claude-managed-ok" }],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": { "input_tokens": 6, "output_tokens": 3 }
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn managed_claude_api_key_target_injects_x_api_key_retains_lease_and_refuses_vendor_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = StoredAccountRegistry::new(temp.path().join("stored-accounts.json"));
+    let store = MemoryCredentialStore::available();
+
+    // 1. Claude OAuth vendor-home account is strictly refused without reading disk.
+    let (_oauth, oauth_lease) = registry
+        .begin_add_with_lease(
+            "claude-code",
+            "claude-oauth",
+            "Claude OAuth",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    let pending = registry.account("claude-code", "claude-oauth").unwrap();
+    registry
+        .complete_pending_with_commit(
+            "claude-code",
+            "claude-oauth",
+            &pending.account_incarnation,
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+            |_| Ok(()),
+        )
+        .unwrap();
+    drop(oauth_lease);
+    registry
+        .select_complete("claude-code", "claude-oauth")
+        .unwrap();
+
+    let rules = vec![RouteRule {
+        match_model: "claude-*".to_owned(),
+        provider_id: "claude-code".to_owned(),
+        target_model: "claude-sonnet-4-6".to_owned(),
+        max_utilization: None,
+        reasoning_budget: None,
+    }];
+    let oauth_err = resolve_managed_account_relay_targets(
+        &rules,
+        &registry,
+        &store,
+        &ManagedRelayEndpointPolicy::new(),
+    )
+    .err()
+    .expect("Claude vendor-home OAuth must be refused");
+    assert!(oauth_err.to_string().contains("vendor home"), "{oauth_err}");
+
+    // 2. Complete selected CredentialStore API-key Claude account binds cleanly.
+    let sentinel = "FAKE-MANAGED-ANTHROPIC-KEY-445566";
+    registry
+        .add_with_secret(
+            "claude-code",
+            "claude-api",
+            "Claude API Key",
+            AuthKind::ApiKey,
+            &Secret::new(sentinel.as_bytes().to_vec()),
+            &store,
+        )
+        .unwrap();
+    let selected = registry
+        .select_complete_revision("claude-code", "claude-api", None)
+        .unwrap();
+
+    let captured = Arc::new(CapturedAnthropicUpstream::default());
+    let app = Router::new()
+        .route("/v1/messages", post(fake_anthropic_messages))
+        .with_state(Arc::clone(&captured));
+    let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(upstream_listener, app).await.unwrap();
+    });
+
+    let endpoints = ManagedRelayEndpointPolicy::new()
+        .with_endpoint_override("claude-code", format!("http://{upstream_addr}/"))
+        .unwrap();
+    let targets =
+        resolve_managed_account_relay_targets(&rules, &registry, &store, &endpoints).unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].provider_id(), "claude-code");
+    assert_eq!(targets[0].account_id(), "claude-api");
+    assert_eq!(
+        targets[0].account_incarnation(),
+        Some(selected.account_incarnation.as_str())
+    );
+
+    let cache = Arc::new(ObservedQuotaCache::new());
+    let relay = RelayServer::start_routed_with_settings(
+        RelayConfig {
+            bind_address: "127.0.0.1".to_owned(),
+            port: 0,
+            auth_token: None,
+        },
+        rules,
+        RelaySettings::default(),
+        targets,
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+        Arc::clone(&cache),
+        Arc::new(CoreTranslator),
+    )
+    .await
+    .unwrap();
+    let status = relay.status();
+
+    // Active SelectedUseLease prevents deletion while relay is running.
+    assert!(registry.begin_delete("claude-code", "claude-api").is_err());
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = client
+        .post(format!(
+            "http://{}:{}/v1/chat/completions",
+            status.bind_address, status.port
+        ))
+        .header("x-api-key", "FAKE-CLIENT-KEY-MUST-BE-STRIPPED")
+        .header(
+            "authorization",
+            "Bearer FAKE-CLIENT-BEARER-MUST-BE-STRIPPED",
+        )
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "claude-managed-ok"
+    );
+
+    assert_eq!(
+        captured.api_keys.lock().unwrap().as_slice(),
+        &[Some(sentinel.to_owned())]
+    );
+    assert_eq!(
+        captured.versions.lock().unwrap().as_slice(),
+        &[Some("2023-06-01".to_owned())]
+    );
+    assert_eq!(captured.auth_headers.lock().unwrap().as_slice(), &[None]);
+
+    let now = OffsetDateTime::now_utc();
+    assert_eq!(
+        cache
+            .snapshots_for_account_incarnation_at(
+                "claude-code",
+                "claude-api",
+                Some(&selected.account_incarnation),
+                now,
+            )
+            .len(),
+        1
+    );
+    assert!(cache
+        .snapshots_for_account_incarnation_at("claude-code", "claude-api", None, now)
+        .is_empty());
+
+    *captured.return_429.lock().unwrap() = true;
+    let resp_429 = client
+        .post(format!(
+            "http://{}:{}/v1/chat/completions",
+            status.bind_address, status.port
+        ))
+        .json(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "messages": [{ "role": "user", "content": "retry" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    let after = OffsetDateTime::now_utc();
+    assert!(cache
+        .throttle_until_for_incarnation_at(
+            "claude-code",
+            "claude-api",
+            Some(&selected.account_incarnation),
+            after,
+        )
+        .is_some());
+    assert!(cache
+        .throttle_until_for_incarnation_at("claude-code", "claude-api", None, after)
+        .is_none());
+
+    relay.stop().await.unwrap();
+    registry
+        .delete("claude-code", "claude-api", Some(&store))
+        .expect("stopping relay must release SelectedUseLease");
+    upstream_task.abort();
 }
