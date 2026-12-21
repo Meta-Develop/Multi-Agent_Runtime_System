@@ -224,7 +224,7 @@ pub fn validate_rules(rules: &[RouteRule]) -> Result<(), RouteError> {
                 field: RouteRuleField::ProviderId,
             });
         }
-        if rule.target_model.trim().is_empty() {
+        if rule.target_model.trim().is_empty() || rule.target_model.trim() != rule.target_model {
             return Err(RouteError::InvalidRule {
                 rule_index,
                 field: RouteRuleField::TargetModel,
