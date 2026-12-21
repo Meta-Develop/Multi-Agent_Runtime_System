@@ -744,6 +744,71 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
         );
         assert!(direct.status.success(), "{direct:?}");
         assert_clean(&direct, &sandbox);
+
+        // `<symlink>/..` follows kernel resolution from the symlink target's
+        // parent: stepping into a protected sibling vendor home and out via a
+        // directory symlink is refused, while stepping into an allowed sibling
+        // succeeds.
+        let dotdot_tree = sandbox.home.path().join("dotdot-tree");
+        let safe_sibling = dotdot_tree.join("safe-sibling");
+        let protected_sibling = dotdot_tree.join("protected-claude");
+        let allowed_sibling = dotdot_tree.join("allowed-sibling");
+        std::fs::create_dir_all(&safe_sibling).expect("mkdir safe");
+        std::fs::create_dir_all(&protected_sibling).expect("mkdir protected");
+        std::fs::create_dir_all(&allowed_sibling).expect("mkdir allowed");
+        let allowed_sibling_rules = allowed_sibling.join("rules.json");
+        std::fs::write(&allowed_sibling_rules, r#"{"schemaVersion":1,"rules":[]}"#)
+            .expect("write allowed");
+        let escape_link = protected_sibling.join("escape");
+        std::os::unix::fs::symlink(&outside_dir, &escape_link).expect("symlink escape");
+        let entry_link = sandbox.home.path().join("entry-to-safe");
+        std::os::unix::fs::symlink(&safe_sibling, &entry_link).expect("symlink entry");
+
+        let via_dotdot_refused = entry_link
+            .join("..")
+            .join("protected-claude")
+            .join("escape")
+            .join("rules.json");
+        let dotdot_refused = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                via_dotdot_refused.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[(
+                "CLAUDE_CONFIG_DIR",
+                protected_sibling.to_str().expect("utf8"),
+            )],
+        );
+        assert_failure_for(
+            &dotdot_refused,
+            1,
+            FORBIDDEN_DOC_ERR,
+            "symlink-dotdot-vendor",
+        );
+        assert_clean(&dotdot_refused, &sandbox);
+
+        let via_dotdot_allowed = entry_link
+            .join("..")
+            .join("allowed-sibling")
+            .join("rules.json");
+        let dotdot_allowed = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                via_dotdot_allowed.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[(
+                "CLAUDE_CONFIG_DIR",
+                protected_sibling.to_str().expect("utf8"),
+            )],
+        );
+        assert!(dotdot_allowed.status.success(), "{dotdot_allowed:?}");
+        assert_clean(&dotdot_allowed, &sandbox);
     }
 
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
