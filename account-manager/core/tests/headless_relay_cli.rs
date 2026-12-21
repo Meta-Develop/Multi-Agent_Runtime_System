@@ -832,6 +832,44 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
         );
         assert_failure_for(&chain_refused, 1, FORBIDDEN_DOC_ERR, "symlink-chain-vendor");
         assert_clean(&chain_refused, &sandbox);
+
+        // Symlink targets using Windows verbatim (`\\?\`) or device (`\\.\`)
+        // paths with `.` or `..` must fail at the CLI even when a valid JSON
+        // file with that literal relative name exists on Unix (so removing the
+        // symlink-target guard would make `--check-config` succeed).
+        for (label, link_name, target_name) in [
+            (
+                "cli-verbatim-dot-symlink",
+                "cli-verbatim-dot-link.json",
+                r"\\?\C:\dir\.\rules.json",
+            ),
+            (
+                "cli-device-dotdot-symlink",
+                "cli-device-dotdot-link.json",
+                r"\\.\C:\dir\sub\..\rules.json",
+            ),
+        ] {
+            let _existing_target = sandbox.file(target_name, r#"{"schemaVersion":1,"rules":[]}"#);
+            let link = sandbox.home.path().join(link_name);
+            std::os::unix::fs::symlink(target_name, &link).expect("symlink verbatim target");
+            let output = sandbox.run(
+                &[
+                    "--check-config",
+                    "--route-rules",
+                    link.to_str().expect("utf8"),
+                    "--relay-settings",
+                    settings_arg,
+                ],
+                &[],
+            );
+            assert_failure_for(
+                &output,
+                1,
+                "cam-relay: configuration for `router` could not be read: the file could not be read\n",
+                label,
+            );
+            assert_clean(&output, &sandbox);
+        }
     }
 
     // Native Windows CLI coverage for Win32 lexical `..` normalization with

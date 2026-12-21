@@ -1686,15 +1686,31 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // On Unix, `\` is a valid filename byte, so we can materialize
+            // valid JSON files with the exact verbatim/device target names.
+            // Without the symlink-target guard, `load_route_rules` and
+            // `require_route_rules` would both succeed instead of failing with
+            // `"the file could not be read"`.
             for (name, target) in [
                 ("verbatim-dot-link", r"\\?\C:\dir\.\route-rules.json"),
                 ("device-dotdot-link", r"\\.\C:\dir\sub\..\route-rules.json"),
             ] {
+                let _real_target = write(dir.path(), target, r#"{"schemaVersion":1,"rules":[]}"#);
                 let link = dir.path().join(name);
                 std::os::unix::fs::symlink(target, &link).expect("symlink verbatim target");
-                assert!(
-                    require_route_rules(&link).is_err(),
-                    "symlink with verbatim relative target must fail: {target}"
+                assert_eq!(
+                    load_route_rules(&link)
+                        .expect_err("load_route_rules must reject verbatim relative symlink target")
+                        .to_string(),
+                    "configuration for `router` could not be read: the file could not be read",
+                );
+                assert_eq!(
+                    require_route_rules(&link)
+                        .expect_err(
+                            "require_route_rules must reject verbatim relative symlink target"
+                        )
+                        .to_string(),
+                    "configuration for `router` could not be read: the file could not be read",
                 );
             }
         }
