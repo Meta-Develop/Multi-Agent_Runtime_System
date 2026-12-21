@@ -3354,7 +3354,65 @@ fn run_supervise_command(
         }
         SuperviseSubcommand::Resume(args) => {
             pin_cam_authority_socket(args.cam_authority_socket.as_deref())?;
-            let report = supervise::resume_supervisor_run(args.repo, RunId::new(&args.run_id)?)?;
+            let run_id = RunId::new(&args.run_id)?;
+            if args.continue_approved {
+                let retention_config = args.machine_global_config.with_context(|| {
+                    "supervise resume --continue-approved requires --machine-global-config"
+                })?;
+                let retention_root_id = args.machine_global_runtime_root_id.with_context(|| {
+                    "supervise resume --continue-approved requires --machine-global-runtime-root-id"
+                })?;
+                let paused_runtime = supervise::inspect_supervisor_awaiting_human_runtime(
+                    &args.repo,
+                    run_id.clone(),
+                )?;
+                let runtime = match args.runtime {
+                    Some(explicit) if explicit != paused_runtime => {
+                        bail!(
+                            "supervise resume --continue-approved --runtime '{}' does not match paused run runtime '{}'",
+                            explicit.as_str(),
+                            paused_runtime.as_str(),
+                        );
+                    }
+                    Some(explicit) => explicit,
+                    None => paused_runtime,
+                };
+                let codex_bin = args.runtime_bin.unwrap_or_else(|| {
+                    if runtime.is_adapter_subprocess() {
+                        PathBuf::from(runtime.default_binary())
+                    } else {
+                        args.codex_bin
+                    }
+                });
+                let report = supervise::resume_supervisor_awaiting_human_run(
+                    supervise::SupervisorRunOptions {
+                        repo: args.repo,
+                        plan_file: PathBuf::from("<resumed-awaiting-human-run>"),
+                        run_id: run_id.clone(),
+                        parent_node: None,
+                        codex_bin,
+                        development_codex_network: args.development_codex_network,
+                        runtime,
+                        allow_dirty_primary: args.allow_dirty_primary,
+                        allow_live_run_collision: args.force_live_run,
+                        admission_overrides: supervise::SupervisorAdmissionConfig::default(),
+                        budget_overrides: args.budget.limits(),
+                        budget_max_duration_seconds: args.budget.max_duration_seconds(),
+                        machine_global_retention: Some(MachineGlobalRetentionBinding {
+                            config: retention_config,
+                            root_id: retention_root_id,
+                            owner: "mars-supervise-resume".to_string(),
+                            correction_correlation_id: run_id.as_str().to_string(),
+                        }),
+                    },
+                )?;
+                print_query_report(&report, args.json)?;
+                if !report.success {
+                    bail!("supervise resume --continue-approved failed");
+                }
+                return Ok(());
+            }
+            let report = supervise::resume_supervisor_run(args.repo, run_id)?;
             print_query_report(&report, args.json)?;
             if !report.success {
                 bail!("supervise resume refused");
@@ -4027,11 +4085,41 @@ struct StatusSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct ResumeSuperviseArgs {
-    /// Interrupted run id to resume.
+    /// Interrupted or paused run id to resume.
     run_id: String,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+    /// Execute newly human-approved dynamic O1 department(s) in the same paused
+    /// AwaitingHuman run through the production reviewed runner.
+    #[arg(long)]
+    continue_approved: bool,
+    /// Runtime (must match the paused run's runtime when --continue-approved is set).
+    #[arg(long, value_enum)]
+    runtime: Option<supervise::SupervisorRuntime>,
+    /// Codex-compatible executable to invoke when --continue-approved is set.
+    #[arg(long, default_value = "codex")]
+    codex_bin: PathBuf,
+    /// Selected runtime executable override when --continue-approved is set.
+    #[arg(long)]
+    runtime_bin: Option<PathBuf>,
+    /// Allow the primary worktree to be dirty while preserving its exact captured state.
+    #[arg(long)]
+    allow_dirty_primary: bool,
+    /// Override a live same-repository run collision check without interfering with other runs.
+    #[arg(long)]
+    force_live_run: bool,
+    /// Explicit per-invocation development opt-in for the Codex named profile's network.
+    #[arg(long)]
+    development_codex_network: bool,
+    #[command(flatten)]
+    budget: RunBudgetArgs,
+    /// Exact reviewed config used to gate private runtime output-staging cleanup (required with --continue-approved).
+    #[arg(long)]
+    machine_global_config: Option<PathBuf>,
+    /// Reviewed root id whose canonical root must contain `/run/user/<uid>` (required with --continue-approved).
+    #[arg(long)]
+    machine_global_runtime_root_id: Option<String>,
     /// Unix socket path for the headless CAM authority service.
     #[arg(long, env = "MARS_CAM_AUTHORITY_SOCKET")]
     cam_authority_socket: Option<String>,
@@ -10387,6 +10475,41 @@ mod cli_integration_tests {
                     assert_eq!(args.rationale.as_deref(), Some("Out of scope"));
                 }
                 other => panic!("expected ResolveEscalation, got {other:?}"),
+            },
+            other => panic!("expected Supervise, got {other:?}"),
+        }
+
+        let continue_cli = Cli::try_parse_from([
+            "mars",
+            "supervise",
+            "resume",
+            "run-1",
+            "--continue-approved",
+            "--runtime",
+            "codex",
+            "--machine-global-config",
+            "/tmp/mg.json",
+            "--machine-global-runtime-root-id",
+            "runtime-root",
+            "--json",
+        ])?;
+        match continue_cli.command {
+            Command::Supervise(cmd) => match cmd.command {
+                SuperviseSubcommand::Resume(args) => {
+                    assert_eq!(args.run_id, "run-1");
+                    assert!(args.continue_approved);
+                    assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
+                    assert_eq!(
+                        args.machine_global_config.as_deref(),
+                        Some(Path::new("/tmp/mg.json"))
+                    );
+                    assert_eq!(
+                        args.machine_global_runtime_root_id.as_deref(),
+                        Some("runtime-root")
+                    );
+                    assert!(args.json);
+                }
+                other => panic!("expected Resume, got {other:?}"),
             },
             other => panic!("expected Supervise, got {other:?}"),
         }

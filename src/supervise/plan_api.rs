@@ -8482,9 +8482,10 @@ pub fn resume_supervisor_run(
                     snapshot.pending_assignments,
                     snapshot.uncertain_assignments,
                     Some(format!(
-                        "run '{}' has human-approved replan decision(s) [{}] that require runner-backed same-run continuation",
+                        "run '{}' has human-approved replan decision(s) [{}] that require runner-backed same-run continuation; run `mars supervise resume {} --continue-approved --machine-global-config <PATH> --machine-global-runtime-root-id <ID>`",
                         run_id.as_str(),
                         approve_ids.join(", "),
+                        run_id.as_str(),
                     )),
                 )?;
                 refusal.budget_reconciled_from_checkpoint = recovered_live_budget.is_some();

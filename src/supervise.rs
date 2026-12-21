@@ -627,6 +627,16 @@ pub fn record_supervisor_escalation_decision(
     })
 }
 
+/// Returns the authenticated `SupervisorRuntime` recorded by a paused
+/// `AwaitingHuman` Run so CLI continuation can bind matching options.
+pub fn inspect_supervisor_awaiting_human_runtime(
+    repo: impl AsRef<Path>,
+    run_id: RunId,
+) -> Result<SupervisorRuntime> {
+    let repo = discover_repo_root(repo.as_ref())?;
+    scheduler::inspect_paused_awaiting_human_runtime(&repo, &run_id)
+}
+
 /// Resumes a paused `AwaitingHuman` Run in the same Run after authenticated
 /// operator decisions have been recorded for every awaiting-human escalation
 /// proposal, executing only newly approved dynamic O1 department(s) through the
@@ -1073,7 +1083,8 @@ pub enum SupervisorExecutionTargetOptInError {
     MissingPlanDeclaration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum SupervisorExecutionRuntime {
     Verified,
     NonpublishableSimulation,
