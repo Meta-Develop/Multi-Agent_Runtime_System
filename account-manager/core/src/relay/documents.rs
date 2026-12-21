@@ -223,13 +223,21 @@ fn verify_open_document_handle(
     opened: &fs::Metadata,
     provider: &str,
 ) -> Result<()> {
-    if let Some(handle_path) = open_handle_live_path(file) {
-        if is_forbidden_document_path(&handle_path) {
-            return Err(read_error(
-                provider,
-                "relay documents may not resolve into managed vendor or credential paths",
-            ));
-        }
+    let links = open_handle_link_count(file, opened)
+        .map_err(|_| read_error(provider, "the file could not be read"))?;
+    if links != 1 {
+        return Err(read_error(
+            provider,
+            "multiply linked files are not accepted as relay documents",
+        ));
+    }
+    let handle_path = open_handle_live_path(file)
+        .map_err(|_| read_error(provider, "the file could not be read"))?;
+    if is_forbidden_document_path(&handle_path) {
+        return Err(read_error(
+            provider,
+            "relay documents may not resolve into managed vendor or credential paths",
+        ));
     }
     let rechecked = fs::canonicalize(requested_path)
         .map_err(|_| read_error(provider, "the file could not be read"))?;
@@ -247,29 +255,137 @@ fn verify_open_document_handle(
     Ok(())
 }
 
+fn open_handle_link_count(file: &File, opened: &fs::Metadata) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        Ok(opened.nlink())
+    }
+    #[cfg(windows)]
+    {
+        let _ = opened;
+        windows_handle::link_count(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, opened);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "link count inspection is unsupported on this platform",
+        ))
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn open_handle_live_path(file: &File) -> Option<PathBuf> {
+fn open_handle_live_path(file: &File) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: `buf` is valid for `libc::PATH_MAX` bytes as required by macOS `F_GETPATH`.
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
     if rc == -1 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+    Ok(PathBuf::from(OsStr::from_bytes(&buf[..len])))
 }
 
 #[cfg(target_os = "linux")]
-fn open_handle_live_path(file: &File) -> Option<PathBuf> {
+fn open_handle_live_path(file: &File) -> io::Result<PathBuf> {
     use std::os::unix::io::AsRawFd;
-    fs::canonicalize(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    fs::canonicalize(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn open_handle_live_path(_file: &File) -> Option<PathBuf> {
-    None
+#[cfg(windows)]
+fn open_handle_live_path(file: &File) -> io::Result<PathBuf> {
+    windows_handle::live_path(file)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn open_handle_live_path(_file: &File) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "handle path resolution is unsupported on this platform",
+    ))
+}
+
+#[cfg(windows)]
+mod windows_handle {
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::PathBuf;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            hfile: *mut std::ffi::c_void,
+            lpfileinformation: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            hfile: *mut std::ffi::c_void,
+            lpszfilepath: *mut u16,
+            cchfilepath: u32,
+            dwflags: u32,
+        ) -> u32;
+    }
+
+    pub(super) fn link_count(file: &File) -> io::Result<u64> {
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `file` holds a live OS handle and `info` points to writable storage.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+        let info = unsafe { info.assume_init() };
+        Ok(u64::from(info.number_of_links))
+    }
+
+    pub(super) fn live_path(file: &File) -> io::Result<PathBuf> {
+        let handle = file.as_raw_handle();
+        // SAFETY: passing null with length 0 queries the required UTF-16 buffer length.
+        let required = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+        if required == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let capacity = usize::try_from(required)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "path length overflow"))?;
+        let mut buf = vec![0u16; capacity];
+        // SAFETY: `buf` has capacity `required` UTF-16 code units.
+        let written = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), required, 0) };
+        if written == 0 || written >= required {
+            return Err(io::Error::last_os_error());
+        }
+        let len = usize::try_from(written)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "path length overflow"))?;
+        Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
 }
 
 fn open_handle_matches_canonical_path(
@@ -507,7 +623,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let data_dir = dir.path().join("app-data");
         let home_dir = dir.path().join("home");
-        let config_dir = dir.path().join("xdg-config");
+        let config_dir = dir.path().join("platform-config");
+        let xdg_config_override = dir.path().join("custom-xdg-config");
         let cursor_override = dir.path().join("custom-cursor");
         let copilot_override = dir.path().join("custom-copilot");
         let copilot_providers_override = dir.path().join("custom-copilot-providers.json");
@@ -530,6 +647,7 @@ mod tests {
             home_dir.join(".config/cursor"),
             home_dir.join(".copilot"),
             config_dir.join("cursor"),
+            xdg_config_override.join("cursor"),
             cursor_override.clone(),
             copilot_override.clone(),
             codex_override.clone(),
@@ -553,6 +671,7 @@ mod tests {
             home_dir.join(".cursor/auth.json"),
             home_dir.join(".config/cursor/cli-config.json"),
             config_dir.join("cursor/cli-config.json"),
+            xdg_config_override.join("cursor/cli-config.json"),
             home_dir.join(".copilot/config.json"),
             cursor_override.join("cli-config.json"),
             copilot_override.join("config.json"),
@@ -579,6 +698,7 @@ mod tests {
         let lookup = |name: &str| match name {
             "CODEX_HOME" => Some(codex_override.as_os_str().to_os_string()),
             "CURSOR_CONFIG_DIR" => Some(cursor_override.as_os_str().to_os_string()),
+            "XDG_CONFIG_HOME" => Some(xdg_config_override.as_os_str().to_os_string()),
             "COPILOT_HOME" => Some(copilot_override.as_os_str().to_os_string()),
             "COPILOT_PROVIDERS_CONFIG" => {
                 Some(copilot_providers_override.as_os_str().to_os_string())
@@ -689,5 +809,26 @@ mod tests {
         let opened = file.metadata().expect("meta");
         assert!(verify_open_document_handle(&file, &first, &opened, "router").is_ok());
         assert!(verify_open_document_handle(&file, &second, &opened, "router").is_err());
+    }
+
+    #[test]
+    fn hard_linked_documents_are_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let original = write(
+            dir.path(),
+            "original.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let alias = dir.path().join("alias.json");
+        fs::hard_link(&original, &alias).expect("hard_link");
+        for path in [&original, &alias] {
+            let error = require_route_rules(path)
+                .expect_err("hard-linked document must fail")
+                .to_string();
+            assert!(
+                error.contains("multiply linked files are not accepted"),
+                "unexpected error: {error}"
+            );
+        }
     }
 }

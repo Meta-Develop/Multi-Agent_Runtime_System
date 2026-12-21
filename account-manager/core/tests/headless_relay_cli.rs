@@ -1,7 +1,9 @@
 //! Black-box tests for the standalone `cam-relay` binary (M7 FR-10).
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const RELAY_TOKEN: &str = "FAKE-relay-token-0123456789";
 const UPSTREAM_TOKEN: &str = "FAKE-upstream-token-9876543210";
@@ -80,17 +82,71 @@ fn assert_clean(output: &Output, sandbox: &Sandbox) {
 }
 
 fn assert_failure(output: &Output, expected_code: i32, expected_stderr: &str) {
+    assert_failure_for(output, expected_code, expected_stderr, "invocation");
+}
+
+fn assert_failure_for(output: &Output, expected_code: i32, expected_stderr: &str, label: &str) {
     assert_eq!(
         output.status.code(),
         Some(expected_code),
-        "unexpected exit status: {output:?}"
+        "{label}: unexpected exit status: {output:?}"
     );
     assert!(
         output.stdout.is_empty(),
-        "expected empty stdout, got: {:?}",
+        "{label}: expected empty stdout, got: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stderr), expected_stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected_stderr,
+        "{label}: unexpected stderr"
+    );
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run a command with a bounded deadline, killing and reaping the child via
+/// `Drop` if it hangs (for example, if a parser regression starts a listener).
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> Output {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut guard = ChildGuard(command.spawn().expect("spawn cam-relay"));
+    let mut stdout_pipe = guard.0.stdout.take().expect("stdout pipe");
+    let mut stderr_pipe = guard.0.stderr.take().expect("stderr pipe");
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = guard.0.try_wait().expect("poll child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cam-relay did not exit within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = stdout_thread.join().expect("join stdout reader");
+    let stderr = stderr_thread.join().expect("join stderr reader");
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 const RULES: &str = r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","reasoningBudget":{"kind":"effort","effort":"high"}}]}"#;
@@ -237,8 +293,8 @@ fn rejects_malformed_invocations() {
     ] {
         let mut command = sandbox.command(&[flag, "--check-config"]);
         command.current_dir(sandbox.home.path());
-        let output = command.output().expect("run cam-relay");
-        assert_failure(&output, 2, expected_stderr);
+        let output = run_with_timeout(&mut command, Duration::from_secs(5));
+        assert_failure_for(&output, 2, expected_stderr, flag);
         assert_clean(&output, &sandbox);
     }
 }
@@ -328,22 +384,29 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
 
     let codex_dir = sandbox.home.path().join("vendor-codex");
     let cursor_dir = sandbox.home.path().join("vendor-cursor");
+    let xdg_config_dir = sandbox.home.path().join("vendor-xdg-config");
+    let xdg_cursor_dir = xdg_config_dir.join("cursor");
     let copilot_dir = sandbox.home.path().join("vendor-copilot");
+    let copilot_providers = sandbox.home.path().join("vendor-copilot-providers.json");
     let grok_auth = sandbox.home.path().join("grok-auth-override.json");
     let gemini_system_dir = sandbox.home.path().join("vendor-gemini-system");
     let gemini_system_settings = gemini_system_dir.join("settings.json");
     let gemini_derived_defaults = gemini_system_dir.join("system-defaults.json");
     std::fs::create_dir_all(&codex_dir).expect("mkdir");
     std::fs::create_dir_all(&cursor_dir).expect("mkdir");
+    std::fs::create_dir_all(&xdg_cursor_dir).expect("mkdir");
     std::fs::create_dir_all(&copilot_dir).expect("mkdir");
     std::fs::create_dir_all(&gemini_system_dir).expect("mkdir");
     let codex_target = codex_dir.join("rules.json");
     let cursor_target = cursor_dir.join("rules.json");
+    let xdg_cursor_target = xdg_cursor_dir.join("cli-config.json");
     let copilot_target = copilot_dir.join("config.json");
     for path in [
         &codex_target,
         &cursor_target,
+        &xdg_cursor_target,
         &copilot_target,
+        &copilot_providers,
         &grok_auth,
         &gemini_system_settings,
         &gemini_derived_defaults,
@@ -365,10 +428,22 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             "cursor",
         ),
         (
+            "XDG_CONFIG_HOME",
+            xdg_config_dir.as_path(),
+            xdg_cursor_target.as_path(),
+            "xdg-cursor",
+        ),
+        (
             "COPILOT_HOME",
             copilot_dir.as_path(),
             copilot_target.as_path(),
             "copilot",
+        ),
+        (
+            "COPILOT_PROVIDERS_CONFIG",
+            copilot_providers.as_path(),
+            copilot_providers.as_path(),
+            "copilot-providers",
         ),
         (
             "GROK_AUTH_PATH",
@@ -396,7 +471,7 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             ],
             &[(env_name, env_str)],
         );
-        assert_failure(&output, 1, FORBIDDEN_DOC_ERR);
+        assert_failure_for(&output, 1, FORBIDDEN_DOC_ERR, label);
         assert_clean(&output, &sandbox);
 
         #[cfg(unix)]
@@ -413,7 +488,7 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
                 ],
                 &[(env_name, env_str)],
             );
-            assert_failure(&output, 1, FORBIDDEN_DOC_ERR);
+            assert_failure_for(&output, 1, FORBIDDEN_DOC_ERR, label);
             assert_clean(&output, &sandbox);
         }
     }
@@ -740,7 +815,11 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
     // Token alone is not enough.
     let output =
         sandbox.run_with_empty_documents(&["--check-config", "--bind", "0.0.0.0"], &token_env);
-    assert!(!output.status.success());
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: a non-loopback bind requires explicit --allow-non-loopback (or CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK=1)\n",
+    );
     assert_clean(&output, &sandbox);
 
     // Opt-in alone is not enough.
@@ -753,7 +832,11 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
         ],
         &[],
     );
-    assert!(!output.status.success());
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: a non-loopback bind requires a non-empty auth token\n",
+    );
     let output = sandbox.run_with_empty_documents(
         &[
             "--check-config",
@@ -763,7 +846,11 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
         ],
         &[("CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN", "")],
     );
-    assert!(!output.status.success());
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: the configured auth token environment variable is set but empty\n",
+    );
 
     // Both together pass, via flag or environment.
     let output = sandbox.run_with_empty_documents(
@@ -813,7 +900,11 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
             ],
             &[("CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN", bad_token)],
         );
-        assert!(!output.status.success(), "{bad_token:?} must fail");
+        assert_failure(
+            &output,
+            1,
+            "cam-relay: i/o error: relay auth token must be a valid RFC 6750 bearer token\n",
+        );
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -830,10 +921,9 @@ mod live_tests {
     use std::io::{BufRead, BufReader};
     use std::net::SocketAddr;
     use std::path::Path;
-    use std::process::{Child, ExitStatus};
+    use std::process::ExitStatus;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
 
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue, StatusCode};

@@ -170,8 +170,9 @@ A non-loopback bind requires both `--allow-non-loopback` and a non-empty RFC
 The token is never accepted as an argument. Because `cam-relay` serves plain
 HTTP without built-in TLS, terminate TLS in front of any non-loopback or remote
 deployment (for example with a reverse proxy or ingress) and keep the plain-HTTP
-backend on loopback or a trusted private interface so bearer tokens are
-protected in transit (RFC 6750 §5.2). A missing default rules or settings file
+backend on loopback (note that relying on Docker `-p 127.0.0.1:8787:8787` for
+network isolation requires Docker Engine 28.0.0 or later) or a trusted private
+interface so bearer tokens are protected in transit (RFC 6750 §5.2). A missing
 means no rules or default settings, while an explicitly named file that is
 missing, invalid, or points into a managed vendor home or credential store is an
 error. `--check-config` validates everything without opening a socket and prints

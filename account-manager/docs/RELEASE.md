@@ -76,12 +76,14 @@ run time. See the README for the variables. A listener that is reachable from
 outside the container needs `--bind 0.0.0.0 --allow-non-loopback` and a
 non-empty `CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN`; otherwise the relay refuses
 to start. Because `cam-relay` serves plain HTTP without built-in TLS, any
-non-loopback or remote deployment must terminate TLS in front of the relay
-(for example via a reverse proxy, ingress controller, or service mesh) and keep
-the plain-HTTP backend on loopback (such as `-p 127.0.0.1:8787:8787`) or a
-trusted private network interface so bearer tokens and payloads are never sent
-unencrypted over an untrusted network (RFC 6750 §5.2). The Dockerfile has not
-been built in CI, no image is published, and there is no multi-architecture
+non-loopback or remote deployment must terminate TLS in front of the relay (for
+example via a reverse proxy, ingress controller, or service mesh) and keep the
+plain-HTTP backend on loopback (such as `-p 127.0.0.1:8787:8787`, which requires
+Docker Engine 28.0.0 or later to rely on loopback publication for network
+isolation because earlier versions can expose localhost-published ports to peers
+on the same network segment) or a trusted private network interface so bearer
+tokens and payloads are never sent unencrypted over an untrusted network (RFC
+6750 §5.2). The Dockerfile has not been built in CI, no image is published, and
 build. All three remain open release gates, as do signed and notarized desktop
 installers and real-Mac acceptance.
 
