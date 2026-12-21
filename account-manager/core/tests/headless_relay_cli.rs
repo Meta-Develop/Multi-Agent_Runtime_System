@@ -1433,6 +1433,82 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
     );
     assert!(allowed.status.success(), "{allowed:?}");
     assert_clean(&allowed, &sandbox);
+
+    // An earlier gated rule for the same provider and normalized target model
+    // with a higher or equal ceiling permanently hides a covered later gated
+    // rule.
+    let shadowed_by_higher_gated = sandbox.file(
+        "shadowed-by-higher-gated.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model ","maxUtilization":0.8},{"matchModel":"work-fast","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.5},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let refused_higher_gated = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            shadowed_by_higher_gated.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert_failure(&refused_higher_gated, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_higher_gated, &sandbox);
+
+    let shadowed_by_equal_gated = sandbox.file(
+        "shadowed-by-equal-gated.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let refused_equal_gated = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            shadowed_by_equal_gated.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert_failure(&refused_equal_gated, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_equal_gated, &sandbox);
+
+    // Positive controls: a strictly tighter earlier ceiling (`0.5 < 0.8`) or a
+    // different normalized target model leaves the later gated rule reachable.
+    let escalating_ceilings = sandbox.file(
+        "escalating-ceilings.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.5},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let allowed_escalating = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            escalating_ceilings.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert!(
+        allowed_escalating.status.success(),
+        "{allowed_escalating:?}"
+    );
+    assert_clean(&allowed_escalating, &sandbox);
+
+    let distinct_target_models = sandbox.file(
+        "distinct-target-models.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"model-a","maxUtilization":0.8},{"matchModel":"work-fast","providerId":"codex-cli","targetModel":"model-b","maxUtilization":0.5},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"model-b"}]}"#,
+    );
+    let allowed_distinct = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            distinct_target_models.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert!(allowed_distinct.status.success(), "{allowed_distinct:?}");
+    assert_clean(&allowed_distinct, &sandbox);
 }
 
 #[test]
@@ -1957,7 +2033,7 @@ mod live_tests {
         }
     }
 
-    type Seen = Arc<Mutex<Vec<(Value, Option<String>)>>>;
+    type Seen = Arc<Mutex<Vec<(Value, HeaderMap)>>>;
 
     async fn mock_upstream() -> (SocketAddr, Seen) {
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -1968,11 +2044,7 @@ mod live_tests {
                 let state = Arc::clone(&state);
                 async move {
                     let parsed: Value = serde_json::from_slice(&body).expect("upstream json");
-                    let auth = headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    state.lock().expect("lock").push((parsed, auth));
+                    state.lock().expect("lock").push((parsed, headers));
                     let mut out = HeaderMap::new();
                     out.insert("content-type", HeaderValue::from_static("application/json"));
                     let body = serde_json::to_vec(&json!({
@@ -2052,6 +2124,8 @@ mod live_tests {
         let client = loopback_client();
         let response = client
             .post(relay_ref.url())
+            .header("api-key", "FAKE-inbound-azure-key")
+            .header("x-custom-secret", "FAKE-inbound-secret")
             .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
@@ -2066,9 +2140,11 @@ mod live_tests {
             assert_eq!(seen[0].0["reasoning_effort"], "high");
             assert_eq!(seen[0].0["model"], "upstream-model");
             assert_eq!(
-                seen[0].1.as_deref(),
+                seen[0].1.get("authorization").and_then(|v| v.to_str().ok()),
                 Some(&*format!("Bearer {UPSTREAM_TOKEN}"))
             );
+            assert!(seen[0].1.get("api-key").is_none());
+            assert!(seen[0].1.get("x-custom-secret").is_none());
         }
 
         let (status, log) = relay_ref.terminate("TERM");
@@ -2212,11 +2288,7 @@ mod live_tests {
                 let state = Arc::clone(&state);
                 async move {
                     let parsed: Value = serde_json::from_slice(&body).expect("upstream json");
-                    let auth = headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    state.lock().expect("lock").push((parsed, auth));
+                    state.lock().expect("lock").push((parsed, headers));
                     let mut out = HeaderMap::new();
                     out.insert("content-type", HeaderValue::from_static("application/json"));
                     // 10% utilization (`(100 - 90) / 100 = 0.1 <= 0.8`), which unlocks the gated rule.

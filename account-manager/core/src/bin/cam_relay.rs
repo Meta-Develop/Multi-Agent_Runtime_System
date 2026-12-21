@@ -7,8 +7,8 @@
 //! account home, and the relay's own bearer token is read from an environment
 //! variable so it never appears on a command line. In routed mode, upstream
 //! credentials come exclusively from `CODING_AGENT_MANAGER_RELAY_TARGET_*`
-//! environment groups (all inbound vendor auth headers are stripped). In legacy
-//! `--mode fixed`, upstream credentials come from
+//! environment groups (only an explicit allowlist of non-credential inbound
+//! headers is forwarded). In legacy `--mode fixed`, upstream credentials come from
 //! `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` when configured; when upstream auth
 //! is unset and inbound and upstream dialects match, the library relay retains
 //! its same-dialect inbound auth header passthrough (if relay bearer auth is
@@ -68,7 +68,8 @@ OPTIONS:
                                 forwarded upstream response headers, so every provider with a
                                 maxUtilization rule must have a reachable, forwardable ungated
                                 route (and the gated rule itself must be forwardable and not
-                                permanently shadowed by an earlier ungated route).
+                                permanently shadowed by an earlier ungated rule or an earlier
+                                same-provider, same-target-model gated rule with >= ceiling).
     --relay-settings <path>     relay-settings.json (env CODING_AGENT_MANAGER_RELAY_SETTINGS),
                                 same missing-file rules.
     --check-config              Validate everything without binding a socket, then exit
@@ -498,11 +499,16 @@ fn rule_is_statically_unforwardable(
         && (rule.reasoning_budget.is_some() || relay_settings.default_reasoning_budget.is_some())
 }
 
-/// True when an earlier ungated rule matches every model matched by
-/// `rules[index]` and can never be bypassed to reach `rules[index]`: either
-/// both rules share a provider (429 rate-limit throttling applies to the whole
-/// `(provider_id, account_id)` pair), or the earlier rule's provider has no
-/// reachable forwardable route and can therefore never be throttled.
+/// True when an earlier rule matches every model matched by `rules[index]` and
+/// can never be bypassed to reach `rules[index]`:
+/// - An earlier ungated rule on the same provider (429 rate-limit throttling
+///   applies to the whole `(provider_id, account_id)` pair), or on a provider
+///   with no reachable forwardable route (which can therefore never be
+///   throttled).
+/// - When `rules[index]` is quota-gated, an earlier quota-gated rule on the
+///   same provider and normalized target model whose ceiling is greater than
+///   or equal to `rules[index]`'s ceiling (so the earlier rule is eligible
+///   whenever `rules[index]` would be, and any 429 throttle applies to both).
 fn is_permanently_shadowed(
     rules: &[coding_agent_manager_lib::model::RouteRule],
     index: usize,
@@ -510,10 +516,21 @@ fn is_permanently_shadowed(
 ) -> bool {
     let candidate = &rules[index];
     rules[..index].iter().any(|earlier| {
-        earlier.max_utilization.is_none()
-            && pattern_covers(&earlier.match_model, &candidate.match_model)
-            && (earlier.provider_id == candidate.provider_id
-                || !reachable_providers.contains(earlier.provider_id.as_str()))
+        if !pattern_covers(&earlier.match_model, &candidate.match_model) {
+            return false;
+        }
+        match (earlier.max_utilization, candidate.max_utilization) {
+            (None, _) => {
+                earlier.provider_id == candidate.provider_id
+                    || !reachable_providers.contains(earlier.provider_id.as_str())
+            }
+            (Some(earlier_ceiling), Some(candidate_ceiling)) => {
+                earlier.provider_id == candidate.provider_id
+                    && earlier.target_model.trim() == candidate.target_model.trim()
+                    && earlier_ceiling >= candidate_ceiling
+            }
+            (Some(_), None) => false,
+        }
     })
 }
 

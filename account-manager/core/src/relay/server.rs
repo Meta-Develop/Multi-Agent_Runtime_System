@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, RETRY_AFTER,
+    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER,
     TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
@@ -768,6 +768,7 @@ impl RelayServer {
         let direct_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .dns_resolver(Arc::new(LoopbackOnlyResolver))
             .build()
             .map_err(|_| relay_error("relay direct upstream client could not be initialized"))?;
         let state = Arc::new(ServerState {
@@ -1405,40 +1406,71 @@ fn outbound_headers(
 fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<HeaderMap> {
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
-        if is_hop_by_hop(name)
-            || name == HOST
-            || name == CONTENT_LENGTH
-            || is_routed_account_selector(name)
-        {
-            continue;
+        if is_permitted_routed_inbound_header(name, target.dialect) {
+            outbound.append(name.clone(), value.clone());
         }
-        outbound.append(name.clone(), value.clone());
     }
-    if let Some(auth) = &target.auth {
-        apply_upstream_auth(&mut outbound, auth)?;
-    }
-    outbound
-        .entry(CONTENT_TYPE)
-        .or_insert(HeaderValue::from_static("application/json"));
+    outbound.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if target.dialect == WireFormat::AnthropicMessages {
         outbound
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
+    if let Some(auth) = &target.auth {
+        apply_upstream_auth(&mut outbound, auth)?;
+    }
     Ok(outbound)
 }
 
-fn is_routed_account_selector(name: &HeaderName) -> bool {
-    is_vendor_auth_header(name)
-        || name == COOKIE
-        || name == "openai-organization"
-        || name == "openai-project"
-        || name == "anthropic-organization"
-        || name == "x-goog-user-project"
-        || name == "x-goog-quota-user"
-        || name == "x-goog-request-params"
-        || name == "x-organization-id"
-        || name == "x-project-id"
+/// Strict allowlist of non-credential inbound headers forwarded in routed mode.
+///
+/// Routed mode never forwards arbitrary inbound headers because upstream
+/// gateways can accept vendor-specific auth or account-selector headers (such
+/// as Azure OpenAI `api-key`, `ocp-apim-subscription-key`, cookies, or
+/// organization headers) that would authenticate an unconfigured account while
+/// quota observations are attributed to the configured `RoutedRelayTarget`.
+fn is_permitted_routed_inbound_header(name: &HeaderName, target_dialect: WireFormat) -> bool {
+    name == ACCEPT
+        || (target_dialect == WireFormat::AnthropicMessages && name == "anthropic-version")
+}
+
+struct LoopbackOnlyResolver;
+
+impl reqwest::dns::Resolve for LoopbackOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let result = resolve_loopback_host(name.as_str()).map(|addrs| {
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            iter
+        });
+        Box::pin(async move { result })
+    }
+}
+
+fn resolve_loopback_host(
+    host: &str,
+) -> std::result::Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        // RFC 6761 §6.3: resolve `localhost` directly to loopback without
+        // querying system DNS or `/etc/hosts`, so plaintext HTTP or loopback
+        // upstreams can never be redirected off-host.
+        return Ok(vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        ]);
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            return Ok(vec![SocketAddr::new(ip, 0)]);
+        }
+    }
+    Err(Box::new(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "loopback-only relay client refused non-loopback upstream host",
+    )))
 }
 
 fn is_vendor_auth_header(name: &HeaderName) -> bool {
@@ -2556,5 +2588,216 @@ mod tests {
             WireFormat::OpenAiChatCompletions,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn loopback_only_resolver_pins_localhost_to_loopback_and_rejects_non_loopback() {
+        let expected_localhost = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        ];
+        assert_eq!(
+            resolve_loopback_host("localhost").expect("localhost"),
+            expected_localhost
+        );
+        assert_eq!(
+            resolve_loopback_host("LOCALHOST").expect("uppercase localhost"),
+            expected_localhost
+        );
+        assert_eq!(
+            resolve_loopback_host("127.0.0.1").expect("v4 loopback"),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
+        );
+        assert_eq!(
+            resolve_loopback_host("[::1]").expect("v6 loopback"),
+            vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)]
+        );
+        for rejected in [
+            "example.com",
+            "localhost.",
+            "sub.localhost",
+            "203.0.113.5",
+            "0.0.0.0",
+            "2001:db8::1",
+        ] {
+            assert!(
+                resolve_loopback_host(rejected).is_err(),
+                "must refuse non-loopback host `{rejected}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_http_upstream_uses_loopback_only_resolver_and_rejects_remote_host() {
+        let direct_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(LoopbackOnlyResolver))
+            .build()
+            .expect("direct client");
+        let rejected = direct_client
+            .post("http://example.invalid:80/v1/chat/completions")
+            .send()
+            .await;
+        assert!(
+            rejected.is_err(),
+            "loopback-only direct client must refuse non-loopback hostnames"
+        );
+
+        let (tx, rx) = oneshot::channel();
+        let (endpoint, shutdown, upstream_task) = fake_upstream(tx).await;
+        let port = reqwest::Url::parse(&endpoint)
+            .expect("parse endpoint")
+            .port()
+            .expect("upstream port");
+        let localhost_target = RelayTarget::new(
+            &format!("http://localhost:{port}/"),
+            WireFormat::AnthropicMessages,
+        )
+        .expect("localhost target")
+        .with_auth(RelayUpstreamAuth::bearer(Secret::new(
+            b"FAKE-localhost-upstream".to_vec(),
+        )))
+        .expect("auth");
+        let server = RelayServer::start(
+            RelayConfig {
+                bind_address: "127.0.0.1".to_owned(),
+                port: 0,
+                auth_token: None,
+            },
+            Some(localhost_target),
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start relay");
+
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages",
+                server.status().port
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(r#"{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("send request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = rx.await.expect("upstream received");
+        assert_eq!(received.authorization, "Bearer FAKE-localhost-upstream");
+
+        server.stop().await.expect("stop relay");
+        let _ = shutdown.send(());
+        upstream_task.await.expect("join upstream");
+    }
+
+    #[test]
+    fn routed_outbound_headers_uses_strict_allowlist_and_strips_arbitrary_auth_headers() {
+        let mut inbound = HeaderMap::new();
+        inbound.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        inbound.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        inbound.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2024-01-01"),
+        );
+        inbound.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer FAKE-inbound-bearer"),
+        );
+        inbound.insert(
+            HeaderName::from_static("api-key"),
+            HeaderValue::from_static("FAKE-inbound-azure-key"),
+        );
+        inbound.insert(
+            HeaderName::from_static("ocp-apim-subscription-key"),
+            HeaderValue::from_static("FAKE-inbound-apim-key"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("FAKE-inbound-anthropic-key"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-goog-api-key"),
+            HeaderValue::from_static("FAKE-inbound-google-key"),
+        );
+        inbound.insert(
+            HeaderName::from_static("openai-organization"),
+            HeaderValue::from_static("FAKE-inbound-org"),
+        );
+        inbound.insert(
+            HeaderName::from_static("cookie"),
+            HeaderValue::from_static("session=FAKE-cookie"),
+        );
+        inbound.insert(
+            HeaderName::from_static("x-custom-secret"),
+            HeaderValue::from_static("FAKE-custom-secret"),
+        );
+
+        let openai_target =
+            RelayTarget::new("http://127.0.0.1:8080/", WireFormat::OpenAiChatCompletions)
+                .expect("openai target")
+                .with_auth(
+                    RelayUpstreamAuth::header(
+                        "api-key",
+                        Secret::new(b"FAKE-target-azure-key".to_vec()),
+                    )
+                    .expect("header auth"),
+                )
+                .expect("with auth");
+        let openai_out = routed_outbound_headers(&inbound, &openai_target).expect("openai headers");
+        assert_eq!(
+            openai_out.get(ACCEPT).and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            openai_out.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            openai_out.get("api-key").and_then(|v| v.to_str().ok()),
+            Some("FAKE-target-azure-key")
+        );
+        assert_eq!(openai_out.len(), 3, "unexpected headers: {openai_out:?}");
+
+        let anthropic_target =
+            RelayTarget::new("http://127.0.0.1:8080/", WireFormat::AnthropicMessages)
+                .expect("anthropic target")
+                .with_auth(
+                    RelayUpstreamAuth::header(
+                        "x-api-key",
+                        Secret::new(b"FAKE-target-anthropic-key".to_vec()),
+                    )
+                    .expect("header auth"),
+                )
+                .expect("with auth");
+        let anthropic_out =
+            routed_outbound_headers(&inbound, &anthropic_target).expect("anthropic headers");
+        assert_eq!(
+            anthropic_out
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2024-01-01")
+        );
+        assert_eq!(
+            anthropic_out.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("FAKE-target-anthropic-key")
+        );
+        assert!(anthropic_out.get("api-key").is_none());
+        assert_eq!(
+            anthropic_out.len(),
+            4,
+            "unexpected headers: {anthropic_out:?}"
+        );
+
+        let default_version_out =
+            routed_outbound_headers(&HeaderMap::new(), &anthropic_target).expect("default version");
+        assert_eq!(
+            default_version_out
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(ANTHROPIC_VERSION)
+        );
     }
 }
