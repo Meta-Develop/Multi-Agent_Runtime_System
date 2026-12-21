@@ -14638,7 +14638,7 @@ pub(super) mod tests {
                 provenance: None,
                 models: vec![ObservedModel {
                     model_id: FRONTIER_PROFILE_MODEL.into(),
-                    supported_efforts: Some(vec!["low".into()]),
+                    supported_efforts: Some(vec!["low".into(), "high".into(), "xhigh".into()]),
                     default_effort: None,
                     access: ModelAccessOutcome::UnknownAccess,
                 }],

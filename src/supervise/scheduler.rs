@@ -7280,7 +7280,21 @@ pub(super) fn qualify_normal_intake_runtime_with_explicit(
                 super::runtime_executables::validate_executable(&program)?;
                 program
             }
-            None => super::assignment_execution::configured_runtime_program(runtime, codex_bin)?,
+            None => {
+                match super::assignment_execution::configured_runtime_program(runtime, codex_bin) {
+                    Ok(program) => {
+                        if !program.is_absolute() {
+                            crate::cli::discover_ambient_cam_runtime_executable(runtime)
+                                .unwrap_or(program)
+                        } else {
+                            program
+                        }
+                    }
+                    Err(error) => {
+                        crate::cli::discover_ambient_cam_runtime_executable(runtime).ok_or(error)?
+                    }
+                }
+            }
         },
     };
     crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
