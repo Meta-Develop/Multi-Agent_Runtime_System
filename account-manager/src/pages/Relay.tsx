@@ -38,6 +38,8 @@ export default function Relay() {
   const [reasoningEffort, setReasoningEffort] =
     useState<ReasoningEffort>('medium')
   const [reasoningTokens, setReasoningTokens] = useState('2048')
+  const [allowManagedApiKeyTargets, setAllowManagedApiKeyTargets] =
+    useState(false)
   const [savingSettings, setSavingSettings] = useState(false)
   const [settingsLoadFailed, setSettingsLoadFailed] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
@@ -85,6 +87,7 @@ export default function Relay() {
       setReasoningMode('budget-tokens')
       setReasoningTokens(String(budget.budgetTokens))
     }
+    setAllowManagedApiKeyTargets(settings.allowManagedApiKeyTargets === true)
   }
 
   async function setRunning(running: boolean) {
@@ -134,11 +137,16 @@ export default function Relay() {
 
     setSavingSettings(true)
     try {
-      await updateRelaySettings(
-        defaultReasoningBudget === null ? {} : { defaultReasoningBudget },
-      )
+      const nextSettings: RelaySettings = {}
+      if (defaultReasoningBudget !== null) {
+        nextSettings.defaultReasoningBudget = defaultReasoningBudget
+      }
+      if (allowManagedApiKeyTargets) {
+        nextSettings.allowManagedApiKeyTargets = true
+      }
+      await updateRelaySettings(nextSettings)
       setSettingsStatus(
-        'Saved default reasoning policy. Restart the relay if it is running to apply changes.',
+        'Saved relay policy settings. Restart the relay if it is running to apply changes.',
       )
     } catch (cause: unknown) {
       setSettingsError(`Could not save relay settings: ${String(cause)}`)
@@ -364,12 +372,46 @@ export default function Relay() {
                 )}
               </div>
 
+              <div className="rounded-md border border-border p-4">
+                <label
+                  htmlFor="relay-allow-managed-api-keys"
+                  className="flex items-start gap-3 text-sm"
+                >
+                  <input
+                    id="relay-allow-managed-api-keys"
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={allowManagedApiKeyTargets}
+                    disabled={savingSettings}
+                    onChange={(event) => {
+                      setAllowManagedApiKeyTargets(event.target.checked)
+                      setSettingsError(null)
+                      setSettingsStatus(null)
+                    }}
+                  />
+                  <span>
+                    <span className="block font-medium">
+                      Allow managed API-key accounts as relay targets
+                    </span>
+                    <span className="mt-1 block text-ink-muted">
+                      Off by default (environment variables only). When enabled,
+                      starting the desktop relay resolves uncovered routing
+                      rules from selected CredentialStore API-key accounts
+                      (Gemini CLI and Claude Code) pinned to each vendor&apos;s
+                      official HTTPS host. Vendor OAuth homes are never
+                      extracted, and headless <code>cam-relay</code> refuses
+                      this setting.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
               <button
                 type="submit"
                 disabled={savingSettings || settingsLoadFailed}
                 className={primaryButton}
               >
-                {savingSettings ? 'Saving…' : 'Save default reasoning'}
+                {savingSettings ? 'Saving…' : 'Save relay settings'}
               </button>
 
               {settingsError !== null && (

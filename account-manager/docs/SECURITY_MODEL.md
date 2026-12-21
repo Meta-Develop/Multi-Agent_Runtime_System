@@ -45,9 +45,12 @@ document is therefore a design constraint, not a formality.
 - **The relay is a network boundary inside the machine.** Anything listening on
   a socket is reachable by every process on the host, and by the network if
   bound wrongly. Headless `cam-relay` and explicit environment target resolution
-  never read `CredentialStore` or vendor homes. Opt-in managed-account target
-  resolution (`resolve_managed_account_relay_targets`) reads only `Complete`,
-  selected `CredentialStore`-backed `ApiKey` secrets, retains a cross-process
+  never read `CredentialStore` or vendor homes (`cam-relay` fails closed if
+  `allowManagedApiKeyTargets` is set in `relay-settings.json`). Opt-in desktop
+  managed-account target resolution (`resolve_managed_account_relay_targets`,
+  gated behind `allowManagedApiKeyTargets: true` on a local in-process
+  authority) reads only `Complete`, selected `CredentialStore`-backed `ApiKey`
+  secrets (`gemini-cli`, `claude-code`), retains a cross-process
   `SelectedUseLease`, injects the secret solely into upstream requests pinned to
   that provider's official HTTPS vendor host (or a loopback listener explicitly
   chosen by the trusted native caller, such as hermetic local tests), and

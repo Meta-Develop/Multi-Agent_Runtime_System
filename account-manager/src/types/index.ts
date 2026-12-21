@@ -118,9 +118,10 @@ export type ReasoningBudgetConfig =
   | { kind: 'effort'; effort: ReasoningEffort }
   | { kind: 'budget-tokens'; budgetTokens: number }
 
-/** Persisted user defaults for the local relay (FR-9). */
+/** Persisted user defaults for the local relay (FR-9 & M5). */
 export interface RelaySettings {
   defaultReasoningBudget?: ReasoningBudgetConfig | null
+  allowManagedApiKeyTargets?: boolean
 }
 
 /** One user-authored routing rule, evaluated in list order (FR-7, FR-9). */
