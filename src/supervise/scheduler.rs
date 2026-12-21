@@ -10190,11 +10190,21 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     break;
                 };
                 let start_index = prepared_semantic_assignments.len();
+                let prior_assignment_ids: BTreeSet<String> = plan.assignments[..start_index]
+                    .iter()
+                    .map(|assignment| assignment.id.clone())
+                    .collect();
                 let admitted_guard_result: Result<()> = (|| {
                     {
                         let mut guard = shared_artifacts
                             .lock()
                             .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                        super::dynamic_replan::persist_plan_revision_artifact(
+                            guard.writer,
+                            &revision,
+                            &plan.assignments[start_index..],
+                            &prior_assignment_ids,
+                        )?;
                         if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
                             checkpoint.plan_revision_admitted(
                                 &revision,
@@ -11456,6 +11466,16 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     .context("admitted human-approved revision missing after apply")?;
     requested_plan.assignments.extend(cloned_for_requested);
 
+    let prior_assignment_ids: BTreeSet<String> = plan.assignments[..start_index]
+        .iter()
+        .map(|assignment| assignment.id.clone())
+        .collect();
+    super::dynamic_replan::persist_plan_revision_artifact(
+        &mut artifact_writer,
+        &applied_revision,
+        &plan.assignments[start_index..],
+        &prior_assignment_ids,
+    )?;
     checkpoint_writer.plan_revision_admitted(&applied_revision, &added_checkpoint_entries)?;
     super::messaging_bridge::admit_dynamic_o1_messaging_identities(
         &run_dir,
@@ -11677,10 +11697,20 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 break;
             };
             let next_start = prepared_semantic_assignments.len();
+            let prior_assignment_ids: BTreeSet<String> = plan.assignments[..next_start]
+                .iter()
+                .map(|assignment| assignment.id.clone())
+                .collect();
             {
                 let mut guard = shared_artifacts
                     .lock()
                     .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                super::dynamic_replan::persist_plan_revision_artifact(
+                    guard.writer,
+                    &next_rev,
+                    &plan.assignments[next_start..],
+                    &prior_assignment_ids,
+                )?;
                 if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
                     checkpoint
                         .plan_revision_admitted(&next_rev, &wave_eval.added_checkpoint_entries)?;
