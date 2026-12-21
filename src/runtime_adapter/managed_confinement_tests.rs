@@ -45,7 +45,7 @@ fn cursor_common_boundary_requires_selection_even_without_expected_assignment() 
     let command = select(command)?;
     let capabilities = command.selected_writable_capabilities(RuntimeId::Cursor, None)?;
     assert_eq!(capabilities, RuntimeCapabilities::CURSOR_MANAGED);
-    assert_eq!(capabilities.usage_reporting, UsageReporting::None);
+    assert_eq!(capabilities.usage_reporting, UsageReporting::PerTurn);
     assert!(!capabilities.admits_writable_release());
     assert!(command
         .selected_writable_capabilities(RuntimeId::Cursor, Some("other-worker"))

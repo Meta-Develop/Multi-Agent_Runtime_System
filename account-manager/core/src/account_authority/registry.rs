@@ -21,6 +21,14 @@ use super::use_lease::{
 
 static STORED_ACCOUNTS_IN_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 
+/// Atomically captured live `Complete` accounts and `(account_id, account_incarnation)`
+/// pairs paired with an optional shared [`SelectedUseLease`] on the selected account.
+pub struct QuotaObservationSnapshot {
+    pub live_incarnations: Vec<(String, String)>,
+    pub complete_accounts: Vec<StoredAccountMetadata>,
+    pub selected: Option<(StoredAccountMetadata, SelectedUseLease)>,
+}
+
 pub struct StoredAccountRegistry {
     path: PathBuf,
 }
@@ -34,13 +42,12 @@ impl StoredAccountRegistry {
         &self.path
     }
 
-    /// Diagnostic snapshot only: never locks, creates files, or migrates v1.
-    /// A legacy document needs explicit migration before it has durable
-    /// incarnation identities, so it cannot supply a managed-home snapshot.
-    pub fn selected_account_snapshot(
+    /// Diagnostic snapshot of all stored accounts for `provider_id`: never locks,
+    /// creates files, or migrates v1.
+    pub fn provider_accounts_snapshot(
         &self,
         provider_id: &str,
-    ) -> Result<Option<StoredAccountMetadata>> {
+    ) -> Result<Vec<StoredAccountMetadata>> {
         use std::io::Read;
 
         const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -59,7 +66,7 @@ impl StoredAccountRegistry {
         }
         let file = match options.open(&self.path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(crate::fsx::io_at(&self.path, error)),
         };
         let metadata = file.metadata()?;
@@ -82,15 +89,313 @@ impl StoredAccountRegistry {
         }
         let document = parse_document_bytes(&bytes)?;
         validate_document(&document)?;
-        Ok(document.accounts.into_iter().find(|account| {
-            account.provider_id == provider_id
-                && account.state == StoredAccountState::Complete
-                && account.is_selected
-        }))
+        Ok(document
+            .accounts
+            .into_iter()
+            .filter(|account| account.provider_id == provider_id)
+            .collect())
+    }
+
+    /// Diagnostic snapshot only: never locks, creates files, or migrates v1.
+    /// A legacy document needs explicit migration before it has durable
+    /// incarnation identities, so it cannot supply a managed-home snapshot.
+    pub fn selected_account_snapshot(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<StoredAccountMetadata>> {
+        Ok(self
+            .provider_accounts_snapshot(provider_id)?
+            .into_iter()
+            .find(|account| account.state == StoredAccountState::Complete && account.is_selected))
     }
 
     pub fn load(&self) -> Result<Vec<StoredAccountMetadata>> {
         self.with_locked(|document| Ok(document.accounts.clone()))
+    }
+
+    /// Run `operation` while holding both the in-process guard and cross-process
+    /// registry file lock so callers can inspect current metadata and execute
+    /// fenced disk cleanup without racing concurrent account enrollment.
+    pub fn with_registry_lock<T>(
+        &self,
+        operation: impl FnOnce(&[StoredAccountMetadata]) -> Result<T>,
+    ) -> Result<T> {
+        self.with_locked(|document| operation(&document.accounts))
+    }
+
+    /// Atomically validate and enroll an already-complete legacy disk slot under
+    /// the registry write lock so concurrent deletion cannot race between disk
+    /// validation and persisting metadata.
+    ///
+    /// Returns `Ok(Some(incarnation))` when newly enrolled, or `Ok(None)` when
+    /// an account with the same id or directory is already registered or
+    /// `validate_for_label` declines enrollment.
+    pub fn enroll_complete_under_lock(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        auth_kind: AuthKind,
+        material: StoredAccountMaterial,
+        validate_for_label: impl FnOnce(&[StoredAccountMetadata]) -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        validate_metadata_fields(provider_id, account_id, account_id)?;
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        for account in &document.accounts {
+            if account.provider_id == provider_id
+                && (account.id.eq_ignore_ascii_case(account_id)
+                    || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+            {
+                return Ok(None);
+            }
+        }
+        let Some(label) = validate_for_label(&document.accounts)? else {
+            return Ok(None);
+        };
+        validate_metadata_fields(provider_id, account_id, &label)?;
+        let incarnation = new_account_incarnation();
+        document.accounts.push(StoredAccountMetadata {
+            id: account_id.to_string(),
+            provider_id: provider_id.to_string(),
+            label,
+            auth_kind,
+            state: StoredAccountState::Complete,
+            material,
+            is_selected: false,
+            account_incarnation: incarnation.clone(),
+        });
+        self.write_document(&document)?;
+        Ok(Some(incarnation))
+    }
+
+    /// Execute a single-owner, incarnation-fenced deletion for hybrid disk+registry
+    /// adapters while holding the registry lock across `Deleting` durability,
+    /// material removal, and final metadata removal so concurrent deletions or
+    /// recreations can never remove a replacement account's home.
+    ///
+    /// When `expected_incarnation` is `Some(expected)`, verifies the target exists
+    /// and matches `expected` under the lock before validation or material removal,
+    /// returning [`Error::StaleAccount`] on absence or mismatch so callers never
+    /// fall back to legacy disk deletion.
+    ///
+    /// Returns the deleted account's `account_incarnation` for precise cache
+    /// invalidation.
+    pub fn delete_hybrid_under_lock(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: Option<&str>,
+        validate_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+        remove_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+    ) -> Result<String> {
+        if let Some(expected) = expected_incarnation {
+            if expected.trim().is_empty() {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+        }
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        let index = match document
+            .accounts
+            .iter()
+            .position(|account| account.provider_id == provider_id && account.id == account_id)
+        {
+            Some(index) => index,
+            None => {
+                return Err(if expected_incarnation.is_some() {
+                    Error::StaleAccount {
+                        account_id: account_id.to_string(),
+                    }
+                } else {
+                    Error::UnknownAccount(account_id.to_string())
+                });
+            }
+        };
+        let target = document.accounts[index].clone();
+        if let Some(expected) = expected_incarnation {
+            if target.account_incarnation != expected {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+        }
+        // Refuse registered deletion if any sibling account for the same provider
+        // aliases the same backing home (case-insensitive or same resolved directory).
+        for (sibling_idx, sibling) in document.accounts.iter().enumerate() {
+            if sibling_idx == index || sibling.provider_id != provider_id {
+                continue;
+            }
+            let same_dir = self.accounts_share_directory(provider_id, &target.id, &sibling.id)?;
+            if sibling.id.eq_ignore_ascii_case(&target.id) || same_dir {
+                refuse_account_authority_mutations(&self.path, sibling)?;
+                return Err(metadata_write_error(
+                    provider_id,
+                    "registered account shares a backing directory with another registered account",
+                ));
+            }
+        }
+        validate_material(&target)?;
+        refuse_account_authority_mutations(&self.path, &target)?;
+
+        let was_selected = document.accounts[index].is_selected;
+        document.accounts[index].state = StoredAccountState::Deleting;
+        document.accounts[index].is_selected = false;
+        if was_selected {
+            bump_selection_revision(&mut document, provider_id)?;
+        }
+        // Persist Deleting + unselected before touching backing material so crash
+        // recovery cleans up cleanly if material removal is interrupted.
+        self.write_document(&document)?;
+
+        remove_material(&target)?;
+
+        document.accounts.retain(|account| {
+            !(account.provider_id == provider_id
+                && account.id == account_id
+                && account.account_incarnation == target.account_incarnation)
+        });
+        self.write_document(&document)?;
+        Ok(target.account_incarnation)
+    }
+
+    /// Atomically snapshot live `Complete` `(account_id, incarnation)` pairs and
+    /// acquire a shared [`SelectedUseLease`] for the selected account (if any) in
+    /// one locked registry read so quota collection cannot mix predecessor
+    /// observations with a concurrently replaced account.
+    pub fn acquire_quota_observation_snapshot(
+        &self,
+        provider_id: &str,
+    ) -> Result<QuotaObservationSnapshot> {
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let document = self.read_document_under_lock()?;
+        let complete_accounts: Vec<StoredAccountMetadata> = document
+            .accounts
+            .iter()
+            .filter(|account| {
+                account.provider_id == provider_id && account.state == StoredAccountState::Complete
+            })
+            .cloned()
+            .collect();
+        let live_incarnations: Vec<(String, String)> = complete_accounts
+            .iter()
+            .map(|account| (account.id.clone(), account.account_incarnation.clone()))
+            .collect();
+        let selected = match selected_binding_from_document(&document, provider_id) {
+            Some(binding) => {
+                let account = document
+                    .accounts
+                    .iter()
+                    .find(|account| {
+                        account.provider_id == provider_id
+                            && account.id == binding.account_id
+                            && account.state == StoredAccountState::Complete
+                            && account.account_incarnation == binding.account_incarnation
+                    })
+                    .cloned();
+                match account {
+                    Some(account) => {
+                        let lease =
+                            SelectedUseLease::acquire_while_registry_held(&self.path, &binding)?;
+                        Some((account, lease))
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        Ok(QuotaObservationSnapshot {
+            live_incarnations,
+            complete_accounts,
+            selected,
+        })
+    }
+
+    /// Reserve a fresh pending account and hold an exact-incarnation
+    /// [`super::use_lease::PendingLoginLease`] before releasing the registry lock
+    /// so concurrent deletion/recreation cannot race provisioning or credential writes.
+    pub fn begin_add_with_lease(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        label: &str,
+        auth_kind: AuthKind,
+        material: StoredAccountMaterial,
+    ) -> Result<(StoredAccountMetadata, super::use_lease::PendingLoginLease)> {
+        validate_metadata_fields(provider_id, account_id, label)?;
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        for account in &document.accounts {
+            if account.provider_id == provider_id
+                && (account.id.eq_ignore_ascii_case(account_id)
+                    || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+            {
+                return Err(metadata_write_error(
+                    provider_id,
+                    format!("account `{account_id}` already exists"),
+                ));
+            }
+        }
+        let account = StoredAccountMetadata {
+            id: account_id.to_string(),
+            provider_id: provider_id.to_string(),
+            label: label.to_string(),
+            auth_kind,
+            state: StoredAccountState::Pending,
+            material,
+            is_selected: false,
+            account_incarnation: new_account_incarnation(),
+        };
+        let binding = super::use_lease::PendingLoginBinding {
+            provider_id: account.provider_id.clone(),
+            account_id: account.id.clone(),
+            account_incarnation: account.account_incarnation.clone(),
+        };
+        let lease = super::use_lease::PendingLoginLease::acquire_while_registry_files_held(
+            &self.path, &binding,
+        )?;
+        document.accounts.push(account.clone());
+        self.write_document(&document)?;
+        Ok((account, lease))
+    }
+
+    /// Atomically verify one pending account's exact incarnation and lifecycle
+    /// binding under the registry lock, run `commit_material` before marking the
+    /// row complete, and persist `Complete`.
+    pub fn complete_pending_with_commit(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: &str,
+        auth_kind: AuthKind,
+        material: StoredAccountMaterial,
+        commit_material: impl FnOnce(&StoredAccountMetadata) -> Result<()>,
+    ) -> Result<()> {
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let mut document = self.read_document_under_lock()?;
+        verify_pending_login_target(
+            &document,
+            provider_id,
+            account_id,
+            expected_incarnation,
+            auth_kind,
+            material,
+        )?;
+        let index = document
+            .accounts
+            .iter()
+            .position(|account| account.provider_id == provider_id && account.id == account_id)
+            .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
+        let target = document.accounts[index].clone();
+        commit_material(&target)?;
+        document.accounts[index].state = StoredAccountState::Complete;
+        self.write_document(&document)
     }
 
     pub fn begin_add(
@@ -103,15 +408,16 @@ impl StoredAccountRegistry {
     ) -> Result<StoredAccountMetadata> {
         validate_metadata_fields(provider_id, account_id, label)?;
         self.with_locked_mut(|document| {
-            if document
-                .accounts
-                .iter()
-                .any(|account| account.provider_id == provider_id && account.id == account_id)
-            {
-                return Err(metadata_write_error(
-                    provider_id,
-                    format!("account `{account_id}` already exists"),
-                ));
+            for account in &document.accounts {
+                if account.provider_id == provider_id
+                    && (account.id.eq_ignore_ascii_case(account_id)
+                        || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+                {
+                    return Err(metadata_write_error(
+                        provider_id,
+                        format!("account `{account_id}` already exists"),
+                    ));
+                }
             }
             let account = StoredAccountMetadata {
                 id: account_id.to_string(),
@@ -143,12 +449,13 @@ impl StoredAccountRegistry {
         let _process = in_process_guard()?;
         let _registry = RegistryFileLock::acquire(&self.path)?;
         let mut document = self.read_document_under_lock()?;
-        if document
-            .accounts
-            .iter()
-            .any(|account| account.provider_id == provider_id && account.id == account_id)
-        {
-            return Err(metadata_write_error(provider_id, "account already exists"));
+        for account in &document.accounts {
+            if account.provider_id == provider_id
+                && (account.id.eq_ignore_ascii_case(account_id)
+                    || self.accounts_share_directory(provider_id, &account.id, account_id)?)
+            {
+                return Err(metadata_write_error(provider_id, "account already exists"));
+            }
         }
         let account = StoredAccountMetadata {
             id: account_id.to_string(),
@@ -326,15 +633,21 @@ impl StoredAccountRegistry {
         secret: &Secret,
         credential_store: &dyn CredentialStore,
     ) -> Result<()> {
-        self.begin_add(
+        let (account, _lease) = self.begin_add_with_lease(
             provider_id,
             account_id,
             label,
             auth_kind,
             StoredAccountMaterial::CredentialStore,
         )?;
-        credential_store.put(&SecretRef::for_account(provider_id, account_id), secret)?;
-        self.complete_add(provider_id, account_id)
+        self.complete_pending_with_commit(
+            provider_id,
+            account_id,
+            &account.account_incarnation,
+            auth_kind,
+            StoredAccountMaterial::CredentialStore,
+            |_| credential_store.put(&SecretRef::for_account(provider_id, account_id), secret),
+        )
     }
 
     pub fn select_complete(&self, provider_id: &str, account_id: &str) -> Result<()> {
@@ -348,6 +661,26 @@ impl StoredAccountRegistry {
         account_id: &str,
         expected_revision: Option<u64>,
     ) -> Result<SelectedAccountBinding> {
+        self.select_complete_fenced(provider_id, account_id, None, expected_revision)
+    }
+
+    /// Select a complete account while atomically fencing on both optional
+    /// `expected_incarnation` and optional `expected_revision` under the
+    /// registry write lock.
+    pub fn select_complete_fenced(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        expected_incarnation: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<SelectedAccountBinding> {
+        if let Some(expected) = expected_incarnation {
+            if expected.trim().is_empty() {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+        }
         self.with_locked_mut(|document| {
             validate_provider_use_leases(&self.path, provider_id)?;
             if let Some(expected) = expected_revision {
@@ -357,13 +690,29 @@ impl StoredAccountRegistry {
                     });
                 }
             }
-            let selected = document.accounts.iter().any(|account| {
-                account.provider_id == provider_id
-                    && account.id == account_id
-                    && account.state == StoredAccountState::Complete
-            });
-            if !selected {
-                return Err(Error::UnknownAccount(account_id.to_string()));
+            let target = document
+                .accounts
+                .iter()
+                .find(|account| account.provider_id == provider_id && account.id == account_id);
+            match target {
+                Some(account) if account.state == StoredAccountState::Complete => {
+                    if let Some(expected) = expected_incarnation {
+                        if account.account_incarnation != expected {
+                            return Err(Error::StaleAccount {
+                                account_id: account_id.to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    return Err(if expected_incarnation.is_some() {
+                        Error::StaleAccount {
+                            account_id: account_id.to_string(),
+                        }
+                    } else {
+                        Error::UnknownAccount(account_id.to_string())
+                    });
+                }
             }
             for account in document
                 .accounts
@@ -383,6 +732,29 @@ impl StoredAccountRegistry {
                 && account.state == StoredAccountState::Complete
                 && account.is_selected
         }))
+    }
+
+    /// Atomically read both the currently selected complete account and the
+    /// provider's selection revision under one registry lock so callers can
+    /// validate the current selection and commit CAS against the exact revision
+    /// they validated.
+    pub fn selected_with_revision(
+        &self,
+        provider_id: &str,
+    ) -> Result<(Option<StoredAccountMetadata>, u64)> {
+        self.with_locked(|document| {
+            let selected = document
+                .accounts
+                .iter()
+                .find(|account| {
+                    account.provider_id == provider_id
+                        && account.state == StoredAccountState::Complete
+                        && account.is_selected
+                })
+                .cloned();
+            let revision = selection_revision_for(document, provider_id);
+            Ok((selected, revision))
+        })
     }
 
     pub fn selected_binding(&self, provider_id: &str) -> Result<Option<SelectedAccountBinding>> {
@@ -533,8 +905,33 @@ impl StoredAccountRegistry {
         &self,
         expected: &SelectedAccountBinding,
     ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
-        let _process = in_process_guard()?;
-        let _registry = RegistryFileLock::acquire(&self.path)?;
+        self.acquire_selected_use_snapshot_impl(expected, None)
+    }
+
+    /// Freeze metadata with selection validation and lease acquisition bounded by
+    /// an absolute `deadline`, returning [`Error::AccountAuthorityBusy`] if an
+    /// exclusive lock/lease prevents acquisition before `deadline`.
+    pub(crate) fn acquire_selected_use_snapshot_with_deadline(
+        &self,
+        expected: &SelectedAccountBinding,
+        deadline: std::time::Instant,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        self.acquire_selected_use_snapshot_impl(expected, Some(deadline))
+    }
+
+    fn acquire_selected_use_snapshot_impl(
+        &self,
+        expected: &SelectedAccountBinding,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let _process = match deadline {
+            Some(deadline) => in_process_guard_until(deadline)?,
+            None => in_process_guard()?,
+        };
+        let _registry = match deadline {
+            Some(deadline) => RegistryFileLock::acquire_until(&self.path, deadline)?,
+            None => RegistryFileLock::acquire(&self.path)?,
+        };
         let document = self.read_document_under_lock()?;
         let binding = selected_binding_from_document(&document, &expected.provider_id)
             .ok_or_else(|| Error::NoSelectedAccount(expected.provider_id.clone()))?;
@@ -571,7 +968,12 @@ impl StoredAccountRegistry {
                 account_id: expected.account_id.clone(),
             });
         }
-        let lease = SelectedUseLease::acquire_while_registry_held(&self.path, expected)?;
+        let lease = match deadline {
+            Some(deadline) => {
+                SelectedUseLease::acquire_while_registry_held_until(&self.path, expected, deadline)?
+            }
+            None => SelectedUseLease::acquire_while_registry_held(&self.path, expected)?,
+        };
         Ok((lease, account.clone()))
     }
 
@@ -708,6 +1110,28 @@ impl StoredAccountRegistry {
         bytes.push(b'\n');
         crate::fsx::write_atomic(&self.path, &bytes)
     }
+
+    fn accounts_share_directory(
+        &self,
+        provider_id: &str,
+        left_id: &str,
+        right_id: &str,
+    ) -> Result<bool> {
+        let Some(data_dir) = self.path.parent() else {
+            return Ok(false);
+        };
+        let left = data_dir.join("accounts").join(provider_id).join(left_id);
+        let right = data_dir.join("accounts").join(provider_id).join(right_id);
+        directories_share_identity_checked(&left, &right).map_err(|error| {
+            metadata_write_error(
+                provider_id,
+                format!(
+                    "could not verify backing directory uniqueness ({})",
+                    error.kind()
+                ),
+            )
+        })
+    }
 }
 
 fn snapshot_error(reason: &str) -> Error {
@@ -780,6 +1204,28 @@ fn in_process_guard() -> Result<MutexGuard<'static, ()>> {
     })
 }
 
+fn in_process_guard_until(deadline: std::time::Instant) -> Result<MutexGuard<'static, ()>> {
+    loop {
+        match STORED_ACCOUNTS_IN_PROCESS_LOCK.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::AccountAuthorityBusy {
+                        reason: "stored-account in-process registry lock timed out".to_string(),
+                    });
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(Error::Io(std::io::Error::other(
+                    "stored-account metadata lock is poisoned",
+                )));
+            }
+        }
+    }
+}
+
 fn verify_pending_login_target(
     document: &StoredAccountsDocument,
     provider_id: &str,
@@ -817,6 +1263,57 @@ fn verify_pending_login_target(
         ));
     }
     Ok(())
+}
+
+fn metadata_if_exists(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn canonicalize_if_exists(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    match fs::canonicalize(path) {
+        Ok(canon) => Ok(Some(canon)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn directories_share_identity_checked(left: &Path, right: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Inspect both paths independently (following symlinks via `fs::metadata`)
+        // so a missing path on one side never hides a permission or symlink-loop
+        // error on the other side.
+        let left_meta = metadata_if_exists(left)?;
+        let right_meta = metadata_if_exists(right)?;
+        Ok(match (left_meta, right_meta) {
+            (Some(l), Some(r)) => l.dev() == r.dev() && l.ino() == r.ino(),
+            _ => false,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let left_meta = metadata_if_exists(left)?;
+        let right_meta = metadata_if_exists(right)?;
+        if left_meta.is_none() || right_meta.is_none() {
+            return Ok(false);
+        }
+        same_file::is_same_file(left, right)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let left_canon = canonicalize_if_exists(left)?;
+        let right_canon = canonicalize_if_exists(right)?;
+        Ok(match (left_canon, right_canon) {
+            (Some(l), Some(r)) => l == r,
+            _ => false,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1024,5 +1521,127 @@ mod pending_login_tests {
         assert_eq!(row.state, StoredAccountState::Complete);
         assert_eq!(row.account_incarnation, second.account_incarnation);
         assert!(!row.is_selected);
+    }
+
+    #[test]
+    fn begin_add_with_lease_blocks_delete_and_stale_commit_never_overwrites_replacement() {
+        let (_dir, registry) = registry();
+        let (first, lease) = registry
+            .begin_add_with_lease(
+                "gemini-cli",
+                "work",
+                "Work",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
+            .expect("begin with lease");
+        let old_incarnation = first.account_incarnation.clone();
+
+        // While the pending lease is held, deletion must be rejected as busy.
+        let busy = registry.delete_hybrid_under_lock(
+            "gemini-cli",
+            "work",
+            Some(&old_incarnation),
+            |_| Ok(()),
+            |_| Ok(()),
+        );
+        assert!(
+            matches!(busy, Err(Error::AccountAuthorityBusy { .. })),
+            "expected AccountAuthorityBusy, got {busy:?}"
+        );
+
+        drop(lease);
+        let deleted = registry
+            .delete_hybrid_under_lock(
+                "gemini-cli",
+                "work",
+                Some(&old_incarnation),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .expect("delete after lease release");
+        assert_eq!(deleted, old_incarnation);
+
+        let (replacement, replacement_lease) = registry
+            .begin_add_with_lease(
+                "gemini-cli",
+                "work",
+                "Work",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
+            .expect("recreate");
+        assert_ne!(replacement.account_incarnation, old_incarnation);
+
+        // Stale provisioning commit must reject with StaleAccount without invoking commit_material.
+        let mut commit_invoked = false;
+        let stale = registry.complete_pending_with_commit(
+            "gemini-cli",
+            "work",
+            &old_incarnation,
+            AuthKind::ApiKey,
+            StoredAccountMaterial::CredentialStore,
+            |_| {
+                commit_invoked = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(stale, Err(Error::StaleAccount { .. })));
+        assert!(!commit_invoked, "stale commit must never write material");
+
+        // Stale delete against replacement incarnation must fail closed without touching callbacks.
+        let mut validated = false;
+        let mut removed = false;
+        let stale_delete = registry.delete_hybrid_under_lock(
+            "gemini-cli",
+            "work",
+            Some(&old_incarnation),
+            |_| {
+                validated = true;
+                Ok(())
+            },
+            |_| {
+                removed = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(stale_delete, Err(Error::StaleAccount { .. })));
+        assert!(!validated && !removed);
+
+        registry
+            .complete_pending_with_commit(
+                "gemini-cli",
+                "work",
+                &replacement.account_incarnation,
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+                |_| Ok(()),
+            )
+            .expect("complete replacement");
+        drop(replacement_lease);
+        let final_row = registry.account("gemini-cli", "work").expect("final row");
+        assert_eq!(final_row.state, StoredAccountState::Complete);
+        assert_eq!(
+            final_row.account_incarnation,
+            replacement.account_incarnation
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_share_identity_propagates_errors_in_both_argument_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let symlink_loop = dir.path().join("loop");
+        std::os::unix::fs::symlink(&symlink_loop, &symlink_loop).expect("symlink loop");
+
+        assert!(
+            directories_share_identity_checked(&missing, &symlink_loop).is_err(),
+            "(missing, symlink_loop) must fail closed"
+        );
+        assert!(
+            directories_share_identity_checked(&symlink_loop, &missing).is_err(),
+            "(symlink_loop, missing) must fail closed"
+        );
     }
 }

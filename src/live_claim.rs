@@ -3242,7 +3242,7 @@ fn clean_scalar(value: &str) -> String {
         .to_string()
 }
 
-fn parse_timestamp_seconds(value: &str) -> Result<i64> {
+pub(crate) fn parse_timestamp_seconds(value: &str) -> Result<i64> {
     let value = clean_scalar(value);
     if value.len() == 10 && value.as_bytes().get(4) == Some(&b'-') {
         let (year, month, day) = parse_date(&value)?;
@@ -3263,11 +3263,15 @@ fn parse_timestamp_seconds(value: &str) -> Result<i64> {
         .and_then(|value| value.checked_add(i64::from(minute) * 60))
         .and_then(|value| value.checked_add(i64::from(second)))
         .context("timestamp overflow")?;
-    days_from_civil(year, month, day)
+    let seconds = days_from_civil(year, month, day)
         .checked_mul(86_400)
         .and_then(|value| value.checked_add(day_seconds))
         .and_then(|value| value.checked_sub(i64::from(offset_seconds)))
-        .context("timestamp overflow")
+        .context("timestamp overflow")?;
+    if second == 60 && !format_epoch_seconds(seconds).ends_with("-01T00:00:00Z") {
+        bail!("leap second is only valid at month-end 23:59:60 UTC");
+    }
+    Ok(seconds)
 }
 
 fn parse_canonical_timestamp_seconds(value: &str) -> Result<i64> {
@@ -3337,7 +3341,15 @@ fn parse_time(value: &str) -> Result<(u32, u32, u32)> {
     }
     let hour = parts[0].parse::<u32>().context("invalid hour")?;
     let minute = parts[1].parse::<u32>().context("invalid minute")?;
-    let second_part = parts[2].split('.').next().unwrap_or(parts[2]);
+    let (second_part, frac_part) = match parts[2].split_once('.') {
+        Some((sec, frac)) => (sec, Some(frac)),
+        None => (parts[2], None),
+    };
+    if let Some(frac) = frac_part {
+        if frac.is_empty() || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!("invalid fractional second");
+        }
+    }
     let second = second_part.parse::<u32>().context("invalid second")?;
     if hour > 23 || minute > 59 || second > 60 {
         bail!("time out of range");

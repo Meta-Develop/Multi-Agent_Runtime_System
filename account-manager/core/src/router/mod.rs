@@ -11,7 +11,11 @@ use std::fmt;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::model::{ProviderQuotaList, QuotaListOutcome, QuotaSnapshot, RouteRule};
+use crate::model::{
+    ProviderQuotaList, QuotaListOutcome, QuotaSnapshot, ReasoningBudgetConfig, RouteRule,
+};
+
+pub const MAX_REASONING_BUDGET_TOKENS: u64 = 1_000_000;
 
 /// Non-secret account identity attached to a relay target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +35,8 @@ pub struct RouteSelection {
     /// The relay may use it when an observed rate-limit response has no usable
     /// `Retry-After` value.
     pub quota_resets_at: Option<OffsetDateTime>,
+    /// Optional per-route reasoning override attached to the selected rule (FR-9).
+    pub reasoning_budget: Option<ReasoningBudgetConfig>,
 }
 
 /// Public rule field names for secret-free validation errors.
@@ -40,6 +46,7 @@ pub enum RouteRuleField {
     ProviderId,
     TargetModel,
     MaxUtilization,
+    ReasoningBudget,
 }
 
 /// Routing failures contain positions and categories, never submitted values.
@@ -101,6 +108,7 @@ impl RouteRuleField {
             Self::ProviderId => "provider id",
             Self::TargetModel => "target model",
             Self::MaxUtilization => "quota ceiling",
+            Self::ReasoningBudget => "reasoning budget",
         }
     }
 }
@@ -165,6 +173,7 @@ impl RouterState {
                 account_id: account.account_id.clone(),
                 target_model: rule.target_model.clone(),
                 quota_resets_at: quota.and_then(|quota| quota.resets_at),
+                reasoning_budget: rule.reasoning_budget.clone(),
             });
         }
 
@@ -230,8 +239,26 @@ pub fn validate_rules(rules: &[RouteRule]) -> Result<(), RouteError> {
                 field: RouteRuleField::MaxUtilization,
             });
         }
+        if let Some(budget) = &rule.reasoning_budget {
+            if !reasoning_budget_is_valid(budget) {
+                return Err(RouteError::InvalidRule {
+                    rule_index,
+                    field: RouteRuleField::ReasoningBudget,
+                });
+            }
+        }
     }
     Ok(())
+}
+
+/// Validate a user-authored reasoning budget configuration (FR-9).
+pub fn reasoning_budget_is_valid(config: &ReasoningBudgetConfig) -> bool {
+    match config {
+        ReasoningBudgetConfig::Effort { .. } => true,
+        ReasoningBudgetConfig::BudgetTokens { budget_tokens } => {
+            *budget_tokens <= MAX_REASONING_BUDGET_TOKENS
+        }
+    }
 }
 
 fn valid_pattern(pattern: &str) -> bool {
@@ -298,7 +325,8 @@ fn applicable_quota(
         .snapshots
         .iter()
         .filter(|snapshot| {
-            snapshot.account_id == account_id
+            !crate::quota_cache::snapshot_is_expired_at(snapshot, now)
+                && snapshot.account_id == account_id
                 && snapshot
                     .model
                     .as_deref()

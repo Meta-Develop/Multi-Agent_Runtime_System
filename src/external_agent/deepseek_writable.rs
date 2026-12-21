@@ -1,7 +1,7 @@
 //! Temporary admission for one explicitly authorized qualification Worker.
 //! No static capability, serialized receipt, or operator flag grants this route.
 use super::*;
-use crate::runtime_adapter::{deepseek, RuntimeCapabilities, WorkspaceWritability};
+use crate::runtime_adapter::{deepseek, RuntimeCapabilities};
 
 const REFUSAL: &str = "writable_deepseek_qualification_boundary_refused";
 
@@ -118,10 +118,7 @@ pub(super) fn selected_capabilities(
         bail!("{REFUSAL}: selected executable, model, effort, workspace or assignment drifted");
     }
     contract(spec)?;
-    Ok(RuntimeCapabilities {
-        writable_workspace: WorkspaceWritability::Partial,
-        ..RuntimeCapabilities::DEEPSEEK_HEADLESS_READ_ONLY
-    })
+    Ok(RuntimeCapabilities::DEEPSEEK_WRITABLE_QUALIFICATION)
 }
 
 pub(super) fn verified_capabilities(spec: &ExternalAgentCommand) -> Result<RuntimeCapabilities> {

@@ -67,8 +67,10 @@ macro_rules! label_id {
     };
 }
 
-label_id!(/// Stable identity of one derived operator label.
-    OperatorLabelId);
+label_id!(
+    /// Stable identity of one derived operator label.
+    OperatorLabelId
+);
 
 /// Phase-1 signals scale with compute (zero operator attention). Phase-2
 /// signals are only meaningful when [`OperatorLabel::attention_observed`].

@@ -397,6 +397,7 @@ pub fn evaluate_supervisor_selection_preflight(
         }
     }
     let mut diagnostics = Vec::new();
+    let mut selected_worker_runtime: Option<String> = None;
     for role in roles {
         let request = requested(plan, role, runtime);
         let Some(entry) = frozen.roles.get(&role) else {
@@ -448,7 +449,20 @@ pub fn evaluate_supervisor_selection_preflight(
                 continue;
             }
         }
-        diagnostics.push(evaluate(role, None, request, &entry));
+        if role == AgentRole::Auditor && entry.input.signals.review_author_runtime.is_none() {
+            entry.input.signals.review_author_runtime = selected_worker_runtime.clone();
+        }
+        let diagnostic = evaluate(role, None, request, &entry);
+        if role == AgentRole::Worker {
+            if let Some(choice) = diagnostic
+                .decision
+                .as_ref()
+                .and_then(|decision| decision.choice.as_ref())
+            {
+                selected_worker_runtime = Some(choice.candidate.runtime.clone());
+            }
+        }
+        diagnostics.push(diagnostic);
     }
     if plan.review_lenses != default_supervisor_review_lenses() {
         for lens in &plan.review_lenses {

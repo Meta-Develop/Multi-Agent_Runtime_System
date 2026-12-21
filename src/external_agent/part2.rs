@@ -346,20 +346,30 @@ fn run_fixed_version_probe(
     let stdout = output.stdout.summarize_chars(4096).text;
     let stderr = output.stderr.summarize_chars(4096).text;
     let version_text = format!("{stdout}\n{stderr}");
-    let parsed = if executable == EnvironmentExecutable::Codex {
-        parse_codex_version(&version_text)
-            .map(|(major, minor, patch)| EnvironmentVersion::new(major, minor, patch))
+    let (version, raw_version) = if executable == EnvironmentExecutable::Codex {
+        let (version, raw) =
+            parse_codex_version_with_raw(&version_text).ok_or_else(|| EnvironmentProbeFailure {
+                category: EnvironmentFailureCategory::ProbeFailed,
+                summary: format!(
+                    "{} version preflight returned an unknown version",
+                    executable.program_name()
+                ),
+                timed_out: false,
+            })?;
+        (version, Some(raw))
     } else {
-        parse_environment_version(executable, &version_text)
+        let version = parse_environment_version(executable, &version_text).ok_or_else(|| {
+            EnvironmentProbeFailure {
+                category: EnvironmentFailureCategory::ProbeFailed,
+                summary: format!(
+                    "{} version preflight returned an unknown version",
+                    executable.program_name()
+                ),
+                timed_out: false,
+            }
+        })?;
+        (version, None)
     };
-    let version = parsed.ok_or_else(|| EnvironmentProbeFailure {
-        category: EnvironmentFailureCategory::ProbeFailed,
-        summary: format!(
-            "{} version preflight returned an unknown version",
-            executable.program_name()
-        ),
-        timed_out: false,
-    })?;
     let SideEffectConfinementEvidence::Verified(verified_confinement) = output.side_effects else {
         return Err(EnvironmentProbeFailure {
             category: EnvironmentFailureCategory::SandboxUnavailable,
@@ -372,6 +382,7 @@ fn run_fixed_version_probe(
     };
     Ok(EnvironmentVersionProbe {
         version,
+        raw_version,
         verified_confinement,
     })
 }
@@ -480,7 +491,10 @@ const fn external_sandbox_requirement(
         | ExternalAgentInvocation::ClaudeConsultant
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
-        | ExternalAgentInvocation::Vibe => EnvironmentSandboxCapability::VerifiedExternalCodex,
+        | ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity => {
+            EnvironmentSandboxCapability::VerifiedExternalCodex
+        }
     };
     EnvironmentRequirement::sandbox(capability)
 }
@@ -623,7 +637,7 @@ pub(crate) fn extend_common_runtime_environment_with_assignment_messaging(
     let pairs = launch
         .environment_for(&identity.run_id, &identity.task_id)
         .context("assignment messaging launch binding refused for lifecycle identity")?;
-    if spec.codex_managed_readonly_route_active() {
+    if spec.codex_managed_readonly_route_active() || spec.is_captured_envelope_managed_parent() {
         return Ok(());
     }
     for (key, value) in pairs {
@@ -653,7 +667,7 @@ pub(crate) fn assignment_messaging_launch_environment_overlay(
     let pairs = launch
         .environment_for(&identity.run_id, &identity.task_id)
         .context("assignment messaging launch binding refused for lifecycle identity")?;
-    if spec.codex_managed_readonly_route_active() {
+    if spec.codex_managed_readonly_route_active() || spec.is_captured_envelope_managed_parent() {
         return Ok(BTreeMap::new());
     }
     let mut overlay = BTreeMap::new();
@@ -808,11 +822,27 @@ fn parse_environment_version(
     )
 }
 
+fn parse_codex_version_with_raw(text: &str) -> Option<(EnvironmentVersion, String)> {
+    let mut matches = text.lines().filter_map(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let prefix = ["codex-cli ", "codex "]
+            .iter()
+            .find(|prefix| lower.starts_with(**prefix))?;
+        let version_word = trimmed[prefix.len()..].split_whitespace().next()?;
+        let version = parse_version_candidate(version_word)?;
+        let raw = version_word
+            .trim_start_matches('v')
+            .trim_start_matches('V')
+            .to_string();
+        Some((version, raw))
+    });
+    let matched = matches.next()?;
+    matches.next().is_none().then_some(matched)
+}
+
 fn parse_codex_version(text: &str) -> Option<(u64, u64, u64)> {
-    let version = unique_version_candidate(
-        text.lines()
-            .filter_map(|line| parse_prefixed_version(line, &["codex-cli ", "codex "])),
-    )?;
+    let (version, _) = parse_codex_version_with_raw(text)?;
     Some((version.major, version.minor, version.patch))
 }
 
@@ -1530,6 +1560,11 @@ fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCa
         slugs.push(slug.to_string());
     }
     let mut catalog = CodexRuntimeModelCatalog::from_slugs(slugs)?;
+    catalog.client_version = object
+        .get("client_version")
+        .and_then(serde_json::Value::as_str)
+        .filter(|raw| !raw.contains(';') && !raw.bytes().any(|b| b.is_ascii_whitespace()))
+        .map(ToString::to_string);
     for model in models {
         let slug = model["slug"]
             .as_str()
@@ -1551,7 +1586,15 @@ fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCa
                         .context("reasoning level must have a string effort")?;
                     if !matches!(
                         effort,
-                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                        "none"
+                            | "minimal"
+                            | "low"
+                            | "medium"
+                            | "high"
+                            | "xhigh"
+                            | "max"
+                            | "ultra"
+                            | "persistent"
                     ) || !efforts.insert(effort.to_string())
                     {
                         bail!("unsupported or duplicate advertised reasoning effort");
@@ -1657,6 +1700,16 @@ mod catalog_effort_tests {
                 .as_deref(),
             Some("low")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parser_accepts_persistent_effort_and_rejects_duplicates_or_unknown() -> Result<()> {
+        let catalog = parse_codex_runtime_model_catalog(br#"{"models":[{"slug":"catalog-model","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"persistent"}],"default_reasoning_level":"medium"}]}"#)?;
+        assert!(catalog.supports_effort("catalog-model", "persistent"));
+        assert!(catalog.supports_effort("catalog-model", "medium"));
+        assert!(parse_codex_runtime_model_catalog(br#"{"models":[{"slug":"catalog-model","supported_reasoning_levels":[{"effort":"persistent"},{"effort":"persistent"}],"default_reasoning_level":"persistent"}]}"#).is_err());
+        assert!(parse_codex_runtime_model_catalog(br#"{"models":[{"slug":"catalog-model","supported_reasoning_levels":[{"effort":"bogus"}],"default_reasoning_level":"bogus"}]}"#).is_err());
         Ok(())
     }
 
@@ -2162,7 +2215,10 @@ fn executable_ancestor_permission_decision(
     }
 }
 
-fn validate_external_program_identity(path: &Path, _require_root_owned: bool) -> Result<()> {
+pub(crate) fn validate_external_program_identity(
+    path: &Path,
+    _require_root_owned: bool,
+) -> Result<()> {
     validate_packaged_runtime_visibility(path)?;
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
@@ -7100,7 +7156,7 @@ impl ExternalProviderProfile {
                     Self::Grok(ExternalGrokProfile::read_write(&spec.cwd))
                 }
                 (ExternalAgentInvocation::ClaudeCode, WorkspaceAccess::ReadOnly, _)
-                    if spec.uses_live_claude_managed_worker_budget() =>
+                    if spec.uses_live_claude_managed_oauth() =>
                 {
                     Self::Claude(ExternalClaudeProfile::read_only(
                         &spec.cwd,
@@ -7146,9 +7202,18 @@ impl ExternalProviderProfile {
                     Self::Cursor(ExternalCursorProfile::read_write(&spec.cwd))
                 }
                 (ExternalAgentInvocation::Vibe, WorkspaceAccess::ReadOnly, _) => {
-                    bail!(
-                        "Vibe execution is admitted only for the writable execution-phase non-delegating terminal Worker"
-                    );
+                    let config = spec
+                        .runtime_adapter
+                        .as_ref()
+                        .context("read-only Vibe requires an adapter configuration")?;
+                    config.vibe_read_only_launch_contract(&LaunchContext {
+                        prompt: &spec.prompt,
+                        model: spec.model.as_deref(),
+                        effort: spec.reasoning_effort.as_deref(),
+                        cwd: &spec.cwd,
+                        output: &spec.output_last_message,
+                    })?;
+                    Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
                 }
                 (ExternalAgentInvocation::Vibe, WorkspaceAccess::ReadWrite, None) => {
                     bail!(
@@ -7319,7 +7384,8 @@ fn external_side_effect_profile_with_claude_relay(
         | ExternalAgentInvocation::ClaudeCode
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
-        | ExternalAgentInvocation::Vibe => {
+        | ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity => {
             let mut profile = ExternalProviderProfile::for_command(spec, claude)?;
             let state = external_control_state_binding(&spec.cwd)?;
             if protected_controls.worker_memory_max_bytes.is_some()
@@ -7535,7 +7601,7 @@ fn external_side_effect_profile_with_claude_relay(
                 for root in CLAUDE_NATIVE_POLICY_HIDDEN_ROOTS {
                     profile = profile.with_hidden_root(root);
                 }
-                if spec.uses_live_claude_managed_worker_budget() {
+                if spec.uses_live_claude_managed_oauth() {
                     let child_config_home = claude
                         .child_config_home
                         .context("managed Claude OAuth launch has no isolated child config home")?;
@@ -8361,6 +8427,28 @@ impl CredentialRedactor {
         Ok(Self { patterns })
     }
 
+    pub(super) fn with_vibe_oidc_tokens(mut self, tokens: &[String]) -> Result<Self> {
+        for value in tokens {
+            add_credential_pattern(&mut self.patterns, value.as_bytes())?;
+            if let Ok(quoted) = serde_json::to_string(value) {
+                if let Some(escaped) = quoted
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                {
+                    add_credential_pattern(&mut self.patterns, escaped.as_bytes())?;
+                    let nested = serde_json::to_string(escaped)?;
+                    add_credential_pattern(
+                        &mut self.patterns,
+                        &nested.as_bytes()[1..nested.len() - 1],
+                    )?;
+                }
+            }
+        }
+        self.patterns
+            .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        Ok(self)
+    }
+
     fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         self.patterns
             .iter()
@@ -8571,7 +8659,8 @@ fn command_argv_with_controls_and_service_tier_input(
         | ExternalAgentInvocation::ClaudeCode
         | ExternalAgentInvocation::GeminiCli
         | ExternalAgentInvocation::DeepSeek
-        | ExternalAgentInvocation::Vibe => runtime_adapter_argv(spec),
+        | ExternalAgentInvocation::Vibe
+        | ExternalAgentInvocation::Antigravity => runtime_adapter_argv(spec),
     }
 }
 
@@ -8613,9 +8702,20 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
             ExternalAgentInvocation::GeminiCli => RuntimeId::GeminiCli,
             ExternalAgentInvocation::DeepSeek => RuntimeId::DeepSeek,
             ExternalAgentInvocation::Vibe => RuntimeId::Vibe,
+            ExternalAgentInvocation::Antigravity => RuntimeId::Antigravity,
             _ => RuntimeId::Codex,
         })
     });
+    if spec.invocation == ExternalAgentInvocation::Antigravity {
+        match spec.workspace_access {
+            WorkspaceAccess::ReadOnly => {
+                config.validate_immutable_antigravity_read_only_descriptor()?
+            }
+            WorkspaceAccess::ReadWrite => {
+                config.validate_immutable_antigravity_writable_descriptor()?
+            }
+        }
+    }
     // Vibe renders its private export directory through the immutable
     // {vibe_output_dir} placeholder: the renderer derives it from the staged
     // output leaf, so the context carries the staged leaf itself.
@@ -8651,12 +8751,13 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
     } else {
         let mut argv = config.render_os_argv(&context)?;
         if spec.invocation == ExternalAgentInvocation::ClaudeCode
-            && spec
+            && (spec
                 .claude_reservation_binding
                 .as_ref()
                 .is_some_and(|bound| {
                     bound.claude_managed_launch.auth_mode == ClaudeAuthMode::ManagedOAuth
                 })
+                || spec.uses_live_claude_read_only_managed_oauth())
         {
             let bare = argv
                 .iter()
@@ -8910,6 +9011,10 @@ fn codex_app_server_argv(
         "image_generation",
         "multi_agent",
         "goals",
+        // Under rootless systemd `PrivateDevices=yes`, `/dev/ptmx` cannot allocate PTYs
+        // (`unifiedExecStartup` fails in 0ms with ENOENT/out-of-pty); disabling `unified_exec`
+        // keeps `PrivateDevices=yes` intact while using non-PTY pipe execution.
+        "unified_exec",
     ] {
         argv.push(OsString::from("--disable"));
         argv.push(OsString::from(feature));
@@ -9100,6 +9205,19 @@ fn codex_filesystem_permissions(
             path_permissions.insert(path.to_string(), "write");
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Under rootless systemd `ProtectKernelTunables=yes` / `ProtectKernelLogs=yes`,
+        // overmounts on `/proc/sys` and `/proc/kmsg` prevent inner `bwrap` from mounting
+        // a fresh procfs (`EPERM`), causing Codex's `:minimal` profile to omit `/proc`.
+        // Bind-mounting the already-hardened outer `/proc` read-only preserves all outer
+        // systemd kernel/log restrictions while keeping `/proc/self/{fd,fdinfo,exe}`
+        // available to `mars supervise journal-append` and Linux tools.
+        path_permissions.retain(|path, access| {
+            !(*access == "write" && (path == "/proc" || path.starts_with("/proc/")))
+        });
+        path_permissions.insert("/proc".to_string(), "read");
+    }
     if let Some(path) = &controls.codex_private_credential_path {
         path_permissions.insert(path.clone(), "deny");
     }
@@ -9255,7 +9373,7 @@ fn external_environment_for_command(
         spec.codex_run_account_binding.as_ref(),
         Some(CodexRunAccountBinding::Selected(_))
     );
-    let allow_claude_bare_api_key = !spec.uses_live_claude_managed_worker_budget();
+    let allow_claude_bare_api_key = !spec.uses_live_claude_managed_oauth();
     let mut environment = if selected_codex {
         allowed_env_with_selected_codex(
             spec.invocation,
@@ -9940,7 +10058,8 @@ mod selected_codex_auth_tests {
             return Ok(());
         }
         const CHILD_MARKER: &str = "MARS_SYNTHETIC_CODEX_AUTH_CHILD";
-        const SELECTED: &[u8] = b"FAKE-selected-managed-auth";
+        const SELECTED: &[u8] =
+            br#"{"tokens":{"access_token":"FAKE-selected-managed-auth","account_id":"acct-work"}}"#;
         const AMBIENT: &[u8] = b"FAKE-conflicting-codex-auth";
         const HOME_AUTH: &[u8] = b"FAKE-conflicting-home-auth";
         if env::var_os(CHILD_MARKER).is_none() {
@@ -10052,11 +10171,16 @@ mod selected_codex_auth_tests {
             }
         }
         let account = registry.complete(CODEX_CLI_PROVIDER_ID, "work")?;
+        let managed_home = coding_agent_manager_lib::providers::managed_account_dir(
+            dirs.data_dir(),
+            CODEX_CLI_PROVIDER_ID,
+            "work",
+        );
+        write_synthetic_auth(&managed_home, SELECTED)?;
         let adapter = coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter::default()
             .with_data_dir(dirs.data_dir());
         let declaration = coding_agent_manager_lib::providers::launch_spec_for(&adapter, &account)?;
-        let managed_home = PathBuf::from(&declaration.plain_environment()[0].1);
-        write_synthetic_auth(&managed_home, SELECTED)?;
+        assert_eq!(PathBuf::from(&declaration.plain_environment()[0].1), managed_home);
         let auth = ValidatedCodexAuth::load_for_command(&spec)?.context("managed auth capture")?;
         assert_eq!(auth.path, managed_home.join("auth.json"));
         assert_eq!(auth.bytes, SELECTED);
@@ -10607,5 +10731,34 @@ mod output_summary_tests {
         assert!(summary.text.starts_with('\u{3042}'));
         assert!(summary.text.ends_with('\u{3042}'));
         assert!(summary.truncated);
+    }
+
+    #[test]
+    fn codex_version_raw_token_ignores_unrelated_warning_versions_and_rejects_prerelease_below_floor(
+    ) {
+        let output = "warning: helper 99.98.97\ncodex-cli 0.177.0-rc.1\n";
+        let (version, raw) = parse_codex_version_with_raw(output).expect("matched codex-cli line");
+        assert_eq!(version, EnvironmentVersion::new(0, 177, 0));
+        assert_eq!(raw, "0.177.0-rc.1");
+        assert_eq!(
+            crate::selection::runtime_model_policy::check_cli_version_for_model(
+                "codex",
+                "gpt-6.3-astra",
+                &raw
+            ),
+            Err("0.177.0")
+        );
+
+        let stable = "warning: helper 0.1.0\ncodex-cli 0.179.0+001\n";
+        let (_, stable_raw) = parse_codex_version_with_raw(stable).expect("matched stable line");
+        assert_eq!(stable_raw, "0.179.0+001");
+        assert_eq!(
+            crate::selection::runtime_model_policy::check_cli_version_for_model(
+                "codex",
+                "gpt-6.3-astra",
+                &stable_raw
+            ),
+            Ok(())
+        );
     }
 }

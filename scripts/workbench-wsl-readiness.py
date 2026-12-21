@@ -510,7 +510,8 @@ def inspect_doctor(host, physical, env, repo):
         return unknown
 
 
-def probe(host, repo=None):
+def probe(host, repo=None, guest_kind="wsl"):
+    if guest_kind not in ("wsl", "lima"): raise ValueError("guest_kind")
     if host.platform() != "linux" or host.uid() == ADMIN_UID or host.uid() != host.euid():
         raise Refusal("operator_required")
     uid = host.uid()
@@ -537,10 +538,8 @@ def probe(host, repo=None):
     recommended = recommend(candidates)
     storage_repo = repo if clean_path(repo) else home
     diagnostics = inspect_doctor(host, recommended, env, storage_repo)
-    missing = [name for name, ok in (("wsl_conf_systemd", systemd),
-                                     ("systemd_user_manager", manager),
-                                     ("linger", linger),
-                                     ("runtime_dir_private", runtime)) if not ok]
+    checks = (("wsl_conf_systemd", systemd),) if guest_kind == "wsl" else ()
+    missing = [n for n, ok in checks + (("systemd_user_manager", manager), ("linger", linger), ("runtime_dir_private", runtime)) if not ok]
     missing += [name for name, ok in tools.items() if not ok]
     if recommended is None:
         missing.append("mars")
@@ -567,14 +566,14 @@ def probe(host, repo=None):
 
 
 def main(host=None, stdout=None, repo=None, stdin=None):
-    stdout = stdout or sys.stdout
+    stdout, guest_kind = stdout or sys.stdout, "wsl"
     try:
         if stdin is not None:
-            request = json_object(stdin.read(MAX_REQUEST + 1) or b"{}", MAX_REQUEST)
-            repo = request.get("repo")
-            if repo is not None and not clean_path(repo):
-                raise ValueError("Invalid repository path")
-        envelope, code = {"version": 1, "ok": True, "result": probe(host or Host(), repo)}, 0
+            req = json_object(stdin.read(MAX_REQUEST + 1) or b"{}", MAX_REQUEST)
+            repo, guest_kind = req.get("repo"), req.get("guest_kind", "wsl")
+            if (repo is not None and not clean_path(repo)) or type(guest_kind) is not str or guest_kind not in ("wsl", "lima"):
+                raise ValueError("request")
+        envelope, code = {"version": 1, "ok": True, "result": probe(host or Host(), repo, guest_kind)}, 0
     except Refusal as error:
         envelope, code = {"version": 1, "ok": False, "error": {"code": error.code}}, 1
     except (OSError, KeyError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
