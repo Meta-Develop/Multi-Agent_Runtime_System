@@ -963,21 +963,21 @@ second Linux host with `--ssh-trust`. That executor is candidate-only and not
 qualified. See [Supervised SSH qualification](supervised-ssh.md). A native macOS
 coordinator rejects the option.
 
-### Scripted Lima helpers (`scripts/mars-macos-setup.py` and `scripts/mars-macos-run.py`)
+### Scripted Lima helpers (`scripts/macos/mars-macos-setup.py` and `scripts/macos/mars-macos-run.py`)
 
 For standalone macOS users who want a repeatable Lima Linux setup without running
 every shell step by hand, this repository provides two stdlib-only Python 3.9+
-helpers mirroring the Windows WSL2 scripts (`scripts/mars-wsl-bootstrap.py` and
-`scripts/mars-wsl-run.py`):
+helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` and
+`scripts/wsl/mars-wsl-run.py`):
 
-- `python3 scripts/mars-macos-setup.py --plan|--check|--apply --vm mars-linux`
+- `python3 scripts/macos/mars-macos-setup.py --plan|--check|--apply --vm mars-linux`
   generates an isolated Lima VM config (`mounts: []`, `ssh.forwardAgent: false`),
   records ownership in `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`,
   enables non-root systemd user lingering, installs Linux prerequisites, verifies
   guest-local persistent filesystems (`ext4`/`xfs`/`btrfs`), builds a
   source-revision-bound `mars` binary using the committed `rust-toolchain.toml`
   channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
-- `python3 scripts/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
+- `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before
   launching `mars` inside a delegated `systemd-run --user --scope` unit. Child

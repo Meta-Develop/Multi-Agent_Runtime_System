@@ -21,7 +21,7 @@ import zipfile
 import zipimport
 
 
-SCRIPTS = Path(__file__).absolute().parents[1]
+SCRIPTS = Path(__file__).absolute().parents[1] / "workbench"
 
 
 def load(name, filename):

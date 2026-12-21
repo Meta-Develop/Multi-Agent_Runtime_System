@@ -11,7 +11,7 @@ From the repository root, run:
 ```bash
 cargo audit --deny warnings
 cargo deny --locked check -D warnings advisories bans licenses sources
-python3 scripts/check_desktop_supply_chain.py
+python3 scripts/ci/check_desktop_supply_chain.py
 ```
 
 Use the repository-pinned Nix development shell for the tools. The last command
@@ -70,4 +70,4 @@ version duplicate allowances with their immediate dependency paths and removal
 conditions. The policy still rejects new unreviewed duplicates and licenses.
 
 The encrypted credential format and DH-encrypted Secret Service configuration
-are unchanged. `scripts/check_keyring_crypto.py` continues to check both graphs.
+are unchanged. `scripts/ci/check_keyring_crypto.py` continues to check both graphs.

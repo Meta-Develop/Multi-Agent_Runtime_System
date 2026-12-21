@@ -55,7 +55,7 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts -p test_linux_ci_library_shards.py
 
       - name: Check tracked path portability
-        run: python3 scripts/check_repository_portability.py
+        run: python3 scripts/ci/check_repository_portability.py
 
   scope-ui:
     name: Scope UI tests and embedded HTML
@@ -686,7 +686,7 @@ jobs:
         shell: bash
         run: |
           helper_out="$(cd "$RUNNER_TEMP" && pwd -P)/darwin-vm-helper"
-          bash scripts/build-darwin-vm-helper.sh \
+          bash scripts/darwin-vm/build-darwin-vm-helper.sh \
             --arch "$(uname -m)" \
             --out-dir "$helper_out" \
             --signing-mode adhoc \

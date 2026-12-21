@@ -22,7 +22,7 @@ is pinned into the state domain and every observation; changing it invalidates
 old state. There is no guessed Windows/WSL/SSH path mapping. A different project
 or an absent mapping reports an explicit refusal.
 
-The producer is now present: `scripts/workbench-session.py`. Its read-only
+The producer is now present: `scripts/workbench/workbench-session.py`. Its read-only
 command is the existing:
 
 ```

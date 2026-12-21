@@ -5,8 +5,8 @@ use super::{check, Check, Status};
 use crate::build_identity::{ExecutableBuildIdentity, SourceState};
 use serde::Deserialize;
 
-const SETUP: &str = "run scripts/mars-wsl-setup.ps1 -Check -Distro <name>; use its explicit setup mode or mars-wsl-bootstrap.py to repair prerequisites";
-const SELECT: &str = "prepare WSL2 with scripts/mars-wsl-setup.ps1; select it with MARS_WSL_DISTRO (otherwise the WSL default is used); start it explicitly, then rerun doctor";
+const SETUP: &str = "run scripts/wsl/mars-wsl-setup.ps1 -Check -Distro <name>; use its explicit setup mode or mars-wsl-bootstrap.py to repair prerequisites";
+const SELECT: &str = "prepare WSL2 with scripts/wsl/mars-wsl-setup.ps1; select it with MARS_WSL_DISTRO (otherwise the WSL default is used); start it explicitly, then rerun doctor";
 const QUALIFY: &str = "run Linux mars doctor inside a delegated systemd user service, then launch supervised runs through the qualified WSL2 route";
 const ROOT_BUDGET_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const INVENTORY_MAX_ENTRIES: u64 = 4096;
@@ -522,7 +522,7 @@ fn evaluate_windows_wsl_route(
     });
     let native_version = &native_build.package_version;
     let id = "wsl_mars_version";
-    let build_remedy = "install matching clean Windows and Linux mars builds using scripts/mars-wsl-setup.ps1 for the guest; rerun doctor and qualify the guest launch";
+    let build_remedy = "install matching clean Windows and Linux mars builds using scripts/wsl/mars-wsl-setup.ps1 for the guest; rerun doctor and qualify the guest launch";
     checks.push(match guest.map(|g| &g.mars) {
         _ if native_build.source_state != SourceState::Clean || native_build.source_revision.is_none() => check(
             id, Status::Fail,

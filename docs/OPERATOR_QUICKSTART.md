@@ -86,15 +86,15 @@ and qualify the intended guest account/runtime separately, using its supported
 login workflow. Do not copy Windows credentials into WSL2.
 
 From the checkout on Windows, inspect native host status with `mars doctor`
-and WSL2 prerequisites with `scripts/mars-wsl-setup.ps1`. Current `main` also
-provides prerequisite inspection through `scripts/workbench-wsl-readiness.py`;
-`scripts/mars-wsl-run.py` checks version parity and launches inside WSL2.
+and WSL2 prerequisites with `scripts/wsl/mars-wsl-setup.ps1`. Current `main` also
+provides prerequisite inspection through `scripts/workbench/workbench-wsl-readiness.py`;
+`scripts/wsl/mars-wsl-run.py` checks version parity and launches inside WSL2.
 Native Windows `mars doctor` reports Windows host status. Its WSL2 route
 diagnostics are added separately in PR #1165 (Ref #1116).
 
 ```powershell
 mars doctor --repo 'C:\projects\example' --json
-powershell -NoProfile -File scripts/mars-wsl-setup.ps1 -Distro ExampleLinux -Check -Repo /mnt/c/projects/example -Json
+powershell -NoProfile -File scripts/wsl/mars-wsl-setup.ps1 -Distro ExampleLinux -Check -Repo /mnt/c/projects/example -Json
 ```
 
 The setup check only inspects an already running distribution; a stopped guest
@@ -103,7 +103,7 @@ are missing, review the setup helper's installation inputs and explicitly use
 `-Apply` instead of `-Check`. Apply may enable systemd/linger, install packages
 and terminate/restart the selected distro: first stop its active work. WSL
 installation, first-user setup and any Windows reboot are separate operator
-steps. Inside WSL2, `python3 /path/to/checkout/scripts/mars-wsl-bootstrap.py
+steps. Inside WSL2, `python3 /path/to/checkout/scripts/wsl/mars-wsl-bootstrap.py
 --check --repo /mnt/c/projects/example` provides the same prerequisite inspection
 as the ordinary user. Readiness alone does not qualify a live supervised run.
 
@@ -111,8 +111,8 @@ Use the Windows launcher to review an offline plan, then execute diagnostics:
 
 ```powershell
 $route = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example')
-python scripts/mars-wsl-run.py @route --plan -- doctor --repo . --json
-python scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
+python scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
+python scripts/wsl/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ```
 
 Plans print a provisional argument array as JSON without starting WSL or probing
@@ -143,9 +143,9 @@ config, account/catalog and trusted executable checks. Set `$goal`, `$config`,
 ```powershell
 $external = $route + @('--state-dir', $state)
 $launch = @('run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
-python scripts/mars-wsl-run.py @external --plan -- @launch
-python scripts/mars-wsl-run.py @external --execute -- @launch
-python scripts/mars-wsl-run.py @external --execute -- collect windows-wsl-example-1 --repo . --json
+python scripts/wsl/mars-wsl-run.py @external --plan -- @launch
+python scripts/wsl/mars-wsl-run.py @external --execute -- @launch
+python scripts/wsl/mars-wsl-run.py @external --execute -- collect windows-wsl-example-1 --repo . --json
 ```
 
 The helper starts no visible console and closes child stdin. `run`
@@ -329,7 +329,7 @@ forwards the selector before the MARS subcommand:
 
 ```powershell
 $external = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example', '--state-dir', '/srv/mars-state/repositories')
-python scripts/mars-wsl-run.py @external --plan -- run --repo . --run-id external-example-1 --from-goal /mnt/c/projects/goals/example.md --machine-global-config /srv/mars-state/config/machine-global.json --machine-global-runtime-root-id runtime --json
+python scripts/wsl/mars-wsl-run.py @external --plan -- run --repo . --run-id external-example-1 --from-goal /mnt/c/projects/goals/example.md --machine-global-config /srv/mars-state/config/machine-global.json --machine-global-runtime-root-id runtime --json
 ```
 
 The wrapper's selector occurs once **before its `--` separator**. For
@@ -379,7 +379,7 @@ purge the persistent registration domain or machine-global claim/WAL history.
 
 ### Reproducible Option A / A' measurement
 
-Run `scripts/mars-wsl-benchmark.py` with Python 3.9+ inside Linux/WSL. Supply two
+Run `scripts/wsl/mars-wsl-benchmark.py` with Python 3.9+ inside Linux/WSL. Supply two
 existing, caller-owned mode-`0700` benchmark parents **outside every repository**:
 one on Windows DrvFs/9p, the other on a separately mounted ext4 filesystem.
 An ext4 directory in the distro root is refused. Use an approved disposable
@@ -393,12 +393,12 @@ After independently preparing those empty private parents and the lease, use
 literal paths for your own mount and report location:
 
 ```bash
-python3 /mnt/c/projects/MARS/scripts/mars-wsl-benchmark.py \
+python3 /mnt/c/projects/MARS/scripts/wsl/mars-wsl-benchmark.py \
   --drvfs-parent /mnt/d/benchmarks/mars-private \
   --ext4-parent /mnt/wsl/mars-cargo-UUID/benchmark-private \
   --files 256 --samples 5 --min-ratio 2 --min-saved-seconds 0.25
 # Review the offline JSON plan, then repeat with --execute:
-python3 /mnt/c/projects/MARS/scripts/mars-wsl-benchmark.py \
+python3 /mnt/c/projects/MARS/scripts/wsl/mars-wsl-benchmark.py \
   --drvfs-parent /mnt/d/benchmarks/mars-private \
   --ext4-parent /mnt/wsl/mars-cargo-UUID/benchmark-private \
   --files 256 --samples 5 --min-ratio 2 --min-saved-seconds 0.25 \
@@ -456,12 +456,12 @@ path, distro, and 1..512 GiB cap. For example, in PowerShell:
 
 ```powershell
 $scratch = @('--vhd-path', 'E:\scratch\cargo-target.vhdx', '--distro', 'ExampleLinux', '--max-size-gb', '32')
-python scripts/mars-wsl-scratch-vhd.py status @scratch --json
-python scripts/mars-wsl-scratch-vhd.py plan prepare @scratch
-python scripts/mars-wsl-scratch-vhd.py prepare @scratch
+python scripts/wsl/mars-wsl-scratch-vhd.py status @scratch --json
+python scripts/wsl/mars-wsl-scratch-vhd.py plan prepare @scratch
+python scripts/wsl/mars-wsl-scratch-vhd.py prepare @scratch
 # In an existing authorized administrator context, after reviewing the plan:
-python scripts/mars-wsl-scratch-vhd.py prepare @scratch --apply
-python scripts/mars-wsl-scratch-vhd.py attach @scratch --apply
+python scripts/wsl/mars-wsl-scratch-vhd.py prepare @scratch --apply
+python scripts/wsl/mars-wsl-scratch-vhd.py attach @scratch --apply
 ```
 
 `prepare` requires an existing parent directory, Windows Hyper-V PowerShell VHD
@@ -507,10 +507,10 @@ or job acquisition can leave this lease behind; investigate it before reuse.
 
 ```powershell
 # Stop all users, release their sentinels, and review each plan first:
-python scripts/mars-wsl-scratch-vhd.py detach @scratch
-python scripts/mars-wsl-scratch-vhd.py detach @scratch --apply
-python scripts/mars-wsl-scratch-vhd.py discard @scratch
-python scripts/mars-wsl-scratch-vhd.py discard @scratch --apply
+python scripts/wsl/mars-wsl-scratch-vhd.py detach @scratch
+python scripts/wsl/mars-wsl-scratch-vhd.py detach @scratch --apply
+python scripts/wsl/mars-wsl-scratch-vhd.py discard @scratch
+python scripts/wsl/mars-wsl-scratch-vhd.py discard @scratch --apply
 ```
 
 `status` reads file/allocated bytes versus the cap, marker/lease state, and
@@ -1166,10 +1166,10 @@ The report path is the same
 `<repo>/.mars/o2/runs/<run-id>/reports/supervisor-final.json` path as Codex.
 
 The example [`examples/supervise/mixed-codex-grok-plan.json`](../examples/supervise/mixed-codex-grok-plan.json)
-and executable [`scripts/run-mixed-codex-grok.sh`](../scripts/run-mixed-codex-grok.sh)
+and executable [`scripts/operator/run-mixed-codex-grok.sh`](../scripts/operator/run-mixed-codex-grok.sh)
 use this contract for the exact README append task. Export `mars`, `repo`, `base`, `codex_executable`,
 `run_id`, and `OUT` together with the session and Grok variables above, then
-run `./scripts/run-mixed-codex-grok.sh` from the checkout root (Python 3 is required).
+run `./scripts/operator/run-mixed-codex-grok.sh` from the checkout root (Python 3 is required).
 The script first saves the non-spawning shared-state
 check to `$OUT/machine-global-status.json` and `$OUT/machine-global-status.stderr`,
 then copies the plan into a fresh directory under `$base`. It records the
@@ -1452,7 +1452,7 @@ All parent review lenses rejected the missing execution evidence. No shared
 config cleanup error appears in this capture. The older executable mismatch
 and config reserialization therefore do not explain this later timeout.
 
-The standalone diagnostic is [`scripts/diagnose-grok-launch.sh`](../scripts/diagnose-grok-launch.sh).
+The standalone diagnostic is [`scripts/operator/diagnose-grok-launch.sh`](../scripts/operator/diagnose-grok-launch.sh).
 Its R38 capture initially failed even `--help` with
 `No such file or directory`: `ProtectHome=tmpfs` hid its home-installed Grok
 executable. The existing diagnostic's exact executable bind fixes that separate

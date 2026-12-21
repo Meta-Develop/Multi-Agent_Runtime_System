@@ -15,10 +15,11 @@ const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[path = "support/fixture_git.rs"]
 mod fixture_git;
-const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/mars-worktree-guard.sh");
-const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/mars-worktree-guard-v3.sh");
+const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../src/worktree/assets/mars-worktree-guard.sh");
+const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] =
+    include_bytes!("../src/worktree/assets/mars-worktree-guard-v3.sh");
 const WORKTREE_GUARD_ASSET_PRIOR_INSTALL: &[u8] =
-    include_bytes!("../assets/worktree-guard-prior-install.sh");
+    include_bytes!("../src/worktree/assets/worktree-guard-prior-install.sh");
 const HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5: &str = r#"#!/usr/bin/env bash
 # human-authorship-guard dispatcher v5
 set -euo pipefail

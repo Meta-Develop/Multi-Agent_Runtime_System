@@ -4109,7 +4109,7 @@ fn assert_pricing_report_contracts(budget: &RunBudgetReport) {
     assert!(legacy.charges.is_empty());
     assert!(!legacy.cost_complete);
     let mut report: Value = serde_json::from_str(include_str!(
-        "../../../fixtures/schemas/supervisor-final-report-v1.valid.json"
+        "../../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
     ))
     .unwrap();
     report["run_budget"] = serde_json::to_value(budget).unwrap();

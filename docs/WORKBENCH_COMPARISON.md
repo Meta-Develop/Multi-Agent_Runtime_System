@@ -84,13 +84,13 @@ calls, credit purchases, launch, integration, deployment or publication.
 From the repository root, with an evidence directory outside evaluated checkouts:
 
 ```bash
-python3 scripts/workbench-evaluation.py --help
-python3 scripts/workbench-evaluation.py validate \
+python3 scripts/workbench/workbench-evaluation.py --help
+python3 scripts/workbench/workbench-evaluation.py validate \
   examples/workbench-evaluation-plan.json --repo .
 python3 -m unittest scripts.tests.test_workbench_evaluation -v
 
 # With no run indices this deliberately returns 1: all six cells are missing.
-python3 scripts/workbench-evaluation.py report \
+python3 scripts/workbench/workbench-evaluation.py report \
   examples/workbench-evaluation-plan.json --repo .
 ```
 
@@ -145,11 +145,11 @@ Before any task activity, capture the clean starting state for each arm. Use
 absolute paths for your own evidence location and evaluated checkout:
 
 ```bash
-python3 scripts/workbench-evaluation.py snapshot \
+python3 scripts/workbench/workbench-evaluation.py snapshot \
   examples/workbench-evaluation-plan.json --repo /path/to/mars-checkout \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-start.json
-python3 scripts/workbench-evaluation.py template \
+python3 scripts/workbench/workbench-evaluation.py template \
   examples/workbench-evaluation-plan.json --repo . \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-run.json
@@ -212,8 +212,8 @@ assertion count, LOC or a worker's self-review cannot replace acceptance.
 Create references without executing or sending the artifact:
 
 ```bash
-python3 scripts/workbench-evaluation.py hash /path/to/evidence/mars-start.json
-python3 scripts/workbench-evaluation.py hash /path/to/evidence/native-run.json
+python3 scripts/workbench/workbench-evaluation.py hash /path/to/evidence/mars-start.json
+python3 scripts/workbench/workbench-evaluation.py hash /path/to/evidence/native-run.json
 ```
 
 Copy the returned reference objects into the form. Relative reference paths are
@@ -235,10 +235,10 @@ manually authored snapshots; a hash is integrity evidence, not a signature.
 Seal a completed normalized form and report all indices, including failed ones:
 
 ```bash
-python3 scripts/workbench-evaluation.py record \
+python3 scripts/workbench/workbench-evaluation.py record \
   examples/workbench-evaluation-plan.json /path/to/evidence/mars-run.json \
   --repo /path/to/local-object-repository --output /path/to/evidence/mars-index.json
-python3 scripts/workbench-evaluation.py report \
+python3 scripts/workbench/workbench-evaluation.py report \
   examples/workbench-evaluation-plan.json /path/to/evidence/mars-index.json \
   /path/to/evidence/orca-index.json --repo /path/to/local-object-repository
 ```

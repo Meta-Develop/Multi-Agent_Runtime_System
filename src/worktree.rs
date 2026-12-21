@@ -62,17 +62,18 @@ use std::os::unix::fs::MetadataExt;
 
 const DEFAULT_BRANCH_PREFIX: &str = "mars";
 #[cfg(unix)]
-const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/mars-worktree-guard.sh");
+const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("worktree/assets/mars-worktree-guard.sh");
 #[cfg(unix)]
-const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/mars-worktree-guard-v3.sh");
+const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] =
+    include_bytes!("worktree/assets/mars-worktree-guard-v3.sh");
 #[cfg(unix)]
 // Exact payload shipped at b1cd7e560975753fc8dcf7e007cf03ffae77c0aa.
 const WORKTREE_GUARD_ASSET_PRIOR_INSTALL: &[u8] =
-    include_bytes!("../assets/worktree-guard-prior-install.sh");
+    include_bytes!("worktree/assets/worktree-guard-prior-install.sh");
 #[cfg(unix)]
 static WORKTREE_GUARD_ASSET_FOR_PRIOR_STATE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
-        include_str!("../assets/mars-worktree-guard.sh").replacen(
+        include_str!("worktree/assets/mars-worktree-guard.sh").replacen(
             "state_namespace=mars",
             "state_namespace=maco",
             1,

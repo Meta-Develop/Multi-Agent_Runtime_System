@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "workbench-evaluation.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "workbench" / "workbench-evaluation.py"
 SPEC = importlib.util.spec_from_file_location("workbench_evaluation", SCRIPT)
 WB = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WB)
@@ -355,7 +355,7 @@ class WorkbenchTests(unittest.TestCase):
             WB.checked_reference(WB.reference(source), self.root, "real")
 
     def test_repository_fixture_only_notice_cannot_support_real_evidence(self):
-        source = SCRIPT.parents[1] / "tests/fixtures/model_mix_evaluation/supervisor-final-execution-v2.json"
+        source = SCRIPT.parents[2] / "tests/fixtures/model_mix_evaluation/supervisor-final-execution-v2.json"
         ref = WB.reference(source)
         self.assertEqual(WB.checked_reference(ref, self.root, "fixture"), source)
         with self.assertRaisesRegex(ValueError, "fixture source"):

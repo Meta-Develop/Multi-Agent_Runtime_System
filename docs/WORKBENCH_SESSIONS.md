@@ -1,6 +1,6 @@
 # Persistent operator workbench sessions (P0)
 
-`scripts/workbench-session.py` is a Linux operator entry point. It reads **one
+`scripts/workbench/workbench-session.py` is a Linux operator entry point. It reads **one
 JSON object from stdin**, writes one JSON response to stdout, and exits. Reconnect
 by invoking it again with the same local configuration and state directory.
 The entrypoint is a single regular Python file using only the standard library.
@@ -58,10 +58,10 @@ Package maintainers can produce the reproducible artifact from a trusted MARS
 source checkout with:
 
 ```bash
-/usr/bin/python3 -I /trusted/mars/scripts/workbench-package.py /home/operator/downloads/mars-workbench.pyz
+/usr/bin/python3 -I /trusted/mars/scripts/workbench/workbench-package.py /home/operator/downloads/mars-workbench.pyz
 ```
 
-This is a build operation, not installation. `scripts/workbench-SOURCE.json`
+This is a build operation, not installation. `scripts/workbench/workbench-SOURCE.json`
 binds the **current combined service** by Git blob and SHA-256. The archive includes
 that manifest and `provenance.json`, with the actual entry/service/manifest digests.
 The older `3430b960ad9c4e2a1e4340a4bb9b401dde06257f` implementation is recorded only
@@ -257,7 +257,7 @@ not become a successful receipt. Status/list do not create scopes.
 Example configuration, using paths prepared by the operator:
 
 ```bash
-workbench=(python3 /opt/mars/scripts/workbench-session.py
+workbench=(python3 /opt/mars/scripts/workbench/workbench-session.py
   --repo /srv/operator/project
   --github-repo Example/Project
   --mars /opt/mars/bin/mars

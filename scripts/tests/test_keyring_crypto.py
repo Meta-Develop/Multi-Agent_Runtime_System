@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
-    "check_keyring_crypto", ROOT / "scripts/check_keyring_crypto.py"
+    "check_keyring_crypto", ROOT / "scripts/ci/check_keyring_crypto.py"
 )
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
@@ -117,7 +117,7 @@ class KeyringCryptoTests(unittest.TestCase):
 
     def test_supply_chain_ci_runs_the_real_feature_graph_check(self):
         workflow = (ROOT / ".github/workflows/supply-chain.yml").read_text()
-        self.assertIn("run: python3 scripts/check_keyring_crypto.py", workflow)
+        self.assertIn("run: python3 scripts/ci/check_keyring_crypto.py", workflow)
 
 
 if __name__ == "__main__":

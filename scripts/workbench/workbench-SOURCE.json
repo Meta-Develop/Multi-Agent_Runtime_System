@@ -1,7 +1,7 @@
 {
   "version": 1,
   "repository": "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator",
-  "path": "scripts/workbench-session.py",
+  "path": "scripts/workbench/workbench-session.py",
   "encoding": "UTF-8; CRLF normalized to LF",
   "git_blob": "7e19f5f2c158540cdfc976ca14e67365efec54d7",
   "sha256": "021e7a489b27f3265be5021f88284f8d9ee932afbc47d570f762c5d112c8ba10",

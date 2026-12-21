@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import check_repository_portability as portability
+from scripts.ci import check_repository_portability as portability
 
 
 def codes(paths: list[bytes]) -> list[str]:
@@ -125,7 +125,7 @@ class RawGitPathTests(unittest.TestCase):
         self.assertIn("b'directory/bad-\\xff-name'", rendered)
         self.assertNotIn("\ufffd", rendered)
 
-    @mock.patch("scripts.check_repository_portability.subprocess.run")
+    @mock.patch("scripts.ci.check_repository_portability.subprocess.run")
     def test_git_paths_are_requested_with_nul_delimiters(
         self, run: mock.Mock
     ) -> None:
@@ -144,7 +144,7 @@ class RawGitPathTests(unittest.TestCase):
         )
 
     @mock.patch.object(portability.sys, "platform", "linux")
-    @mock.patch("scripts.check_repository_portability.subprocess.run")
+    @mock.patch("scripts.ci.check_repository_portability.subprocess.run")
     def test_windows_worktree_pointer_is_translated_in_wsl(
         self, run: mock.Mock
     ) -> None:

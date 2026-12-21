@@ -271,7 +271,7 @@ that commit plus a `-dirty` suffix; the suffix is removed and the state stays
 `dirty`. Any other combination is `unknown` with an empty revision.
 
 The build script asks Cargo to rerun it when the package inputs (`src`, tests,
-benches, assets, schemas, docs, scripts, the manifest, the lockfile, the
+benches, schemas, docs, scripts, the manifest, the lockfile, the
 flake, and this build script) change, and when the git HEAD, index, or current
 branch ref changes. Git resolves those paths, including when `.git` is a
 linked-worktree gitfile. An incremental rebuild therefore re-probes a dirty
@@ -291,11 +291,11 @@ native-architecture Linux micro-VM per admitted invocation via Apple
 Phase 5v-a establishes the build, provenance, signing, and offline preflight
 contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProfile`):
 
-- **Linux guest image derivation (`nix/darwin-vm-image.nix`):** On Linux
+- **Linux guest image derivation (`packaging/darwin-vm/image.nix`):** On Linux
   systems (`aarch64-linux` and `x86_64-linux`), `flake.nix` exposes a
   separately evaluable `packages.<system>.darwin-vm-image` attribute. It uses
   the existing Linux `mars` closure, pinned `flake.lock`, and a separate
-  image-specific fileset (`nix/`, `packaging/`, lockfiles) so the default
+  image-specific fileset (`packaging/`, lockfiles) so the default
   `mars` package fileset, installed outputs, and Darwin evaluation remain
   independent of VM image and Xcode tooling. The derivation rejects dirty or
   unknown source identities, requires the real `kernel.configfile` with
@@ -306,7 +306,7 @@ contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProf
   ripgrep, and `bubblewrap`, and emits a clean-source `image-receipt.json` with
   license provenance.
 - **Dedicated Swift helper (`packaging/darwin-vm/Helper.swift`):** Built
-  outside Cargo via `scripts/build-darwin-vm-helper.sh` with a **macOS 12.0**
+  outside Cargo via `scripts/darwin-vm/build-darwin-vm-helper.sh` with a **macOS 12.0**
   deployment floor (`VZGenericPlatformConfiguration` and destructive VM stop)
   and `packaging/darwin-vm/Virtualization.entitlements`
   (`com.apple.security.virtualization=true` only; `com.apple.vm.networking` is
@@ -320,7 +320,7 @@ contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProf
   `--signing-mode developer-id` with Hardened Runtime, secure timestamps,
   notarization, and stapling (`ProductionHelperIdentity`).
 - **Release assembly and protected install root:**
-  `scripts/assemble-darwin-vm-release.sh` verifies a clean Git checkout and
+  `scripts/darwin-vm/assemble-darwin-vm-release.sh` verifies a clean Git checkout and
   requires Ed25519-authenticated native-builder receipt envelopes
   (`--builder-trust-roots` with distinct keys per builder role) for host `mars`
   (`--host-receipt`), the Swift helper (`--helper-receipt`), and the Linux

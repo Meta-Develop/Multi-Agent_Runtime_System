@@ -21,8 +21,8 @@
   "tasks": [
     {
       "id": "portability-json",
-      "prompt": "Add an optional --json output mode to scripts/check_repository_portability.py. Preserve default text output and exit codes (0 clean, 1 violations, 2 Git error). JSON must be one object with a violations array; each entry contains code, detail and safely escaped paths, including invalid UTF-8 bytes without replacement-character loss. Output ordering must remain deterministic. Add regression tests named JsonOutputTests.test_clean, test_violations and test_git_error. Use temporary local Git repositories or mocks; no network. Keep all existing tests passing and preserve repository source instructions.",
-      "scope": ["scripts/check_repository_portability.py", "scripts/tests/test_check_repository_portability.py"],
+      "prompt": "Add an optional --json output mode to scripts/ci/check_repository_portability.py. Preserve default text output and exit codes (0 clean, 1 violations, 2 Git error). JSON must be one object with a violations array; each entry contains code, detail and safely escaped paths, including invalid UTF-8 bytes without replacement-character loss. Output ordering must remain deterministic. Add regression tests named JsonOutputTests.test_clean, test_violations and test_git_error. Use temporary local Git repositories or mocks; no network. Keep all existing tests passing and preserve repository source instructions.",
+      "scope": ["scripts/ci/check_repository_portability.py", "scripts/tests/test_check_repository_portability.py"],
       "acceptance_tests": [
         {"id": "existing-and-new", "command": ["python3", "-m", "unittest", "scripts.tests.test_check_repository_portability"]},
         {"id": "new-json-contract", "command": ["python3", "-m", "unittest", "scripts.tests.test_check_repository_portability.JsonOutputTests.test_clean", "scripts.tests.test_check_repository_portability.JsonOutputTests.test_violations", "scripts.tests.test_check_repository_portability.JsonOutputTests.test_git_error"]}
@@ -31,12 +31,12 @@
     },
     {
       "id": "strict-version-core",
-      "prompt": "Fix Version.parse in scripts/check_desktop_lockfile.py so a numeric core with more than three dot-separated components is rejected with ValueError instead of silently truncating. Preserve existing one/two/three-component normalization, whitespace handling, build/prerelease suffix handling and caret semantics. Add VersionCoreTests.test_rejects_extra_components, test_normalization and test_caret_boundaries in scripts/tests/test_desktop_lockfile_sync.py with table-driven boundary coverage. Do not change dependency requirements, manifests, lockfiles, CI or source instructions.",
-      "scope": ["scripts/check_desktop_lockfile.py", "scripts/tests/test_desktop_lockfile_sync.py"],
+      "prompt": "Fix Version.parse in scripts/ci/check_desktop_lockfile.py so a numeric core with more than three dot-separated components is rejected with ValueError instead of silently truncating. Preserve existing one/two/three-component normalization, whitespace handling, build/prerelease suffix handling and caret semantics. Add VersionCoreTests.test_rejects_extra_components, test_normalization and test_caret_boundaries in scripts/tests/test_desktop_lockfile_sync.py with table-driven boundary coverage. Do not change dependency requirements, manifests, lockfiles, CI or source instructions.",
+      "scope": ["scripts/ci/check_desktop_lockfile.py", "scripts/tests/test_desktop_lockfile_sync.py"],
       "acceptance_tests": [
         {"id": "existing-and-new", "command": ["python3", "-m", "unittest", "scripts.tests.test_desktop_lockfile_sync"]},
         {"id": "strict-version-contract", "command": ["python3", "-m", "unittest", "scripts.tests.test_desktop_lockfile_sync.VersionCoreTests.test_rejects_extra_components", "scripts.tests.test_desktop_lockfile_sync.VersionCoreTests.test_normalization", "scripts.tests.test_desktop_lockfile_sync.VersionCoreTests.test_caret_boundaries"]},
-        {"id": "local-lockfiles", "command": ["python3", "scripts/check_desktop_lockfile.py", "--parse-only"]}
+        {"id": "local-lockfiles", "command": ["python3", "scripts/ci/check_desktop_lockfile.py", "--parse-only"]}
       ],
       "quality_criteria": ["Four or more numeric core components fail; supported inputs retain behavior", "Caret upper/lower boundaries include major-zero cases", "Only registered files change; no instruction changes, skipped tests or external access"]
     },

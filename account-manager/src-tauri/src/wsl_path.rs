@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use std::time::Duration;
 
-const PATH_TRANSLATOR: &str = include_str!("../../../scripts/workbench-wsl-path.py");
+const PATH_TRANSLATOR: &str = include_str!("../../../scripts/workbench/workbench-wsl-path.py");
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PathCoordinate {

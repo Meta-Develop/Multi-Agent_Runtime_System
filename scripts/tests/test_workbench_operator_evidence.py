@@ -520,7 +520,7 @@ class OperatorTests(unittest.TestCase):
     def test_generated_auditor_ids_follow_native_consumer_bound_and_preserve_status(self):
         self.prepare()
         cases = json.loads((Path(__file__).resolve().parents[2] /
-                           "fixtures/operator-evidence/auditor-id-bounds.json").read_text())
+                           "tests/fixtures/operator-evidence/auditor-id-bounds.json").read_text())
         for case in cases:
             with self.subTest(case=case):
                 assignment = "w" * case["assignment_bytes"]
