@@ -1353,8 +1353,17 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
     if !request_is_authorized(&state, request.headers()) {
         return unauthorized();
     }
-    if has_forwarding_loop(request.headers(), &state.via_pseudonym) {
-        return json_error(StatusCode::LOOP_DETECTED, "relay forwarding loop detected");
+    match inspect_inbound_via(request.headers(), &state.via_pseudonym) {
+        InboundViaCheck::Ok => {}
+        InboundViaCheck::LoopDetected => {
+            return json_error(StatusCode::LOOP_DETECTED, "relay forwarding loop detected");
+        }
+        InboundViaCheck::Malformed => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "relay received malformed Via header",
+            );
+        }
     }
     if request.method() != Method::POST {
         let mut response = json_error(StatusCode::METHOD_NOT_ALLOWED, "relay accepts POST only");
@@ -1921,7 +1930,11 @@ fn trim_ows(bytes: &[u8]) -> &[u8] {
 /// Split an RFC 9110 §7.6.3 `Via` field value as raw bytes on commas outside
 /// nested `(...)` comments (honoring `\` quoted-pairs and `obs-text` bytes
 /// `0x80..=0xFF` inside comments per RFC 9110 §5.6.5).
-fn split_via_entries(raw: &[u8]) -> Vec<&[u8]> {
+///
+/// Returns `None` if the header value has unbalanced comments (`(` without `)`
+/// or stray `)`) or a trailing `\` escape, so malformed comments can never hide
+/// appended relay hops from downstream loop detection.
+fn split_via_entries(raw: &[u8]) -> Option<Vec<&[u8]>> {
     let mut entries = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
@@ -1934,7 +1947,12 @@ fn split_via_entries(raw: &[u8]) -> Vec<&[u8]> {
         match byte {
             b'\\' if depth > 0 => escaped = true,
             b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
             b',' if depth == 0 => {
                 let entry = trim_ows(&raw[start..idx]);
                 if !entry.is_empty() {
@@ -1945,11 +1963,14 @@ fn split_via_entries(raw: &[u8]) -> Vec<&[u8]> {
             _ => {}
         }
     }
+    if depth != 0 || escaped {
+        return None;
+    }
     let tail = trim_ows(&raw[start..]);
     if !tail.is_empty() {
         entries.push(tail);
     }
-    entries
+    Some(entries)
 }
 
 /// Extract `(received-protocol, received-by pseudonym)` as ASCII byte slices
@@ -1999,26 +2020,42 @@ fn is_relay_pseudonym(pseudonym: &[u8]) -> bool {
         && pseudonym[10..].iter().all(u8::is_ascii_hexdigit)
 }
 
-fn has_forwarding_loop(headers: &HeaderMap, own_pseudonym: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundViaCheck {
+    Ok,
+    LoopDetected,
+    Malformed,
+}
+
+fn inspect_inbound_via(headers: &HeaderMap, own_pseudonym: &str) -> InboundViaCheck {
     let own_bytes = own_pseudonym.as_bytes();
     let mut relay_hops = 0usize;
+    let mut malformed = false;
     for value in headers.get_all(VIA) {
-        for entry in split_via_entries(value.as_bytes()) {
+        let Some(entries) = split_via_entries(value.as_bytes()) else {
+            malformed = true;
+            continue;
+        };
+        for entry in entries {
             let Some((_, pseudonym)) = parse_via_entry(entry) else {
                 continue;
             };
             if pseudonym.eq_ignore_ascii_case(own_bytes) {
-                return true;
+                return InboundViaCheck::LoopDetected;
             }
             if is_relay_pseudonym(pseudonym) {
                 relay_hops = relay_hops.saturating_add(1);
                 if relay_hops >= MAX_RELAY_HOPS {
-                    return true;
+                    return InboundViaCheck::LoopDetected;
                 }
             }
         }
     }
-    false
+    if malformed {
+        InboundViaCheck::Malformed
+    } else {
+        InboundViaCheck::Ok
+    }
 }
 
 fn outbound_via_header(
@@ -2033,7 +2070,10 @@ fn outbound_via_header(
     // inbound `Via` entries rather than forwarding them onward.
     if !connection_scoped.contains(&VIA) {
         for value in inbound.get_all(VIA) {
-            for entry in split_via_entries(value.as_bytes()) {
+            let Some(parsed_entries) = split_via_entries(value.as_bytes()) else {
+                return Err(relay_error("relay received malformed Via header"));
+            };
+            for entry in parsed_entries {
                 if preserve_non_relay_entries {
                     entries.push(entry.to_vec());
                 } else if let Some((proto, pseudonym)) = parse_via_entry(entry) {
@@ -3479,7 +3519,10 @@ mod tests {
                 "HTTP/1.1  other-proxy (a, b), 1.0\tCAM-RELAY-0123456789ABCDEF0123456789ABCDEF:8787 (hop, note)",
             ),
         );
-        assert!(has_forwarding_loop(&formatted_via, pseudonym));
+        assert_eq!(
+            inspect_inbound_via(&formatted_via, pseudonym),
+            InboundViaCheck::LoopDetected
+        );
 
         // RFC 9110 §5.6.5 / §7.6.3 `Via` parsing must parse raw header bytes so
         // `obs-text` bytes (> 0x7F) inside comments never blind loop detection
@@ -3492,7 +3535,10 @@ mod tests {
             )
             .expect("obs-text Via header"),
         );
-        assert!(has_forwarding_loop(&obs_text_via, pseudonym));
+        assert_eq!(
+            inspect_inbound_via(&obs_text_via, pseudonym),
+            InboundViaCheck::LoopDetected
+        );
         let mut obs_text_peer = HeaderMap::new();
         obs_text_peer.insert(
             VIA,
@@ -3515,13 +3561,60 @@ mod tests {
             )
         );
 
+        // Malformed `Via` comments (unterminated `(`, escaped closing `\`,
+        // trailing `\`, or stray `)`) must be rejected so fixed mode can never
+        // append relay hops inside an open comment and bypass loop detection.
+        for malformed in [
+            "1.1 proxy (",
+            "1.1 proxy (, 1.1 cam-relay-0123456789abcdef0123456789abcdef",
+            "1.1 proxy (, 1.1 cam-relay-fedcba9876543210fedcba9876543210",
+            "1.1 proxy (\\), 1.1 cam-relay-0123456789abcdef0123456789abcdef",
+            "1.1 proxy (\\",
+            "1.1 proxy )",
+        ] {
+            let mut bad_via = HeaderMap::new();
+            bad_via.insert(VIA, HeaderValue::from_str(malformed).expect("header"));
+            assert_eq!(
+                inspect_inbound_via(&bad_via, pseudonym),
+                InboundViaCheck::Malformed,
+                "expected malformed Via for `{malformed}`"
+            );
+            assert!(
+                outbound_headers(
+                    &bad_via,
+                    Version::HTTP_11,
+                    false,
+                    WireFormat::AnthropicMessages,
+                    &anthropic_target,
+                    pseudonym,
+                )
+                .is_err(),
+                "fixed outbound_headers must refuse malformed Via `{malformed}`"
+            );
+        }
+        // Valid escaped paren inside a balanced comment is still accepted.
+        let mut valid_escaped = HeaderMap::new();
+        valid_escaped.insert(
+            VIA,
+            HeaderValue::from_static(
+                "1.1 proxy (\\)), 1.1 cam-relay-0123456789abcdef0123456789abcdef",
+            ),
+        );
+        assert_eq!(
+            inspect_inbound_via(&valid_escaped, pseudonym),
+            InboundViaCheck::LoopDetected
+        );
+
         let mut max_hops_via = HeaderMap::new();
         let hops = (0..MAX_RELAY_HOPS)
             .map(|i| format!("HTTP/1.0  cam-relay-{i:032x}:8080 (hop {i})"))
             .collect::<Vec<_>>()
             .join(", ");
         max_hops_via.insert(VIA, HeaderValue::from_str(&hops).expect("via"));
-        assert!(has_forwarding_loop(&max_hops_via, pseudonym));
+        assert_eq!(
+            inspect_inbound_via(&max_hops_via, pseudonym),
+            InboundViaCheck::LoopDetected
+        );
 
         let fixed_out = outbound_headers(
             &inbound,
@@ -3845,6 +3938,29 @@ mod tests {
             proxy_hits.load(Ordering::SeqCst),
             1,
             "forwarding loop must stop on the very first cycle"
+        );
+
+        // An unterminated `Via` comment must be rejected with 400 Bad Request
+        // before ever reaching the upstream proxy.
+        let malformed_resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                server.status().port
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .header(VIA, "1.1 attacker (")
+            .body(r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("send malformed via");
+        assert_eq!(malformed_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "malformed Via must not forward to upstream"
         );
 
         server.stop().await.expect("stop relay");
