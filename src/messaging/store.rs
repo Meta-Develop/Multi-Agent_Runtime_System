@@ -4208,6 +4208,128 @@ mod tests {
     }
 
     #[test]
+    fn open_rejects_signed_out_of_order_and_duplicate_authority_extended_records() {
+        let temp = TempDir::new().expect("tempdir");
+        let limits = test_limits();
+        let authority = authority();
+
+        // 1. A genuinely HMAC-signed AuthorityExtended skipping revision 1 (starting at revision 2)
+        // must fail closed with InvalidStateTransition rather than only relying on tamper MAC checks.
+        let skipped_path = temp.path().join("skipped-rev.jsonl");
+        let store = MessagingStore::create(
+            &skipped_path,
+            "broker-one",
+            authority.clone(),
+            limits.clone(),
+            integrity_key(),
+        )
+        .expect("create skipped store");
+        drop(store);
+
+        let bytes = fs::read(&skipped_path).expect("read skipped journal");
+        let mut records: Vec<JournalRecord> = bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("parse header"))
+            .collect();
+        let skipped_event = StoreEvent::AuthorityExtended {
+            revision: 2,
+            added_identities: BTreeMap::from([(
+                "o1-dyn-skip".to_string(),
+                RoleCategory::DelegatingCoordinator,
+            )]),
+        };
+        let prev = records[0].checksum.clone();
+        let checksum = record_checksum(
+            &integrity_key(),
+            JOURNAL_FORMAT_VERSION,
+            1,
+            &prev,
+            &skipped_event,
+        )
+        .expect("checksum skipped");
+        records.push(JournalRecord {
+            version: JOURNAL_FORMAT_VERSION,
+            sequence: 1,
+            previous_checksum: prev,
+            event: skipped_event,
+            checksum,
+        });
+        write_records(&skipped_path, &records);
+        assert!(matches!(
+            MessagingStore::open(
+                &skipped_path,
+                "broker",
+                &authority,
+                &limits,
+                integrity_key()
+            ),
+            Err(StoreError::InvalidStateTransition {
+                detail: "authority extension revision is missing, duplicated, or out of order"
+            })
+        ));
+
+        // 2. A genuinely HMAC-signed duplicate AuthorityExtended repeating revision 1 must also fail
+        // with InvalidStateTransition.
+        let dup_path = temp.path().join("duplicate-rev.jsonl");
+        let mut store = MessagingStore::create(
+            &dup_path,
+            "broker-one",
+            authority.clone(),
+            limits.clone(),
+            integrity_key(),
+        )
+        .expect("create dup store");
+        store
+            .append(StoreEvent::AuthorityExtended {
+                revision: 1,
+                added_identities: BTreeMap::from([(
+                    "o1-dyn-1".to_string(),
+                    RoleCategory::DelegatingCoordinator,
+                )]),
+            })
+            .expect("append revision 1");
+        drop(store);
+
+        let bytes = fs::read(&dup_path).expect("read dup journal");
+        let mut records: Vec<JournalRecord> = bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("parse dup record"))
+            .collect();
+        let dup_event = StoreEvent::AuthorityExtended {
+            revision: 1,
+            added_identities: BTreeMap::from([(
+                "o1-dyn-2".to_string(),
+                RoleCategory::DelegatingCoordinator,
+            )]),
+        };
+        let prev = records[1].checksum.clone();
+        let checksum = record_checksum(
+            &integrity_key(),
+            JOURNAL_FORMAT_VERSION,
+            2,
+            &prev,
+            &dup_event,
+        )
+        .expect("checksum dup");
+        records.push(JournalRecord {
+            version: JOURNAL_FORMAT_VERSION,
+            sequence: 2,
+            previous_checksum: prev,
+            event: dup_event,
+            checksum,
+        });
+        write_records(&dup_path, &records);
+        assert!(matches!(
+            MessagingStore::open(&dup_path, "broker", &authority, &limits, integrity_key()),
+            Err(StoreError::InvalidStateTransition {
+                detail: "authority extension revision is missing, duplicated, or out of order"
+            })
+        ));
+    }
+
+    #[test]
     fn append_rejects_identity_inconsistent_sender_without_writing() {
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("messages.jsonl");

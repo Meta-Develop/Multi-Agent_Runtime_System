@@ -514,8 +514,7 @@ fn macos_isolated_git_refuses_before_executable_or_environment_setup() {
         Duration::from_secs(5),
         None,
     )
-    .err()
-    .expect("isolated Git must refuse before preparing the command environment");
+    .expect_err("isolated Git must refuse before preparing the command environment");
     assert!(error
         .to_string()
         .contains(crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL));

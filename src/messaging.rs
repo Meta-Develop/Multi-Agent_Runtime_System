@@ -2546,9 +2546,7 @@ mod tests {
         assert_eq!(extensions, vec![(1, added.clone())]);
 
         let mut extended_snapshot = initial_snapshot.clone();
-        extended_snapshot
-            .effective_categories
-            .extend(added.into_iter());
+        extended_snapshot.effective_categories.extend(added);
         let mut runtime_registry = initial_registry.clone();
         let dyn_cred_reopened = runtime_registry
             .register("o1-replan-r1-1-sec", "dyn-o1-secret")
@@ -2624,9 +2622,7 @@ mod tests {
             .register("o1-replan-r1-1-sec", "dyn-o1-secret")
             .expect("register");
         let mut extended_snapshot = initial_snapshot.clone();
-        extended_snapshot
-            .effective_categories
-            .extend(added.clone().into_iter());
+        extended_snapshot.effective_categories.extend(added.clone());
         assert!(
             MessagingBroker::open_with_dynamic_extensions(
                 &path,

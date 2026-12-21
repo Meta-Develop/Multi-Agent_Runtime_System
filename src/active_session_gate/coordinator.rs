@@ -76,6 +76,7 @@ pub(crate) struct ActiveSessionEvent {
     worker_count: usize,
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerState {
     Registered,
@@ -85,6 +86,7 @@ enum WorkerState {
     Resuming,
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WorkerDirective {
     Run,
@@ -100,6 +102,7 @@ struct State {
     observation_current: bool,
     spawn_held_recorded: bool,
     workers: BTreeMap<u64, WorkerState>,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     next_worker: u64,
     unverified_cleanup: bool,
     events: Vec<ActiveSessionEvent>,
@@ -265,6 +268,7 @@ impl ActiveSessionCoordinator {
     }
 
     /// Register while a contained tree still waits behind its start gate.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn register_worker(self: &Arc<Self>) -> io::Result<ActiveSessionWorker> {
         let mut state = self.operational_state()?;
         let id = state.next_worker;
@@ -303,6 +307,7 @@ pub(crate) struct ActiveSessionWorker {
     id: u64,
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 impl ActiveSessionWorker {
     /// Invoke the bounded start-gate release only if dispatch still permits it.
     /// The callback must not call the coordinator. Returning None leaves the
