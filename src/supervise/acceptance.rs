@@ -996,6 +996,7 @@ fn read_direct_worker_report(
 
 pub(super) fn direct_worker_report_envelope(worker: WorkerReport) -> OrchestratorReviewReport {
     OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: worker.id.clone(),
         role: worker.role,
         assigned_paths: worker.assigned_paths.clone(),

@@ -1267,6 +1267,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         generated_follow_up: None,
         path_proposal: proposal.diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         resolved_routing_policy,
         applied_depth_decision: None,
         applied_fanout_decision,
@@ -4528,6 +4529,7 @@ fn supervisor_plan_and_consultant_from_provider_session(
         generated_follow_up: None,
         path_proposal: session.proposal().diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         resolved_routing_policy,
         applied_depth_decision: None,
         applied_fanout_decision: None,
@@ -5689,6 +5691,29 @@ fn supervisor_plan_metadata_from_value(
         })
         .transpose()?
         .unwrap_or_default();
+    let dynamic_o1_expansion = value
+        .get("dynamic_o1_expansion")
+        .map(|policy| -> Result<DynamicO1ExpansionPolicy> {
+            let policy = serde_json::from_value::<DynamicO1ExpansionPolicy>(policy.clone())
+                .context("dynamic_o1_expansion is invalid")?;
+            if max_depth > MAX_RUN_SCOPED_HIERARCHY_DEPTH {
+                bail!(
+                    "dynamic_o1_expansion requires fixed 3-tier hierarchy (max_depth <= {MAX_RUN_SCOPED_HIERARCHY_DEPTH}, got {max_depth})"
+                );
+            }
+            if policy.autonomous_within_budget
+                && run_budget.limits.has_any_ceiling()
+                && !run_budget
+                    .role_token_reservations
+                    .contains_key(&AgentRole::ChildOrchestrator)
+            {
+                bail!(
+                    "dynamic_o1_expansion with autonomous_within_budget and run_budget ceilings requires a positive run_budget.role_token_reservations.child_orchestrator entry"
+                );
+            }
+            Ok(policy)
+        })
+        .transpose()?;
     let raw_assignments = value
         .get("assignments")
         .and_then(Value::as_array)
@@ -5709,6 +5734,7 @@ fn supervisor_plan_metadata_from_value(
         execution_target,
         path_proposal,
         router,
+        dynamic_o1_expansion,
         resolved_routing_policy,
         task_routing_assessment,
         normal_intake_selection,
@@ -6572,6 +6598,13 @@ fn supervisor_plan_value_with_depth_evidence(
             "concurrency".to_string(),
             serde_json::to_value(plan_metadata.admission)
                 .context("failed to serialize concurrency plan field")?,
+        );
+    }
+    if let Some(dynamic_o1_expansion) = &plan_metadata.dynamic_o1_expansion {
+        object.insert(
+            "dynamic_o1_expansion".to_string(),
+            serde_json::to_value(dynamic_o1_expansion)
+                .context("failed to serialize dynamic_o1_expansion plan field")?,
         );
     }
     if let Some(execution_target) = &plan_metadata.execution_target {
@@ -8129,6 +8162,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         execution_target: None,
         path_proposal: source_loaded.plan_metadata.path_proposal.clone(),
         router: source_loaded.plan_metadata.router.clone(),
+        dynamic_o1_expansion: None,
         resolved_routing_policy: source_loaded.plan_metadata.resolved_routing_policy.clone(),
         applied_depth_decision: None,
         applied_fanout_decision: None,
@@ -8277,6 +8311,63 @@ pub fn resume_supervisor_run(
     // Without Unix safe-root handles, let checkpoint opening produce the typed refusal.
     #[cfg(unix)]
     if let Some(report) = read_finalized_supervisor_report(&repo, &run_id)? {
+        let mut retirement_diagnostic = None;
+        match open_supervisor_checkpoint_for_resume(&repo, &run_id) {
+            Ok((mut checkpoint, snapshot)) => {
+                if let Some(plan) = snapshot.final_report.as_ref() {
+                    if plan.report == report {
+                        let checkpoint_finalized = if snapshot.finalized {
+                            true
+                        } else if snapshot.finalization_started {
+                            // Recover the crash window between `artifact_writer.finalize()`
+                            // and `checkpoint.finalized()` before replaying retirement.
+                            checkpoint.finalized(&plan.report, &plan.report_bytes)?;
+                            true
+                        } else {
+                            false
+                        };
+                        if checkpoint_finalized && !plan.retirement_incarnations.is_empty() {
+                            let outstanding: Vec<_> = plan
+                                .retirement_incarnations
+                                .iter()
+                                .filter(|inc| {
+                                    !snapshot.settled_retirement_incarnations.contains(&(
+                                        inc.name.clone(),
+                                        inc.generation,
+                                        inc.nonce.clone(),
+                                    ))
+                                })
+                                .cloned()
+                                .collect();
+                            if !outstanding.is_empty() {
+                                super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                                    &repo,
+                                    &report,
+                                    &outstanding,
+                                    Some(&mut checkpoint),
+                                );
+                            }
+                        }
+                    } else {
+                        retirement_diagnostic = Some(
+                            "authenticated checkpoint planned report differs from finalized report; skipped post-finalization lane retirement replay"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let is_absent = message.contains("No such file or directory")
+                    || message.contains("not found")
+                    || message.contains("does not exist");
+                if !is_absent {
+                    retirement_diagnostic = Some(format!(
+                        "could not open supervise checkpoint for post-finalization lane retirement replay: {message}"
+                    ));
+                }
+            }
+        }
         return Ok(SupervisorResumeReport {
             run_id,
             repo: PathBuf::from("."),
@@ -8293,7 +8384,7 @@ pub fn resume_supervisor_run(
             pending_assignments: Vec::new(),
             uncertain_assignments: Vec::new(),
             gate_denial: None,
-            diagnostic: None,
+            diagnostic: retirement_diagnostic,
             final_report: Some(report),
         });
     }
@@ -8486,6 +8577,28 @@ pub fn resume_supervisor_run(
         .context("resumed supervise finalization did not publish a verified final report")?;
     if report != plan.report {
         bail!("resumed finalized report differs from its authenticated checkpoint plan");
+    }
+    if !plan.retirement_incarnations.is_empty() {
+        let outstanding: Vec<_> = plan
+            .retirement_incarnations
+            .iter()
+            .filter(|inc| {
+                !snapshot.settled_retirement_incarnations.contains(&(
+                    inc.name.clone(),
+                    inc.generation,
+                    inc.nonce.clone(),
+                ))
+            })
+            .cloned()
+            .collect();
+        if !outstanding.is_empty() {
+            super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                &repo,
+                &report,
+                &outstanding,
+                Some(&mut checkpoint),
+            );
+        }
     }
     Ok(SupervisorResumeReport {
         run_id,
@@ -8919,6 +9032,8 @@ fn supervisor_collect_lifecycle_snapshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| RunArtifactFamily::Supervise.final_report_relative_path());
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id,
         role: AgentRole::Supervisor,
@@ -11478,6 +11593,93 @@ mod generated_design_decision_lifecycle_tests {
         assert!(validated.profile().risk >= crate::selection::RiskLevel::High);
         assert!(validated.profile().horizon >= crate::selection::TaskHorizon::Long);
 
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_o1_expansion_plan_metadata_parses_validates_depth_and_binds_digest() -> Result<()> {
+        let base_json = json!({
+            "task": "Dynamic O1 expansion plan metadata check",
+            "max_depth": 2,
+            "max_child_assignments": 4,
+            "assignments": [
+                {
+                    "id": "o1-core",
+                    "phase": "execution",
+                    "task": "Core domain",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        });
+        let base_plan: SupervisorPlan = serde_json::from_value(base_json.clone())?;
+        let base_meta = supervisor_plan_metadata_from_value(&base_json, base_plan.max_depth)?;
+        assert!(base_meta.dynamic_o1_expansion.is_none());
+        let base_value = supervisor_plan_value(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &base_meta,
+        )?;
+        assert!(base_value.get("dynamic_o1_expansion").is_none());
+        let base_digest = normalized_supervisor_plan_sha256(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &base_meta,
+        )?;
+
+        let mut enabled_json = base_json.clone();
+        enabled_json["dynamic_o1_expansion"] = json!({
+            "max_replan_rounds": 2,
+            "autonomous_within_budget": true
+        });
+        let enabled_meta = supervisor_plan_metadata_from_value(&enabled_json, base_plan.max_depth)?;
+        assert_eq!(
+            enabled_meta.dynamic_o1_expansion,
+            Some(DynamicO1ExpansionPolicy {
+                max_replan_rounds: 2,
+                autonomous_within_budget: true,
+            })
+        );
+        let enabled_value = supervisor_plan_value(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &enabled_meta,
+        )?;
+        assert_eq!(
+            enabled_value.get("dynamic_o1_expansion"),
+            Some(&json!({
+                "max_replan_rounds": 2,
+                "autonomous_within_budget": true
+            }))
+        );
+        let enabled_digest = normalized_supervisor_plan_sha256(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &enabled_meta,
+        )?;
+        assert_ne!(
+            base_digest, enabled_digest,
+            "dynamic_o1_expansion must bind into the normalized plan digest"
+        );
+
+        // Fixed 3-tier hierarchy guard rejects max_depth > 2 when dynamic_o1_expansion is set.
+        let err = supervisor_plan_metadata_from_value(&enabled_json, 3)
+            .expect_err("dynamic_o1_expansion must reject max_depth > 2");
+        assert!(format!("{err:#}").contains("fixed 3-tier hierarchy"));
+
+        // Autonomous expansion under a run_budget ceiling requires a ChildOrchestrator reservation.
+        let mut budgeted_missing_res = enabled_json.clone();
+        budgeted_missing_res["run_budget"] = json!({
+            "hard_tokens": 10000
+        });
+        let err = supervisor_plan_metadata_from_value(&budgeted_missing_res, base_plan.max_depth)
+            .expect_err(
+                "budgeted autonomous dynamic O1 expansion requires child_orchestrator reservation",
+            );
+        assert!(format!("{err:#}").contains("role_token_reservations.child_orchestrator"));
         Ok(())
     }
 }
