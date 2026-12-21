@@ -81,11 +81,13 @@ example via a reverse proxy, ingress controller, or service mesh) and keep the
 plain-HTTP backend on loopback (such as `-p 127.0.0.1:8787:8787`, which requires
 Docker Engine 28.0.0 or later to rely on loopback publication for network
 isolation because earlier versions can expose localhost-published ports to peers
-on the same network segment) or a trusted private network interface so bearer
-tokens and payloads are never sent unencrypted over an untrusted network (RFC
-6750 §5.2). The Dockerfile has not been built in CI, no image is published, and
-build. All three remain open release gates, as do signed and notarized desktop
-installers and real-Mac acceptance.
+on the same network segment; containers attached to the same Docker bridge can
+still reach the plain-HTTP listener directly, so share that bridge only with
+trusted peers) or a trusted private network interface so bearer tokens and
+payloads are never sent unencrypted over an untrusted network (RFC 6750 §5.2).
+The Dockerfile has not been built in CI, no image is published, and there is no
+multi-architecture build. All three remain open release gates, as do signed and
+notarized desktop installers and real-Mac acceptance.
 
 Every release artifact must ship with a SHA-256 checksum. Release automation,
 signing, notarization, and real-Mac Keychain/account-authority verification

@@ -656,6 +656,15 @@ fn check_config_accepts_valid_routed_and_fixed_configuration() {
                 "CODING_AGENT_MANAGER_RELAY_UPSTREAM_AUTH_TOKEN",
                 UPSTREAM_TOKEN,
             ),
+            // Inherited routed-only environment variables must not break fixed mode.
+            (
+                "CODING_AGENT_MANAGER_RELAY_ROUTE_RULES",
+                "unused-rules.json",
+            ),
+            (
+                "CODING_AGENT_MANAGER_RELAY_SETTINGS",
+                "unused-settings.json",
+            ),
         ],
     );
     assert!(fixed.status.success(), "{fixed:?}");

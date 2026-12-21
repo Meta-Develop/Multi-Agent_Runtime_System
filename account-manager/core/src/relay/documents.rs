@@ -223,6 +223,22 @@ fn verify_open_document_handle(
     opened: &fs::Metadata,
     provider: &str,
 ) -> Result<()> {
+    verify_open_document_handle_with(
+        file,
+        requested_path,
+        opened,
+        provider,
+        open_handle_live_path,
+    )
+}
+
+fn verify_open_document_handle_with(
+    file: &File,
+    requested_path: &Path,
+    opened: &fs::Metadata,
+    provider: &str,
+    live_path_lookup: impl FnOnce(&File) -> io::Result<PathBuf>,
+) -> Result<()> {
     let links = open_handle_link_count(file, opened)
         .map_err(|_| read_error(provider, "the file could not be read"))?;
     if links != 1 {
@@ -231,8 +247,8 @@ fn verify_open_document_handle(
             "multiply linked files are not accepted as relay documents",
         ));
     }
-    let handle_path = open_handle_live_path(file)
-        .map_err(|_| read_error(provider, "the file could not be read"))?;
+    let handle_path =
+        live_path_lookup(file).map_err(|_| read_error(provider, "the file could not be read"))?;
     if is_forbidden_document_path(&handle_path) {
         return Err(read_error(
             provider,
@@ -830,5 +846,34 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    #[test]
+    fn live_path_lookup_failure_is_refused_for_singly_linked_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let single = write(
+            dir.path(),
+            "single.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let file = open_canonical_nonblocking(&fs::canonicalize(&single).expect("canon"))
+            .expect("open single");
+        let opened = file.metadata().expect("meta");
+        assert_eq!(
+            open_handle_link_count(&file, &opened).expect("link count"),
+            1
+        );
+        let error = verify_open_document_handle_with(&file, &single, &opened, "router", |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kernel path lookup failed",
+            ))
+        })
+        .expect_err("live-path lookup failure must fail closed")
+        .to_string();
+        assert_eq!(
+            error,
+            "configuration for `router` could not be read: the file could not be read"
+        );
     }
 }
