@@ -30,7 +30,7 @@ pub(crate) struct GeminiBootstrapPins {
     pub(crate) node_resolved: PathBuf,
     pub(crate) node_sha256: String,
     pub(crate) gemini: PathBuf,
-    pub(crate) vendor_root: PathBuf,
+    pub(crate) vendor_root: String,
 }
 
 /// Exact owned bootstrap selection. This is not a capability or identity claim.
@@ -102,8 +102,12 @@ impl GeminiBootstrapDescriptor {
                 "Gemini managed bootstrap requires 64-lowercase-hex MARS_GEMINI_PINNED_NODE_SHA256",
             )?;
         let gemini = Self::require_absolute_env_path("MARS_GEMINI_PINNED_BIN")?;
-        let vendor_root = Self::require_absolute_env_path("MARS_GEMINI_PINNED_VENDOR_ROOT")?;
-        Self::require_nix_store_path("MARS_GEMINI_PINNED_VENDOR_ROOT", &vendor_root)?;
+        let vendor_root_path = Self::require_absolute_env_path("MARS_GEMINI_PINNED_VENDOR_ROOT")?;
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_VENDOR_ROOT", &vendor_root_path)?;
+        let vendor_root = vendor_root_path
+            .to_str()
+            .context("Gemini pinned vendor root must be valid UTF-8")?
+            .to_owned();
         Ok(GeminiBootstrapPins {
             node,
             node_resolved,
@@ -202,7 +206,10 @@ impl GeminiBootstrapDescriptor {
         )?;
         let canonical_vendor = std::fs::canonicalize(&pins.vendor_root)
             .context("failed to canonicalize Gemini pinned vendor root")?;
-        if canonical_vendor.as_os_str() != pins.vendor_root.as_os_str() {
+        let canonical_vendor_str = canonical_vendor
+            .to_str()
+            .context("Gemini pinned vendor root must be valid UTF-8")?;
+        if canonical_vendor_str != pins.vendor_root {
             bail!(
                 "Gemini pinned vendor root must use its exact canonical path spelling under /nix/store"
             );
@@ -214,7 +221,7 @@ impl GeminiBootstrapDescriptor {
         )?;
         Ok(GeminiBootstrapPins {
             node_resolved: canonical_node,
-            vendor_root: canonical_vendor,
+            vendor_root: canonical_vendor_str.to_owned(),
             ..pins
         })
     }
