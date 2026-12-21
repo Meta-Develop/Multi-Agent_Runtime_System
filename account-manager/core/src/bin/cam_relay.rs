@@ -759,14 +759,14 @@ fn insert_minimal_state<'a>(states: &mut Vec<HashSet<&'a str>>, candidate: HashS
 /// `match_model`, so appending it to a prefix `p` produces a witness matching
 /// `p*` without matching any exact pattern or strictly longer prefix in `rules`.
 fn fresh_witness_char(rules: &[coding_agent_manager_lib::model::RouteRule]) -> char {
+    let used: HashSet<char> = rules
+        .iter()
+        .flat_map(|rule| rule.match_model.chars())
+        .collect();
     (0x21u32..=0x10_FFFF)
         .filter_map(char::from_u32)
         .filter(|ch| !ch.is_whitespace())
-        .find(|candidate| {
-            !rules
-                .iter()
-                .any(|rule| rule.match_model.contains(*candidate))
-        })
+        .find(|candidate| !used.contains(candidate))
         .unwrap_or('\u{10FFFF}')
 }
 

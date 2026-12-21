@@ -2135,9 +2135,20 @@ fn connection_scoped_headers(headers: &HeaderMap) -> HashSet<HeaderName> {
 /// as Azure OpenAI `api-key`, `ocp-apim-subscription-key`, cookies, or
 /// organization headers) that would authenticate an unconfigured account while
 /// quota observations are attributed to the configured `RoutedRelayTarget`.
+/// Non-credential dialect feature flags (`anthropic-version`, `anthropic-beta`,
+/// `openai-beta`) are forwarded only when targeting the matching dialect so
+/// same-dialect clients keep beta capability parity.
 fn is_permitted_routed_inbound_header(name: &HeaderName, target_dialect: WireFormat) -> bool {
-    name == ACCEPT
-        || (target_dialect == WireFormat::AnthropicMessages && name == "anthropic-version")
+    if name == ACCEPT {
+        return true;
+    }
+    match target_dialect {
+        WireFormat::AnthropicMessages => name == "anthropic-version" || name == "anthropic-beta",
+        WireFormat::OpenAiChatCompletions
+        | WireFormat::OpenAiResponses
+        | WireFormat::OpenAiImagesGenerations => name == "openai-beta",
+        WireFormat::GeminiGenerateContent => false,
+    }
 }
 
 /// Protocol and framing headers that must never be overwritten by a configured
@@ -2153,6 +2164,8 @@ fn is_reserved_protocol_header(name: &HeaderName) -> bool {
         || name == EXPECT
         || name == VIA
         || name == "anthropic-version"
+        || name == "anthropic-beta"
+        || name == "openai-beta"
 }
 
 struct LoopbackOnlyResolver;
@@ -4151,6 +4164,14 @@ mod tests {
             HeaderValue::from_static("2024-01-01"),
         );
         inbound.insert(
+            HeaderName::from_static("anthropic-beta"),
+            HeaderValue::from_static("context-management-2025-06-27"),
+        );
+        inbound.insert(
+            HeaderName::from_static("openai-beta"),
+            HeaderValue::from_static("assistants=v2"),
+        );
+        inbound.insert(
             AUTHORIZATION,
             HeaderValue::from_static("Bearer FAKE-inbound-bearer"),
         );
@@ -4214,10 +4235,16 @@ mod tests {
             Some("FAKE-target-azure-key")
         );
         assert_eq!(
+            openai_out.get("openai-beta").and_then(|v| v.to_str().ok()),
+            Some("assistants=v2")
+        );
+        assert!(openai_out.get("anthropic-beta").is_none());
+        assert!(openai_out.get("anthropic-version").is_none());
+        assert_eq!(
             openai_out.get(VIA).and_then(|v| v.to_str().ok()),
             Some(expected_via.as_str())
         );
-        assert_eq!(openai_out.len(), 4, "unexpected headers: {openai_out:?}");
+        assert_eq!(openai_out.len(), 5, "unexpected headers: {openai_out:?}");
 
         let anthropic_target =
             RelayTarget::new("http://127.0.0.1:8080/", WireFormat::AnthropicMessages)
@@ -4240,6 +4267,13 @@ mod tests {
             Some("2024-01-01")
         );
         assert_eq!(
+            anthropic_out
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok()),
+            Some("context-management-2025-06-27")
+        );
+        assert!(anthropic_out.get("openai-beta").is_none());
+        assert_eq!(
             anthropic_out.get("x-api-key").and_then(|v| v.to_str().ok()),
             Some("FAKE-target-anthropic-key")
         );
@@ -4250,9 +4284,20 @@ mod tests {
         assert!(anthropic_out.get("api-key").is_none());
         assert_eq!(
             anthropic_out.len(),
-            5,
+            6,
             "unexpected headers: {anthropic_out:?}"
         );
+
+        let gemini_target =
+            RelayTarget::new("http://127.0.0.1:8080/", WireFormat::GeminiGenerateContent)
+                .expect("gemini target");
+        let gemini_out =
+            routed_outbound_headers(&inbound, Version::HTTP_11, &gemini_target, pseudonym)
+                .expect("gemini headers");
+        assert!(gemini_out.get("anthropic-beta").is_none());
+        assert!(gemini_out.get("anthropic-version").is_none());
+        assert!(gemini_out.get("openai-beta").is_none());
+        assert_eq!(gemini_out.len(), 3, "unexpected headers: {gemini_out:?}");
 
         let default_version_out = routed_outbound_headers(
             &HeaderMap::new(),
@@ -4267,5 +4312,119 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(ANTHROPIC_VERSION)
         );
+    }
+
+    #[tokio::test]
+    async fn same_dialect_routed_anthropic_forwards_anthropic_beta_and_strips_inbound_key() {
+        let captured_headers: Arc<Mutex<Option<HeaderMap>>> = Arc::new(Mutex::new(None));
+        let captured_for_handler = Arc::clone(&captured_headers);
+        let upstream_app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |headers: HeaderMap| {
+                let captured = Arc::clone(&captured_for_handler);
+                async move {
+                    *captured.lock().await = Some(headers);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                        r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+                    )
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let target = RelayTarget::new(
+            &format!("http://{upstream_addr}/"),
+            WireFormat::AnthropicMessages,
+        )
+        .expect("target")
+        .with_auth(
+            RelayUpstreamAuth::header(
+                "x-api-key",
+                Secret::new(b"FAKE-configured-anthropic-key".to_vec()),
+            )
+            .expect("auth"),
+        )
+        .expect("with auth");
+        let routed_target =
+            RoutedRelayTarget::new("claude-code", "acct-claude", target).expect("routed target");
+        let cache = Arc::new(ObservedQuotaCache::new());
+        let relay = RelayServer::start_routed_with_settings(
+            RelayConfig {
+                bind_address: "127.0.0.1".to_owned(),
+                port: 0,
+                auth_token: None,
+            },
+            vec![RouteRule {
+                match_model: "claude-*".to_owned(),
+                provider_id: "claude-code".to_owned(),
+                target_model: "claude-sonnet-4-6".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            }],
+            RelaySettings::default(),
+            vec![routed_target],
+            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+            cache,
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start routed relay");
+        let relay_url = format!("http://127.0.0.1:{}/v1/messages", relay.status().port);
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let response = client
+            .post(&relay_url)
+            .header(CONTENT_TYPE, "application/json")
+            .header("anthropic-version", "2023-06-01")
+            .header(
+                "anthropic-beta",
+                "context-management-2025-06-27,interleaved-thinking-2025-05-14",
+            )
+            .header("x-api-key", "FAKE-client-supplied-key")
+            .header("openai-beta", "assistants=v2")
+            .body(r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("send request");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let seen = captured_headers
+            .lock()
+            .await
+            .clone()
+            .expect("upstream must receive request");
+        assert_eq!(
+            seen.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some("context-management-2025-06-27,interleaved-thinking-2025-05-14")
+        );
+        assert_eq!(
+            seen.get("anthropic-version").and_then(|v| v.to_str().ok()),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            seen.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("FAKE-configured-anthropic-key")
+        );
+        assert!(seen.get("openai-beta").is_none());
+
+        relay.stop().await.expect("stop relay");
+        let _ = shutdown_tx.send(());
+        upstream_task.await.expect("join upstream");
     }
 }
