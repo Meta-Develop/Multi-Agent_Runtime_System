@@ -23,6 +23,16 @@ impl Sandbox {
         path
     }
 
+    fn empty_documents(&self) -> (PathBuf, PathBuf) {
+        (
+            self.file("empty-rules.json", r#"{"schemaVersion":1,"rules":[]}"#),
+            self.file(
+                "empty-settings.json",
+                r#"{"schemaVersion":1,"settings":{}}"#,
+            ),
+        )
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cam-relay"));
         command
@@ -39,6 +49,18 @@ impl Sandbox {
         let mut command = self.command(args);
         command.envs(envs.iter().copied());
         command.output().expect("run cam-relay")
+    }
+
+    /// Run with explicit empty relay documents so Windows Known Folders can
+    /// never bleed ambient developer configuration into unrelated CLI tests.
+    fn run_with_empty_documents(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let (rules, settings) = self.empty_documents();
+        let rules_str = rules.to_str().expect("utf8");
+        let settings_str = settings.to_str().expect("utf8");
+        let mut full = Vec::with_capacity(args.len() + 4);
+        full.extend_from_slice(args);
+        full.extend_from_slice(&["--route-rules", rules_str, "--relay-settings", settings_str]);
+        self.run(&full, envs)
     }
 }
 
@@ -139,7 +161,7 @@ fn rejects_invalid_environment_values() {
 #[test]
 fn env_var_cannot_implicitly_enable_fixed_mode() {
     let sandbox = Sandbox::new();
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &["--check-config"],
         &[
             ("CODING_AGENT_MANAGER_RELAY_MODE", "fixed"),
@@ -180,34 +202,117 @@ fn custom_auth_token_env_errors_never_echo_identifier_shaped_argument() {
 #[test]
 fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
     let sandbox = Sandbox::new();
-    let vendor_dir = sandbox.home.path().join("vendor-codex");
-    std::fs::create_dir_all(&vendor_dir).expect("mkdir");
-    let target = vendor_dir.join("rules.json");
-    std::fs::write(&target, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
-    let output = sandbox.run(
-        &[
-            "--check-config",
-            "--route-rules",
-            target.to_str().expect("utf8"),
-        ],
-        &[("CODEX_HOME", vendor_dir.to_str().expect("utf8"))],
-    );
-    assert!(!output.status.success());
-    assert_clean(&output, &sandbox);
+    let (_, empty_settings) = sandbox.empty_documents();
+    let settings_arg = empty_settings.to_str().expect("utf8");
 
-    #[cfg(unix)]
-    {
-        let link = sandbox.home.path().join("linked-rules.json");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let codex_dir = sandbox.home.path().join("vendor-codex");
+    let cursor_dir = sandbox.home.path().join("vendor-cursor");
+    let grok_auth = sandbox.home.path().join("grok-auth-override.json");
+    std::fs::create_dir_all(&codex_dir).expect("mkdir");
+    std::fs::create_dir_all(&cursor_dir).expect("mkdir");
+    let codex_target = codex_dir.join("rules.json");
+    let cursor_target = cursor_dir.join("rules.json");
+    for path in [&codex_target, &cursor_target, &grok_auth] {
+        std::fs::write(path, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+    }
+
+    let env_cases = [
+        (
+            "CODEX_HOME",
+            codex_dir.as_path(),
+            codex_target.as_path(),
+            "codex",
+        ),
+        (
+            "CURSOR_CONFIG_DIR",
+            cursor_dir.as_path(),
+            cursor_target.as_path(),
+            "cursor",
+        ),
+        (
+            "GROK_AUTH_PATH",
+            grok_auth.as_path(),
+            grok_auth.as_path(),
+            "grok-auth",
+        ),
+    ];
+    for (env_name, env_path, doc_path, label) in env_cases {
+        let env_str = env_path.to_str().expect("utf8");
         let output = sandbox.run(
             &[
                 "--check-config",
                 "--route-rules",
-                link.to_str().expect("utf8"),
+                doc_path.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
             ],
-            &[("CODEX_HOME", vendor_dir.to_str().expect("utf8"))],
+            &[(env_name, env_str)],
         );
-        assert!(!output.status.success());
+        assert!(!output.status.success(), "direct {label} must fail");
+        assert_clean(&output, &sandbox);
+
+        #[cfg(unix)]
+        {
+            let link = sandbox.home.path().join(format!("linked-{label}.json"));
+            std::os::unix::fs::symlink(doc_path, &link).expect("symlink");
+            let output = sandbox.run(
+                &[
+                    "--check-config",
+                    "--route-rules",
+                    link.to_str().expect("utf8"),
+                    "--relay-settings",
+                    settings_arg,
+                ],
+                &[(env_name, env_str)],
+            );
+            assert!(!output.status.success(), "symlinked {label} must fail");
+            assert_clean(&output, &sandbox);
+        }
+    }
+
+    // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
+    // directories cleanly inside the sandbox.
+    #[cfg(unix)]
+    {
+        let copilot_dir = sandbox.home.path().join(".copilot");
+        std::fs::create_dir_all(&copilot_dir).expect("mkdir");
+        let copilot_file = copilot_dir.join("config.json");
+        std::fs::write(&copilot_file, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        let output = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                copilot_file.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[],
+        );
+        assert!(!output.status.success(), "~/.copilot must fail");
+        assert_clean(&output, &sandbox);
+
+        #[cfg(target_os = "macos")]
+        let sandbox_data_dir = sandbox
+            .home
+            .path()
+            .join("Library/Application Support/dev.metadevelop.coding-agent-manager");
+        #[cfg(not(target_os = "macos"))]
+        let sandbox_data_dir = sandbox.home.path().join("data/coding-agent-manager");
+
+        std::fs::create_dir_all(&sandbox_data_dir).expect("mkdir");
+        let encrypted_store = sandbox_data_dir.join("credentials.enc.json");
+        std::fs::write(&encrypted_store, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        let output = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                encrypted_store.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[],
+        );
+        assert!(!output.status.success(), "credentials.enc.json must fail");
         assert_clean(&output, &sandbox);
     }
 }
@@ -273,14 +378,26 @@ fn check_config_accepts_valid_routed_and_fixed_configuration() {
     assert_clean(&fixed, &sandbox);
 }
 
+// On Unix, `directories::ProjectDirs` honors `HOME` and `XDG_DATA_HOME`, so
+// the sandbox safely isolates the default application data directory. On
+// Windows, `ProjectDirs` queries Known Folders directly (ignoring environment
+// overrides), so missing-default loading is tested via library unit tests while
+// cross-platform CLI tests pass explicit fixture paths.
+#[cfg(unix)]
 #[test]
-fn missing_default_documents_mean_no_rules_but_fixed_needs_explicit_mode() {
+fn missing_default_documents_mean_no_rules() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(&["--check-config"], &[]);
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("rules=0"));
+    assert_clean(&output, &sandbox);
+}
+
+#[test]
+fn fixed_mode_requires_explicit_flag_and_upstream() {
+    let sandbox = Sandbox::new();
     // The legacy singleton variables never imply fixed mode.
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &["--check-config"],
         &[
             (
@@ -293,7 +410,9 @@ fn missing_default_documents_mean_no_rules_but_fixed_needs_explicit_mode() {
             ),
         ],
     );
+    assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("mode=routed"));
+    assert_clean(&output, &sandbox);
     // Fixed mode without an upstream fails closed.
     assert!(!sandbox
         .run(&["--check-config", "--mode", "fixed"], &[])
@@ -305,11 +424,14 @@ fn missing_default_documents_mean_no_rules_but_fixed_needs_explicit_mode() {
 fn routed_rule_without_target_fails_closed() {
     let sandbox = Sandbox::new();
     let rules = sandbox.file("rules.json", RULES);
+    let (_, empty_settings) = sandbox.empty_documents();
     let output = sandbox.run(
         &[
             "--check-config",
             "--route-rules",
             rules.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings.to_str().expect("utf8"),
         ],
         &[],
     );
@@ -319,14 +441,35 @@ fn routed_rule_without_target_fails_closed() {
 #[test]
 fn explicit_missing_or_malformed_documents_fail_closed() {
     let sandbox = Sandbox::new();
+    let (empty_rules, empty_settings) = sandbox.empty_documents();
+    let empty_rules_str = empty_rules.to_str().expect("utf8");
+    let empty_settings_str = empty_settings.to_str().expect("utf8");
     let missing = sandbox.home.path().join("absent.json");
     let missing = missing.to_str().expect("utf8");
     assert!(!sandbox
-        .run(&["--check-config", "--route-rules", missing], &[])
+        .run(
+            &[
+                "--check-config",
+                "--route-rules",
+                missing,
+                "--relay-settings",
+                empty_settings_str,
+            ],
+            &[],
+        )
         .status
         .success());
     assert!(!sandbox
-        .run(&["--check-config", "--relay-settings", missing], &[])
+        .run(
+            &[
+                "--check-config",
+                "--route-rules",
+                empty_rules_str,
+                "--relay-settings",
+                missing,
+            ],
+            &[],
+        )
         .status
         .success());
     let bad_rules = sandbox.file("bad-rules.json", r#"{"schemaVersion":1,"rules":[],"x":1}"#);
@@ -336,6 +479,8 @@ fn explicit_missing_or_malformed_documents_fail_closed() {
             "--check-config",
             "--route-rules",
             bad_rules.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_str,
         ],
         &[],
     );
@@ -345,30 +490,33 @@ fn explicit_missing_or_malformed_documents_fail_closed() {
         .run(
             &[
                 "--check-config",
+                "--route-rules",
+                empty_rules_str,
                 "--relay-settings",
-                bad_settings.to_str().expect("utf8")
+                bad_settings.to_str().expect("utf8"),
             ],
-            &[]
+            &[],
         )
         .status
         .success());
     // The environment form behaves identically, and flags take precedence.
     assert!(!sandbox
         .run(
-            &["--check-config"],
-            &[("CODING_AGENT_MANAGER_RELAY_ROUTE_RULES", missing)]
+            &["--check-config", "--relay-settings", empty_settings_str],
+            &[("CODING_AGENT_MANAGER_RELAY_ROUTE_RULES", missing)],
         )
         .status
         .success());
-    let empty_rules = sandbox.file("empty.json", r#"{"schemaVersion":1,"rules":[]}"#);
     assert!(sandbox
         .run(
             &[
                 "--check-config",
                 "--route-rules",
-                empty_rules.to_str().expect("utf8")
+                empty_rules_str,
+                "--relay-settings",
+                empty_settings_str,
             ],
-            &[("CODING_AGENT_MANAGER_RELAY_ROUTE_RULES", missing)]
+            &[("CODING_AGENT_MANAGER_RELAY_ROUTE_RULES", missing)],
         )
         .status
         .success());
@@ -380,12 +528,13 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
     let token_env = [("CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN", RELAY_TOKEN)];
 
     // Token alone is not enough.
-    let output = sandbox.run(&["--check-config", "--bind", "0.0.0.0"], &token_env);
+    let output =
+        sandbox.run_with_empty_documents(&["--check-config", "--bind", "0.0.0.0"], &token_env);
     assert!(!output.status.success());
     assert_clean(&output, &sandbox);
 
     // Opt-in alone is not enough.
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &[
             "--check-config",
             "--bind",
@@ -395,7 +544,7 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
         &[],
     );
     assert!(!output.status.success());
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &[
             "--check-config",
             "--bind",
@@ -407,7 +556,7 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
     assert!(!output.status.success());
 
     // Both together pass, via flag or environment.
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &[
             "--check-config",
             "--bind",
@@ -418,7 +567,7 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
     );
     assert!(output.status.success(), "{output:?}");
     assert_clean(&output, &sandbox);
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &["--check-config"],
         &[
             ("CODING_AGENT_MANAGER_RELAY_BIND", "::"),
@@ -429,7 +578,7 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
     assert!(output.status.success(), "{output:?}");
 
     // A custom token variable name works; the raw secret is never an argument.
-    let output = sandbox.run(
+    let output = sandbox.run_with_empty_documents(
         &[
             "--check-config",
             "--bind",
@@ -445,7 +594,7 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
 
     // Invalid RFC 6750 bearer tokens (spaces, newlines) are rejected without echoing them.
     for bad_token in ["FAKE-bad\ntoken", "synthetic demo"] {
-        let output = sandbox.run(
+        let output = sandbox.run_with_empty_documents(
             &[
                 "--check-config",
                 "--bind",
