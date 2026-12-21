@@ -1,0 +1,13 @@
+# Allow-list for `docker build -f account-manager/Dockerfile .` run from the
+# repository root: only exact build inputs for `cam-relay` enter the context.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/lib.rs
+!src/main.rs
+!src/bin/mars.rs
+!benches/coordination.rs
+!account-manager/core/Cargo.toml
+!account-manager/core/LICENSE
+!account-manager/core/src/**/*.rs
