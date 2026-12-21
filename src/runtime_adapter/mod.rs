@@ -114,6 +114,66 @@ impl GeminiBootstrapDescriptor {
     }
 
     #[cfg(target_os = "linux")]
+    fn require_immutable_nix_store_entry(name: &str, path: &Path, expect_dir: bool) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        Self::require_nix_store_path(name, path)?;
+        let metadata = std::fs::symlink_metadata(path)
+            .with_context(|| format!("failed to inspect {name} {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("{name} must not be a symlink: {}", path.display());
+        }
+        if expect_dir {
+            if !metadata.is_dir() {
+                bail!(
+                    "{name} must be a directory under /nix/store: {}",
+                    path.display()
+                );
+            }
+        } else if !metadata.is_file() {
+            bail!(
+                "{name} must be a regular file under /nix/store: {}",
+                path.display()
+            );
+        }
+        if metadata.uid() != 0 || metadata.permissions().mode() & 0o222 != 0 {
+            bail!(
+                "{name} must be root-owned and read-only (non-writable) under /nix/store: {}",
+                path.display()
+            );
+        }
+        let store_root = Path::new("/nix/store");
+        for ancestor in path.ancestors().skip(1) {
+            let meta = std::fs::symlink_metadata(ancestor).with_context(|| {
+                format!("failed to inspect {name} ancestor {}", ancestor.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != 0 {
+                bail!(
+                    "{name} ancestor must be a root-owned non-symlink directory: {}",
+                    ancestor.display()
+                );
+            }
+            let mode = meta.permissions().mode();
+            if ancestor != store_root && ancestor.starts_with(store_root) {
+                if mode & 0o222 != 0 {
+                    bail!(
+                        "{name} store ancestor must be read-only (non-writable): {}",
+                        ancestor.display()
+                    );
+                }
+            } else {
+                let root_sticky = mode & 0o1000 != 0;
+                if mode & 0o022 != 0 && !root_sticky {
+                    bail!(
+                        "{name} ancestor must not be group/world-writable: {}",
+                        ancestor.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn select(
         config: &RuntimeAdapterConfig,
         program: &Path,
@@ -134,15 +194,23 @@ impl GeminiBootstrapDescriptor {
         {
             bail!("Gemini pinned Node entry changed target");
         }
-        Self::require_nix_store_path("MARS_GEMINI_PINNED_NODE_RESOLVED", &canonical_node)?;
+        Self::require_immutable_nix_store_entry(
+            "MARS_GEMINI_PINNED_NODE_RESOLVED",
+            &canonical_node,
+            false,
+        )?;
         let canonical_vendor = std::fs::canonicalize(&pins.vendor_root)
             .context("failed to canonicalize Gemini pinned vendor root")?;
-        if canonical_vendor != pins.vendor_root || !canonical_vendor.is_dir() {
+        if canonical_vendor != pins.vendor_root {
             bail!(
                 "Gemini pinned vendor root must be an existing canonical directory under /nix/store"
             );
         }
-        Self::require_nix_store_path("MARS_GEMINI_PINNED_VENDOR_ROOT", &canonical_vendor)?;
+        Self::require_immutable_nix_store_entry(
+            "MARS_GEMINI_PINNED_VENDOR_ROOT",
+            &canonical_vendor,
+            true,
+        )?;
         Ok(pins)
     }
 }
