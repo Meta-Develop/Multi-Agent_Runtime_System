@@ -189,8 +189,9 @@ impl GeminiBootstrapDescriptor {
             );
         }
         let canonical_node = std::fs::canonicalize(&pins.node)?;
-        if canonical_node != pins.node_resolved
-            || std::fs::canonicalize(&pins.node_resolved)? != pins.node_resolved
+        if canonical_node.as_os_str() != pins.node_resolved.as_os_str()
+            || std::fs::canonicalize(&pins.node_resolved)?.as_os_str()
+                != pins.node_resolved.as_os_str()
         {
             bail!("Gemini pinned Node entry changed target");
         }
@@ -201,9 +202,9 @@ impl GeminiBootstrapDescriptor {
         )?;
         let canonical_vendor = std::fs::canonicalize(&pins.vendor_root)
             .context("failed to canonicalize Gemini pinned vendor root")?;
-        if canonical_vendor != pins.vendor_root {
+        if canonical_vendor.as_os_str() != pins.vendor_root.as_os_str() {
             bail!(
-                "Gemini pinned vendor root must be an existing canonical directory under /nix/store"
+                "Gemini pinned vendor root must use its exact canonical path spelling under /nix/store"
             );
         }
         Self::require_immutable_nix_store_entry(
@@ -211,7 +212,11 @@ impl GeminiBootstrapDescriptor {
             &canonical_vendor,
             true,
         )?;
-        Ok(pins)
+        Ok(GeminiBootstrapPins {
+            node_resolved: canonical_node,
+            vendor_root: canonical_vendor,
+            ..pins
+        })
     }
 }
 

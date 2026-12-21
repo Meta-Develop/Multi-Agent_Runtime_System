@@ -155,7 +155,8 @@ python3 scripts/workbench/workbench-evaluation.py snapshot \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-start.json
 python3 scripts/workbench/workbench-evaluation.py template \
-  examples/workbench-evaluation-plan.json --repo . \
+  examples/workbench-evaluation-plan.json \
+  --repo /path/to/repo-containing-base-snapshot \
   --task strict-version-core --product mars --repetition 1 \
   --output /path/to/evidence/mars-run.json
 ```
