@@ -434,16 +434,15 @@ enum OwnedComponent {
 
 fn has_trailing_dir_indicator(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
-    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." {
-        return true;
-    }
+    let posix_indicator = bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b".";
     #[cfg(windows)]
     {
-        if bytes.ends_with(b"\\") || bytes.ends_with(b"\\.") {
-            return true;
-        }
+        posix_indicator || bytes.ends_with(b"\\") || bytes.ends_with(b"\\.")
     }
-    false
+    #[cfg(not(windows))]
+    {
+        posix_indicator
+    }
 }
 
 fn owned_components(path: &Path) -> Vec<OwnedComponent> {
