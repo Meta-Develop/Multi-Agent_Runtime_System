@@ -1436,6 +1436,152 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
 }
 
 #[test]
+fn quota_gated_rules_exclude_statically_unforwardable_image_seeds() {
+    let sandbox = Sandbox::new();
+    let (_, empty_settings) = sandbox.empty_documents();
+    let empty_settings_arg = empty_settings.to_str().expect("utf8");
+    let default_budget_settings = sandbox.file("default-budget-settings.json", SETTINGS);
+    let default_budget_settings_arg = default_budget_settings.to_str().expect("utf8");
+    const QUOTA_GATED_ERR: &str = "cam-relay: a route rule sets maxUtilization but is shadowed or its provider lacks a reachable ungated seed route; standalone cam-relay populates quota observations only from forwarded upstream response headers\n";
+
+    let image_envs = vec![
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_DIALECT".to_owned(),
+            "openai-images-generations".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_ACCOUNT_ID".to_owned(),
+            "acct-img".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ];
+
+    // 1. Sole ungated image route carries a per-route reasoning budget:
+    // image translation always rejects it before forwarding, so it cannot seed
+    // the quota cache for a gated image rule without a reasoning budget.
+    let per_route_budget_seed = sandbox.file(
+        "image-per-route-budget-seed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"img-gated","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8},{"matchModel":"img-seed","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}}]}"#,
+    );
+    let refused_per_route = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            per_route_budget_seed.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&image_envs),
+    );
+    assert_failure(&refused_per_route, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_per_route, &sandbox);
+
+    // 2. Global `defaultReasoningBudget` in relay-settings.json also makes
+    // every ungated image route statically unforwardable.
+    let image_rules_no_per_route_budget = sandbox.file(
+        "image-no-per-route-budget.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8},{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1"}]}"#,
+    );
+    let refused_default_budget = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            image_rules_no_per_route_budget.to_str().expect("utf8"),
+            "--relay-settings",
+            default_budget_settings_arg,
+        ],
+        &as_refs(&image_envs),
+    );
+    assert_failure(&refused_default_budget, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_default_budget, &sandbox);
+
+    // 3. An earlier unforwardable catch-all image rule still shadows a later
+    // forwardable ungated image rule on the same provider.
+    let unforwardable_shadows_seed = sandbox.file(
+        "image-unforwardable-shadows-seed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"img-*","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"img-seed","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"other-img","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8}]}"#,
+    );
+    let refused_shadowed_seed = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            unforwardable_shadows_seed.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&image_envs),
+    );
+    assert_failure(&refused_shadowed_seed, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_shadowed_seed, &sandbox);
+
+    // 4. An earlier catch-all unforwardable rule on a provider that can never
+    // forward (and therefore can never be 429-throttled) permanently shadows
+    // covered routes even on later providers.
+    let mut cross_provider_envs = image_envs.clone();
+    cross_provider_envs.extend([
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_DIALECT".to_owned(),
+            "openai-chat-completions".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_ACCOUNT_ID".to_owned(),
+            "acct-chat".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ]);
+    let cross_provider_shadowed = sandbox.file(
+        "cross-provider-unforwardable-shadow.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"*","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"work-*","providerId":"claude-code","targetModel":"gpt-5","maxUtilization":0.8},{"matchModel":"work-*","providerId":"claude-code","targetModel":"gpt-5"}]}"#,
+    );
+    let refused_cross_provider = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            cross_provider_shadowed.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&cross_provider_envs),
+    );
+    assert_failure(&refused_cross_provider, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_cross_provider, &sandbox);
+
+    // 5. Positive control: with no default reasoning budget and a reachable
+    // forwardable ungated image route (even alongside an unrelated
+    // unforwardable rule on a disjoint model pattern), `--check-config` passes.
+    let valid_image_with_seed = sandbox.file(
+        "image-valid-seed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"img-gated","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8},{"matchModel":"img-bad","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"img-good","providerId":"codex-cli","targetModel":"gpt-image-1"}]}"#,
+    );
+    let allowed = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            valid_image_with_seed.to_str().expect("utf8"),
+            "--relay-settings",
+            empty_settings_arg,
+        ],
+        &as_refs(&image_envs),
+    );
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_clean(&allowed, &sandbox);
+}
+
+#[test]
 fn explicit_missing_or_malformed_documents_fail_closed() {
     let sandbox = Sandbox::new();
     let (empty_rules, empty_settings) = sandbox.empty_documents();

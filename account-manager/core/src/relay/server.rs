@@ -275,6 +275,10 @@ impl RoutedRelayTarget {
     pub fn account_id(&self) -> &str {
         &self.account_id
     }
+
+    pub fn dialect(&self) -> WireFormat {
+        self.target.dialect
+    }
 }
 
 /// Supplies one secret-free M4 quota snapshot for a routed request.
