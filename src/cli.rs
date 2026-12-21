@@ -2948,6 +2948,15 @@ fn run_supervise_command(
                 .iter()
                 .map(|binding| (binding.runtime, binding.executable.clone()))
                 .collect::<Vec<_>>();
+            // Fresh runs with `--additional-runtime-bin` require an explicit
+            // `--runtime-bin` before live normal intake or artifact reservation.
+            // Resumes rebind the archived primary executable and validate any
+            // supplied `--additional-runtime-bin` entries against the frozen
+            // allowlist (covered by `runtime_executables::bind_resume`).
+            if !resume_existing && !additional_runtime_bins.is_empty() && args.runtime_bin.is_none()
+            {
+                bail!("--additional-runtime-bin requires an explicit --runtime-bin");
+            }
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
@@ -3870,7 +3879,8 @@ struct RunSuperviseArgs {
     #[arg(long)]
     development_codex_network: bool,
     /// Additional canonical executable for a distinct non-Fake runtime on Linux.
-    /// Requires a canonical absolute primary --runtime-bin; resume must match the frozen allowlist.
+    /// Fresh runs require a canonical absolute primary --runtime-bin; resume uses the archived
+    /// primary and must match the frozen allowlist.
     #[arg(
         long = "additional-runtime-bin",
         value_name = "RUNTIME=ABSOLUTE_EXECUTABLE",
