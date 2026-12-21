@@ -616,7 +616,7 @@ fn install_budget_fixture_models() -> InstalledModelCapabilityPolicy {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_priced_budget_fixture_prior(
+pub(super) fn bind_priced_budget_fixture_prior(
     repo: &Path,
 ) -> Result<crate::supervise::prior_input::OperatorPriorDataGuard> {
     use crate::supervise::{
@@ -670,7 +670,7 @@ fn bind_priced_budget_fixture_prior(
 }
 
 #[cfg(target_os = "linux")]
-fn priced_budget_fixture_profile() -> Result<(&'static str, ReasoningEffort)> {
+pub(super) fn priced_budget_fixture_profile() -> Result<(&'static str, ReasoningEffort)> {
     let lenses = single_parent_acceptance_review_lenses();
     let effort = lenses
         .first()

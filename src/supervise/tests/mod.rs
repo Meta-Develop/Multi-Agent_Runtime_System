@@ -6,6 +6,8 @@ mod decomposition_acceptance;
 mod environment_controls;
 mod licensed_breakage;
 #[cfg(target_os = "linux")]
+mod live_o2_dynamic_replan;
+#[cfg(target_os = "linux")]
 mod mixed_runtime;
 mod plan_runtime;
 mod primary_worktree;
