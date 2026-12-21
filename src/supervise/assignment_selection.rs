@@ -6,7 +6,11 @@ use crate::selection::AssignmentShapeIdentity;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::supervise) struct AssignmentSelectionShapes {
     entries: BTreeMap<String, (AgentRole, Option<ValidatedAssignmentShape>)>,
+    top_level_assignment_ids: Vec<String>,
+    top_level_assignments: BTreeSet<String>,
     nested_worker_parents: BTreeSet<String>,
+    nested_workers_by_parent: BTreeMap<String, BTreeSet<String>>,
+    researcher_source_input_assignments: BTreeSet<String>,
     schedule: Vec<AssignmentScheduleEntry>,
 }
 
@@ -16,14 +20,39 @@ impl AssignmentSelectionShapes {
         schedule: &[AssignmentScheduleEntry],
         frozen: Option<&crate::selection::routing_policy::FrozenRoutingPolicy>,
     ) -> Result<Self> {
+        let mut top_level_assignment_ids = Vec::with_capacity(plan.assignments.len());
+        let mut top_level_assignments = BTreeSet::new();
+        let mut nested_workers_by_parent = BTreeMap::<String, BTreeSet<String>>::new();
+        for assignment in &plan.assignments {
+            top_level_assignment_ids.push(assignment.id.clone());
+            if !top_level_assignments.insert(assignment.id.clone()) {
+                bail!("assignment selection shapes repeat a top-level assignment identity");
+            }
+            if assignment.role == AgentRole::ChildOrchestrator {
+                let workers = nested_workers_by_parent
+                    .entry(assignment.id.clone())
+                    .or_default();
+                for worker in &assignment.worker_assignments {
+                    if worker.role == AgentRole::Worker {
+                        workers.insert(worker.id.clone());
+                    }
+                }
+            }
+        }
         // Legacy plans retain their assessed fallback and never gain an exact
-        // assignment identity. Unassessed legacy input remains Unknown.
+        // assignment identity. Unassessed legacy input remains Unknown, while
+        // still enforcing top-level and parent-qualified nested membership.
         if plan
             .assignments
             .iter()
             .all(|assignment| assignment.assignment_shape.is_none())
         {
-            return Ok(Self::default());
+            return Ok(Self {
+                top_level_assignment_ids,
+                top_level_assignments,
+                nested_workers_by_parent,
+                ..Self::default()
+            });
         }
         let mut entries = BTreeMap::new();
         let mut nested_worker_parents = BTreeSet::new();
@@ -57,9 +86,62 @@ impl AssignmentSelectionShapes {
         }
         Ok(Self {
             entries,
+            top_level_assignment_ids,
+            top_level_assignments,
             nested_worker_parents,
+            nested_workers_by_parent,
+            researcher_source_input_assignments: BTreeSet::new(),
             schedule: schedule.to_vec(),
         })
+    }
+
+    pub(in crate::supervise) fn has_registered_top_level_assignments(&self) -> bool {
+        !self.top_level_assignments.is_empty()
+    }
+
+    pub(in crate::supervise) fn has_top_level_assignment(&self, assignment_id: &str) -> bool {
+        self.top_level_assignments.contains(assignment_id)
+    }
+
+    pub(in crate::supervise) fn top_level_assignment_id_at(&self, index: usize) -> Option<&str> {
+        self.top_level_assignment_ids.get(index).map(String::as_str)
+    }
+
+    pub(in crate::supervise) fn is_nested_worker_of(
+        &self,
+        parent_id: &str,
+        worker_id: &str,
+    ) -> bool {
+        self.nested_workers_by_parent
+            .get(parent_id)
+            .is_some_and(|workers| workers.contains(worker_id))
+    }
+
+    pub(in crate::supervise) fn with_researcher_source_inputs(
+        mut self,
+        source_inputs: &BTreeMap<
+            String,
+            Vec<crate::external_agent::researcher_inputs::ResearcherSourceInput>,
+        >,
+    ) -> Self {
+        self.researcher_source_input_assignments = source_inputs
+            .iter()
+            .filter(|(_, inputs)| !inputs.is_empty())
+            .map(|(assignment_id, _)| assignment_id.clone())
+            .collect();
+        self
+    }
+
+    pub(in crate::supervise) fn has_any_researcher_source_inputs(&self) -> bool {
+        !self.researcher_source_input_assignments.is_empty()
+    }
+
+    pub(in crate::supervise) fn assignment_has_researcher_source_inputs(
+        &self,
+        assignment_id: &str,
+    ) -> bool {
+        self.researcher_source_input_assignments
+            .contains(assignment_id)
     }
 
     fn projected_shape(
@@ -120,22 +202,61 @@ impl AssignmentSelectionShapes {
         Ok(combined)
     }
 
+    #[cfg(test)]
     pub(in crate::supervise) fn bind_input(
         &self,
         assignment_id: &str,
         role: AgentRole,
         input: &mut SelectionInput,
     ) -> Result<()> {
+        self.bind_input_with_parent(assignment_id, None, role, input)
+    }
+
+    pub(in crate::supervise) fn bind_input_with_parent(
+        &self,
+        assignment_id: &str,
+        nested_parent_id: Option<&str>,
+        role: AgentRole,
+        input: &mut SelectionInput,
+    ) -> Result<()> {
         input.assignment_shape_identity = None;
+        if let Some(parent_id) = nested_parent_id {
+            if self.has_registered_top_level_assignments()
+                && (role != AgentRole::Worker
+                    || !self.is_nested_worker_of(parent_id, assignment_id))
+            {
+                bail!(
+                    "nested worker '{}' is not registered under parent assignment '{}'",
+                    assignment_id,
+                    parent_id
+                );
+            }
+        }
         if self.entries.is_empty() {
             return Ok(());
         }
-        if let Some((profile, identity)) = self.projected_shape(assignment_id, role) {
+        let shape_owner = match nested_parent_id {
+            Some(parent_id)
+                if role == AgentRole::Worker
+                    && self.is_nested_worker_of(parent_id, assignment_id) =>
+            {
+                parent_id
+            }
+            Some(parent_id) => {
+                bail!(
+                    "nested worker '{}' is not registered under parent assignment '{}'",
+                    assignment_id,
+                    parent_id
+                );
+            }
+            None => assignment_id,
+        };
+        if let Some((profile, identity)) = self.projected_shape(shape_owner, role) {
             input.task = profile;
             input.assignment_shape_identity = Some(identity.clone());
             return Ok(());
         }
-        if let Some((assignment_role, _)) = self.entries.get(assignment_id) {
+        if let Some((assignment_role, _)) = self.entries.get(shape_owner) {
             if *assignment_role == role {
                 input.task = task_profile_with_assessment(role, None, None, None)?;
                 return Ok(());
@@ -198,11 +319,46 @@ impl AssignmentSelectionShapes {
         assignment_id: &str,
         event: &SupervisorSelectionEvent,
     ) -> Result<()> {
+        if event.parent_assignment_id.is_some() {
+            bail!("top-level completed selection event must not carry a nested parent identity");
+        }
+        if self.has_registered_top_level_assignments()
+            && !self.has_top_level_assignment(assignment_id)
+        {
+            bail!("completed selection has an unknown assignment identity");
+        }
         if !self.entries.is_empty() && !self.entries.contains_key(assignment_id) {
             bail!("completed selection has an unknown assignment identity");
         }
+        self.validate_event_shape(assignment_id, event)
+    }
+
+    pub(in crate::supervise) fn validate_nested_worker_event(
+        &self,
+        parent_id: &str,
+        worker_id: &str,
+        event: &SupervisorSelectionEvent,
+    ) -> Result<()> {
+        if event.role != AgentRole::Worker
+            || event.parent_assignment_id.as_deref() != Some(parent_id)
+            || !self.is_nested_worker_of(parent_id, worker_id)
+        {
+            bail!(
+                "completed selection nested worker '{}' is not registered under parent '{}'",
+                worker_id,
+                parent_id
+            );
+        }
+        self.validate_event_shape(parent_id, event)
+    }
+
+    fn validate_event_shape(
+        &self,
+        shape_owner_id: &str,
+        event: &SupervisorSelectionEvent,
+    ) -> Result<()> {
         let input = &event.provenance.normalized_input;
-        let expected = self.projected_shape(assignment_id, event.role);
+        let expected = self.projected_shape(shape_owner_id, event.role);
         let Some(identity) = input.assignment_shape_identity.as_ref() else {
             if expected.is_some() {
                 bail!("completed selection omitted its validated assignment shape");

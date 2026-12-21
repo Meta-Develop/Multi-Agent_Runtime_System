@@ -659,21 +659,176 @@ pub(super) fn supervisor_plan_and_consultant_from_task_file(
     })
 }
 
+fn narrow_proposal_assignments_for_goal(
+    proposal: &mut planning::TaskDecompositionProposal,
+    goal: &str,
+    spec: &str,
+) {
+    let goal_text = combined_goal_spec(goal, spec);
+    for assignment in &mut proposal.assignments {
+        if assignment.assigned_paths.len() > 1
+            && assignment.semantic_symbols.is_empty()
+            && assignment.semantic_modules.is_empty()
+        {
+            let narrowed = super::decomposition_optimizer::narrow_goal_paths(
+                &goal_text,
+                &assignment.assigned_paths,
+            );
+            if !narrowed.is_empty() && narrowed.len() < assignment.assigned_paths.len() {
+                assignment.assigned_paths = narrowed;
+            }
+        }
+    }
+}
+
 fn supervisor_plan_and_consultant_from_goal_spec(
     repo: &Path,
     goal: &str,
     spec: &str,
     task_file: Option<PathBuf>,
 ) -> Result<LoadedSupervisorPlan> {
-    let proposal = planning::propose_task_decomposition(repo, goal, spec)
+    let mut proposal = planning::propose_task_decomposition(repo, goal, spec)
         .context("failed to decompose goal/spec into repository workstreams")?;
-    supervisor_plan_and_consultant_from_goal_spec_proposal(
+    narrow_proposal_assignments_for_goal(&mut proposal, goal, spec);
+    let mut loaded = supervisor_plan_and_consultant_from_goal_spec_proposal(
         goal,
         spec,
         task_file,
         proposal,
         Some(repo),
-    )
+    )?;
+    if loaded.plan.assignments.len() >= 2
+        && loaded.assignment_metadata.source_inputs.is_empty()
+        && loaded
+            .assignment_metadata
+            .authored_independent_checks
+            .is_empty()
+    {
+        optimize_loaded_supervisor_plan(
+            &mut loaded,
+            Some(repo),
+            &super::decomposition_optimizer::DecompositionPolicy::default(),
+        )?;
+    }
+    Ok(loaded)
+}
+
+/// Apply deterministic sibling coalescing to a `LoadedSupervisorPlan`,
+/// preserving `spec_fragment_ids_by_assignment`, updating `assignment_schedule`,
+/// re-assessing any affected `assignment_shape` declarations without lowering
+/// conservatively elevated bounds, and revalidating the resulting plan.
+pub(super) fn optimize_loaded_supervisor_plan(
+    loaded: &mut LoadedSupervisorPlan,
+    repo: Option<&Path>,
+    policy: &super::decomposition_optimizer::DecompositionPolicy,
+) -> Result<super::decomposition_optimizer::OptimizedPlanDecomposition> {
+    let original_shapes_by_id: BTreeMap<String, AssignmentShapeDeclaration> = loaded
+        .plan
+        .assignments
+        .iter()
+        .filter_map(|assignment| {
+            assignment
+                .assignment_shape
+                .as_ref()
+                .map(|shape| (assignment.id.clone(), shape.clone()))
+        })
+        .collect();
+    let schedule = (!loaded.plan_metadata.assignment_schedule.is_empty())
+        .then_some(loaded.plan_metadata.assignment_schedule.as_slice());
+    let mut optimized = super::decomposition_optimizer::optimize_plan_decomposition(
+        &loaded.plan,
+        schedule,
+        policy,
+    )?;
+    if optimized.coalesced_groups.is_empty() {
+        optimized.plan = loaded.plan.clone();
+        optimized.schedule = loaded.plan_metadata.assignment_schedule.clone();
+        return Ok(optimized);
+    }
+    if !original_shapes_by_id.is_empty() && loaded.plan_metadata.resolved_routing_policy.is_none() {
+        bail!("cannot coalesce assignments with assignment_shape without resolved_routing_policy");
+    }
+
+    let mut next_plan = optimized.plan.clone();
+    let mut next_metadata = loaded.plan_metadata.clone();
+    let mut merged_sources_by_keeper: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for group in &optimized.coalesced_groups {
+        if let Some((keeper, merged_ids)) = group.split_first() {
+            let entry = merged_sources_by_keeper.entry(keeper.clone()).or_default();
+            for merged_id in merged_ids {
+                entry.push(merged_id.clone());
+                if let Some(merged_fragments) = next_metadata
+                    .spec_fragment_ids_by_assignment
+                    .remove(merged_id)
+                {
+                    let keeper_fragments = next_metadata
+                        .spec_fragment_ids_by_assignment
+                        .entry(keeper.clone())
+                        .or_default();
+                    for fragment in merged_fragments {
+                        if !keeper_fragments.contains(&fragment) {
+                            keeper_fragments.push(fragment);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    next_metadata.assignment_schedule = optimized.schedule.clone();
+
+    if let Some(frozen) = next_metadata.resolved_routing_policy.as_ref() {
+        if !original_shapes_by_id.is_empty() {
+            let mut reassessed_shapes: Vec<(usize, AssignmentShapeDeclaration)> = Vec::new();
+            for (index, assignment) in next_plan.assignments.iter().enumerate() {
+                let mut source_shapes: Vec<&AssignmentShapeDeclaration> = Vec::new();
+                if let Some(orig) = original_shapes_by_id.get(&assignment.id) {
+                    source_shapes.push(orig);
+                }
+                if let Some(merged_ids) = merged_sources_by_keeper.get(&assignment.id) {
+                    for merged_id in merged_ids {
+                        if let Some(orig) = original_shapes_by_id.get(merged_id) {
+                            source_shapes.push(orig);
+                        }
+                    }
+                }
+                if source_shapes.is_empty() {
+                    continue;
+                }
+                let max_effects = source_shapes
+                    .iter()
+                    .map(|shape| shape.effects())
+                    .max()
+                    .context("coalesced source shapes unexpectedly empty")?;
+                let mut reassessed = AssignmentShapeDeclaration::assess(
+                    &next_plan,
+                    index,
+                    &next_metadata.assignment_schedule,
+                    frozen,
+                    max_effects,
+                )?;
+                for orig in source_shapes {
+                    reassessed.preserve_conservative_bounds(orig);
+                }
+                reassessed_shapes.push((index, reassessed));
+            }
+            for (index, shape) in reassessed_shapes {
+                next_plan.assignments[index].assignment_shape = Some(shape);
+            }
+            AssignmentSelectionShapes::validate(
+                &next_plan,
+                &next_metadata.assignment_schedule,
+                Some(frozen),
+            )?;
+        }
+    }
+
+    let (validated_plan, validated_metadata) =
+        validate_supervisor_plan_in_repo(next_plan, next_metadata, repo)?;
+    optimized.plan = validated_plan.clone();
+    optimized.schedule = validated_metadata.assignment_schedule.clone();
+    loaded.plan = validated_plan;
+    loaded.plan_metadata = validated_metadata;
+    Ok(optimized)
 }
 
 /// Lowers an already validated planning session into the ordinary supervisor
@@ -11142,5 +11297,268 @@ mod generated_design_decision_lifecycle_tests {
                 || format!("{sibling_error:#}").contains("ResolutionMismatch"),
             "sibling dispatch must refuse a contradictory resolution: {sibling_error:#}"
         );
+    }
+
+    #[test]
+    fn goal_spec_narrowing_and_semantic_preservation_and_coalescing_integration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src"))?;
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()?;
+        assert!(init.success());
+        std::fs::write(repo.join("README.md"), "# Demo Repo\n")?;
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn first_task() -> usize { 1 }\n",
+        )?;
+        std::fs::write(repo.join("src/main.rs"), "fn main() {}\n")?;
+        let add = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status()?;
+        assert!(add.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(&repo)
+            .status()?;
+        assert!(commit.success());
+
+        // 1. Narrowing an unscoped multi-file proposal narrows to README.md while keeping
+        //    semantic workstreams intact (e.g. "Update README.md and fix first_task").
+        let mut unscoped_proposal = planning::TaskDecompositionProposal {
+            fragments: Vec::new(),
+            coverage_gaps: Vec::new(),
+            disjointness: Default::default(),
+            diagnostics: planning::TaskPathProposalDiagnostics::default(),
+            assignments: vec![planning::TaskAssignmentProposal {
+                id: "work-1".to_string(),
+                task: "Update README.md.".to_string(),
+                fragment_ids: Vec::new(),
+                assigned_paths: vec![
+                    PathBuf::from("README.md"),
+                    PathBuf::from("src/lib.rs"),
+                    PathBuf::from("src/main.rs"),
+                ],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                decision_dependencies: Vec::new(),
+            }],
+        };
+        narrow_proposal_assignments_for_goal(&mut unscoped_proposal, "", "Update README.md.");
+        assert_eq!(
+            unscoped_proposal.assignments[0].assigned_paths,
+            vec![PathBuf::from("README.md")]
+        );
+
+        // 1b. Basename matching preserves requested nested files (e.g. "Update README.md and guide.md").
+        let mut basename_proposal = planning::TaskDecompositionProposal {
+            fragments: Vec::new(),
+            coverage_gaps: Vec::new(),
+            disjointness: Default::default(),
+            diagnostics: planning::TaskPathProposalDiagnostics::default(),
+            assignments: vec![planning::TaskAssignmentProposal {
+                id: "work-base".to_string(),
+                task: "Update README.md and guide.md.".to_string(),
+                fragment_ids: Vec::new(),
+                assigned_paths: vec![
+                    PathBuf::from("README.md"),
+                    PathBuf::from("docs/guide.md"),
+                    PathBuf::from("src/lib.rs"),
+                ],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                decision_dependencies: Vec::new(),
+            }],
+        };
+        narrow_proposal_assignments_for_goal(
+            &mut basename_proposal,
+            "",
+            "Update README.md and guide.md.",
+        );
+        assert_eq!(
+            basename_proposal.assignments[0].assigned_paths,
+            vec![PathBuf::from("README.md"), PathBuf::from("docs/guide.md")]
+        );
+
+        let mut semantic_proposal = planning::TaskDecompositionProposal {
+            fragments: Vec::new(),
+            coverage_gaps: Vec::new(),
+            disjointness: Default::default(),
+            diagnostics: planning::TaskPathProposalDiagnostics::default(),
+            assignments: vec![planning::TaskAssignmentProposal {
+                id: "work-sem".to_string(),
+                task: "Update README.md and fix first_task.".to_string(),
+                fragment_ids: Vec::new(),
+                assigned_paths: vec![PathBuf::from("README.md"), PathBuf::from("src/lib.rs")],
+                semantic_symbols: vec!["crate::first_task".to_string()],
+                semantic_modules: Vec::new(),
+                decision_dependencies: Vec::new(),
+            }],
+        };
+        narrow_proposal_assignments_for_goal(
+            &mut semantic_proposal,
+            "",
+            "Update README.md and fix first_task.",
+        );
+        assert_eq!(
+            semantic_proposal.assignments[0].assigned_paths,
+            vec![PathBuf::from("README.md"), PathBuf::from("src/lib.rs")]
+        );
+
+        // 3. Coalescing a validated LoadedSupervisorPlan with empty initial schedule + fragments.
+        let mut w1: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "worker-1",
+            "phase": "execution",
+            "role": "worker",
+            "assigned_paths": ["README.md"],
+            "role_category": "non_delegating_terminal_worker",
+            "worker_assignments": []
+        }))?;
+        let mut w2: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "worker-2",
+            "phase": "execution",
+            "role": "worker",
+            "assigned_paths": ["src/main.rs"],
+            "role_category": "non_delegating_terminal_worker",
+            "worker_assignments": []
+        }))?;
+        let plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Two small bounded edits",
+            "assignments": [w1.clone(), w2.clone()]
+        }))?;
+        let mut metadata = SupervisorPlanMetadata {
+            spec_fragment_ids: vec!["frag-1".to_string(), "frag-2".to_string()],
+            ..Default::default()
+        };
+        metadata
+            .spec_fragment_ids_by_assignment
+            .insert("worker-1".to_string(), vec!["frag-1".to_string()]);
+        metadata
+            .spec_fragment_ids_by_assignment
+            .insert("worker-2".to_string(), vec!["frag-2".to_string()]);
+        let mut loaded = LoadedSupervisorPlan {
+            plan,
+            consultant: SupervisorConsultantPlan::default(),
+            assignment_metadata: AssignmentMetadata::new(),
+            plan_metadata: metadata,
+        };
+        // 2b. No-coalescing path synchronizes returned plan and empty schedule with loaded state.
+        let noop_policy = super::decomposition_optimizer::DecompositionPolicy {
+            max_overhead_ratio_basis_points: 10_000,
+            ..super::decomposition_optimizer::DecompositionPolicy::default()
+        };
+        let noop_opt = optimize_loaded_supervisor_plan(&mut loaded, Some(&repo), &noop_policy)?;
+        assert!(noop_opt.coalesced_groups.is_empty());
+        assert_eq!(noop_opt.plan, loaded.plan);
+        assert_eq!(noop_opt.schedule, loaded.plan_metadata.assignment_schedule);
+
+        let policy = super::decomposition_optimizer::DecompositionPolicy {
+            max_overhead_ratio_basis_points: 1_000,
+            ..super::decomposition_optimizer::DecompositionPolicy::default()
+        };
+        let optimized = optimize_loaded_supervisor_plan(&mut loaded, Some(&repo), &policy)?;
+        assert_eq!(optimized.coalesced_groups.len(), 1);
+        assert_eq!(loaded.plan.assignments.len(), 1);
+        assert_eq!(loaded.plan_metadata.assignment_schedule.len(), 1);
+        assert_eq!(
+            loaded
+                .plan_metadata
+                .spec_fragment_ids_by_assignment
+                .get("worker-1"),
+            Some(&vec!["frag-1".to_string(), "frag-2".to_string()])
+        );
+        assert!(!loaded
+            .plan_metadata
+            .spec_fragment_ids_by_assignment
+            .contains_key("worker-2"));
+
+        // 4. Coalescing with assignment_shape declarations preserves elevated bounds.
+        let frozen = crate::selection::routing_policy::load_routing_policy(&repo)?;
+        let schedule = vec![
+            AssignmentScheduleEntry {
+                assignment_id: "worker-1".to_string(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+                flattened_index: 0,
+            },
+            AssignmentScheduleEntry {
+                assignment_id: "worker-2".to_string(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+                flattened_index: 1,
+            },
+        ];
+        let base_plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Two shaped edits",
+            "assignments": [w1.clone(), w2.clone()]
+        }))?;
+        let s1 = AssignmentShapeDeclaration::assess(
+            &base_plan,
+            0,
+            &schedule,
+            &frozen,
+            AssignmentEffects::RepositoryWrite,
+        )?;
+        let mut s2_json = serde_json::to_value(AssignmentShapeDeclaration::assess(
+            &base_plan,
+            1,
+            &schedule,
+            &frozen,
+            AssignmentEffects::RepositoryWrite,
+        )?)?;
+        s2_json["profile"]["risk"] = json!("high");
+        s2_json["profile"]["horizon"] = json!("long");
+        let s2: AssignmentShapeDeclaration = serde_json::from_value(s2_json)?;
+        w1.assignment_shape = Some(s1);
+        w2.assignment_shape = Some(s2);
+        let shaped_plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Two shaped edits",
+            "assignments": [w1, w2]
+        }))?;
+        let shaped_meta = SupervisorPlanMetadata {
+            assignment_schedule: schedule,
+            resolved_routing_policy: Some(frozen.clone()),
+            ..Default::default()
+        };
+        let mut shaped_loaded = LoadedSupervisorPlan {
+            plan: shaped_plan,
+            consultant: SupervisorConsultantPlan::default(),
+            assignment_metadata: AssignmentMetadata::new(),
+            plan_metadata: shaped_meta,
+        };
+        let shaped_opt = optimize_loaded_supervisor_plan(&mut shaped_loaded, Some(&repo), &policy)?;
+        assert_eq!(shaped_opt.coalesced_groups.len(), 1);
+        assert_eq!(shaped_opt.plan, shaped_loaded.plan);
+        assert_eq!(
+            shaped_opt.schedule,
+            shaped_loaded.plan_metadata.assignment_schedule
+        );
+        assert_eq!(shaped_loaded.plan.assignments.len(), 1);
+        let merged_shape = shaped_loaded.plan.assignments[0]
+            .assignment_shape
+            .as_ref()
+            .context("reassessed shape")?;
+        let validated = merged_shape.validate(
+            &shaped_loaded.plan,
+            0,
+            &shaped_loaded.plan_metadata.assignment_schedule,
+            &frozen,
+        )?;
+        assert!(validated.profile().risk >= crate::selection::RiskLevel::High);
+        assert!(validated.profile().horizon >= crate::selection::TaskHorizon::Long);
+
+        Ok(())
     }
 }

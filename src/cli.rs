@@ -2928,6 +2928,35 @@ fn run_supervise_command(
                 host_disk_per_child_mib: args.host_disk_per_child_mib,
                 host_fallback_children: args.host_fallback_children,
             };
+            let _quota_config_guard = quota_config
+                .as_deref()
+                .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
+                .transpose()?;
+            // Bind fresh-run operator priors before automatic normal intake so
+            // whole-plan feasibility evaluates the same prior dataset that
+            // preflight will enforce.
+            let _fresh_prior_data_guard = if !resume_existing {
+                prior_data
+                    .as_deref()
+                    .map(|path| supervise::bind_operator_prior_data(&resolved_repo, path))
+                    .transpose()?
+            } else {
+                None
+            };
+            let additional_runtime_bins = args
+                .additional_runtime_bin
+                .iter()
+                .map(|binding| (binding.runtime, binding.executable.clone()))
+                .collect::<Vec<_>>();
+            // Fresh runs with `--additional-runtime-bin` require an explicit
+            // `--runtime-bin` before live normal intake or artifact reservation.
+            // Resumes rebind the archived primary executable and validate any
+            // supplied `--additional-runtime-bin` entries against the frozen
+            // allowlist (covered by `runtime_executables::bind_resume`).
+            if !resume_existing && !additional_runtime_bins.is_empty() && args.runtime_bin.is_none()
+            {
+                bail!("--additional-runtime-bin requires an explicit --runtime-bin");
+            }
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
@@ -2964,6 +2993,8 @@ fn run_supervise_command(
                                 .resolve(crate::process_runner::HostProcessCapacity::measured()),
                             objective_profile: args.objective_profile.as_deref(),
                             codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
+                            explicit_additional_runtime_bins: (!additional_runtime_bins.is_empty())
+                                .then_some(additional_runtime_bins.as_slice()),
                         },
                     )?;
                     let decision_sha256 =
@@ -3029,10 +3060,6 @@ fn run_supervise_command(
                     )
                 })
                 .transpose()?;
-            let _quota_config_guard = quota_config
-                .as_deref()
-                .map(|path| supervise::bind_operator_quota_config(&resolved_repo, path))
-                .transpose()?;
             let _prior_data_guard = if resume_existing {
                 supervise::bind_frozen_operator_prior_data_for_run(
                     &resolved_repo,
@@ -3040,12 +3067,15 @@ fn run_supervise_command(
                     prior_data.as_deref(),
                 )?
             } else {
-                prior_data
-                    .as_deref()
-                    .map(|path| supervise::bind_operator_prior_data(&resolved_repo, path))
-                    .transpose()?
+                None
             };
-            let supplied_runtime_bin = args.runtime_bin.clone();
+            let supplied_runtime_bin = effective_primary_runtime_bin_override(
+                args.runtime,
+                runtime,
+                normal_document.is_some(),
+                args.runtime_bin.as_deref(),
+            )
+            .map(Path::to_path_buf);
             let _grok_acp_qualification = if args.qualify_grok47_acp {
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
                     bail!("--qualify-grok47-acp requires a fresh explicit supervisor plan");
@@ -3085,7 +3115,7 @@ fn run_supervise_command(
                 plan_file,
                 run_id: resolved_run_id.clone(),
                 parent_node: args.parent_node.map(Into::into),
-                codex_bin: args.runtime_bin.unwrap_or_else(|| {
+                codex_bin: supplied_runtime_bin.clone().unwrap_or_else(|| {
                     if runtime.is_adapter_subprocess() {
                         PathBuf::from(runtime.default_binary())
                     } else {
@@ -3106,17 +3136,19 @@ fn run_supervise_command(
                     correction_correlation_id: resolved_run_id.as_str().to_string(),
                 }),
             };
-            let additional_runtime_bins = args
-                .additional_runtime_bin
-                .iter()
-                .map(|binding| (binding.runtime, binding.executable.clone()))
-                .collect::<Vec<_>>();
             let _runtime_executable_guard = if resume_existing {
+                let resume_primary_bin = resolve_resume_primary_runtime_bin(
+                    &options.repo,
+                    options.runtime,
+                    supplied_runtime_bin.as_deref(),
+                    &options.codex_bin,
+                    additional_runtime_bins.is_empty() && args.only_runtime.is_none(),
+                )?;
                 supervise::bind_frozen_runtime_executables_for_run(
                     &options.repo,
                     &options.run_id,
                     options.runtime,
-                    supplied_runtime_bin.as_deref(),
+                    resume_primary_bin.as_deref(),
                     &additional_runtime_bins,
                 )?
                 .map(|(guard, primary)| {
@@ -3124,17 +3156,90 @@ fn run_supervise_command(
                     guard
                 })
             } else if additional_runtime_bins.is_empty() && args.only_runtime.is_none() {
-                None
+                #[cfg(target_os = "linux")]
+                {
+                    let explicit_adapter_runtime_bin =
+                        options.runtime.is_adapter_subprocess() && supplied_runtime_bin.is_some();
+                    if options.runtime != supervise::SupervisorRuntime::Fake {
+                        let quota_allowed_runtimes =
+                            supervise::live_quota_context_for_run(&options.repo)?.map(|ctx| {
+                                ctx.config
+                                    .pools
+                                    .iter()
+                                    .map(|pool| pool.runtime.as_str().to_string())
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            });
+                        let discovered = discover_installed_secondary_runtimes(
+                            &options.repo,
+                            options.run_id.as_str(),
+                            options.runtime,
+                        );
+                        let qualified_primary = resolve_primary_runtime_executable(
+                            &options.repo,
+                            options.runtime,
+                            supplied_runtime_bin.as_deref(),
+                            &options.codex_bin,
+                        );
+                        if let Some((primary, filtered_discovered)) =
+                            plan_discovered_runtime_executable_binding(
+                                options.runtime,
+                                qualified_primary,
+                                discovered,
+                                normal_document.is_some(),
+                                explicit_adapter_runtime_bin,
+                                quota_allowed_runtimes.as_ref(),
+                            )?
+                        {
+                            Some(supervise::bind_explicit_runtime_executables(
+                                &options.repo,
+                                &options.run_id,
+                                options.runtime,
+                                &primary,
+                                &filtered_discovered,
+                            )?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None
+                }
             } else {
-                let primary = supplied_runtime_bin
-                    .as_deref()
-                    .context("--additional-runtime-bin requires an explicit --runtime-bin")?;
+                let (primary, effective_additional) = plan_explicit_runtime_executable_binding(
+                    args.runtime,
+                    options.runtime,
+                    normal_document.is_some(),
+                    args.runtime_bin.as_deref(),
+                    &additional_runtime_bins,
+                    || {
+                        #[cfg(target_os = "linux")]
+                        {
+                            resolve_primary_runtime_executable(
+                                &options.repo,
+                                options.runtime,
+                                None,
+                                &options.codex_bin,
+                            )
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            None
+                        }
+                    },
+                )?;
+                if supplied_runtime_bin.is_none() {
+                    options.codex_bin = primary.clone();
+                }
                 Some(supervise::bind_explicit_runtime_executables(
                     &options.repo,
                     &options.run_id,
                     options.runtime,
-                    primary,
-                    &additional_runtime_bins,
+                    &primary,
+                    &effective_additional,
                 )?)
             };
             if let Some(runtime) = args.only_runtime {
@@ -3774,7 +3879,8 @@ struct RunSuperviseArgs {
     #[arg(long)]
     development_codex_network: bool,
     /// Additional canonical executable for a distinct non-Fake runtime on Linux.
-    /// Requires a canonical absolute primary --runtime-bin; resume must match the frozen allowlist.
+    /// Fresh runs require a canonical absolute primary --runtime-bin; resume uses the archived
+    /// primary and must match the frozen allowlist.
     #[arg(
         long = "additional-runtime-bin",
         value_name = "RUNTIME=ABSOLUTE_EXECUTABLE",
@@ -4066,6 +4172,826 @@ impl AskConsultArgs {
             Ok(None)
         }
     }
+}
+
+/// Scope `--runtime-bin` consistently with automatic normal intake: when
+/// `--runtime` was omitted and normal intake selected a non-Codex runtime,
+/// `--runtime-bin` was passed solely as the Codex candidate path and must not
+/// be bound as the winning non-Codex runtime's executable.
+fn effective_primary_runtime_bin_override(
+    explicit_runtime: Option<supervise::SupervisorRuntime>,
+    resolved_runtime: supervise::SupervisorRuntime,
+    normal_intake_selected: bool,
+    supplied_runtime_bin: Option<&Path>,
+) -> Option<&Path> {
+    if explicit_runtime.is_none()
+        && normal_intake_selected
+        && resolved_runtime != supervise::SupervisorRuntime::Codex
+    {
+        return None;
+    }
+    supplied_runtime_bin
+}
+
+/// Normalize and qualify a resume `--runtime-bin` override consistently with
+/// fresh qualification when no explicit mixed-runtime allowlist flags were
+/// passed, so repeating a resolvable bare override (e.g. `--runtime-bin claude`)
+/// on resume matches the archived canonical binding while qualification failures
+/// and identity changes fail closed.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_resume_primary_runtime_bin_with<F>(
+    runtime: supervise::SupervisorRuntime,
+    supplied_runtime_bin: Option<&Path>,
+    ordinary_resume: bool,
+    qualify: F,
+) -> Result<Option<PathBuf>>
+where
+    F: FnOnce(&Path) -> Option<PathBuf>,
+{
+    let Some(supplied) = supplied_runtime_bin else {
+        return Ok(None);
+    };
+    if ordinary_resume && runtime != supervise::SupervisorRuntime::Fake {
+        let Some(qualified) = qualify(supplied) else {
+            bail!(
+                "failed to qualify primary '{}' executable for runtime binding",
+                runtime.as_str()
+            );
+        };
+        if supplied.is_absolute() && qualified.as_os_str() != supplied.as_os_str() {
+            bail!(
+                "runtime executable must be an absolute canonical path without symlinks: {}",
+                supplied.display()
+            );
+        }
+        return Ok(Some(qualified));
+    }
+    Ok(Some(supplied.to_path_buf()))
+}
+
+fn resolve_resume_primary_runtime_bin(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+    supplied_runtime_bin: Option<&Path>,
+    default_codex_bin: &Path,
+    ordinary_resume: bool,
+) -> Result<Option<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    {
+        resolve_resume_primary_runtime_bin_with(
+            runtime,
+            supplied_runtime_bin,
+            ordinary_resume,
+            |supplied| {
+                resolve_primary_runtime_executable(repo, runtime, Some(supplied), default_codex_bin)
+            },
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (repo, runtime, default_codex_bin, ordinary_resume);
+        Ok(supplied_runtime_bin.map(Path::to_path_buf))
+    }
+}
+
+/// Plan the frozen executable allowlist for a fresh Linux run without explicit
+/// `--additional-runtime-bin` / `--only-runtime` flags:
+/// - When an operator quota config is attached, filter auto-discovered
+///   secondaries to runtimes declared in that quota config so unconfigured
+///   secondary runtimes (such as ambient DeepSeek/Vibe/Antigravity) cannot
+///   break fail-closed quota parity.
+/// - Whenever the primary executable qualifies, freeze `[primary] + discovered`
+///   even when zero secondaries were discovered so `runtime_executables::runtime_allowed`
+///   never falls back to admitting unqualified ambient CAM secondaries.
+/// - Fail closed if primary qualification failed when automatic normal intake
+///   selected the primary, an explicit adapter `--runtime-bin` override was
+///   supplied, or secondary runtimes were discovered.
+type DiscoveredRuntimeBindingPlan = (PathBuf, Vec<(supervise::SupervisorRuntime, PathBuf)>);
+
+/// Resolve the primary and secondary executables for explicit `--additional-runtime-bin`
+/// / `--only-runtime` runs. When automatic normal intake omits `--runtime`, passes
+/// `--runtime-bin` (for Codex) alongside `--additional-runtime-bin`, and selects a
+/// non-Codex primary, do not misbind the Codex binary to the winning non-Codex runtime
+/// and do not fail closed merely because the Codex override was discarded: promote an
+/// explicit matching entry from `--additional-runtime-bin` if supplied, or qualify the
+/// winning non-Codex primary's own executable.
+fn plan_explicit_runtime_executable_binding(
+    explicit_runtime: Option<supervise::SupervisorRuntime>,
+    resolved_runtime: supervise::SupervisorRuntime,
+    normal_intake_selected: bool,
+    raw_runtime_bin: Option<&Path>,
+    additional_runtime_bins: &[(supervise::SupervisorRuntime, PathBuf)],
+    resolve_non_codex_primary: impl FnOnce() -> Option<PathBuf>,
+) -> Result<DiscoveredRuntimeBindingPlan> {
+    let mut seen = Vec::with_capacity(additional_runtime_bins.len());
+    for (runtime, _) in additional_runtime_bins {
+        if seen.contains(runtime) {
+            bail!(
+                "held-out additional runtime binding for '{}' is duplicated",
+                runtime.as_str()
+            );
+        }
+        seen.push(*runtime);
+    }
+    if let Some(primary) = effective_primary_runtime_bin_override(
+        explicit_runtime,
+        resolved_runtime,
+        normal_intake_selected,
+        raw_runtime_bin,
+    ) {
+        return Ok((primary.to_path_buf(), additional_runtime_bins.to_vec()));
+    }
+    if explicit_runtime.is_none()
+        && normal_intake_selected
+        && resolved_runtime != supervise::SupervisorRuntime::Codex
+        && raw_runtime_bin.is_some()
+    {
+        if let Some((_, explicit_primary)) = additional_runtime_bins
+            .iter()
+            .find(|(runtime, _)| *runtime == resolved_runtime)
+        {
+            let remaining = additional_runtime_bins
+                .iter()
+                .filter(|(runtime, _)| *runtime != resolved_runtime)
+                .cloned()
+                .collect();
+            return Ok((explicit_primary.clone(), remaining));
+        }
+        let primary = resolve_non_codex_primary().with_context(|| {
+            format!(
+                "failed to qualify primary '{}' executable for runtime binding",
+                resolved_runtime.as_str()
+            )
+        })?;
+        return Ok((primary, additional_runtime_bins.to_vec()));
+    }
+    bail!("--additional-runtime-bin requires an explicit --runtime-bin")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn plan_discovered_runtime_executable_binding(
+    primary_runtime: supervise::SupervisorRuntime,
+    qualified_primary: Option<PathBuf>,
+    mut discovered: Vec<(supervise::SupervisorRuntime, PathBuf)>,
+    normal_intake_selected: bool,
+    explicit_adapter_runtime_bin: bool,
+    quota_allowed_runtimes: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Option<DiscoveredRuntimeBindingPlan>> {
+    if let Some(allowed) = quota_allowed_runtimes {
+        discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
+    }
+    match qualified_primary {
+        Some(primary) => Ok(Some((primary, discovered))),
+        None if normal_intake_selected
+            || explicit_adapter_runtime_bin
+            || !discovered.is_empty() =>
+        {
+            bail!(
+                "failed to qualify primary '{}' executable for runtime binding",
+                primary_runtime.as_str()
+            )
+        }
+        None => Ok(None),
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn canonical_executable(path: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    (canonical.is_absolute() && is_executable_file(&canonical)).then_some(canonical)
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn qualified_external_executable(path: &Path) -> Option<PathBuf> {
+    let canonical = canonical_executable(path)?;
+    crate::external_agent::validate_external_program_identity(&canonical, false)
+        .is_ok()
+        .then_some(canonical)
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn standard_runtime_search_dirs(
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut search_dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if dir.is_absolute() && !search_dirs.iter().any(|existing| existing == &dir) {
+            search_dirs.push(dir);
+        }
+    };
+    if let Some(raw) = path_env {
+        for dir in std::env::split_paths(raw) {
+            push_unique(dir);
+        }
+    }
+    if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+        for rel in [
+            ".local/bin",
+            ".nix-profile/bin",
+            ".npm-global/bin",
+            ".cargo/bin",
+        ] {
+            push_unique(home.join(rel));
+        }
+    }
+    for system_dir in [
+        "/run/current-system/sw/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        push_unique(PathBuf::from(system_dir));
+    }
+    search_dirs
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_executable_in_dirs(program: &Path, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if program.is_absolute() {
+        return qualified_external_executable(program);
+    }
+    // Reject relative multi-component paths (e.g. `./agy`); only bare binary names
+    // are searched across absolute PATH entries and standard user/system bin dirs.
+    if program.components().count() != 1 {
+        return None;
+    }
+    for dir in search_dirs {
+        let candidate = dir.join(program);
+        if let Some(qualified) = qualified_external_executable(&candidate) {
+            return Some(qualified);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_executable_in_standard_paths(program: &Path) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let search_dirs = standard_runtime_search_dirs(path_env.as_deref(), home.as_deref());
+    resolve_executable_in_dirs(program, &search_dirs)
+}
+
+#[cfg(target_os = "linux")]
+fn is_valid_deepseek_api_key(raw: &std::ffi::OsStr) -> bool {
+    let Some(value) = raw.to_str() else {
+        return false;
+    };
+    (16..=65_536).contains(&value.len()) && !value.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
+}
+
+#[cfg(target_os = "linux")]
+fn has_selected_cam_account(run_id: &str, provider_id: &str) -> bool {
+    match crate::account_authority::cam_socket_for_run_selection(run_id, provider_id) {
+        Ok(Some(socket)) => {
+            return crate::account_authority::selected_binding_via_authority_socket(
+                &socket,
+                provider_id,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        }
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let Some(data_dir) =
+        coding_agent_manager_lib::paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
+    else {
+        return false;
+    };
+    coding_agent_manager_lib::account_authority::StoredAccountRegistry::new(
+        coding_agent_manager_lib::paths::stored_accounts_path(&data_dir),
+    )
+    .selected_binding(provider_id)
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn oauth_expiry_unix_seconds(value: &serde_json::Value) -> Option<i64> {
+    if let Some(raw) = value.as_i64() {
+        return Some(if raw >= 10_000_000_000 {
+            raw / 1_000
+        } else {
+            raw
+        });
+    }
+    if let Some(raw) = value.as_u64() {
+        let secs = if raw >= 10_000_000_000 {
+            raw / 1_000
+        } else {
+            raw
+        };
+        return i64::try_from(secs).ok();
+    }
+    if let Some(raw) = value.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
+        let secs = if raw >= 10_000_000_000.0 {
+            (raw / 1_000.0) as i64
+        } else {
+            raw as i64
+        };
+        return Some(secs);
+    }
+    value.as_str().and_then(parse_strict_rfc3339_unix_seconds)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_strict_rfc3339_unix_seconds(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let digits = |slice: &[u8]| !slice.is_empty() && slice.iter().all(u8::is_ascii_digit);
+    if !digits(&bytes[0..4])
+        || bytes[4] != b'-'
+        || !digits(&bytes[5..7])
+        || bytes[7] != b'-'
+        || !digits(&bytes[8..10])
+        || !matches!(bytes[10], b'T' | b't')
+        || !digits(&bytes[11..13])
+        || bytes[13] != b':'
+        || !digits(&bytes[14..16])
+        || bytes[16] != b':'
+        || !digits(&bytes[17..19])
+    {
+        return None;
+    }
+    let rest = &raw[19..];
+    let tz = if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        &after_dot[frac_len..]
+    } else {
+        rest
+    };
+    let tz_valid = matches!(tz, "Z" | "z")
+        || (tz.len() == 6
+            && matches!(tz.as_bytes()[0], b'+' | b'-')
+            && digits(&tz.as_bytes()[1..3])
+            && tz.as_bytes()[3] == b':'
+            && digits(&tz.as_bytes()[4..6]));
+    if !tz_valid {
+        return None;
+    }
+    let normalized = raw.to_ascii_uppercase();
+    crate::live_claim::parse_timestamp_seconds(&normalized).ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_usable_antigravity_oauth_creds_file_at(path: &Path, now_unix_seconds: i64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1_048_576 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.get("signed_in").and_then(serde_json::Value::as_bool) == Some(false) {
+        return false;
+    }
+    let has_refresh_token = object
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    if has_refresh_token {
+        return true;
+    }
+    let has_access_token = object
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty());
+    if !has_access_token {
+        return false;
+    }
+    let mut saw_expiry = false;
+    for expiry_key in ["expiry_date", "expires_at"] {
+        if let Some(expiry_val) = object.get(expiry_key).filter(|val| !val.is_null()) {
+            let Some(expiry_secs) = oauth_expiry_unix_seconds(expiry_val) else {
+                return false;
+            };
+            if expiry_secs <= now_unix_seconds {
+                return false;
+            }
+            saw_expiry = true;
+        }
+    }
+    saw_expiry
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn antigravity_local_auth_present_at(home: &Path, now_unix_seconds: i64) -> bool {
+    let gemini_dir = home.join(".gemini");
+    is_usable_antigravity_oauth_creds_file_at(
+        &gemini_dir.join("oauth_creds.json"),
+        now_unix_seconds,
+    ) || is_usable_antigravity_oauth_creds_file_at(
+        &gemini_dir.join("antigravity-cli").join("oauth_creds.json"),
+        now_unix_seconds,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn antigravity_local_auth_present(home: &Path) -> bool {
+    let now_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_secs()).ok())
+        .unwrap_or(i64::MAX);
+    antigravity_local_auth_present_at(home, now_unix_seconds)
+}
+
+#[cfg(target_os = "linux")]
+fn has_local_auth_for_runtime(run_id: &str, runtime: supervise::SupervisorRuntime) -> bool {
+    use supervise::SupervisorRuntime;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match runtime {
+        SupervisorRuntime::Antigravity => {
+            home.as_deref().is_some_and(antigravity_local_auth_present)
+        }
+        SupervisorRuntime::Vibe => crate::external_agent::vibe::has_usable_credential(),
+        SupervisorRuntime::ClaudeCode => has_selected_cam_account(run_id, "claude-code"),
+        SupervisorRuntime::DeepSeek => {
+            std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|v| is_valid_deepseek_api_key(&v))
+        }
+        // Secondary Codex cannot launch under an adapter primary because
+        // `runtime_model_catalog_for_launch` requires an independently acquired
+        // `RuntimeModelCatalog::Codex`; do not advertise Codex as a secondary
+        // runtime until secondary Codex catalog acquisition exists.
+        SupervisorRuntime::Codex => false,
+        SupervisorRuntime::Grok => has_selected_cam_account(run_id, "grok-cli"),
+        SupervisorRuntime::Cursor => has_selected_cam_account(run_id, "cursor"),
+        SupervisorRuntime::GeminiCli => has_selected_cam_account(run_id, "gemini-cli"),
+        SupervisorRuntime::Fake => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_primary_runtime_executable(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+    supplied_runtime_bin: Option<&Path>,
+    default_codex_bin: &Path,
+) -> Option<PathBuf> {
+    use supervise::SupervisorRuntime;
+    if let Some(supplied) = supplied_runtime_bin {
+        return match runtime {
+            SupervisorRuntime::DeepSeek => {
+                crate::runtime_adapter::deepseek::resolve_configured_executable(Some(
+                    supplied.as_os_str(),
+                ))
+                .ok()
+                .and_then(|path| qualified_external_executable(&path))
+            }
+            SupervisorRuntime::Grok => {
+                crate::runtime_adapter::grok::resolve_configured_grok_executable(Some(
+                    supplied.as_os_str(),
+                ))
+                .ok()
+                .and_then(|path| {
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, &path, repo,
+                    )
+                    .ok()
+                })
+            }
+            SupervisorRuntime::ClaudeCode => {
+                crate::runtime_adapter::claude::resolve_configured_claude_executable(Some(
+                    supplied.as_os_str(),
+                ))
+                .ok()
+                .and_then(|path| {
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, &path, repo,
+                    )
+                    .ok()
+                })
+            }
+            SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
+                if supplied.is_absolute() {
+                    crate::external_agent::qualify_runtime_executable_for_selection(
+                        runtime, supplied, repo,
+                    )
+                    .ok()
+                } else {
+                    resolve_executable_in_standard_paths(supplied).and_then(|path| {
+                        crate::external_agent::qualify_runtime_executable_for_selection(
+                            runtime, &path, repo,
+                        )
+                        .ok()
+                    })
+                }
+            }
+            SupervisorRuntime::Codex => {
+                crate::external_agent::qualify_runtime_executable_for_selection(
+                    SupervisorRuntime::Codex,
+                    supplied,
+                    repo,
+                )
+                .ok()
+            }
+            SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
+                resolve_executable_in_standard_paths(supplied)
+            }
+            SupervisorRuntime::Fake => None,
+        };
+    }
+    match runtime {
+        SupervisorRuntime::Codex => {
+            qualify_ambient_cam_runtime_executable(repo, runtime, Some(default_codex_bin)).ok()
+        }
+        _ => resolve_secondary_runtime_executable(repo, runtime),
+    }
+}
+
+/// Search `search_dirs` in priority order and apply runtime-specific `qualify`
+/// to every generically valid executable candidate until one qualifies.
+/// Candidates that pass generic execute-bit/ownership checks but fail
+/// runtime-specific qualification (for example, an execute-only `0111` binary
+/// that cannot be opened for hashing) do not mask later qualified installations
+/// in `$HOME/.local/bin` or system directories.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn qualify_in_search_dirs<Q>(
+    binary_name: &str,
+    search_dirs: &[PathBuf],
+    qualify: &Q,
+) -> Result<Option<PathBuf>>
+where
+    Q: Fn(&Path) -> Result<PathBuf>,
+{
+    let program = Path::new(binary_name);
+    if program.is_absolute() || program.components().count() != 1 {
+        return Ok(None);
+    }
+    let mut first_error = None;
+    for dir in search_dirs {
+        let candidate = dir.join(program);
+        let Some(canonical) = qualified_external_executable(&candidate) else {
+            continue;
+        };
+        match qualify(&canonical) {
+            Ok(qualified) => return Ok(Some(qualified)),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+/// Extract an explicit operator binary override (`MARS_<RUNTIME>_BIN`) from
+/// environment lookup without confusing `RuntimeAdapterConfig::defaults_for`'s
+/// bare default binary name (`cursor-agent`, `gemini`) for an explicit override.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn explicit_adapter_bin_override_from_lookup<F>(
+    runtime: supervise::SupervisorRuntime,
+    lookup: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let prefix = crate::runtime_adapter::AdapterId::from_runtime(runtime).env_prefix()?;
+    lookup(&format!("{prefix}_BIN"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolve and qualify Claude Code when no frozen executable or explicit
+/// `--additional-runtime-bin` binding exists. When `MARS_CLAUDE_BIN` is set,
+/// fail closed without searching ambient standard directories. When unset, try
+/// the PATH resolver first; if its returned candidate fails qualification (for
+/// example, a non-executable `0644` or execute-only `0111` file earlier in
+/// `PATH`) or is missing, fall back to qualified candidates across all standard
+/// user/system directories while preserving the original error when none qualify.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_claude_program_with_fallback<Q>(
+    path_candidate: Result<PathBuf>,
+    override_bin: Option<&std::ffi::OsStr>,
+    search_dirs: &[PathBuf],
+    qualify: Q,
+) -> Result<PathBuf>
+where
+    Q: Fn(&Path) -> Result<PathBuf>,
+{
+    let has_override = override_bin.is_some_and(|value| !value.is_empty());
+    let first_error = match path_candidate {
+        Ok(candidate) => match qualify(&candidate) {
+            Ok(qualified) => return Ok(qualified),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    if !has_override {
+        if let Ok(Some(qualified)) = qualify_in_search_dirs(
+            supervise::SupervisorRuntime::ClaudeCode.default_binary(),
+            search_dirs,
+            &qualify,
+        ) {
+            return Ok(qualified);
+        }
+    }
+    Err(first_error)
+}
+
+/// Resolve and qualify Cursor / Gemini CLI adapter executables identically
+/// across intake and automatic secondary binding. Explicit env overrides are
+/// passed un-canonicalized straight to adapter qualification so each adapter's
+/// own explicit-path rules apply unchanged (for example, `MARS_CURSOR_BIN`
+/// fails closed on explicit symlinks via `resolve_external_program`, while
+/// `MARS_GEMINI_BIN` delegates to Gemini's exact canonical Nix pin check without
+/// ambient directory fallback); only when no override is configured are ambient
+/// standard directories searched.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolve_explicit_or_ambient_adapter_program<Q>(
+    explicit_override: Option<&Path>,
+    default_binary: &str,
+    search_dirs: &[PathBuf],
+    qualify: Q,
+) -> Result<PathBuf>
+where
+    Q: Fn(&Path) -> Result<PathBuf>,
+{
+    if let Some(explicit) = explicit_override {
+        return qualify(explicit);
+    }
+    match qualify_in_search_dirs(default_binary, search_dirs, &qualify)? {
+        Some(qualified) => Ok(qualified),
+        None => qualify(Path::new(default_binary)),
+    }
+}
+
+/// Single shared CAM runtime discovery and qualification path used by both
+/// normal intake (`scheduler::qualify_normal_intake_runtime_with_explicit`)
+/// and automatic executable binding (`resolve_secondary_runtime_executable`).
+#[cfg(target_os = "linux")]
+pub(crate) fn qualify_ambient_cam_runtime_executable(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+    codex_bin: Option<&Path>,
+) -> Result<PathBuf> {
+    use supervise::SupervisorRuntime;
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let search_dirs = standard_runtime_search_dirs(path_env.as_deref(), home.as_deref());
+    let qualify = |program: &Path| {
+        crate::external_agent::qualify_runtime_executable_for_selection(runtime, program, repo)
+    };
+    match runtime {
+        SupervisorRuntime::Codex => {
+            let program = codex_bin.unwrap_or_else(|| Path::new(runtime.default_binary()));
+            qualify(program)
+        }
+        SupervisorRuntime::Grok => {
+            let program = crate::runtime_adapter::grok::resolve_configured_grok_executable(
+                std::env::var_os("MARS_GROK_BIN").as_deref(),
+            )?;
+            qualify(&program)
+        }
+        SupervisorRuntime::ClaudeCode => {
+            let override_bin = std::env::var_os("MARS_CLAUDE_BIN").filter(|v| !v.is_empty());
+            let path_candidate =
+                crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                    override_bin.as_deref(),
+                );
+            resolve_claude_program_with_fallback(
+                path_candidate,
+                override_bin.as_deref(),
+                &search_dirs,
+                qualify,
+            )
+        }
+        SupervisorRuntime::Cursor | SupervisorRuntime::GeminiCli => {
+            // Validate adapter environment overrides without letting
+            // `RuntimeAdapterConfig::defaults_for`'s bare default binary name
+            // (`cursor-agent` / `gemini`) impersonate an explicit override.
+            let _ = crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+            let explicit_override =
+                explicit_adapter_bin_override_from_lookup(runtime, |name| std::env::var_os(name));
+            resolve_explicit_or_ambient_adapter_program(
+                explicit_override.as_deref(),
+                runtime.default_binary(),
+                &search_dirs,
+                qualify,
+            )
+        }
+        _ => bail!(
+            "ambient CAM qualification requested for non-CAM runtime '{}'",
+            runtime.as_str()
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_secondary_runtime_executable(
+    repo: &Path,
+    runtime: supervise::SupervisorRuntime,
+) -> Option<PathBuf> {
+    use supervise::SupervisorRuntime;
+    match runtime {
+        SupervisorRuntime::Codex
+        | SupervisorRuntime::Grok
+        | SupervisorRuntime::ClaudeCode
+        | SupervisorRuntime::Cursor
+        | SupervisorRuntime::GeminiCli => {
+            qualify_ambient_cam_runtime_executable(repo, runtime, None).ok()
+        }
+        SupervisorRuntime::DeepSeek => {
+            crate::runtime_adapter::deepseek::resolve_configured_executable(
+                std::env::var_os("MARS_DSH_BIN").as_deref(),
+            )
+            .ok()
+            .and_then(|path| qualified_external_executable(&path))
+        }
+        SupervisorRuntime::Antigravity | SupervisorRuntime::Vibe => {
+            let configured =
+                crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)
+                    .ok()
+                    .and_then(|cfg| cfg.binary)
+                    .filter(|path| !path.as_os_str().is_empty());
+            match configured {
+                Some(explicit) => resolve_executable_in_standard_paths(&explicit),
+                None => resolve_executable_in_standard_paths(Path::new(runtime.default_binary())),
+            }
+        }
+        SupervisorRuntime::Fake => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_installed_non_cam_secondary_runtimes(
+    repo: &Path,
+    run_id: &str,
+) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    use supervise::SupervisorRuntime;
+    const NON_CAM_CANDIDATES: &[SupervisorRuntime] = &[
+        SupervisorRuntime::Antigravity,
+        SupervisorRuntime::Vibe,
+        SupervisorRuntime::DeepSeek,
+    ];
+    let mut discovered = Vec::new();
+    for &runtime in NON_CAM_CANDIDATES {
+        if !has_local_auth_for_runtime(run_id, runtime) {
+            continue;
+        }
+        if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
+            discovered.push((runtime, resolved));
+        }
+    }
+    discovered
+}
+
+#[cfg(target_os = "linux")]
+fn discover_installed_secondary_runtimes(
+    repo: &Path,
+    run_id: &str,
+    primary_runtime: supervise::SupervisorRuntime,
+) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    use supervise::SupervisorRuntime;
+    const CANDIDATES: &[SupervisorRuntime] = &[
+        SupervisorRuntime::Antigravity,
+        SupervisorRuntime::Vibe,
+        SupervisorRuntime::ClaudeCode,
+        SupervisorRuntime::DeepSeek,
+        SupervisorRuntime::Codex,
+        SupervisorRuntime::Grok,
+        SupervisorRuntime::Cursor,
+        SupervisorRuntime::GeminiCli,
+    ];
+    let mut discovered = Vec::new();
+    for &runtime in CANDIDATES {
+        if runtime == primary_runtime || !has_local_auth_for_runtime(run_id, runtime) {
+            continue;
+        }
+        if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
+            discovered.push((runtime, resolved));
+        }
+    }
+    discovered
 }
 
 #[cfg(test)]
@@ -8310,6 +9236,336 @@ mod cli_integration_tests {
     }
 
     #[test]
+    fn explicit_additional_runtime_binding_preserves_non_codex_normal_intake_primary() -> Result<()>
+    {
+        use supervise::SupervisorRuntime;
+
+        let codex = PathBuf::from("/opt/codex");
+        let claude = PathBuf::from("/opt/claude");
+        let agy = PathBuf::from("/opt/agy");
+
+        // Automatic normal intake with `--runtime-bin <codex>` and
+        // `--additional-runtime-bin antigravity=<agy>` selecting Claude Code
+        // must qualify Claude Code rather than failing because the Codex
+        // override was discarded.
+        let (primary, additional) = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || Some(claude.clone()),
+        )?;
+        assert_eq!(primary, claude);
+        assert_eq!(
+            additional,
+            vec![(SupervisorRuntime::Antigravity, agy.clone())]
+        );
+
+        // If the winning non-Codex primary was itself supplied via
+        // `--additional-runtime-bin`, promote it to primary and remove it from
+        // the secondary allowlist so freeze_supervise_runtime_allowlist does
+        // not reject a duplicate primary runtime.
+        let (promoted_primary, remaining) = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[
+                (SupervisorRuntime::ClaudeCode, claude.clone()),
+                (SupervisorRuntime::Antigravity, agy.clone()),
+            ],
+            || panic!("explicit matching additional binding must not fall back to ambient lookup"),
+        )?;
+        assert_eq!(promoted_primary, claude);
+        assert_eq!(
+            remaining,
+            vec![(SupervisorRuntime::Antigravity, agy.clone())]
+        );
+
+        // If Codex wins normal intake, the explicit `--runtime-bin` remains the primary.
+        let (codex_primary, codex_additional) = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::Codex,
+            true,
+            Some(&codex),
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || panic!("Codex primary must use explicit --runtime-bin"),
+        )?;
+        assert_eq!(codex_primary, codex);
+        assert_eq!(
+            codex_additional,
+            vec![(SupervisorRuntime::Antigravity, agy.clone())]
+        );
+
+        // Failing to qualify the winning non-Codex primary fails closed.
+        let qualify_err = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || None,
+        )
+        .expect_err("unqualified non-Codex primary must fail closed");
+        assert!(qualify_err
+            .to_string()
+            .contains("failed to qualify primary 'claude-code'"));
+
+        // Explicit `--runtime` without `--runtime-bin` still refuses
+        // `--additional-runtime-bin` with the original contract error.
+        let missing_bin_err = plan_explicit_runtime_executable_binding(
+            Some(SupervisorRuntime::Codex),
+            SupervisorRuntime::Codex,
+            false,
+            None,
+            &[(SupervisorRuntime::Antigravity, agy.clone())],
+            || Some(claude.clone()),
+        )
+        .expect_err("explicit --runtime without --runtime-bin must fail");
+        assert!(missing_bin_err
+            .to_string()
+            .contains("--additional-runtime-bin requires an explicit --runtime-bin"));
+
+        // Automatic normal intake without `--runtime-bin` must also refuse
+        // `--additional-runtime-bin`, even when an additional entry matches the
+        // winning non-Codex runtime.
+        let intake_missing_bin_err = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            None,
+            &[(SupervisorRuntime::ClaudeCode, claude.clone())],
+            || Some(claude.clone()),
+        )
+        .expect_err("automatic intake without --runtime-bin must refuse --additional-runtime-bin");
+        assert!(intake_missing_bin_err
+            .to_string()
+            .contains("--additional-runtime-bin requires an explicit --runtime-bin"));
+
+        // Duplicate entries in `--additional-runtime-bin` fail closed.
+        let dup_err = plan_explicit_runtime_executable_binding(
+            None,
+            SupervisorRuntime::ClaudeCode,
+            true,
+            Some(&codex),
+            &[
+                (SupervisorRuntime::ClaudeCode, claude.clone()),
+                (SupervisorRuntime::ClaudeCode, agy),
+            ],
+            || None,
+        )
+        .expect_err("duplicate additional runtime entries must fail closed");
+        assert!(dup_err.to_string().contains("is duplicated"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambient_claude_discovery_searches_standard_dirs_only_without_env_override() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let home = std::fs::canonicalize(temp.path())?;
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin)?;
+        let claude = local_bin.join("claude");
+        std::fs::write(&claude, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+        let canonical_claude = std::fs::canonicalize(&claude)?;
+
+        // P2-2: put a non-executable `0644` `claude` in the only PATH directory,
+        // mirroring `resolve_configured_claude_executable` returning `Ok(rejected)`
+        // for diagnostics while a qualified `$HOME/.local/bin/claude` exists outside PATH.
+        let path_dir = home.join("only-path");
+        std::fs::create_dir_all(&path_dir)?;
+        let non_exec_claude = path_dir.join("claude");
+        std::fs::write(&non_exec_claude, b"not executable\n")?;
+        std::fs::set_permissions(&non_exec_claude, std::fs::Permissions::from_mode(0o644))?;
+        let canonical_non_exec = std::fs::canonicalize(&non_exec_claude)?;
+
+        let search_dirs =
+            standard_runtime_search_dirs(Some(path_dir.as_os_str()), Some(home.as_path()));
+        let qualify_readable_non_symlink = |program: &Path| -> Result<PathBuf> {
+            if std::fs::symlink_metadata(program)?.file_type().is_symlink() {
+                bail!("explicit external executable may not be a symlink");
+            }
+            let canonical = std::fs::canonicalize(program)?;
+            crate::external_agent::validate_external_program_identity(&canonical, false)?;
+            // Mirror Claude/adapter executable hashing: execute-only (`0111`)
+            // files pass generic identity checks yet fail readable qualification.
+            let mode = std::fs::metadata(&canonical)?.permissions().mode();
+            if mode & 0o444 == 0 {
+                bail!("executable is not readable for identity hashing");
+            }
+            let _ = std::fs::File::open(&canonical)?;
+            Ok(canonical)
+        };
+
+        // Rejected PATH candidate (0644) falls through to qualified `$HOME/.local/bin/claude`.
+        assert_eq!(
+            resolve_claude_program_with_fallback(
+                Ok(canonical_non_exec.clone()),
+                None,
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_claude
+        );
+        // Execute-only (`0111`) PATH candidate passes generic executable validation
+        // yet fails readable qualification; fallback must continue searching past
+        // the rejected first PATH entry to discover readable `$HOME/.local/bin/claude`.
+        std::fs::set_permissions(&non_exec_claude, std::fs::Permissions::from_mode(0o111))?;
+        assert!(qualified_external_executable(&non_exec_claude).is_some());
+        assert_eq!(
+            resolve_claude_program_with_fallback(
+                Ok(canonical_non_exec.clone()),
+                None,
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_claude
+        );
+        // Missing PATH candidate (NotFound) also discovers `$HOME/.local/bin/claude`.
+        assert_eq!(
+            resolve_claude_program_with_fallback(
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not found in PATH",
+                ))),
+                Some(std::ffi::OsStr::new("")),
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_claude
+        );
+        // Explicit `MARS_CLAUDE_BIN` refuses ambient fallback even when `$HOME/.local/bin/claude` exists.
+        assert!(resolve_claude_program_with_fallback(
+            Ok(canonical_non_exec),
+            Some(std::ffi::OsStr::new("/nonexistent/override-claude")),
+            &search_dirs,
+            qualify_readable_non_symlink,
+        )
+        .is_err());
+
+        // P2-3 + ambient Cursor/Gemini discovery:
+        // `RuntimeAdapterConfig::defaults_for` always populates bare default
+        // binary names (`cursor-agent`, `gemini`), so explicit override extraction
+        // must inspect `{prefix}_BIN` directly. When unset or empty, ambient
+        // standard-dir discovery finds qualified binaries (even past an earlier
+        // `0111` unreadable candidate); when explicitly set to a symlink,
+        // qualification receives the un-canonicalized path and fails closed.
+        let cursor_defaults = crate::runtime_adapter::RuntimeAdapterConfig::defaults_for(
+            crate::runtime_adapter::AdapterId::Cursor,
+        );
+        assert_eq!(
+            cursor_defaults.binary.as_deref(),
+            Some(Path::new("cursor-agent"))
+        );
+        let gemini_defaults = crate::runtime_adapter::RuntimeAdapterConfig::defaults_for(
+            crate::runtime_adapter::AdapterId::GeminiCli,
+        );
+        assert_eq!(gemini_defaults.binary.as_deref(), Some(Path::new("gemini")));
+        assert_eq!(
+            explicit_adapter_bin_override_from_lookup(supervise::SupervisorRuntime::Cursor, |_| {
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            explicit_adapter_bin_override_from_lookup(
+                supervise::SupervisorRuntime::GeminiCli,
+                |name| (name == "MARS_GEMINI_BIN").then(|| std::ffi::OsString::from("")),
+            ),
+            None
+        );
+
+        let cursor_wrapper = local_bin.join("cursor-agent");
+        std::fs::write(&cursor_wrapper, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&cursor_wrapper, std::fs::Permissions::from_mode(0o755))?;
+        let canonical_cursor = std::fs::canonicalize(&cursor_wrapper)?;
+        let unreadable_cursor = path_dir.join("cursor-agent");
+        std::fs::write(&unreadable_cursor, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&unreadable_cursor, std::fs::Permissions::from_mode(0o111))?;
+        let cursor_symlink = home.join("cursor-symlink");
+        std::os::unix::fs::symlink(&canonical_cursor, &cursor_symlink)?;
+
+        let explicit_cursor_symlink = explicit_adapter_bin_override_from_lookup(
+            supervise::SupervisorRuntime::Cursor,
+            |name| (name == "MARS_CURSOR_BIN").then(|| cursor_symlink.as_os_str().to_os_string()),
+        );
+        assert_eq!(
+            explicit_cursor_symlink.as_deref(),
+            Some(cursor_symlink.as_path())
+        );
+        let symlink_err = resolve_explicit_or_ambient_adapter_program(
+            explicit_cursor_symlink.as_deref(),
+            "cursor-agent",
+            &search_dirs,
+            qualify_readable_non_symlink,
+        )
+        .expect_err(
+            "explicit absolute Cursor symlink must fail closed without pre-canonicalization",
+        );
+        assert!(symlink_err.to_string().contains("may not be a symlink"));
+        assert_eq!(
+            resolve_explicit_or_ambient_adapter_program(
+                explicit_adapter_bin_override_from_lookup(
+                    supervise::SupervisorRuntime::Cursor,
+                    |_| None,
+                )
+                .as_deref(),
+                "cursor-agent",
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_cursor
+        );
+
+        let gemini_wrapper = local_bin.join("gemini");
+        std::fs::write(&gemini_wrapper, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&gemini_wrapper, std::fs::Permissions::from_mode(0o755))?;
+        let canonical_gemini = std::fs::canonicalize(&gemini_wrapper)?;
+        // Explicit `MARS_GEMINI_BIN` refuses ambient fallback when rejected by
+        // qualification (mirroring Gemini's exact-pin check without touching
+        // ambient standard dirs).
+        let explicit_gemini_override = explicit_adapter_bin_override_from_lookup(
+            supervise::SupervisorRuntime::GeminiCli,
+            |name| {
+                (name == "MARS_GEMINI_BIN")
+                    .then(|| std::ffi::OsString::from("/nonexistent/unpinned-gemini"))
+            },
+        );
+        assert!(resolve_explicit_or_ambient_adapter_program(
+            explicit_gemini_override.as_deref(),
+            "gemini",
+            &search_dirs,
+            |program| {
+                if program == canonical_gemini {
+                    Ok(canonical_gemini.clone())
+                } else {
+                    bail!("unpinned Gemini executable refused: {}", program.display())
+                }
+            },
+        )
+        .is_err());
+        assert_eq!(
+            resolve_explicit_or_ambient_adapter_program(
+                explicit_adapter_bin_override_from_lookup(
+                    supervise::SupervisorRuntime::GeminiCli,
+                    |_| None,
+                )
+                .as_deref(),
+                "gemini",
+                &search_dirs,
+                qualify_readable_non_symlink,
+            )?,
+            canonical_gemini
+        );
+        Ok(())
+    }
+
+    #[test]
     fn supervise_role_category_override_defaults_to_automatic() {
         let supervise = supervise_run_args(&[
             "mars",
@@ -8532,6 +9788,439 @@ mod cli_integration_tests {
             2
         );
         assert!(eval_harness_manifest_version(br#"{"experiment_id":"x"}"#).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standard_runtime_search_dirs_includes_user_and_system_fallbacks_without_duplicates() {
+        let home = PathBuf::from("/home/tester");
+        let path_env =
+            std::ffi::OsString::from("/custom/bin:relative/ignored:/usr/bin:/custom/bin");
+        let dirs = standard_runtime_search_dirs(Some(path_env.as_os_str()), Some(&home));
+        assert_eq!(dirs[0], PathBuf::from("/custom/bin"));
+        assert!(!dirs.contains(&PathBuf::from("relative/ignored")));
+        for expected in [
+            PathBuf::from("/home/tester/.local/bin"),
+            PathBuf::from("/home/tester/.nix-profile/bin"),
+            PathBuf::from("/home/tester/.npm-global/bin"),
+            PathBuf::from("/home/tester/.cargo/bin"),
+            PathBuf::from("/run/current-system/sw/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ] {
+            assert!(
+                dirs.contains(&expected),
+                "missing expected search dir {}",
+                expected.display()
+            );
+        }
+        let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len());
+    }
+
+    #[test]
+    fn effective_primary_runtime_bin_override_does_not_leak_codex_override_to_other_intake_winners()
+    {
+        let codex_override = Path::new("/opt/bin/codex");
+        // Automatic normal intake where Grok or Claude wins must not bind Codex's override.
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                supervise::SupervisorRuntime::Grok,
+                true,
+                Some(codex_override),
+            ),
+            None
+        );
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                supervise::SupervisorRuntime::ClaudeCode,
+                true,
+                Some(codex_override),
+            ),
+            None
+        );
+        // Automatic normal intake where Codex wins preserves the Codex override.
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                None,
+                supervise::SupervisorRuntime::Codex,
+                true,
+                Some(codex_override),
+            ),
+            Some(codex_override)
+        );
+        // Explicit --runtime grok --runtime-bin /opt/bin/grok keeps the override.
+        let grok_override = Path::new("/opt/bin/grok");
+        assert_eq!(
+            effective_primary_runtime_bin_override(
+                Some(supervise::SupervisorRuntime::Grok),
+                supervise::SupervisorRuntime::Grok,
+                false,
+                Some(grok_override),
+            ),
+            Some(grok_override)
+        );
+        // A qualified primary executable must always freeze even when zero
+        // secondaries were discovered, preventing ambient CAM accounts without
+        // qualified binaries from entering selection.
+        let codex_primary = PathBuf::from("/usr/bin/codex");
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                Some(codex_primary.clone()),
+                Vec::new(),
+                false,
+                false,
+                None,
+            )
+            .expect("explicit Codex with zero secondaries must freeze primary"),
+            Some((codex_primary.clone(), Vec::new()))
+        );
+        // Attached quota config filters auto-discovered secondaries to declared
+        // quota runtimes (excluding unconfigured DeepSeek/Vibe while preserving
+        // declared quota runtimes).
+        let discovered_mix = vec![
+            (
+                supervise::SupervisorRuntime::DeepSeek,
+                PathBuf::from("/usr/bin/dsh"),
+            ),
+            (
+                supervise::SupervisorRuntime::Vibe,
+                PathBuf::from("/usr/bin/vibe"),
+            ),
+        ];
+        let codex_only_quota = std::collections::BTreeSet::from(["codex".to_string()]);
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                Some(codex_primary.clone()),
+                discovered_mix.clone(),
+                false,
+                false,
+                Some(&codex_only_quota),
+            )
+            .expect("codex-only quota must drop unconfigured auto-discovered secondaries"),
+            Some((codex_primary.clone(), Vec::new()))
+        );
+        let codex_deepseek_quota =
+            std::collections::BTreeSet::from(["codex".to_string(), "deepseek".to_string()]);
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                Some(codex_primary.clone()),
+                discovered_mix.clone(),
+                false,
+                false,
+                Some(&codex_deepseek_quota),
+            )
+            .expect("codex+deepseek quota retains deepseek and drops vibe"),
+            Some((
+                codex_primary.clone(),
+                vec![(
+                    supervise::SupervisorRuntime::DeepSeek,
+                    PathBuf::from("/usr/bin/dsh")
+                )]
+            ))
+        );
+        // Missing/unqualified primary fails closed for normal intake, explicit
+        // adapter --runtime-bin, or non-empty discovered secondaries, and defers
+        // to downstream qualification only when none of those require binding.
+        assert!(plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::Codex,
+            None,
+            Vec::new(),
+            true,
+            false,
+            None,
+        )
+        .is_err());
+        assert!(plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::ClaudeCode,
+            None,
+            Vec::new(),
+            false,
+            true,
+            None,
+        )
+        .is_err());
+        assert!(plan_discovered_runtime_executable_binding(
+            supervise::SupervisorRuntime::Codex,
+            None,
+            discovered_mix,
+            false,
+            false,
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            plan_discovered_runtime_executable_binding(
+                supervise::SupervisorRuntime::Codex,
+                None,
+                Vec::new(),
+                false,
+                false,
+                None,
+            )
+            .expect("unqualified default primary with no secondaries defers downstream"),
+            None
+        );
+
+        // Explicit mixed-runtime / only-runtime resume keeps raw supplied path,
+        // while ordinary resume normalizes and fails closed on qualification errors.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            resolve_resume_primary_runtime_bin(
+                repo,
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                Path::new("codex"),
+                false,
+            )
+            .expect("explicit resume preserves raw override"),
+            Some(PathBuf::from("claude"))
+        );
+        assert_eq!(
+            resolve_resume_primary_runtime_bin(
+                repo,
+                supervise::SupervisorRuntime::ClaudeCode,
+                None,
+                Path::new("codex"),
+                true,
+            )
+            .expect("absent resume override returns None"),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir().expect("tempdir for resume executable qualification");
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("set safe tempdir permissions");
+            let canonical_dir = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+            let claude_bin = canonical_dir.join("claude");
+            std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").expect("write mock claude");
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("set safe executable permissions");
+            let search_dirs = vec![canonical_dir.clone()];
+
+            // Ordinary resume normalizes a resolvable bare override to its canonical path.
+            let normalized = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect("ordinary resume normalizes qualified bare executable");
+            assert_eq!(normalized, Some(claude_bin.clone()));
+
+            // Ordinary resume accepts the exact canonical absolute executable,
+            // while rejecting noncanonical aliases (symlinks or dot segments)
+            // so `bind_resume`'s canonical-path contract is never bypassed.
+            let canonical_resume = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Vibe,
+                Some(&claude_bin),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect("ordinary resume accepts canonical absolute path");
+            assert_eq!(canonical_resume, Some(claude_bin.clone()));
+
+            let alias = canonical_dir.join("vibe-alias");
+            std::os::unix::fs::symlink(&claude_bin, &alias).expect("create symlink alias");
+            let alias_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Vibe,
+                Some(&alias),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("ordinary resume must reject symlinked absolute primary alias");
+            assert!(
+                alias_err
+                    .to_string()
+                    .contains("absolute canonical path without symlinks"),
+                "unexpected alias error: {alias_err:#}"
+            );
+            let dot_path = canonical_dir.join("./claude");
+            let dot_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Vibe,
+                Some(&dot_path),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("ordinary resume must reject noncanonical dot-segment primary path");
+            assert!(
+                dot_err
+                    .to_string()
+                    .contains("absolute canonical path without symlinks"),
+                "unexpected dot-path error: {dot_err:#}"
+            );
+
+            // Explicit mixed-runtime resume does not consult ambient search dirs.
+            let explicit = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                false,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect("explicit resume preserves raw override");
+            assert_eq!(explicit, Some(PathBuf::from("claude")));
+
+            // Qualification failure (e.g., executable becomes group-writable) must fail
+            // closed for both bare and canonical paths rather than falling back to raw path.
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o775))
+                .expect("make mock claude group-writable");
+            let bare_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(Path::new("claude")),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("group-writable bare override must fail qualification on resume");
+            assert!(
+                bare_err.to_string().contains("failed to qualify primary"),
+                "unexpected error: {bare_err:#}"
+            );
+            let abs_err = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::ClaudeCode,
+                Some(&claude_bin),
+                true,
+                |supplied| resolve_executable_in_dirs(supplied, &search_dirs),
+            )
+            .expect_err("group-writable canonical path must fail qualification on resume");
+            assert!(
+                abs_err.to_string().contains("failed to qualify primary"),
+                "unexpected error: {abs_err:#}"
+            );
+
+            // Fake runtime skips external qualification even on ordinary resume.
+            let fake = resolve_resume_primary_runtime_bin_with(
+                supervise::SupervisorRuntime::Fake,
+                Some(Path::new("fake-bin")),
+                true,
+                |_| None,
+            )
+            .expect("Fake runtime skips external qualification");
+            assert_eq!(fake, Some(PathBuf::from("fake-bin")));
+        }
+    }
+
+    #[test]
+    fn antigravity_local_auth_present_requires_usable_oauth_credentials() -> Result<()> {
+        let empty = tempfile::tempdir()?;
+        assert!(!antigravity_local_auth_present(empty.path()));
+
+        // Negative cases: empty dir, zero-byte sentinel, empty JSON object,
+        // blank token values, signed_in=false, unrelated JSON keys, state-only
+        // pbtxt without credentials, and malformed JSON.
+        let with_empty_cli_dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_empty_cli_dir.path().join(".gemini/antigravity-cli"))?;
+        assert!(!antigravity_local_auth_present(with_empty_cli_dir.path()));
+
+        let with_zero_byte_unified = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_zero_byte_unified.path().join(".gemini"))?;
+        std::fs::write(
+            with_zero_byte_unified
+                .path()
+                .join(".gemini/antigravity-unified-session"),
+            b"",
+        )?;
+        assert!(!antigravity_local_auth_present(
+            with_zero_byte_unified.path()
+        ));
+
+        let now = 1_750_000_000_i64;
+        for invalid_oauth in [
+            b"{}".as_slice(),
+            br#"{"access_token":""}"#,
+            br#"{"access_token":"   "}"#,
+            br#"{"signed_in":false,"access_token":"present"}"#,
+            br#"{"unrelated":"nonempty"}"#,
+            br#"{"id_token":"eyJhbGciOiJSUzI1NiJ9.payload.sig"}"#,
+            br#"{"access_token":"missing-expiry"}"#,
+            br#"{"access_token":"null-expiry","expiry_date":null,"expires_at":null}"#,
+            br#"{"access_token":"expired-s","expires_at":1749999999}"#,
+            br#"{"access_token":"expired-ms","expiry_date":1749999999000}"#,
+            br#"{"access_token":"expired-rfc3339","expires_at":"2020-01-01T00:00:00Z"}"#,
+            br#"{"access_token":"bad-expiry","expires_at":"not-a-timestamp"}"#,
+            br#"{"access_token":"malformed-frac","expires_at":"2099-01-01T00:00:00.invalidZ"}"#,
+            br#"{"access_token":"empty-frac","expires_at":"2099-01-01T00:00:00.Z"}"#,
+            br#"{"access_token":"invalid-leap-second","expires_at":"2099-01-01T12:34:60Z"}"#,
+            br#"{"access_token":"non-month-end-leap","expires_at":"2099-01-01T23:59:60Z"}"#,
+            br#"{"access_token":"missing-tz","expires_at":"2099-01-01T00:00:00"}"#,
+            br#"{"access_token":"date-only","expires_at":"2099-01-01"}"#,
+            br#"{"access_token":"quoted","expires_at":"\"2099-01-01T00:00:00Z\""}"#,
+            b"not json",
+        ] {
+            let dir = tempfile::tempdir()?;
+            std::fs::create_dir_all(dir.path().join(".gemini"))?;
+            std::fs::write(dir.path().join(".gemini/oauth_creds.json"), invalid_oauth)?;
+            assert!(
+                !antigravity_local_auth_present_at(dir.path(), now),
+                "invalid oauth fixture must be rejected: {}",
+                String::from_utf8_lossy(invalid_oauth)
+            );
+        }
+
+        let with_state_only = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_state_only.path().join(".gemini/antigravity"))?;
+        std::fs::write(
+            with_state_only
+                .path()
+                .join(".gemini/antigravity/antigravity_state.pbtxt"),
+            b"signed_in: false\n",
+        )?;
+        assert!(!antigravity_local_auth_present_at(
+            with_state_only.path(),
+            now
+        ));
+
+        // Positive cases: non-expired access_token or refresh_token (even if
+        // access_token is expired).
+        let with_cli_oauth = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_cli_oauth.path().join(".gemini/antigravity-cli"))?;
+        std::fs::write(
+            with_cli_oauth
+                .path()
+                .join(".gemini/antigravity-cli/oauth_creds.json"),
+            br#"{"access_token":"present","expiry_date":1750003600000}"#,
+        )?;
+        assert!(antigravity_local_auth_present_at(
+            with_cli_oauth.path(),
+            now
+        ));
+
+        for valid_rfc3339 in [
+            br#"{"access_token":"valid-frac","expires_at":"2099-01-01T00:00:00.123456Z"}"#
+                .as_slice(),
+            br#"{"access_token":"long-frac","expires_at":"2099-01-01T00:00:00.1234567890Z"}"#,
+            br#"{"access_token":"valid-leap-utc","expires_at":"2099-06-30T23:59:60Z"}"#,
+            br#"{"access_token":"valid-leap-offset","expires_at":"2099-07-01T08:59:60+09:00"}"#,
+        ] {
+            let with_rfc3339 = tempfile::tempdir()?;
+            std::fs::create_dir_all(with_rfc3339.path().join(".gemini"))?;
+            std::fs::write(
+                with_rfc3339.path().join(".gemini/oauth_creds.json"),
+                valid_rfc3339,
+            )?;
+            assert!(
+                antigravity_local_auth_present_at(with_rfc3339.path(), now),
+                "valid RFC 3339 oauth fixture must be accepted: {}",
+                String::from_utf8_lossy(valid_rfc3339)
+            );
+        }
+
+        let with_oauth = tempfile::tempdir()?;
+        std::fs::create_dir_all(with_oauth.path().join(".gemini"))?;
+        std::fs::write(
+            with_oauth.path().join(".gemini/oauth_creds.json"),
+            br#"{"access_token":"expired","expiry_date":1000,"refresh_token":"present"}"#,
+        )?;
+        assert!(antigravity_local_auth_present_at(with_oauth.path(), now));
+        Ok(())
     }
 }
 

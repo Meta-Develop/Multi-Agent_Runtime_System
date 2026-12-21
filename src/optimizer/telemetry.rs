@@ -47,14 +47,22 @@ macro_rules! telemetry_id {
     };
 }
 
-telemetry_id!(/// Cross-run optimizer session that groups policy executions.
-    OptimizationRunId);
-telemetry_id!(/// One policy-graph execution from intake through certification.
-    PolicyExecutionId);
-telemetry_id!(/// One model invocation inside a policy execution.
-    InvocationId);
-telemetry_id!(/// Decision that authorized the root invocation of a cost chain.
-    DecisionId);
+telemetry_id!(
+    /// Cross-run optimizer session that groups policy executions.
+    OptimizationRunId
+);
+telemetry_id!(
+    /// One policy-graph execution from intake through certification.
+    PolicyExecutionId
+);
+telemetry_id!(
+    /// One model invocation inside a policy execution.
+    InvocationId
+);
+telemetry_id!(
+    /// Decision that authorized the root invocation of a cost chain.
+    DecisionId
+);
 
 /// How an invocation's cost is attributed on the originating policy execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

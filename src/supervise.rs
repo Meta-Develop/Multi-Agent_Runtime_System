@@ -205,6 +205,14 @@ pub(crate) fn current_operator_quota_config_binding() -> Option<OperatorQuotaCon
     OPERATOR_QUOTA_CONFIG_BINDING.with(|slot| slot.borrow().clone())
 }
 
+pub(crate) fn install_operator_quota_config_binding(
+    binding: Option<OperatorQuotaConfigBinding>,
+) -> OperatorQuotaConfigBindGuard {
+    OPERATOR_QUOTA_CONFIG_BINDING.with(|slot| OperatorQuotaConfigBindGuard {
+        previous: std::mem::replace(&mut *slot.borrow_mut(), binding),
+    })
+}
+
 pub(crate) fn live_quota_context_for_run(repo: &Path) -> Result<Option<LiveQuotaSelectionContext>> {
     let Some(binding) = current_operator_quota_config_binding() else {
         return Ok(None);
@@ -309,6 +317,8 @@ mod scheduler;
 pub use scheduler::*;
 
 mod selection_bridge;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use selection_bridge::select_executable_review_auditor_from_catalogs;
 #[cfg(test)]
 #[path = "supervise/selection_preflight_tests.rs"]
 mod selection_preflight_tests;
@@ -441,6 +451,7 @@ pub(crate) fn bind_injected_supervisor_parent_acceptance_for_test<'a>(
     })
 }
 
+pub(crate) mod decomposition_optimizer;
 mod plan_validation;
 use plan_validation::*;
 
@@ -1446,7 +1457,7 @@ pub enum RoleModelAvailability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RuntimeModelCatalog {
+pub(crate) enum RuntimeModelCatalog {
     Codex(CodexRuntimeModelCatalog),
     OperatorDeclared,
     LocalDeterministicFake,
@@ -1501,7 +1512,8 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => Ok(None),
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => Ok(None),
     }
 }
 
@@ -1559,7 +1571,8 @@ impl RuntimeModelCatalog {
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::DeepSeek
-            | SupervisorRuntime::Vibe => Ok(Self::OperatorDeclared),
+            | SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity => Ok(Self::OperatorDeclared),
         }
     }
 
@@ -1901,6 +1914,8 @@ pub enum SupervisorSelectionEventCause {
 #[serde(deny_unknown_fields)]
 pub struct SupervisorSelectionEvent {
     pub assignment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_assignment_id: Option<String>,
     pub attempt: usize,
     pub role: AgentRole,
     pub primary_cause: SupervisorSelectionEventCause,

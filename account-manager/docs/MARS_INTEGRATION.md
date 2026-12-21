@@ -342,8 +342,7 @@ GitHub Copilot requires a researched adapter. Existing Gemini OAuth does not
 establish Google AI Pro model access or quota. These capabilities remain
 unsupported until provider-specific evidence and tests exist. Account cards,
 visible selection, login progress/cancellation, and clear model/quota/error
-states are the UX goals; no code, assets, or text from another manager may be
-copied under [CONTRIBUTING.md](../CONTRIBUTING.md).
+states are the UX goals.
 
 ## 9. Implementation acceptance
 

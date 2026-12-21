@@ -53,7 +53,8 @@
                   "claude-code",
                   "gemini-cli",
                   "deepseek",
-                  "vibe"
+                  "vibe",
+                  "antigravity"
                 ]
               }
             },

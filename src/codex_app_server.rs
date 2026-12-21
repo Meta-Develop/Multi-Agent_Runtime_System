@@ -215,6 +215,7 @@ fn valid_thread_status_changed(line: &[u8]) -> bool {
 struct ThreadLifecycleNotices {
     started: bool,
     status_count: usize,
+    warning_count: usize,
     pending_turn_started: Option<Value>,
     pending_retry_notices: VecDeque<Value>,
 }
@@ -351,6 +352,15 @@ struct AccountUpdated {
 struct AccountUpdatedParams {
     auth_mode: Option<AccountAuthMode>,
     plan_type: Option<AccountPlanType>,
+    #[serde(default)]
+    reason: Option<AccountUpdateReason>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AccountUpdateReason {
+    WorkspaceRoutingReady,
+    Unknown,
 }
 
 // Enumerations from the generated AccountUpdatedNotification schemas of
@@ -382,6 +392,9 @@ enum AccountPlanType {
     SelfServeBusinessUsageBased,
     Business,
     Ent26,
+    HcConsumption,
+    Law,
+    Finserv,
     EnterpriseCbpAutomation,
     EnterpriseCbpUsageBased,
     Enterprise,
@@ -2516,6 +2529,44 @@ where
             }
             continue;
         }
+        if phase == "turn/start" && message.get("method").and_then(Value::as_str) == Some("warning")
+        {
+            let Some((thread_id, lifecycle)) = thread_started.as_mut() else {
+                return Err(AppServerError::Unexpected {
+                    phase,
+                    message: "warning arrived without a pending thread".to_string(),
+                });
+            };
+            if message.get("id").is_some()
+                || message.get("result").is_some()
+                || message.get("error").is_some()
+            {
+                return Err(AppServerError::Unexpected {
+                    phase: "warning",
+                    message: "warning must be a notification without id, result, or error"
+                        .to_string(),
+                });
+            }
+            let params = message
+                .get("params")
+                .and_then(Value::as_object)
+                .ok_or_else(|| AppServerError::Malformed {
+                    phase: "warning",
+                    message: "warning params must be an object".to_string(),
+                })?;
+            required_map_text(params, "message", "warning")?;
+            if params.get("threadId").is_some_and(|id| !id.is_null()) {
+                require_exact_text(&message, &["params", "threadId"], thread_id, "warning")?;
+            }
+            lifecycle.warning_count += 1;
+            if lifecycle.warning_count > WARNING_MAX_MESSAGES {
+                return Err(AppServerError::Malformed {
+                    phase: "warning",
+                    message: "warning notifications exceeded their bound".to_string(),
+                });
+            }
+            continue;
+        }
         break message;
     };
     let object = message
@@ -2748,7 +2799,7 @@ where
     let mut account_rate_limit_notices = 0usize;
     let mut weekly_exhaustion = None;
     let mut moderation_metadata_notices = 0usize;
-    let mut warning_notices = 0usize;
+    let mut warning_notices = lifecycle.warning_count;
     let mut token_usage = None;
     let mut cache_write_tokens = 0;
     let mut reroute_message = None;
@@ -5154,11 +5205,23 @@ mod tests {
 
     #[test]
     fn codex_0169_account_updates_accept_sci_plan_types() {
-        for plan_type in ["sci", "sci_plus"] {
-            let notice = json!({
-                "method": "account/updated",
-                "params": {"authMode": "chatgpt", "planType": plan_type}
-            });
+        for (plan_type, reason) in [
+            ("sci", None),
+            ("sci_plus", Some("workspaceRoutingReady")),
+            ("hc_consumption", Some("workspaceRoutingReady")),
+            ("law", Some("unknown")),
+            ("finserv", Some("unknown")),
+        ] {
+            let notice = match reason {
+                Some(reason) => json!({
+                    "method": "account/updated",
+                    "params": {"authMode": "chatgpt", "planType": plan_type, "reason": reason}
+                }),
+                None => json!({
+                    "method": "account/updated",
+                    "params": {"authMode": "chatgpt", "planType": plan_type}
+                }),
+            };
             assert!(
                 valid_account_updated(&serde_json::to_vec(&notice).unwrap()),
                 "{plan_type}"
@@ -5170,13 +5233,13 @@ mod tests {
                 "{plan_type}"
             );
         }
-        let invented = json!({
-            "method": "account/updated",
-            "params": {"authMode": "chatgpt", "planType": "invented"}
-        });
-        assert!(!valid_account_updated(
-            &serde_json::to_vec(&invented).unwrap()
-        ));
+        for invalid in [
+            r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"invented"}}"#,
+            r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":"invented"}}"#,
+            r#"{"method":"account/updated","params":{"authMode":"chatgpt","planType":"pro","reason":"unknown","reason":"workspaceRoutingReady"}}"#,
+        ] {
+            assert!(!valid_account_updated(invalid.as_bytes()), "{invalid}");
+        }
     }
 
     #[test]
@@ -8882,6 +8945,58 @@ mod tests {
             outcome.command_execution_evidence,
             baseline.command_execution_evidence
         );
+
+        // codex-cli 0.179.0 can emit `warning` after `thread/started` and before the
+        // correlated `turn/start` response (index 2 in `command_observation_messages`).
+        let mut pre_turn_start = command_observation_messages();
+        pre_turn_start.insert(
+            2,
+            json!({"method":"warning","params":{"threadId":"thread-1","message":"Code Mode is unavailable"}}),
+        );
+        let outcome = run_command_observation_messages(pre_turn_start).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert_eq!(outcome.token_usage, baseline.token_usage);
+        assert_eq!(outcome.final_message, baseline.final_message);
+
+        // Foreign threadId and malformed envelopes (result/error/id) during `turn/start` are rejected.
+        for bad in [
+            json!({"method":"warning","params":{"threadId":"other-thread","message":"Heads up"}}),
+            json!({"method":"warning","result":{},"params":{"message":"Heads up"}}),
+            json!({"method":"warning","error":{},"params":{"message":"Heads up"}}),
+            json!({"id":77,"method":"warning","params":{"message":"Heads up"}}),
+        ] {
+            let mut bad_pre_turn = command_observation_messages();
+            bad_pre_turn.insert(2, bad);
+            assert!(matches!(
+                run_command_observation_messages(bad_pre_turn),
+                Err(AppServerError::Unexpected {
+                    phase: "warning",
+                    ..
+                } | AppServerError::Malformed {
+                    phase: "warning",
+                    ..
+                })
+            ));
+        }
+
+        // Combined warning bound across `turn/start` and `turn` enforces WARNING_MAX_MESSAGES.
+        let warn =
+            json!({"method":"warning","params":{"threadId":"thread-1","message":"Heads up"}});
+        let mut at_limit = command_observation_messages();
+        at_limit.splice(2..2, std::iter::repeat_n(warn.clone(), 1));
+        at_limit.splice(
+            6..6,
+            std::iter::repeat_n(warn.clone(), WARNING_MAX_MESSAGES - 1),
+        );
+        assert!(run_command_observation_messages(at_limit.clone()).is_ok());
+        at_limit.insert(6, warn);
+        assert!(matches!(
+            run_command_observation_messages(at_limit),
+            Err(AppServerError::Malformed {
+                phase: "warning",
+                ..
+            })
+        ));
     }
 
     #[test]

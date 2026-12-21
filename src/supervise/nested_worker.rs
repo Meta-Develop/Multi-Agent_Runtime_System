@@ -295,6 +295,9 @@ impl<'a> AssignmentAttemptAuthority<'a> {
             }
             SupervisorRuntime::DeepSeek => crate::external_agent::ExternalAgentInvocation::DeepSeek,
             SupervisorRuntime::Vibe => crate::external_agent::ExternalAgentInvocation::Vibe,
+            SupervisorRuntime::Antigravity => {
+                crate::external_agent::ExternalAgentInvocation::Antigravity
+            }
             SupervisorRuntime::Fake => bail!("assignment admission refuses a simulated runtime"),
         };
         if command.invocation != expected_invocation {

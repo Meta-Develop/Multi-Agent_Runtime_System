@@ -114,22 +114,32 @@ impl RuntimeIdentityObservation {
                 }
             }
             SupervisorRuntime::Cursor => {
-                if run
-                    .cursor_managed_parent_evidence
-                    .as_ref()
-                    .is_some_and(|evidence| {
-                        evidence.peer_verified
-                            && evidence.admitted_attempts > 0
-                            && evidence.admitted_attempts == evidence.completed_attempts
-                            && evidence.client_selected_model == command.model
-                            && evidence.client_selected_effort == command.reasoning_effort
-                    })
-                {
-                    identity.model_basis = command.model.as_ref().map(|_| IdentityBasis::Requested);
-                    identity.effort_basis = command
-                        .reasoning_effort
+                if let Some(evidence) =
+                    run.cursor_managed_parent_evidence
                         .as_ref()
-                        .map(|_| IdentityBasis::Requested);
+                        .filter(|evidence| {
+                            evidence.peer_verified
+                                && evidence.admitted_attempts > 0
+                                && evidence.admitted_attempts == evidence.completed_attempts
+                                && evidence.client_selected_model == command.model
+                                && evidence.client_selected_effort == command.reasoning_effort
+                        })
+                {
+                    identity.model.clone_from(&evidence.actual_provider_model);
+                    identity.effort.clone_from(&evidence.actual_effort);
+                    identity.model_basis = if identity.model.is_some() {
+                        Some(IdentityBasis::ProviderReported)
+                    } else {
+                        command.model.as_ref().map(|_| IdentityBasis::Requested)
+                    };
+                    identity.effort_basis = if identity.effort.is_some() {
+                        Some(IdentityBasis::ProviderReported)
+                    } else {
+                        command
+                            .reasoning_effort
+                            .as_ref()
+                            .map(|_| IdentityBasis::Requested)
+                    };
                 }
             }
             SupervisorRuntime::Vibe => {
@@ -147,6 +157,18 @@ impl RuntimeIdentityObservation {
                         .map(|_| IdentityBasis::Requested);
                 }
             }
+            SupervisorRuntime::Antigravity => {
+                // Antigravity's stream-json `init.model` echoes initialization
+                // state rather than per-response backend served-model provenance,
+                // and immutable templates never render effort. Keep served model
+                // and effort unknown; record requested-model basis only on a
+                // verified, non-truncated stream matching the launch request.
+                if command.model.is_some()
+                    && run.antigravity_verified_stream_matches_request(command)
+                {
+                    identity.model_basis = Some(IdentityBasis::Requested);
+                }
+            }
             SupervisorRuntime::Fake => {}
         }
         if identity.model.is_some() {
@@ -155,7 +177,9 @@ impl RuntimeIdentityObservation {
                 identity.effort_basis = Some(IdentityBasis::ProviderReported);
             } else if !matches!(
                 runtime,
-                SupervisorRuntime::GeminiCli | SupervisorRuntime::Vibe
+                SupervisorRuntime::GeminiCli
+                    | SupervisorRuntime::Vibe
+                    | SupervisorRuntime::Antigravity
             ) {
                 identity.effort_basis = command
                     .reasoning_effort
@@ -657,5 +681,162 @@ mod tests {
                 .model
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cursor_preserves_provider_reported_model_and_effort_when_peer_verified() {
+        let command = command();
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.cursor_managed_parent_evidence =
+            Some(crate::runtime_adapter::CursorManagedParentEvidence {
+                peer_verified: true,
+                admitted_attempts: 1,
+                completed_attempts: 1,
+                client_selected_model: command.model.clone(),
+                client_selected_effort: command.reasoning_effort.clone(),
+                actual_provider_model: Some("composer-2.5-served".into()),
+                actual_effort: Some("high".into()),
+                ..Default::default()
+            });
+        let identity =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Cursor);
+        assert_eq!(identity.model.as_deref(), Some("composer-2.5-served"));
+        assert_eq!(identity.effort.as_deref(), Some("high"));
+        assert_eq!(identity.model_basis, Some(IdentityBasis::ProviderReported));
+        assert_eq!(identity.effort_basis, Some(IdentityBasis::ProviderReported));
+
+        run.cursor_managed_parent_evidence
+            .as_mut()
+            .unwrap()
+            .peer_verified = false;
+        let unverified =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Cursor);
+        assert!(unverified.model.is_none());
+        assert!(unverified.model_basis.is_none());
+    }
+
+    #[test]
+    fn antigravity_keeps_served_identity_unknown_and_records_requested_only_on_verified_stream() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut command = ExternalAgentCommand::codex(
+            "agy",
+            temp.path(),
+            "prompt",
+            "log",
+            "report",
+            Duration::from_secs(1),
+        )
+        .with_runtime_adapter(
+            SupervisorRuntime::Antigravity,
+            crate::runtime_adapter::RuntimeAdapterConfig::defaults(SupervisorRuntime::Antigravity)
+                .with_antigravity_writable_template(),
+        )
+        .with_model_selection(Some("gemini-2.5-pro".into()), Some("high".into()));
+        command.invocation = ExternalAgentInvocation::Antigravity;
+
+        let cwd_str = temp.path().to_string_lossy();
+        let stream = format!(
+            "{}\n{}\n",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-1",
+                "init": {"model": "gemini-2.5-pro", "cwd": cwd_str}
+            }),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-1",
+                    "status": "SUCCESS",
+                    "response": "done",
+                    "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                }
+            })
+        );
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.publishable = true;
+        run.exit_code = Some(0);
+        run.timed_out = false;
+        run.error = None;
+        run.program_trust = ExternalProgramTrust::ExplicitCustom;
+        run.codex_permissions = None;
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_for_test(stream.as_bytes().to_vec()),
+        );
+        run.stdout.target_launch_attempted = true;
+
+        let identity =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        // `init.model` lacks backend served-model provenance: served model stays unknown,
+        // and only a verified matching stream records requested-model basis.
+        assert!(identity.model.is_none());
+        assert_eq!(identity.model_basis, Some(IdentityBasis::Requested));
+        // Immutable Antigravity templates never render effort, so effort must stay unattested.
+        assert!(identity.effort.is_none());
+        assert!(identity.effort_basis.is_none());
+
+        // Truncated capture must never attest observed model.
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_with_truncation_for_test(stream.as_bytes().to_vec(), true),
+        );
+        run.stdout.target_launch_attempted = true;
+        let truncated =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert!(truncated.model.is_none());
+        assert!(truncated.model_basis.is_none());
+
+        // Contradicted stream model must never attest observed model.
+        let contradicted_stream = format!(
+            "{}\n{}\n",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-2",
+                "init": {"model": "gemini-2.5-flash", "cwd": cwd_str}
+            }),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-2",
+                    "status": "SUCCESS",
+                    "response": "done",
+                    "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                }
+            })
+        );
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_for_test(contradicted_stream.as_bytes().to_vec()),
+        );
+        run.stdout.target_launch_attempted = true;
+        let contradicted =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert!(contradicted.model.is_none());
+        assert!(contradicted.model_basis.is_none());
+
+        // Stream naming a different workspace must never attest observed model.
+        let other_dir = tempfile::tempdir().expect("other tempdir");
+        let wrong_cwd_stream = format!(
+            "{}\n{}\n",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-3",
+                "init": {"model": "gemini-2.5-pro", "cwd": other_dir.path().to_string_lossy()}
+            }),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-3",
+                    "status": "SUCCESS",
+                    "response": "done",
+                    "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                }
+            })
+        );
+        run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &CapturedBytes::from_bytes_for_test(wrong_cwd_stream.as_bytes().to_vec()),
+        );
+        run.stdout.target_launch_attempted = true;
+        let wrong_cwd =
+            RuntimeIdentityObservation::capture(&run, &command, SupervisorRuntime::Antigravity);
+        assert!(wrong_cwd.model.is_none());
+        assert!(wrong_cwd.model_basis.is_none());
     }
 }

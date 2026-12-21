@@ -560,6 +560,39 @@ pub(crate) fn seal_selected_candidate(
     Ok(())
 }
 
+/// Restores a role's thread-local launch authorization when a nested Worker
+/// execution scope exits (normal return, error, or unwind), preventing a single
+/// nested Worker's capacity-retry reselection from leaking into sibling Workers
+/// that start from the parent's original policy.
+pub(crate) struct ScopedSelectedAuthorizationGuard {
+    role: String,
+    previous: Option<super::CandidateKey>,
+}
+
+impl Drop for ScopedSelectedAuthorizationGuard {
+    fn drop(&mut self) {
+        SELECTED_AUTHORIZATIONS.with(|slot| {
+            let mut map = slot.borrow_mut();
+            match self.previous.take() {
+                Some(candidate) => {
+                    map.insert(self.role.clone(), candidate);
+                }
+                None => {
+                    map.remove(&self.role);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn scope_selected_authorization(role: &str) -> ScopedSelectedAuthorizationGuard {
+    let previous = SELECTED_AUTHORIZATIONS.with(|slot| slot.borrow().get(role).cloned());
+    ScopedSelectedAuthorizationGuard {
+        role: role.to_string(),
+        previous,
+    }
+}
+
 pub(crate) fn validate_selected_model(role: &str, model: &str) -> Result<()> {
     let authorized = SELECTED_AUTHORIZATIONS.with(|slot| slot.borrow().get(role).cloned());
     if authorized.is_none_or(|candidate| candidate.model != model) {

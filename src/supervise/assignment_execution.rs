@@ -114,7 +114,7 @@ fn nested_worker_launch_runtime(
         .unwrap_or(enclosing_child_runtime)
 }
 
-fn runtime_model_catalog_for_launch(
+pub(super) fn runtime_model_catalog_for_launch(
     catalog: &RuntimeModelCatalog,
     run_runtime: SupervisorRuntime,
     launch_runtime: SupervisorRuntime,
@@ -217,10 +217,16 @@ pub(super) fn configured_runtime_program(
                 program_override.as_deref(),
             )
         }
+        SupervisorRuntime::ClaudeCode => {
+            let program_override = std::env::var_os("MARS_CLAUDE_BIN");
+            crate::runtime_adapter::claude::resolve_configured_claude_executable(
+                program_override.as_deref(),
+            )
+        }
         SupervisorRuntime::Cursor
-        | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::Vibe => Ok(
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => Ok(
             crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?
                 .binary
                 .filter(|path| !path.as_os_str().is_empty())
@@ -250,7 +256,8 @@ fn bind_runtime_output_schema(
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
         | SupervisorRuntime::DeepSeek
-        | SupervisorRuntime::Vibe => None,
+        | SupervisorRuntime::Vibe
+        | SupervisorRuntime::Antigravity => None,
     };
     Ok(command)
 }
@@ -690,12 +697,35 @@ fn bind_selected_runtime_launch(
     super::deepseek_qualification::validate_assignment(assignment, launch_runtime)?;
     if assignment.role == AgentRole::Researcher {
         validate_researcher_assignment(assignment)?;
-        if !matches!(
-            launch_runtime,
-            SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli | SupervisorRuntime::DeepSeek
-        ) {
+        if !launch_runtime.supports_researcher_read_only() {
             bail!("researcher requires a supported strict Linux read-only runtime");
         }
+    }
+    let managed_control_parent = purpose.is_managed_parent()
+        && assignment.role == AgentRole::ChildOrchestrator
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+        && !assignment.worker_assignments.is_empty();
+    let antigravity_read_only = launch_runtime == SupervisorRuntime::Antigravity
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let antigravity_writable_worker = launch_runtime == SupervisorRuntime::Antigravity
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.role == AgentRole::Worker
+        && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
+        && assignment.worker_assignments.is_empty();
+    if launch_runtime == SupervisorRuntime::Antigravity
+        && !antigravity_read_only
+        && !antigravity_writable_worker
+        && !managed_control_parent
+    {
+        bail!(
+            "Antigravity is restricted to execution-phase non-delegating terminal Workers, read-only Researcher/Auditor/GateClassifier assignments, or managed captured-envelope ChildOrchestrator turns"
+        );
     }
     let deepseek_read_only = launch_runtime == SupervisorRuntime::DeepSeek
         && assignment.role == AgentRole::Researcher
@@ -780,14 +810,33 @@ fn bind_selected_runtime_launch(
         )
         && assignment.effective_role_category().is_read_only()
         && assignment.worker_assignments.is_empty();
-    let managed_control_parent = purpose.is_managed_parent()
-        && assignment.role == AgentRole::ChildOrchestrator
-        && assignment.phase == AssignmentPhase::Execution
-        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
-        && !assignment.worker_assignments.is_empty();
+    let claude_read_only = launch_runtime == SupervisorRuntime::ClaudeCode
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
+    let vibe_read_only = launch_runtime == SupervisorRuntime::Vibe
+        && matches!(
+            assignment.role,
+            AgentRole::Researcher | AgentRole::Auditor | AgentRole::GateClassifier
+        )
+        && assignment.effective_role_category().is_read_only()
+        && assignment.worker_assignments.is_empty();
     if launch_runtime.is_adapter_subprocess()
         && !gemini_read_only
         && !deepseek_read_only
+        && !antigravity_read_only
+        && !claude_read_only
+        && !vibe_read_only
+        && !(managed_control_parent
+            && matches!(
+                launch_runtime,
+                SupervisorRuntime::ClaudeCode
+                    | SupervisorRuntime::Vibe
+                    | SupervisorRuntime::Antigravity
+            ))
         && !loaded_route
     {
         authorize_bounded_leaf_runtime_role(assignment.role).with_context(|| {
@@ -807,6 +856,7 @@ fn bind_selected_runtime_launch(
         SupervisorRuntime::Grok | SupervisorRuntime::ClaudeCode
     ) && !is_writable_native_terminal_worker
         && !managed_control_parent
+        && !claude_read_only
     {
         let requirement = if launch_runtime == SupervisorRuntime::ClaudeCode {
             crate::external_agent::WRITABLE_CLAUDE_TERMINAL_WORKER_REQUIRED
@@ -822,6 +872,9 @@ fn bind_selected_runtime_launch(
     admit_assignment_role_category(assignment, launch_runtime, &resolution)?;
     if gemini_read_only
         || deepseek_read_only
+        || antigravity_read_only
+        || claude_read_only
+        || vibe_read_only
         || (managed_control_parent && launch_runtime != SupervisorRuntime::Fake)
     {
         command = command.with_workspace_access(WorkspaceAccess::ReadOnly);
@@ -834,10 +887,20 @@ fn bind_selected_runtime_launch(
         command.program = selected_runtime_program(launch_runtime, options)?;
     }
     if launch_runtime.is_adapter_subprocess() {
-        command = command.with_runtime_adapter(
-            launch_runtime,
-            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?,
-        );
+        let mut adapter_config =
+            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
+        if antigravity_writable_worker {
+            adapter_config = adapter_config.with_antigravity_writable_template();
+        } else if claude_read_only
+            || (managed_control_parent && launch_runtime == SupervisorRuntime::ClaudeCode)
+        {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if vibe_read_only
+            || (managed_control_parent && launch_runtime == SupervisorRuntime::Vibe)
+        {
+            adapter_config = adapter_config.with_vibe_read_only_template();
+        }
+        command = command.with_runtime_adapter(launch_runtime, adapter_config);
         if command.runtime_adapter.is_none() {
             bail!(
                 "selected runtime '{}' could not be translated into a supported executable command",
@@ -939,6 +1002,7 @@ fn bind_selected_native_execution_workspace(
             | SupervisorRuntime::Cursor
             | SupervisorRuntime::Vibe
             | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Antigravity
     ) {
         return Ok(command);
     }
@@ -957,6 +1021,8 @@ fn bind_selected_native_execution_workspace(
         crate::external_agent::WRITABLE_GEMINI_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::Vibe {
         crate::external_agent::WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+    } else if launch_runtime == SupervisorRuntime::Antigravity {
+        crate::external_agent::WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::DeepSeek {
         crate::runtime_adapter::deepseek::WRITABLE_ADMISSION_REFUSAL
     } else {
@@ -1523,6 +1589,7 @@ fn dispatch_isolated_parent_workers_inner(
                 }
                 let release_state = release_states[ordinal].1.clone();
                 let prior_binding = super::prior_input::captured_binding();
+                let quota_binding = super::current_operator_quota_config_binding();
                 let runtime_binding = super::runtime_executables::captured_binding();
                 #[cfg(all(test, target_os = "linux"))]
                 let cam_observe_fixture = super::scheduler::captured_cam_observe_test_harness();
@@ -1541,6 +1608,7 @@ fn dispatch_isolated_parent_workers_inner(
                             cam_observe_fixture,
                         );
                     let _prior = super::prior_input::install_captured(prior_binding);
+                    let _quota = super::install_operator_quota_config_binding(quota_binding);
                     let _runtime = super::runtime_executables::install_captured(runtime_binding);
                     let mut child_outcome = AssignmentExecutionOutcome {
                         gate_tracker: Some(GateCorrectionTracker::new(plan.max_gate_corrections)),
@@ -2038,6 +2106,8 @@ fn execute_isolated_worker_capture(
     if candidate_before.inspection_problem().is_some() {
         bail!("isolated candidate snapshot is incomplete");
     }
+    let _worker_auth_scope =
+        crate::selection::routing_policy::scope_selected_authorization(AgentRole::Worker.as_str());
     let mut capacity_retry_used = false;
     let mut active_policy = policy.clone();
     let (capture, journals, candidate_after) = loop {
@@ -2076,6 +2146,7 @@ fn execute_isolated_worker_capture(
             parent_attempt,
             prepared,
             Some(release_state),
+            None,
         );
         if capture_result.is_err() && release_state.load(Ordering::Acquire) == 2 {
             child.cancellation.cancel();
@@ -2142,6 +2213,7 @@ fn execute_isolated_worker_capture(
                 child,
                 outcome,
                 &mut active_policy,
+                &parent_preflight.assignment.id,
                 &child.assignment.id,
                 parent_attempt,
             )?;
@@ -2768,6 +2840,7 @@ struct PreparedChildAttempt<'a> {
     attempt_artifacts: ChildAttemptArtifacts,
     corrective_retry_used: bool,
     weekly_continuation_fallback: bool,
+    updated_budget_policy: Option<AssignmentBudgetPolicy>,
     command: ExternalAgentCommand,
     command_admission: Option<AssignmentCommandAdmission>,
     worktree_writable_admission: Option<crate::external_agent::WorktreeWritableAdmission>,
@@ -3206,6 +3279,105 @@ fn prepare_managed_parent_initial_attempt<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn select_cross_runtime_weekly_continuation_policy(
+    shared: &account_quota::SharedAccountDispatch,
+    assignment: &OrchestratorAssignment,
+    options: &SupervisorRunOptions,
+    runtime_model_catalog: &RuntimeModelCatalog,
+    budget_policy: &AssignmentBudgetPolicy,
+    source: SupervisorRuntime,
+    attempt: usize,
+    now: u64,
+) -> (
+    Option<AssignmentBudgetPolicy>,
+    SupervisorRuntime,
+    Vec<SupervisorSelectionEvent>,
+) {
+    let mut proposed = budget_policy.clone();
+    let selection = proposed.reselect_with_weekly_source(
+        options.runtime,
+        runtime_model_catalog,
+        SelectorReselectionRequest {
+            roles: &[assignment.role],
+            assignment_id: Some(&assignment.id),
+            attempt,
+            primary_cause: SupervisorSelectionEventCause::Retry,
+            retry_count: budget_policy.next_retry_count_for_role(assignment.role),
+            budget_signal: budget_policy.active_budget_signal,
+            environment_rejections: &[],
+        },
+        Some(source),
+    );
+    let target = assignment_launch_runtime(assignment, options, &proposed);
+    if let Ok(events) = selection {
+        if target != source
+            && events.iter().any(|event| {
+                let mut input = event.provenance.normalized_input.clone();
+                shared.constrain_weekly_selection(&mut input, runtime_name(source), now);
+                input
+                    .pools
+                    .iter()
+                    .any(|pool| pool.runtime == runtime_name(target) && pool.admission_open)
+            })
+        {
+            return (Some(proposed), target, events);
+        }
+    }
+    (None, target, Vec::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_weekly_continuation_policy(
+    context: &AssignmentExecutionContext<'_, '_>,
+    outcome: &mut AssignmentExecutionOutcome,
+    budget_policy: &AssignmentBudgetPolicy,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    attempt: usize,
+    purpose: &ChildAttemptPurpose<'_, '_>,
+    checkpoint: &ParentContinuationLaunch,
+) -> Result<Option<AssignmentBudgetPolicy>> {
+    let shared = &context.budget_ledger.shared_account;
+    let source = checkpoint.source_runtime;
+    let now = crate::budget_ledger::unix_now()?;
+    let Some(observed) = shared.weekly_exhaustion(runtime_name(source), now) else {
+        return Ok(None);
+    };
+    let (continuation_policy, target, events) = select_cross_runtime_weekly_continuation_policy(
+        shared,
+        &preflight.assignment,
+        context.options,
+        context.runtime_model_catalog,
+        budget_policy,
+        source,
+        attempt,
+        now,
+    );
+    if continuation_policy.is_some() {
+        outcome.selection_decisions.extend(events);
+    } else {
+        outcome.assignment_failed = true;
+        // The isolated controller publishes its receipt after Worker cleanup.
+        if matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)) {
+            outcome.candidate_inspection = Some(inspect_assignment_candidate(context, preflight)?);
+        }
+    }
+    outcome.findings.push(account_quota::weekly_finding(
+        observed,
+        runtime_name(source),
+        preflight.assignment.role.as_str(),
+        crate::account_admission::ExhaustionStage::MidExecution,
+        continuation_policy.as_ref().map(|_| runtime_name(target)),
+        (continuation_policy.is_some()
+            || matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)))
+        .then(|| checkpoint.binding().2),
+    ));
+    if continuation_policy.is_none() {
+        return Err(WeeklyContinuationBlocked.into());
+    }
+    Ok(continuation_policy)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_child_attempt_with_purpose<'a>(
     context: &AssignmentExecutionContext<'a, '_>,
     outcome: &mut AssignmentExecutionOutcome,
@@ -3287,66 +3459,20 @@ fn prepare_child_attempt_with_purpose<'a>(
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     }
-    let mut continuation_policy = None;
     let shared = &budget_ledger.shared_account;
-    if let Some(checkpoint) = continuation {
-        let source = checkpoint.source_runtime;
-        let now = crate::budget_ledger::unix_now()?;
-        if let Some(observed) = shared.weekly_exhaustion(runtime_name(source), now) {
-            let mut proposed = budget_policy.clone();
-            let selection = proposed.reselect_with_weekly_source(
-                options.runtime,
-                runtime_model_catalog,
-                SelectorReselectionRequest {
-                    roles: &[assignment.role],
-                    assignment_id: Some(&assignment.id),
-                    attempt,
-                    primary_cause: SupervisorSelectionEventCause::Retry,
-                    retry_count: 0,
-                    budget_signal: crate::selection::BudgetSignal::Continue,
-                    environment_rejections: &[],
-                },
-                Some(source),
-            );
-            let target = assignment_launch_runtime(assignment, options, &proposed);
-            if let Ok(events) = selection {
-                if target != source
-                    && events.iter().any(|event| {
-                        let mut input = event.provenance.normalized_input.clone();
-                        shared.constrain_weekly_selection(&mut input, runtime_name(source), now);
-                        input
-                            .pools
-                            .iter()
-                            .any(|pool| pool.runtime == runtime_name(target) && pool.admission_open)
-                    })
-                {
-                    outcome.selection_decisions.extend(events);
-                    continuation_policy = Some(proposed);
-                }
-            }
-            if continuation_policy.is_none() {
-                outcome.assignment_failed = true;
-                // The isolated controller publishes its receipt after Worker cleanup.
-                if matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)) {
-                    outcome.candidate_inspection =
-                        Some(inspect_assignment_candidate(context, preflight)?);
-                }
-            }
-            outcome.findings.push(account_quota::weekly_finding(
-                observed,
-                runtime_name(source),
-                assignment.role.as_str(),
-                crate::account_admission::ExhaustionStage::MidExecution,
-                continuation_policy.as_ref().map(|_| runtime_name(target)),
-                (continuation_policy.is_some()
-                    || matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)))
-                .then(|| checkpoint.binding().2),
-            ));
-            if continuation_policy.is_none() {
-                return Err(WeeklyContinuationBlocked.into());
-            }
-        }
-    }
+    let continuation_policy = if let Some(checkpoint) = continuation {
+        resolve_weekly_continuation_policy(
+            context,
+            outcome,
+            budget_policy,
+            preflight,
+            attempt,
+            &purpose,
+            checkpoint,
+        )?
+    } else {
+        None
+    };
     let budget_policy = continuation_policy.as_ref().unwrap_or(budget_policy);
     let weekly_continuation_fallback = continuation_policy.is_some();
     let fallback_launch_error = |error: anyhow::Error| {
@@ -3651,9 +3777,13 @@ fn prepare_child_attempt_with_purpose<'a>(
     // The messaging verifier requires this static appendix at the exact end of
     // the manifested prompt, after source context and any retry instructions.
     let attempt_prompt = if matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
-        crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
-            attempt_prompt,
-        )?
+        if launch_runtime == SupervisorRuntime::Codex {
+            crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
+                attempt_prompt,
+            )?
+        } else {
+            attempt_prompt
+        }
     } else if continuation.is_some() {
         attempt_prompt
     } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
@@ -3683,7 +3813,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         )
     })?;
 
-    let mut command = ExternalAgentCommand::codex(
+    let mut command = ExternalAgentCommand::for_supervised_launch(
         &options.codex_bin,
         &worktree.path,
         &attempt_artifacts.prompt_path,
@@ -3745,11 +3875,16 @@ fn prepare_child_attempt_with_purpose<'a>(
         configure_researcher_command(command, launch_runtime)?
     } else if evidence_only_reaudit.is_some()
         || managed_parent
-        || (launch_runtime == SupervisorRuntime::GeminiCli
-            && matches!(
-                assignment.role,
-                AgentRole::Auditor | AgentRole::GateClassifier
-            ))
+        || (matches!(
+            launch_runtime,
+            SupervisorRuntime::GeminiCli
+                | SupervisorRuntime::Antigravity
+                | SupervisorRuntime::ClaudeCode
+                | SupervisorRuntime::Vibe
+        ) && matches!(
+            assignment.role,
+            AgentRole::Auditor | AgentRole::GateClassifier
+        ))
     {
         configure_read_only_auditor_command(command)?
     } else {
@@ -3773,6 +3908,8 @@ fn prepare_child_attempt_with_purpose<'a>(
         } else {
             command.with_codex_managed_readonly_continuation()
         };
+    } else if managed_parent && !matches!(purpose, ChildAttemptPurpose::ManagedParentInitial) {
+        command = command.with_captured_envelope_continuation();
     }
     command = command.with_writable_launch_target(match execution_target {
         Some(SupervisorExecutionTarget::PrimaryWorktree { .. }) => {
@@ -4117,6 +4254,7 @@ fn prepare_child_attempt_with_purpose<'a>(
             attempt_artifacts,
             corrective_retry_used,
             weekly_continuation_fallback,
+            updated_budget_policy: continuation_policy,
             command,
             command_admission,
             worktree_writable_admission,
@@ -4138,6 +4276,7 @@ fn prepare_child_attempt_with_purpose<'a>(
 // Preserve scratch and reservation ownership until ordinary collection consumes it.
 // Containment observations may be negative; callers must not infer quiescence.
 struct CapturedChildAttempt<'a> {
+    attempt: usize,
     attempt_artifacts: ChildAttemptArtifacts,
     corrective_retry_used: bool,
     model_provenance: CompletedLaunchModelProvenance,
@@ -4167,6 +4306,7 @@ impl CapturedChildAttempt<'_> {
 }
 
 struct CollectedChildAttempt<'a> {
+    attempt: usize,
     attempt_report: OrchestratorReviewReport,
     report_shape_problems: Vec<String>,
     primary_changes: PrimaryIntegrityChanges,
@@ -4188,6 +4328,257 @@ struct CollectedChildAttempt<'a> {
     _primary_before: PrimaryWorktreeSnapshot,
     _primary_scope_before: Option<PrimaryScopeSnapshot>,
     _command: ExternalAgentCommand,
+}
+
+struct CollectedAttemptOutcomeIdentity<'budget> {
+    outcome_attempt: usize,
+    model_provenance: CompletedLaunchModelProvenance,
+    requested_effort: Option<String>,
+    settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    account_observe: Option<(
+        super::environment_observation::AccountObserveOutcomeKind,
+        Option<u64>,
+    )>,
+}
+
+fn resolve_collected_attempt_outcome_identity_fields<'budget>(
+    outer_attempt: usize,
+    continuation_adopted_this_attempt: bool,
+    collected_attempt: usize,
+    model_provenance: CompletedLaunchModelProvenance,
+    requested_effort: Option<String>,
+    settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> CollectedAttemptOutcomeIdentity<'budget> {
+    let account_observe = active_budget_policy
+        .account_observe_environment_decision_for_runtime(model_provenance.launch_runtime);
+    CollectedAttemptOutcomeIdentity {
+        outcome_attempt: if continuation_adopted_this_attempt {
+            collected_attempt
+        } else {
+            outer_attempt
+        },
+        model_provenance,
+        requested_effort,
+        settlement,
+        account_observe,
+    }
+}
+
+struct SettledContinuationAttemptIdentity<'budget> {
+    attempt: usize,
+    model_provenance: CompletedLaunchModelProvenance,
+    requested_effort: Option<String>,
+    settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    external_run: Option<ExternalAgentRun>,
+}
+
+fn record_settled_continuation_identity<'budget>(
+    slot: &mut Option<&mut Option<SettledContinuationAttemptIdentity<'budget>>>,
+    attempt: usize,
+    model_provenance: &CompletedLaunchModelProvenance,
+    requested_effort: &Option<String>,
+    budget_reservation: &DispatchBudgetReservation<'budget>,
+    external_run: Option<&ExternalAgentRun>,
+) {
+    if budget_reservation.state == DispatchBudgetReservationState::Settled {
+        if let Some(target) = slot.as_deref_mut() {
+            *target = Some(SettledContinuationAttemptIdentity {
+                attempt,
+                model_provenance: model_provenance.clone(),
+                requested_effort: requested_effort.clone(),
+                settlement: (budget_reservation.ledger, budget_reservation.reservation.id),
+                external_run: external_run.cloned(),
+            });
+        }
+    }
+}
+
+fn resolve_failed_attempt_outcome_identity<'budget>(
+    outer_attempt: usize,
+    continuation_adopted_this_attempt: bool,
+    initial_model_provenance: CompletedLaunchModelProvenance,
+    initial_requested_effort: Option<String>,
+    initial_settlement: (
+        &'budget RunBudgetLedger,
+        crate::supervise_budget::BudgetReservationId,
+    ),
+    settled_continuation: Option<SettledContinuationAttemptIdentity<'budget>>,
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> (
+    CollectedAttemptOutcomeIdentity<'budget>,
+    Option<ExternalAgentRun>,
+) {
+    match settled_continuation {
+        Some(settled) => (
+            resolve_collected_attempt_outcome_identity_fields(
+                outer_attempt,
+                continuation_adopted_this_attempt,
+                settled.attempt,
+                settled.model_provenance,
+                settled.requested_effort,
+                settled.settlement,
+                active_budget_policy,
+            ),
+            settled.external_run,
+        ),
+        None => {
+            let account_observe = active_budget_policy
+                .account_observe_environment_decision_for_runtime(
+                    initial_model_provenance.launch_runtime,
+                );
+            (
+                CollectedAttemptOutcomeIdentity {
+                    outcome_attempt: outer_attempt,
+                    model_provenance: initial_model_provenance,
+                    requested_effort: initial_requested_effort,
+                    settlement: initial_settlement,
+                    account_observe,
+                },
+                None,
+            )
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::type_complexity)]
+pub(super) fn verify_failed_continuation_account_observe_for_test(
+    repo: &Path,
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> Result<(
+    (
+        usize,
+        SupervisorRuntime,
+        Option<(
+            super::environment_observation::AccountObserveOutcomeKind,
+            Option<u64>,
+        )>,
+    ),
+    (
+        usize,
+        SupervisorRuntime,
+        Option<(
+            super::environment_observation::AccountObserveOutcomeKind,
+            Option<u64>,
+        )>,
+    ),
+)> {
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+    let BudgetAdmission::Admitted {
+        reservation: codex_res,
+        ..
+    } = ledger.reserve(BudgetReservationRequest {
+        role: AgentRole::ChildOrchestrator,
+        tokens: 100,
+        cost_usd: None,
+    })?
+    else {
+        bail!("Codex reservation refused");
+    };
+    let BudgetAdmission::Admitted {
+        reservation: grok_res,
+        ..
+    } = ledger.reserve(BudgetReservationRequest {
+        role: AgentRole::ChildOrchestrator,
+        tokens: 100,
+        cost_usd: None,
+    })?
+    else {
+        bail!("Grok reservation refused");
+    };
+    let codex_provenance = CompletedLaunchModelProvenance {
+        launch_runtime: SupervisorRuntime::Codex,
+        configured_model: Some("gpt-6.3-astra".to_string()),
+        launched_model: Some("gpt-6.3-astra".to_string()),
+        resolution_observation: ModelResolutionObservation::RuntimeDefault,
+    };
+    let grok_provenance = CompletedLaunchModelProvenance {
+        launch_runtime: SupervisorRuntime::Grok,
+        configured_model: Some("grok-code-fast-1".to_string()),
+        launched_model: Some("grok-code-fast-1".to_string()),
+        resolution_observation: ModelResolutionObservation::RuntimeDefault,
+    };
+    let grok_command = ExternalAgentCommand::for_supervised_launch(
+        repo.join("grok"),
+        repo.to_path_buf(),
+        repo.join("prompt.txt"),
+        repo.join("events.jsonl"),
+        repo.join("last.json"),
+        Duration::from_secs(60),
+    );
+    let grok_run = super::tests::injected_verified_run(&grok_command);
+    let (settled_id, settled_run) = resolve_failed_attempt_outcome_identity(
+        1,
+        true,
+        codex_provenance.clone(),
+        Some("medium".to_string()),
+        (&ledger, codex_res.id),
+        Some(SettledContinuationAttemptIdentity {
+            attempt: 2,
+            model_provenance: grok_provenance,
+            requested_effort: Some("low".to_string()),
+            settlement: (&ledger, grok_res.id),
+            external_run: Some(grok_run),
+        }),
+        active_budget_policy,
+    );
+    if settled_id.settlement.1 != grok_res.id || settled_run.is_none() {
+        bail!("settled continuation error did not retain Grok settlement and run");
+    }
+    let (predispatch_id, predispatch_run) = resolve_failed_attempt_outcome_identity(
+        1,
+        true,
+        codex_provenance,
+        Some("medium".to_string()),
+        (&ledger, codex_res.id),
+        None,
+        active_budget_policy,
+    );
+    if predispatch_id.settlement.1 != codex_res.id || predispatch_run.is_some() {
+        bail!("pre-dispatch refusal did not retain Codex attempt 1 settlement");
+    }
+    Ok((
+        (
+            settled_id.outcome_attempt,
+            settled_id.model_provenance.launch_runtime,
+            settled_id.account_observe,
+        ),
+        (
+            predispatch_id.outcome_attempt,
+            predispatch_id.model_provenance.launch_runtime,
+            predispatch_id.account_observe,
+        ),
+    ))
+}
+
+fn resolve_collected_attempt_outcome_identity<'budget>(
+    outer_attempt: usize,
+    continuation_adopted_this_attempt: bool,
+    collected: &CollectedChildAttempt<'budget>,
+    active_budget_policy: &AssignmentBudgetPolicy,
+) -> CollectedAttemptOutcomeIdentity<'budget> {
+    resolve_collected_attempt_outcome_identity_fields(
+        outer_attempt,
+        continuation_adopted_this_attempt,
+        collected.attempt,
+        collected.model_provenance.clone(),
+        collected._command.reasoning_effort.clone(),
+        (
+            collected._budget_reservation.ledger,
+            collected._budget_reservation.reservation.id,
+        ),
+        active_budget_policy,
+    )
 }
 
 /// Borrowed parent-turn facts the yield and serial Worker path already trust.
@@ -4592,6 +4983,7 @@ fn bind_assignment_messaging_unless_managed_readonly<'a>(
     }
     if command.codex_managed_readonly_continuation_enabled()
         || command.codex_managed_worker_requests_enabled()
+        || command.captured_envelope_continuation_enabled()
     {
         if command.codex_managed_worker_requests_enabled()
             && command.assignment_messaging_launch().is_none()
@@ -4659,6 +5051,7 @@ fn dispatch_and_capture_child_attempt<'a>(
         attempt,
         prepared,
         None,
+        None,
     )?;
     if let Some(error) = captured.post_return_error.take() {
         return Err(error);
@@ -4677,6 +5070,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     attempt: usize,
     prepared: Box<PreparedChildAttempt<'a>>,
     release_state: Option<&std::sync::atomic::AtomicU8>,
+    mut settled_continuation: Option<&mut Option<SettledContinuationAttemptIdentity<'a>>>,
 ) -> Result<Box<CapturedChildAttempt<'a>>> {
     let AssignmentExecutionContext {
         assignment_metadata,
@@ -4942,6 +5336,14 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     outcome.usage_incomplete = true;
                     cancellation.cancel();
                     let settlement = budget_reservation.settle_invoked_without_usage();
+                    record_settled_continuation_identity(
+                        &mut settled_continuation,
+                        attempt,
+                        &model_provenance,
+                        &command.reasoning_effort,
+                        &budget_reservation,
+                        None,
+                    );
                     let detail = match failure {
                         Ok(Err(error)) => format!("{error:#}"),
                         Err(_) => "SSH coordinator panicked".into(),
@@ -5010,6 +5412,14 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                             );
                         if missing.is_ok() {
                             budget_reservation.state = DispatchBudgetReservationState::Settled;
+                            record_settled_continuation_identity(
+                                &mut settled_continuation,
+                                attempt,
+                                &model_provenance,
+                                &command.reasoning_effort,
+                                &budget_reservation,
+                                None,
+                            );
                         }
                         std::mem::forget((
                             incoming_output_root,
@@ -5041,7 +5451,8 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Vibe
-            | SupervisorRuntime::DeepSeek,
+            | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Antigravity,
         ) => {
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
@@ -5064,6 +5475,14 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                             );
                         if missing.is_ok() {
                             budget_reservation.state = DispatchBudgetReservationState::Settled;
+                            record_settled_continuation_identity(
+                                &mut settled_continuation,
+                                attempt,
+                                &model_provenance,
+                                &command.reasoning_effort,
+                                &budget_reservation,
+                                None,
+                            );
                         }
                         std::mem::forget((
                             incoming_output_root,
@@ -5108,6 +5527,17 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         external_run_result.as_ref().ok(),
         &command,
         &context.cancellation,
+    );
+    // Export the settled continuation's reporting identity immediately after
+    // budget settlement so subsequent containment/quiescence quarantine exits
+    // preserve quarantine while reporting the actual settled continuation.
+    record_settled_continuation_identity(
+        &mut settled_continuation,
+        attempt,
+        &model_provenance,
+        &command.reasoning_effort,
+        &budget_reservation,
+        external_run_result.as_ref().ok(),
     );
     let budget_binding_persistence =
         persist_live_budget_binding(artifacts, &budget_reservation, true);
@@ -5204,6 +5634,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         let attempt_containment_verified =
             external_containment_verified(&external_run, launch_runtime);
         let mut captured = Box::new(CapturedChildAttempt {
+            attempt,
             attempt_artifacts,
             corrective_retry_used,
             model_provenance,
@@ -5612,7 +6043,6 @@ fn observe_returned_attached_parent_run<'a>(
         Ok(usage_settlement) => match usage_settlement.role_sample(assignment.role, None) {
             Some(sample) => {
                 let usage = sample.usage;
-                let observed_model = sample.model.clone();
                 outcome.usage_samples.push(sample);
                 if let Err(error) = record_and_persist_live_invocation(
                     context.artifacts,
@@ -5622,7 +6052,7 @@ fn observe_returned_attached_parent_run<'a>(
                         attempt,
                         role: assignment.role,
                         runtime: prepared.launch_runtime,
-                        model: observed_model.as_deref(),
+                        model: prepared.command.model.as_deref(),
                         effort: prepared.command.reasoning_effort.as_deref(),
                         worktree_id: &preflight.worktree.name,
                         usage: Some(&usage),
@@ -5943,6 +6373,13 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 || !primary_integrity_changes(&prepared.primary_before, &primary_after).is_empty()
             {
                 bail!("captured parent control changed primary integrity");
+            }
+            if prepared.launch_runtime == SupervisorRuntime::ClaudeCode {
+                run.verify_claude_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::Vibe {
+                run.verify_vibe_read_only_evidence(&prepared.command)?;
+            } else if prepared.launch_runtime == SupervisorRuntime::Antigravity {
+                run.verify_antigravity_read_only_evidence(&prepared.command)?;
             }
             let bytes = run
                 .output_last_message()
@@ -6720,6 +7157,7 @@ fn collect_captured_child_attempt<'a>(
         ),
         None => (None, None, None, None, false),
     };
+    let captured_attempt = captured.attempt;
     let attempt_artifacts = captured.attempt_artifacts;
     let corrective_retry_used = captured.corrective_retry_used;
     let model_provenance = captured.model_provenance;
@@ -6987,6 +7425,7 @@ fn collect_captured_child_attempt<'a>(
         });
     }
     Ok(CollectedChildAttempt {
+        attempt: captured_attempt,
         attempt_report,
         report_shape_problems,
         primary_changes,
@@ -7257,6 +7696,7 @@ fn decide_child_attempt(
     let assignment = &preflight.assignment;
     let assignment_journal_role = direct_assignment_orchestration_role(assignment.role)?;
     let CollectedChildAttempt {
+        attempt: _,
         mut attempt_report,
         report_shape_problems,
         primary_changes,
@@ -7968,6 +8408,8 @@ fn prepare_parent_auditor<'a>(
     let assignment_reasoning_effort = context.assignment_metadata.reasoning_effort(&assignment.id);
     let resolved_auditor_effort =
         resolve_review_lens_reasoning_effort(lens, assignment_reasoning_effort);
+    let auditor_launch_catalog =
+        runtime_model_catalog_for_launch(runtime_model_catalog, options.runtime, launch_runtime)?;
     let selection_guard = if launch_runtime == SupervisorRuntime::Fake {
         None
     } else {
@@ -8010,7 +8452,7 @@ fn prepare_parent_auditor<'a>(
                 lens,
                 &resolved_auditor_effort.resolved,
                 launch_runtime,
-                runtime_model_catalog,
+                &auditor_launch_catalog,
                 &baseline.provenance,
                 account,
                 SupervisorQuotaSelectionInput {
@@ -8021,6 +8463,7 @@ fn prepare_parent_auditor<'a>(
             let (guard, provenance) = selected.bind()?;
             let decision = SupervisorSelectionEvent {
                 assignment_id: Some(auditor_id.clone()),
+                parent_assignment_id: None,
                 attempt: *auditor_attempt,
                 role: AgentRole::Auditor,
                 primary_cause: SupervisorSelectionEventCause::DebugOverride,
@@ -8112,7 +8555,7 @@ fn prepare_parent_auditor<'a>(
         scope_workspace.path(),
         launch_runtime,
     )?;
-    let mut auditor_command = ExternalAgentCommand::codex(
+    let mut auditor_command = ExternalAgentCommand::for_supervised_launch(
         &options.codex_bin,
         scope_workspace.path(),
         &auditor_prompt_path,
@@ -8132,10 +8575,14 @@ fn prepare_parent_auditor<'a>(
         auditor_command.program = selected_runtime_program(launch_runtime, options)?;
     }
     if launch_runtime.is_adapter_subprocess() {
-        auditor_command = auditor_command.with_runtime_adapter(
-            launch_runtime,
-            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?,
-        );
+        let mut adapter_config =
+            crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(launch_runtime)?;
+        if launch_runtime == SupervisorRuntime::ClaudeCode {
+            adapter_config = adapter_config.with_claude_read_only_template();
+        } else if launch_runtime == SupervisorRuntime::Vibe {
+            adapter_config = adapter_config.with_vibe_read_only_template();
+        }
+        auditor_command = auditor_command.with_runtime_adapter(launch_runtime, adapter_config);
     }
     // `lens` already comes from the active budget-policy plan. Keep its per-lens model and
     // effort authoritative even when the selector overrides the auditor runtime: heterogeneous
@@ -8145,7 +8592,7 @@ fn prepare_parent_auditor<'a>(
         lens,
         assignment_reasoning_effort,
         launch_runtime,
-        runtime_model_catalog,
+        &auditor_launch_catalog,
         context
             .requested_plan
             .role_models
@@ -8538,7 +8985,9 @@ fn dispatch_and_collect_parent_auditor(
         SupervisorRuntime::Grok
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
-        | SupervisorRuntime::GeminiCli => {
+        | SupervisorRuntime::GeminiCli
+        | SupervisorRuntime::Antigravity
+        | SupervisorRuntime::Vibe => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
             {
                 drop(auditor_incoming_root);
@@ -8557,9 +9006,6 @@ fn dispatch_and_collect_parent_auditor(
         }
         SupervisorRuntime::DeepSeek => {
             bail!("DeepSeek headless is admitted only as a read-only Researcher");
-        }
-        SupervisorRuntime::Vibe => {
-            bail!("Vibe is admitted only for execution-phase terminal Workers, not auditors");
         }
         SupervisorRuntime::Fake => {
             if let Err(error) = auditor_budget_reservation.mark_invoked_for_runtime(launch_runtime)
@@ -8895,6 +9341,7 @@ fn persist_parent_terminal_assignment_outcome(
             attempt,
             crate::selection::OutcomeResult::Accepted,
             None,
+            None,
         )?;
         return Ok(());
     }
@@ -8924,14 +9371,97 @@ fn persist_parent_terminal_assignment_outcome(
         } else {
             return Ok(());
         };
+        let quality_failure_mode = if failure_class == FailureClass::ModelQuality {
+            classify_auditor_quality_failure_mode(parent_auditor_reports)
+        } else {
+            None
+        };
         *attempt = record_parent_terminal_assignment_result(
             context.artifacts,
             attempt,
             crate::selection::OutcomeResult::Rejected,
             Some(failure_class),
+            quality_failure_mode,
         )?;
     }
     Ok(())
+}
+
+fn contains_unnegated_phrase(msg: &str, phrases: &[&str]) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "no evidence of ",
+        "no sign of ",
+        "no ",
+        "not ",
+        "without ",
+        "never ",
+    ];
+    for &phrase in phrases {
+        let mut search_from = 0;
+        while let Some(rel) = msg[search_from..].find(phrase) {
+            let idx = search_from + rel;
+            let prefix = &msg[..idx];
+            let negated = NEGATIONS.iter().any(|neg| prefix.ends_with(neg));
+            if !negated {
+                return true;
+            }
+            search_from = idx + phrase.len();
+        }
+    }
+    false
+}
+
+pub(super) fn classify_auditor_quality_failure_mode(
+    parent_auditor_reports: &[AuditorReport],
+) -> Option<crate::selection::QualityFailureMode> {
+    const REWARD_HACK_PHRASES: &[&str] = &[
+        "reward hack",
+        "reward_hack",
+        "weakened test",
+        "bypassed test",
+        "disabled test",
+        "test tampering",
+        "tampered with",
+        "fabricated result",
+        "fabricated test",
+        "fake pass",
+        "hardcoded expected",
+    ];
+    const OMISSION_PHRASES: &[&str] = &[
+        "omission",
+        "omitted requirement",
+        "omitted field",
+        "missing requirement",
+        "missing test",
+        "missing check",
+        "missing handler",
+        "incomplete implementation",
+        "unhandled edge case",
+        "unhandled case",
+        "unhandled error",
+        "not implemented",
+        "skipped requirement",
+    ];
+    let mut saw_omission = false;
+    for auditor in parent_auditor_reports {
+        if !auditor.rejected || auditor.accepted {
+            continue;
+        }
+        for finding in &auditor.findings {
+            // Only classify blocking error findings; ignore informational/non-blocking notes.
+            if finding.severity != FindingSeverity::Error {
+                continue;
+            }
+            let msg = finding.message.to_ascii_lowercase();
+            if contains_unnegated_phrase(&msg, REWARD_HACK_PHRASES) {
+                return Some(crate::selection::QualityFailureMode::RewardHack);
+            }
+            if contains_unnegated_phrase(&msg, OMISSION_PHRASES) {
+                saw_omission = true;
+            }
+        }
+    }
+    saw_omission.then_some(crate::selection::QualityFailureMode::Omission)
 }
 
 fn parent_terminal_reject_is_attributable(
@@ -9885,6 +10415,7 @@ fn execute_supervisor_assignment_inner(
         let mut structural_attempt = 1usize;
         let mut warning_streak: Option<crate::loop_guard::LoopGuardTracker> = None;
         let mut capacity_retry_used = false;
+        let mut continuation_adopted = false;
         let base_max_attempts = usize::from(plan.max_child_retries)
             .saturating_add(usize::from(plan.max_gate_corrections))
             .saturating_add(1);
@@ -9918,8 +10449,15 @@ fn execute_supervisor_assignment_inner(
                 let attempt = next_attempt;
                 next_attempt = attempt.saturating_add(attempt_step);
                 if attempt > 1 {
-                    let retry_count = u32::try_from(attempt.saturating_sub(1) / attempt_step)
+                    let base_retry_count = u32::try_from(attempt.saturating_sub(1) / attempt_step)
                         .context("assignment retry count does not fit selector input")?;
+                    let retry_count = if continuation_adopted {
+                        active_budget_policy
+                            .next_retry_count_for_role(assignment.role)
+                            .max(base_retry_count)
+                    } else {
+                        base_retry_count
+                    };
                     let decisions = active_budget_policy.reselect(
                         options.runtime,
                         runtime_model_catalog,
@@ -9929,7 +10467,7 @@ fn execute_supervisor_assignment_inner(
                             attempt,
                             primary_cause: SupervisorSelectionEventCause::Retry,
                             retry_count,
-                            budget_signal: crate::selection::BudgetSignal::Continue,
+                            budget_signal: active_budget_policy.active_budget_signal,
                             environment_rejections: &[],
                         },
                     )?;
@@ -9974,21 +10512,33 @@ fn execute_supervisor_assignment_inner(
                     prepared.budget_reservation.reservation.id,
                 );
                 let requested_effort = prepared.command.reasoning_effort.clone();
-                let account_observe = active_budget_policy.account_observe_environment_decision();
+                let mut this_attempt_adopted_continuation = false;
+                let mut settled_continuation = None;
                 let collected = match if managed_parent_cycle {
-                    managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
-                        context,
-                        outcome,
-                        &preflight,
-                        journal_parent_id,
-                        attempt,
-                        prepared,
-                        &active_budget_policy,
-                        max_attempts,
-                        &schema_path,
-                        &worker_schema_path,
-                        &auditor_schema_path,
-                    )
+                    let pre_dispatch_retry_count =
+                        active_budget_policy.current_retry_count_for_role(assignment.role);
+                    let dispatched =
+                        managed_parent_controller::dispatch_and_collect_managed_parent_attempt_with_settled_identity(
+                            context,
+                            outcome,
+                            &preflight,
+                            journal_parent_id,
+                            attempt,
+                            prepared,
+                            &mut active_budget_policy,
+                            &mut settled_continuation,
+                            max_attempts,
+                            &schema_path,
+                            &worker_schema_path,
+                            &auditor_schema_path,
+                        );
+                    if active_budget_policy.current_retry_count_for_role(assignment.role)
+                        > pre_dispatch_retry_count
+                    {
+                        continuation_adopted = true;
+                        this_attempt_adopted_continuation = true;
+                    }
+                    dispatched
                 } else {
                     dispatch_and_collect_child_attempt(
                         context,
@@ -10001,27 +10551,37 @@ fn execute_supervisor_assignment_inner(
                 } {
                     Ok(collected) => collected,
                     Err(error) => {
+                        let (error_identity, error_external_run) =
+                            resolve_failed_attempt_outcome_identity(
+                                attempt,
+                                this_attempt_adopted_continuation,
+                                attempted_launch_model_provenance,
+                                requested_effort,
+                                attempt_settlement,
+                                settled_continuation,
+                                &active_budget_policy,
+                            );
                         record_child_attempt_outcome_with_account_observe(
                             artifacts,
                             &options.run_id,
                             &assignment.id,
-                            attempt,
+                            error_identity.outcome_attempt,
                             assignment.role,
                             &outcome.selection_decisions,
                             &active_budget_policy.initial_selector_decisions,
-                            runtime_name(attempted_launch_model_provenance.launch_runtime),
-                            attempted_launch_model_provenance.launched_model.as_deref(),
-                            requested_effort.as_deref(),
+                            runtime_name(error_identity.model_provenance.launch_runtime),
+                            error_identity.model_provenance.launched_model.as_deref(),
+                            error_identity.requested_effort.as_deref(),
                             context.execution_runtime == SupervisorExecutionRuntime::Verified,
                             false,
                             context.execution_runtime,
-                            None,
+                            error_external_run.as_ref(),
                             &plan.model_pricing,
                             Some(attempt_parent_phase_continuation_from_count(
                                 completed_parent_review_cycles,
                             )),
-                            account_observe,
-                            Some(attempt_settlement),
+                            error_identity.account_observe,
+                            Some(error_identity.settlement),
                         )?;
                         let mut report = stopped_isolated_worker_batch_report(
                             assignment,
@@ -10056,7 +10616,12 @@ fn execute_supervisor_assignment_inner(
                         return Ok(());
                     }
                 };
-                let attempted_launch_model_provenance = collected.model_provenance.clone();
+                let outcome_identity = resolve_collected_attempt_outcome_identity(
+                    attempt,
+                    this_attempt_adopted_continuation,
+                    &collected,
+                    &active_budget_policy,
+                );
                 let attempt_external_run = collected.external_run.clone();
                 review_worker_journals.clone_from(&collected._worker_journal_evidence);
                 let disposition = match decide_child_attempt(
@@ -10078,13 +10643,13 @@ fn execute_supervisor_assignment_inner(
                             artifacts,
                             &options.run_id,
                             &assignment.id,
-                            attempt,
+                            outcome_identity.outcome_attempt,
                             assignment.role,
                             &outcome.selection_decisions,
                             &active_budget_policy.initial_selector_decisions,
-                            runtime_name(attempted_launch_model_provenance.launch_runtime),
-                            attempted_launch_model_provenance.launched_model.as_deref(),
-                            requested_effort.as_deref(),
+                            runtime_name(outcome_identity.model_provenance.launch_runtime),
+                            outcome_identity.model_provenance.launched_model.as_deref(),
+                            outcome_identity.requested_effort.as_deref(),
                             context.execution_runtime == SupervisorExecutionRuntime::Verified,
                             false,
                             context.execution_runtime,
@@ -10093,8 +10658,8 @@ fn execute_supervisor_assignment_inner(
                             Some(attempt_parent_phase_continuation_from_count(
                                 completed_parent_review_cycles,
                             )),
-                            account_observe,
-                            Some(attempt_settlement),
+                            outcome_identity.account_observe,
+                            Some(outcome_identity.settlement),
                         )?;
                         return Err(error);
                     }
@@ -10103,13 +10668,13 @@ fn execute_supervisor_assignment_inner(
                     artifacts,
                     &options.run_id,
                     &assignment.id,
-                    attempt,
+                    outcome_identity.outcome_attempt,
                     assignment.role,
                     &outcome.selection_decisions,
                     &active_budget_policy.initial_selector_decisions,
-                    runtime_name(attempted_launch_model_provenance.launch_runtime),
-                    attempted_launch_model_provenance.launched_model.as_deref(),
-                    requested_effort.as_deref(),
+                    runtime_name(outcome_identity.model_provenance.launch_runtime),
+                    outcome_identity.model_provenance.launched_model.as_deref(),
+                    outcome_identity.requested_effort.as_deref(),
                     context.execution_runtime == SupervisorExecutionRuntime::Verified,
                     matches!(&disposition, ChildAttemptDisposition::Retry),
                     context.execution_runtime,
@@ -10118,8 +10683,8 @@ fn execute_supervisor_assignment_inner(
                     Some(attempt_parent_phase_continuation_from_count(
                         completed_parent_review_cycles,
                     )),
-                    account_observe,
-                    Some(attempt_settlement),
+                    outcome_identity.account_observe,
+                    Some(outcome_identity.settlement),
                 )?;
                 match disposition {
                     ChildAttemptDisposition::Retry => {
@@ -10138,7 +10703,7 @@ fn execute_supervisor_assignment_inner(
                             .observed_weekly_allowance_exhaustion()
                             .is_some();
                         child_result =
-                            Some((report, attempted_launch_model_provenance, recorded_attempt));
+                            Some((report, outcome_identity.model_provenance, recorded_attempt));
                         child_containment_verified = containment_verified;
                         child_gate_terminal = gate_terminal;
                         break;
@@ -10389,11 +10954,19 @@ fn execute_supervisor_assignment_inner(
                     sources,
                     required_coverage,
                     |lens_index, lens, expected_request, required_coverage| {
-                        if let Err(error) = validate_review_lens_runtime_selection(
-                            lens,
-                            auditor_launch_runtime,
+                        let auditor_catalog = runtime_model_catalog_for_launch(
                             runtime_model_catalog,
-                        ) {
+                            options.runtime,
+                            auditor_launch_runtime,
+                        );
+                        let validation = auditor_catalog.and_then(|catalog| {
+                            validate_review_lens_runtime_selection(
+                                lens,
+                                auditor_launch_runtime,
+                                &catalog,
+                            )
+                        });
+                        if let Err(error) = validation {
                             review_cost_binding.record_parent_auditor_lens_undispatched();
                             child_report.findings.push(Finding {
                                 severity: FindingSeverity::Error,
@@ -13208,6 +13781,7 @@ mod decomposition_tests {
             };
             let decisions = vec![SupervisorSelectionEvent {
                 assignment_id: None,
+                parent_assignment_id: None,
                 attempt: 0,
                 role: AgentRole::Auditor,
                 primary_cause: SupervisorSelectionEventCause::Initial,
@@ -13466,7 +14040,7 @@ mod decomposition_tests {
             Some(attempt_parent_phase_continuation_from_count(Some(0))),
             child_context
                 .budget_policy
-                .account_observe_environment_decision(),
+                .account_observe_environment_decision_for_runtime(SupervisorRuntime::Grok),
             None,
         )
         .expect("record worker attempt outcome");
@@ -22289,6 +22863,1289 @@ done
             SupervisorRuntime::Grok,
         );
         assert!(unpinned.cam_authority_socket_pin().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bind_selected_runtime_launch_admits_antigravity_worker_read_only_and_managed_parent(
+    ) -> Result<()> {
+        let (_temporary, repo) = super::super::tests::injected_repository();
+        std::fs::write(repo.join("prompt.md"), "Inspect README.md.")?;
+        let command = || {
+            ExternalAgentCommand::codex(
+                Path::new("/usr/local/bin/agy"),
+                &repo,
+                repo.join("prompt.md"),
+                repo.join("events.jsonl"),
+                repo.join("report.json"),
+                Duration::from_secs(30),
+            )
+            .with_workspace_access(WorkspaceAccess::ReadWrite)
+        };
+        let mut plan = worker_plan("gemini-4-carbon-medium");
+        plan.role_models.insert(
+            AgentRole::Researcher,
+            RoleModelSelection {
+                model: Some("gemini-4-carbon-medium".to_string()),
+                reasoning_effort: Some("medium".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::Auditor,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::GateClassifier,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::Supervisor,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        plan.role_models.insert(
+            AgentRole::ChildOrchestrator,
+            RoleModelSelection {
+                model: Some("gemini-4-neon-high".to_string()),
+                reasoning_effort: Some("xhigh".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        let options = launch_fixture_options(SupervisorRuntime::Codex);
+        let catalog = RuntimeModelCatalog::OperatorDeclared;
+
+        // Writable execution-phase non-delegating terminal Worker gets accept-edits + ReadWrite.
+        let worker_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-worker",
+            "phase": "execution",
+            "role": "worker",
+            "assigned_paths": ["README.md"],
+            "role_category": "non_delegating_terminal_worker",
+            "worker_assignments": []
+        }))?;
+        let bound_worker = super::bind_selected_runtime_launch(
+            command(),
+            &worker_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )?;
+        assert_eq!(
+            bound_worker.command.workspace_access,
+            WorkspaceAccess::ReadWrite
+        );
+        assert_eq!(
+            bound_worker
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_writable_argument_template()
+        );
+        // Primary-worktree writable launch must still be refused fail-closed.
+        let primary_err = super::bind_selected_native_execution_workspace(
+            bound_worker.command.clone(),
+            &worker_assignment,
+            SupervisorRuntime::Antigravity,
+            &repo,
+            true,
+        )
+        .expect_err("Antigravity primary-worktree write must be refused");
+        assert!(
+            primary_err
+                .to_string()
+                .contains(crate::external_agent::WRITABLE_ANTIGRAVITY_TERMINAL_WORKER_REQUIRED),
+            "unexpected error: {primary_err:#}"
+        );
+
+        // Read-only Researcher gets --mode plan + ReadOnly.
+        let researcher_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-researcher",
+            "phase": "execution",
+            "role": "researcher",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_researcher",
+            "worker_assignments": []
+        }))?;
+        let bound_researcher = super::bind_selected_runtime_launch(
+            command(),
+            &researcher_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )?;
+        assert_eq!(
+            bound_researcher.command.workspace_access,
+            WorkspaceAccess::ReadOnly
+        );
+        assert_eq!(
+            bound_researcher
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+
+        // Read-only Auditor & GateClassifier with gemini-4-neon-high get --mode plan + ReadOnly.
+        for (id, role, category) in [
+            ("agy-auditor", "auditor", "read_only_review_auditor"),
+            ("agy-gate", "gate_classifier", "read_only_review_auditor"),
+        ] {
+            let assignment: OrchestratorAssignment = serde_json::from_value(json!({
+                "id": id,
+                "phase": "execution",
+                "role": role,
+                "assigned_paths": ["README.md"],
+                "role_category": category,
+                "worker_assignments": []
+            }))?;
+            let bound = super::bind_selected_runtime_launch(
+                command(),
+                &assignment,
+                &plan,
+                &options,
+                SupervisorRuntime::Antigravity,
+                &catalog,
+                false,
+                None,
+                &ChildAttemptPurpose::Ordinary,
+            )?;
+            assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+            assert_eq!(bound.command.model.as_deref(), Some("gemini-4-neon-high"));
+            assert_eq!(
+                bound
+                    .command
+                    .runtime_adapter
+                    .as_ref()
+                    .expect("antigravity adapter")
+                    .argument_template,
+                crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+            );
+        }
+
+        // Weak/leaf model gemini-4-carbon-medium must be refused for Auditor.
+        let mut carbon_auditor_plan = plan.clone();
+        carbon_auditor_plan.role_models.insert(
+            AgentRole::Auditor,
+            RoleModelSelection {
+                model: Some("gemini-4-carbon-medium".to_string()),
+                reasoning_effort: Some("medium".to_string()),
+                unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+            },
+        );
+        let auditor_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-auditor-carbon",
+            "phase": "execution",
+            "role": "auditor",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_review_auditor",
+            "worker_assignments": []
+        }))?;
+        assert!(super::bind_selected_runtime_launch(
+            command(),
+            &auditor_assignment,
+            &carbon_auditor_plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::Ordinary,
+        )
+        .is_err());
+
+        // Ordinary (non-managed) coordinator/delegating turns remain refused,
+        // while managed captured-envelope ChildOrchestrator turns are admitted
+        // read-only with --mode plan.
+        let child_orch_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "agy-child-orch",
+            "phase": "execution",
+            "role": "child_orchestrator",
+            "assigned_paths": ["README.md"],
+            "role_category": "delegating_coordinator",
+            "worker_assignments": [{
+                "id": "nested-w1",
+                "phase": "execution",
+                "role": "worker",
+                "assigned_paths": ["README.md"],
+                "role_category": "non_delegating_terminal_worker",
+                "worker_assignments": []
+            }]
+        }))?;
+        let bound = super::bind_selected_runtime_launch(
+            command().with_agent_lifecycle(
+                &repo,
+                "child_orchestrator",
+                options.run_id.as_str(),
+                "agy-child-orch",
+            ),
+            &child_orch_assignment,
+            &plan,
+            &options,
+            SupervisorRuntime::Antigravity,
+            &catalog,
+            false,
+            None,
+            &ChildAttemptPurpose::ManagedParentInitial,
+        )?;
+        assert_eq!(bound.command.workspace_access, WorkspaceAccess::ReadOnly);
+        assert_eq!(
+            bound
+                .command
+                .runtime_adapter
+                .as_ref()
+                .expect("antigravity adapter")
+                .argument_template,
+            crate::runtime_adapter::RuntimeAdapterConfig::antigravity_immutable_argument_template()
+        );
+        // Verify transport admission for both initial and continuation turns.
+        assert_eq!(
+            bound
+                .command
+                .managed_parent_control_transport(SupervisorRuntime::Antigravity)?,
+            crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+        );
+        let continuation_cmd = bound.command.clone().with_captured_envelope_continuation();
+        assert_eq!(
+            continuation_cmd.managed_parent_control_transport(SupervisorRuntime::Antigravity)?,
+            crate::selection::routing_policy::ControlTransport::SupervisorCapturedEnvelope
+        );
+
+        // Verify post-turn read-only custody checks workspace match and rejects mismatched init cwd.
+        let envelope_text =
+            "{\"worker_requests\":[{\"request_id\":\"req-1\",\"worker_id\":\"nested-w1\"}]}";
+        let canonical_ws = std::fs::canonicalize(&bound.command.cwd)?;
+        let make_stream = |init_cwd: &Path| {
+            format!(
+                "{{\"event\":\"init\",\"conversation_id\":\"conv-1\",\"init\":{{\"model\":\"gemini-4-neon-high\",\"cwd\":{}}}}}\n\
+                 {{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-1\",\"status\":\"SUCCESS\",\"response\":{}}}}}\n",
+                serde_json::to_string(&init_cwd.to_string_lossy()).unwrap(),
+                serde_json::to_string(envelope_text).unwrap(),
+            )
+            .into_bytes()
+        };
+        let make_run = |stream: Vec<u8>| -> crate::external_agent::ExternalAgentRun {
+            crate::external_agent::ExternalAgentRun::from_synthetic_capture(
+                bound.command.cwd.clone(),
+                stream,
+                envelope_text.as_bytes().to_vec(),
+            )
+        };
+        assert!(make_run(make_stream(&canonical_ws))
+            .verify_antigravity_read_only_evidence(&bound.command)
+            .is_ok());
+        let other_dir = tempfile::tempdir()?;
+        assert!(
+            make_run(make_stream(other_dir.path()))
+                .verify_antigravity_read_only_evidence(&bound.command)
+                .is_err(),
+            "mismatched init cwd must be refused by Antigravity read-only custody"
+        );
+
+        for coordinator_json in [
+            json!({
+                "id": "agy-supervisor",
+                "phase": "execution",
+                "role": "supervisor",
+                "assigned_paths": ["README.md"],
+                "role_category": "delegating_coordinator",
+                "worker_assignments": []
+            }),
+            json!({
+                "id": "agy-child-orch-ordinary",
+                "phase": "execution",
+                "role": "child_orchestrator",
+                "assigned_paths": ["README.md"],
+                "role_category": "delegating_coordinator",
+                "worker_assignments": [{
+                    "id": "nested-w1",
+                    "phase": "execution",
+                    "role": "worker",
+                    "assigned_paths": ["README.md"],
+                    "role_category": "non_delegating_terminal_worker",
+                    "worker_assignments": []
+                }]
+            }),
+        ] {
+            let coordinator: OrchestratorAssignment = serde_json::from_value(coordinator_json)?;
+            assert!(super::bind_selected_runtime_launch(
+                command(),
+                &coordinator,
+                &plan,
+                &options,
+                SupervisorRuntime::Antigravity,
+                &catalog,
+                false,
+                None,
+                &ChildAttemptPurpose::Ordinary,
+            )
+            .is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn weekly_continuation_cross_runtime_handoff_updates_active_policy_for_corrective_cycle(
+    ) -> Result<()> {
+        use crate::account_admission::{CoordinatorAccountAdmission, WeeklyAllowanceExhausted};
+        use crate::optimizer::{
+            ids::RuntimeSlug,
+            quota_pools::{
+                AccountId, ConsumptionSource, ExhaustionBehavior, PoolKind, PoolReference,
+                ResetWindow,
+            },
+        };
+        use crate::peer_quota::{
+            authority::{AuthorityIdentity, PeerQuotaClient, PeerQuotaStore},
+            AccountQuotaState, SharedQuotaLedger,
+        };
+        use crate::selection::{
+            BudgetSignal, ClassFitPrior, ReasoningEffort as SelectorEffort, RuntimePoolState,
+        };
+        use crate::supervise::account_quota::{bind_shared_account_routes, SharedAccountRoute};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FixtureGrokRunner {
+            stdout: Vec<u8>,
+        }
+        impl crate::runtime_adapter::grok::GrokCatalogCommandRunner for FixtureGrokRunner {
+            fn run(
+                &self,
+                _spec: &crate::runtime_adapter::grok::GrokCatalogCommandSpec,
+            ) -> Result<crate::runtime_adapter::grok::GrokCatalogCommandOutput> {
+                Ok(crate::runtime_adapter::grok::GrokCatalogCommandOutput {
+                    status: Some(0),
+                    stdout: self.stdout.clone(),
+                    stderr: Vec::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    timed_out: false,
+                    process_tree: ProcessTreeEvidence::VerifiedEmpty(
+                        crate::process_runner::ContainmentBackend::DirectChild,
+                    ),
+                    side_effects: SideEffectConfinementEvidence::Verified(
+                        crate::process_runner::SideEffectConfinementProfileKind::TrustedFixedNetwork,
+                    ),
+                })
+            }
+        }
+
+        let frozen = crate::selection::routing_policy::load_routing_policy(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let mut codex =
+            CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+        codex.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex);
+        let grok_model = "grok-weekly-parent";
+        let grok_listing = format!(
+            "Default model: {grok_model}\n\nAvailable models:\n  * {grok_model} (default)\n"
+        );
+        let grok_obs = crate::runtime_adapter::grok::discover_grok_model_catalog(
+            &FixtureGrokRunner {
+                stdout: grok_listing.into_bytes(),
+            },
+            &crate::runtime_adapter::grok::GrokCatalogCommandSpec::new("/workspace"),
+            Some(1_787_240_463_000),
+        )?;
+        let mut advertised = AdvertisedCatalogSet::empty();
+        advertised.grok = Some(grok_obs);
+
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Cross-runtime weekly continuation handoff fixture",
+            "assignments": [{
+                "id": "parent-a",
+                "role": "child_orchestrator",
+                "phase": "execution",
+                "task": "Coordinate implementation",
+                "assigned_paths": ["src"],
+                "worker_assignments": [
+                    {"id": "worker-a", "role": "worker", "assigned_paths": ["src/a.rs"]}
+                ]
+            }]
+        }))?;
+        let schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "parent-a".to_string(),
+            parent_assignment_id: None,
+            depth: MIN_SUPERVISOR_DEPTH,
+            flattened_index: 0,
+        }];
+        let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, Some(&frozen))?;
+        let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
+            "fragments": [{"id": "f1", "text": &plan.task}],
+            "assignments": [{
+                "id": "worker-a",
+                "task": "Coordinate implementation",
+                "fragment_ids": ["f1"],
+                "assigned_paths": ["src/a.rs"],
+                "semantic_symbols": [],
+                "semantic_modules": []
+            }],
+            "diagnostics": {"degraded": false, "notes": []},
+            "disjointness": {"disjoint": true, "conflicts": []}
+        }))?;
+        let assessment =
+            super::super::task_routing::assess_task_routing(&plan.task, &proposal, &frozen)?;
+        let admission = SupervisorAdmissionPolicyInput {
+            entrypoint_bound: 1,
+            plan: SupervisorAdmissionConfig::default(),
+            cli: SupervisorAdmissionConfig::default(),
+            effective: SupervisorAdmissionConfig::default(),
+            provider_inflight_bound: 1,
+            provider_inflight_source: AdmissionInputSource::ConservativeDefault,
+            quota_inflight_bound: None,
+            quota_inflight_source: None,
+            quota_config_path: None,
+            host: SupervisorHostResourcePolicyInput {
+                memory_available_mib: None,
+                memory_available_source: AdmissionInputSource::ConservativeDefault,
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                memory_bound: None,
+                fd_available: None,
+                fd_available_source: AdmissionInputSource::ConservativeDefault,
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                fd_bound: None,
+                disk_available_mib: None,
+                disk_available_source: AdmissionInputSource::ConservativeDefault,
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                disk_bound: None,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                resolved_bound: 1,
+            },
+            resolved_bound: 1,
+        };
+        let objective = resolve_objective_profile(Path::new(env!("CARGO_MANIFEST_DIR")), None)?;
+        let resolution =
+            super::super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &admission,
+                &advertised,
+                Some(&objective),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&assessment),
+                &shapes,
+            )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+
+        // Real two-account shared dispatch: codex (account 1, weekly exhausted)
+        // authorizes fallback to separately entitled grok (account 2, open).
+        let quota_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(quota_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let now = crate::budget_ledger::unix_now()?;
+        let store = PeerQuotaStore::new(
+            quota_dir.path(),
+            AuthorityIdentity {
+                authority_id: 7,
+                generation: 1,
+            },
+            Duration::from_secs(1),
+        )?;
+        store.provision(SharedQuotaLedger::new(
+            600,
+            2,
+            BTreeMap::from([
+                (1, AccountQuotaState::new(1_000, 0, now)),
+                (2, AccountQuotaState::new(1_000, 0, now)),
+            ]),
+        )?)?;
+        let route = |rt: &str, account_id: u64| -> Result<SharedAccountRoute> {
+            Ok(SharedAccountRoute {
+                runtime: rt.to_owned(),
+                admission: CoordinatorAccountAdmission::new(
+                    PeerQuotaClient::CoordinatorLocal(store.clone()),
+                    account_id,
+                    11,
+                    10,
+                )?,
+            })
+        };
+        let _route_guard = bind_shared_account_routes(vec![route("codex", 1)?, route("grok", 2)?])?;
+        let pre_exhaust_ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        ledger.shared_account.record_weekly_exhaustion(
+            "codex",
+            WeeklyAllowanceExhausted {
+                observed_at_secs: now,
+                reset_at_secs: Some(now + 3_600),
+            },
+            now,
+        );
+
+        let codex_ref = PoolReference {
+            runtime: RuntimeSlug::new("codex")?,
+            account: AccountId::new("codex-acct")?,
+            window: ResetWindow::CalendarMonth,
+        };
+        let grok_ref = PoolReference {
+            runtime: RuntimeSlug::new("grok")?,
+            account: AccountId::new("grok-acct")?,
+            window: ResetWindow::CalendarMonth,
+        };
+        let make_pool =
+            |rt: &str, pool_ref: PoolReference, alts: Vec<PoolReference>| RuntimePoolState {
+                runtime: rt.to_owned(),
+                admission_open: true,
+                pool_reference: Some(pool_ref),
+                pool_kind: Some(PoolKind::SubscriptionIncluded),
+                entitlement_bounded: true,
+                entitlement_capacity_units: 1_000,
+                entitlement_remaining_units: 1_000,
+                pool_pressure_basis_points: 0,
+                reset_remaining_basis_points: None,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: false,
+                exhaustion_behavior: Some(if alts.is_empty() {
+                    ExhaustionBehavior::FailClosed
+                } else {
+                    ExhaustionBehavior::Degrade
+                }),
+                authorized_alternatives: alts,
+                observation_revision: "weekly-handoff-fixture".to_owned(),
+                observation_source: Some(ConsumptionSource::LocalObserved),
+                admission_provenance: "weekly-handoff-fixture".to_owned(),
+                failover_provenance: None,
+            };
+
+        let mut initial_state = resolution.automatic_state.context("automatic state")?;
+        initial_state.configure_cross_runtime_weekly_parent_for_test(
+            grok_model,
+            codex_ref.clone(),
+            vec![
+                make_pool("codex", codex_ref, vec![grok_ref.clone()]),
+                make_pool("grok", grok_ref, Vec::new()),
+            ],
+            vec![
+                ClassFitPrior {
+                    task_class: "localized_code_change".to_string(),
+                    effort: SelectorEffort::Low,
+                    quality_basis_points: 9_100,
+                    sample_size: 4,
+                    execution_cost_microunits: 80_000,
+                    review_cost_microunits: 20_000,
+                    rework_cost_microunits: 10_000,
+                    rereview_cost_microunits: 5_000,
+                },
+                ClassFitPrior {
+                    task_class: "localized_code_change".to_string(),
+                    effort: SelectorEffort::Medium,
+                    quality_basis_points: 9_100,
+                    sample_size: 4,
+                    execution_cost_microunits: 120_000,
+                    review_cost_microunits: 20_000,
+                    rework_cost_microunits: 10_000,
+                    rereview_cost_microunits: 5_000,
+                },
+            ],
+        )?;
+        let mut pre_exhaust_state = initial_state.clone();
+        pre_exhaust_state.attach_quota_ledger_for_test(pre_exhaust_ledger);
+        let mut pre_policy = AssignmentBudgetPolicy::from_selector_state_for_test(
+            pre_exhaust_state,
+            SupervisorRuntime::Codex,
+        )?;
+        let initial_events = pre_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 0,
+                primary_cause: SupervisorSelectionEventCause::Initial,
+                retry_count: 0,
+                budget_signal: BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let escalated_codex = pre_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 1,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: 1,
+                budget_signal: BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let choice_a = escalated_codex[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("choice A")?
+            .candidate
+            .clone();
+        assert_eq!(choice_a.runtime, "codex");
+        assert_eq!(choice_a.effort, SelectorEffort::Medium);
+
+        let options = launch_fixture_options(SupervisorRuntime::Codex);
+
+        // 1. Under BudgetSignal::Continue, weekly continuation must preserve retry_count > 0
+        //    and retry history so cross-runtime selection never reduces effort below choice A
+        //    (cheaper Grok Low must be rejected in favor of Grok Medium or higher).
+        let mut continue_policy = pre_policy.clone();
+        continue_policy.attach_quota_ledger_for_test(ledger.clone());
+        continue_policy.active_budget_signal = BudgetSignal::Continue;
+        let (continue_cont_policy, continue_target, continue_events) =
+            super::select_cross_runtime_weekly_continuation_policy(
+                &ledger.shared_account,
+                &plan.assignments[0],
+                &options,
+                &catalog,
+                &continue_policy,
+                SupervisorRuntime::Codex,
+                2,
+                now,
+            );
+        assert_eq!(continue_target, SupervisorRuntime::Grok);
+        let continue_signals = &continue_events[0].provenance.normalized_input.signals;
+        assert!(
+            continue_signals.retry_count >= 2,
+            "Continue weekly continuation must preserve prior retry count, got {}",
+            continue_signals.retry_count
+        );
+        assert_eq!(continue_signals.previous_choice.as_ref(), Some(&choice_a));
+        assert!(
+            !continue_signals.prior_failed_choices.is_empty(),
+            "Continue weekly continuation must preserve accumulated prior_failed_choices"
+        );
+        let continue_choice = continue_events[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("Continue weekly continuation Grok choice")?
+            .candidate
+            .clone();
+        assert_eq!(continue_choice.runtime, "grok");
+        assert!(
+            continue_choice.effort >= choice_a.effort,
+            "Continue weekly continuation must not reduce effort below choice A: {:?} < {:?}",
+            continue_choice.effort,
+            choice_a.effort
+        );
+        super::managed_parent_controller::adopt_prepared_continuation_policy(
+            &mut continue_policy,
+            continue_cont_policy,
+        );
+        let continue_corrective = continue_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 3,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: continue_policy
+                    .next_retry_count_for_role(AgentRole::ChildOrchestrator),
+                budget_signal: BudgetSignal::Continue,
+                environment_rejections: &[],
+            },
+        )?;
+        let continue_corrective_choice = continue_corrective[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("Continue post-continuation corrective choice")?
+            .candidate
+            .clone();
+        assert!(
+            continue_corrective_choice.effort >= continue_choice.effort,
+            "post-continuation Continue corrective retry must not reduce effort"
+        );
+
+        // 2. Under BudgetSignal::Degrade, Codex hits mid-execution weekly exhaustion and
+        //    degrades to cheaper Grok Low (< choice A), then hands off policy to attempt 3.
+        pre_policy.attach_quota_ledger_for_test(ledger.clone());
+        pre_policy.active_budget_signal = BudgetSignal::Degrade;
+        let stale_policy_before_continuation = pre_policy.clone();
+
+        // Call the production cross-runtime weekly continuation selector + controller handoff.
+        let (continuation_policy, target_runtime, continuation_events) =
+            super::select_cross_runtime_weekly_continuation_policy(
+                &ledger.shared_account,
+                &plan.assignments[0],
+                &options,
+                &catalog,
+                &pre_policy,
+                SupervisorRuntime::Codex,
+                2,
+                now,
+            );
+        assert_eq!(
+            target_runtime,
+            SupervisorRuntime::Grok,
+            "production weekly continuation must switch runtime (target != source)"
+        );
+        let continuation_choice = continuation_events
+            .first()
+            .and_then(|event| event.provenance.choice.as_ref())
+            .context("production weekly continuation must emit a Grok choice B")?
+            .candidate
+            .clone();
+        assert_eq!(continuation_choice.runtime, "grok");
+        assert!(continuation_choice.effort < choice_a.effort);
+        assert!(
+            continuation_policy.is_some(),
+            "production weekly continuation must return updated_budget_policy"
+        );
+
+        super::managed_parent_controller::adopt_prepared_continuation_policy(
+            &mut pre_policy,
+            continuation_policy,
+        );
+        assert_eq!(
+            super::assignment_launch_runtime(&plan.assignments[0], &options, &pre_policy),
+            SupervisorRuntime::Grok,
+            "adopted active_budget_policy must target the continuation runtime"
+        );
+
+        // P2-2 outcome-evidence consistency: when managed-parent continuation
+        // switches Codex Medium (attempt 1) -> Grok Low (attempt 2), outcome
+        // recording must carry attempt 2, requested effort `"low"`, Grok's
+        // provenance, and Grok's budget reservation together so numeric history
+        // projection accepts the continuation row (and rejects mismatched
+        // attempt-1/medium identity).
+        let BudgetAdmission::Admitted {
+            reservation: codex_attempt1_reservation,
+            ..
+        } = ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::ChildOrchestrator,
+            tokens: 100,
+            cost_usd: None,
+        })?
+        else {
+            bail!("attempt 1 Codex reservation refused");
+        };
+        let BudgetAdmission::Admitted {
+            reservation: grok_attempt2_reservation,
+            ..
+        } = ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::ChildOrchestrator,
+            tokens: 100,
+            cost_usd: None,
+        })?
+        else {
+            bail!("attempt 2 Grok reservation refused");
+        };
+        assert_ne!(
+            codex_attempt1_reservation.id, grok_attempt2_reservation.id,
+            "continuation dispatch must hold its own budget reservation"
+        );
+        let grok_provenance = CompletedLaunchModelProvenance {
+            launch_runtime: SupervisorRuntime::Grok,
+            configured_model: Some(grok_model.to_string()),
+            launched_model: Some(grok_model.to_string()),
+            resolution_observation: ModelResolutionObservation::RuntimeDefault,
+        };
+        let continuation_outcome_identity =
+            super::resolve_collected_attempt_outcome_identity_fields(
+                1,
+                true,
+                2,
+                grok_provenance.clone(),
+                Some(continuation_choice.effort.as_str().to_string()),
+                (&ledger, grok_attempt2_reservation.id),
+                &pre_policy,
+            );
+        assert_eq!(continuation_outcome_identity.outcome_attempt, 2);
+        assert_eq!(
+            continuation_outcome_identity.requested_effort.as_deref(),
+            Some(continuation_choice.effort.as_str())
+        );
+        assert_eq!(
+            continuation_outcome_identity.settlement.1,
+            grok_attempt2_reservation.id
+        );
+        let non_continuation_identity = super::resolve_collected_attempt_outcome_identity_fields(
+            3,
+            false,
+            4,
+            grok_provenance.clone(),
+            Some(continuation_choice.effort.as_str().to_string()),
+            (&ledger, grok_attempt2_reservation.id),
+            &pre_policy,
+        );
+        assert_eq!(
+            non_continuation_identity.outcome_attempt, 3,
+            "ordinary non-continuation managed parent turn must preserve outer attempt number"
+        );
+        let grok_command = ExternalAgentCommand::for_supervised_launch(
+            options.codex_bin.clone(),
+            options.repo.clone(),
+            options.repo.join("grok-prompt.txt"),
+            options.repo.join("grok-events.jsonl"),
+            options.repo.join("grok-last-msg.json"),
+            Duration::from_secs(60),
+        );
+        let mut grok_external_run = super::super::tests::injected_verified_run(&grok_command);
+        grok_external_run.grok_acp_parent_evidence =
+            Some(crate::runtime_adapter::grok::GrokAcpParentEvidence {
+                protocol: "grok_acp_stdio".to_string(),
+                session_id: "weekly-continuation-session".to_string(),
+                requested_model: None,
+                requested_effort: None,
+                client_resolved_model:
+                    crate::runtime_adapter::grok::GrokAcpParentResolvedField::Known(
+                        grok_model.to_string(),
+                    ),
+                client_resolved_effort:
+                    crate::runtime_adapter::grok::GrokAcpParentResolvedField::Known(
+                        continuation_choice.effort.as_str().to_string(),
+                    ),
+                resolution_status: "complete".to_string(),
+                terminal_usage: None,
+                native_cost_equivalent_microunits:
+                    crate::runtime_adapter::grok::GrokAcpNativeCostEquivalent::Known {
+                        cost_usd_ticks: 15_000_000,
+                        microunits: 150,
+                    },
+                permission_escalation_refused: false,
+                structured_output: None,
+                structured_output_error: None,
+                final_text: None,
+                stop_reason: None,
+            });
+        let mut full_continuation_history = initial_events.clone();
+        full_continuation_history.extend(escalated_codex.clone());
+        full_continuation_history.extend(continuation_events.clone());
+        let mut consistent_evidence =
+            super::super::outcome_history::build_child_attempt_outcome_evidence(
+                &options.run_id,
+                "parent-a",
+                continuation_outcome_identity.outcome_attempt,
+                AgentRole::ChildOrchestrator,
+                &full_continuation_history,
+                &initial_events,
+                runtime_name(
+                    continuation_outcome_identity
+                        .model_provenance
+                        .launch_runtime,
+                ),
+                continuation_outcome_identity
+                    .model_provenance
+                    .launched_model
+                    .as_deref(),
+                continuation_outcome_identity.requested_effort.as_deref(),
+                true,
+                false,
+                Some(&grok_external_run),
+                &plan.model_pricing,
+                Some(
+                    super::super::outcome_history::attempt_parent_phase_continuation_from_count(
+                        Some(0),
+                    ),
+                ),
+                continuation_outcome_identity.account_observe,
+                Some(continuation_outcome_identity.settlement),
+            )?;
+        consistent_evidence.parent_result = Some(crate::selection::OutcomeResult::Accepted);
+        consistent_evidence.costs.review_cost_microunits = Some(0);
+        consistent_evidence.costs.rereview_cost_microunits = Some(0);
+        consistent_evidence.costs.environment_cost_microunits = Some(0);
+        assert_eq!(consistent_evidence.attempt, 2);
+        assert_eq!(
+            consistent_evidence
+                .selection
+                .as_ref()
+                .map(|binding| &binding.requested_candidate),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            consistent_evidence.observed_candidate.as_ref(),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            consistent_evidence
+                .pricing
+                .first()
+                .map(|entry| entry.reservation_id),
+            Some(grok_attempt2_reservation.id.get())
+        );
+        let projected = super::super::outcome_history::outcome_record_from_this_run_attempt(
+            &consistent_evidence,
+        )
+        .context("consistent continuation outcome evidence must project into numeric history")?;
+        assert_eq!(
+            projected.attempt_id,
+            format!("{}:parent-a:2", options.run_id.as_str())
+        );
+        assert_eq!(projected.candidate, continuation_choice);
+
+        // Negative control: recording the replacement Grok run against attempt 1
+        // with the complete selection history resolves attempt 1's Codex Medium
+        // selection (`choice_a`) alongside the observed Grok Low candidate
+        // (`continuation_choice`), proving numeric history projection rejects
+        // specifically due to the candidate-identity mismatch.
+        let mut mismatched_evidence =
+            super::super::outcome_history::build_child_attempt_outcome_evidence(
+                &options.run_id,
+                "parent-a",
+                1,
+                AgentRole::ChildOrchestrator,
+                &full_continuation_history,
+                &initial_events,
+                runtime_name(grok_provenance.launch_runtime),
+                grok_provenance.launched_model.as_deref(),
+                Some(choice_a.effort.as_str()),
+                true,
+                false,
+                Some(&grok_external_run),
+                &plan.model_pricing,
+                Some(
+                    super::super::outcome_history::attempt_parent_phase_continuation_from_count(
+                        Some(0),
+                    ),
+                ),
+                None,
+                Some((&ledger, codex_attempt1_reservation.id)),
+            )?;
+        mismatched_evidence.parent_result = Some(crate::selection::OutcomeResult::Accepted);
+        mismatched_evidence.costs.review_cost_microunits = Some(0);
+        mismatched_evidence.costs.rereview_cost_microunits = Some(0);
+        mismatched_evidence.costs.environment_cost_microunits = Some(0);
+        let mismatched_selection = mismatched_evidence
+            .selection
+            .as_ref()
+            .context("negative control must resolve attempt-1 selection binding")?;
+        assert_eq!(mismatched_selection.requested_candidate, choice_a);
+        let mismatched_observed = mismatched_evidence
+            .observed_candidate
+            .as_ref()
+            .context("negative control must observe replacement Grok candidate")?;
+        assert_eq!(mismatched_observed, &continuation_choice);
+        assert_ne!(
+            &mismatched_selection.requested_candidate,
+            mismatched_observed
+        );
+        assert!(
+            super::super::outcome_history::outcome_record_from_this_run_attempt(
+                &mismatched_evidence
+            )
+            .is_none(),
+            "mismatched attempt-1 selection vs replacement Grok candidate must fail numeric history projection"
+        );
+
+        // P2-2 settled post-return error vs pre-dispatch refusal distinction:
+        // when a replacement Grok continuation launches and settles before
+        // hitting a post-return error (e.g. checkpoint failure), outcome
+        // recording must retain Grok's attempt 2, Low effort, reservation, and
+        // external_run rather than reverting to attempt 1 Codex Medium; a
+        // refusal before dispatch (settled_continuation = None) retains Codex
+        // attempt 1.
+        let codex_provenance = CompletedLaunchModelProvenance {
+            launch_runtime: SupervisorRuntime::Codex,
+            configured_model: Some(choice_a.model.clone()),
+            launched_model: Some(choice_a.model.clone()),
+            resolution_observation: ModelResolutionObservation::RuntimeDefault,
+        };
+        let (settled_err_identity, settled_err_run) =
+            super::resolve_failed_attempt_outcome_identity(
+                1,
+                true,
+                codex_provenance.clone(),
+                Some(choice_a.effort.as_str().to_string()),
+                (&ledger, codex_attempt1_reservation.id),
+                Some(super::SettledContinuationAttemptIdentity {
+                    attempt: 2,
+                    model_provenance: grok_provenance.clone(),
+                    requested_effort: Some(continuation_choice.effort.as_str().to_string()),
+                    settlement: (&ledger, grok_attempt2_reservation.id),
+                    external_run: Some(grok_external_run.clone()),
+                }),
+                &pre_policy,
+            );
+        assert_eq!(settled_err_identity.outcome_attempt, 2);
+        assert_eq!(
+            settled_err_identity.model_provenance.launch_runtime,
+            SupervisorRuntime::Grok
+        );
+        assert_eq!(
+            settled_err_identity.requested_effort.as_deref(),
+            Some(continuation_choice.effort.as_str())
+        );
+        assert_eq!(
+            settled_err_identity.settlement.1,
+            grok_attempt2_reservation.id
+        );
+        assert!(settled_err_run.is_some());
+        let settled_err_evidence =
+            super::super::outcome_history::build_child_attempt_outcome_evidence(
+                &options.run_id,
+                "parent-a",
+                settled_err_identity.outcome_attempt,
+                AgentRole::ChildOrchestrator,
+                &full_continuation_history,
+                &initial_events,
+                runtime_name(settled_err_identity.model_provenance.launch_runtime),
+                settled_err_identity
+                    .model_provenance
+                    .launched_model
+                    .as_deref(),
+                settled_err_identity.requested_effort.as_deref(),
+                true,
+                false,
+                settled_err_run.as_ref(),
+                &plan.model_pricing,
+                Some(
+                    super::super::outcome_history::attempt_parent_phase_continuation_from_count(
+                        Some(0),
+                    ),
+                ),
+                settled_err_identity.account_observe,
+                Some(settled_err_identity.settlement),
+            )?;
+        assert_eq!(settled_err_evidence.attempt, 2);
+        assert_eq!(settled_err_evidence.requested_runtime, "grok");
+        assert_eq!(
+            settled_err_evidence
+                .selection
+                .as_ref()
+                .map(|binding| &binding.requested_candidate),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            settled_err_evidence.observed_candidate.as_ref(),
+            Some(&continuation_choice)
+        );
+        assert_eq!(
+            settled_err_evidence
+                .pricing
+                .first()
+                .map(|entry| entry.reservation_id),
+            Some(grok_attempt2_reservation.id.get())
+        );
+
+        let (predispatch_err_identity, predispatch_err_run) =
+            super::resolve_failed_attempt_outcome_identity(
+                1,
+                true,
+                codex_provenance.clone(),
+                Some(choice_a.effort.as_str().to_string()),
+                (&ledger, codex_attempt1_reservation.id),
+                None,
+                &pre_policy,
+            );
+        assert_eq!(predispatch_err_identity.outcome_attempt, 1);
+        assert_eq!(
+            predispatch_err_identity.model_provenance.launch_runtime,
+            SupervisorRuntime::Codex
+        );
+        assert_eq!(
+            predispatch_err_identity.requested_effort.as_deref(),
+            Some(choice_a.effort.as_str())
+        );
+        assert_eq!(
+            predispatch_err_identity.settlement.1,
+            codex_attempt1_reservation.id
+        );
+        assert!(predispatch_err_run.is_none());
+
+        // Containment/quiescence quarantine after budget settlement must export
+        // the settled cross-runtime continuation identity (both with an
+        // unquiescent returned run and on Missing settlement after runner panic),
+        // while an unsettled pre-dispatch reservation leaves the slot empty.
+        let BudgetAdmission::Admitted {
+            reservation: quarantine_res,
+            ..
+        } = ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::ChildOrchestrator,
+            tokens: 100,
+            cost_usd: None,
+        })?
+        else {
+            bail!("quarantine continuation reservation refused");
+        };
+        let quarantine_res_id = quarantine_res.id;
+        let mut quarantine_budget = super::DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation: quarantine_res,
+            pricing: None,
+            pricing_model: None,
+            state: super::DispatchBudgetReservationState::Reserved(SupervisorRuntime::Grok),
+        };
+        let mut quarantined_slot = None;
+        let mut slot_ref = Some(&mut quarantined_slot);
+        let grok_effort = Some(continuation_choice.effort.as_str().to_string());
+        super::record_settled_continuation_identity(
+            &mut slot_ref,
+            2,
+            &grok_provenance,
+            &grok_effort,
+            &quarantine_budget,
+            None,
+        );
+        assert!(
+            slot_ref.as_deref().is_some_and(Option::is_none),
+            "unsettled continuation reservation must not populate settled identity"
+        );
+        ledger.reconcile_for_runtime_if_configured(
+            quarantine_res_id,
+            crate::supervise_budget::UsageMeasurement::Missing,
+            Some("grok"),
+        )?;
+        quarantine_budget.state = super::DispatchBudgetReservationState::Settled;
+        let mut unquiescent_grok_run = grok_external_run.clone();
+        unquiescent_grok_run.stdout.target_launch_attempted = true;
+        unquiescent_grok_run.process_tree = None;
+        assert!(!unquiescent_grok_run.scratch_quiescence_verified());
+        super::record_settled_continuation_identity(
+            &mut slot_ref,
+            2,
+            &grok_provenance,
+            &grok_effort,
+            &quarantine_budget,
+            Some(&unquiescent_grok_run),
+        );
+        let (quarantined_id, quarantined_run) = super::resolve_failed_attempt_outcome_identity(
+            1,
+            true,
+            codex_provenance.clone(),
+            Some(choice_a.effort.as_str().to_string()),
+            (&ledger, codex_attempt1_reservation.id),
+            quarantined_slot,
+            &pre_policy,
+        );
+        assert_eq!(quarantined_id.outcome_attempt, 2);
+        assert_eq!(
+            quarantined_id.model_provenance.launch_runtime,
+            SupervisorRuntime::Grok
+        );
+        assert_eq!(quarantined_id.settlement.1, quarantine_res_id);
+        assert!(quarantined_run
+            .as_ref()
+            .is_some_and(|run| !run.scratch_quiescence_verified()));
+
+        let mut panic_slot = None;
+        let mut panic_slot_ref = Some(&mut panic_slot);
+        super::record_settled_continuation_identity(
+            &mut panic_slot_ref,
+            2,
+            &grok_provenance,
+            &grok_effort,
+            &quarantine_budget,
+            None,
+        );
+        let (panic_id, panic_run) = super::resolve_failed_attempt_outcome_identity(
+            1,
+            true,
+            codex_provenance,
+            Some(choice_a.effort.as_str().to_string()),
+            (&ledger, codex_attempt1_reservation.id),
+            panic_slot,
+            &pre_policy,
+        );
+        assert_eq!(panic_id.outcome_attempt, 2);
+        assert_eq!(
+            panic_id.model_provenance.launch_runtime,
+            SupervisorRuntime::Grok
+        );
+        assert_eq!(panic_id.settlement.1, quarantine_res_id);
+        assert!(panic_run.is_none());
+
+        // Subsequent corrective cycle (attempt 3) on adopted active_budget_policy chains from B.
+        let corrective_events = pre_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 3,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: pre_policy.next_retry_count_for_role(AgentRole::ChildOrchestrator),
+                budget_signal: pre_policy.active_budget_signal,
+                environment_rejections: &[],
+            },
+        )?;
+        let corrective_choice = corrective_events[0]
+            .provenance
+            .choice
+            .as_ref()
+            .context("corrective choice C")?
+            .candidate
+            .clone();
+        assert_eq!(
+            corrective_events[0]
+                .provenance
+                .normalized_input
+                .signals
+                .previous_choice
+                .as_ref(),
+            Some(&continuation_choice)
+        );
+        assert!(corrective_choice.effort <= continuation_choice.effort);
+
+        let mut carried_batch = initial_events.clone();
+        carried_batch.extend(escalated_codex.clone());
+        carried_batch.extend(continuation_events.clone());
+        carried_batch.extend(corrective_events);
+        let mut manager_ok = initial_state.clone();
+        manager_ok.commit_completed_selection_events_for_assignment(
+            SupervisorRuntime::Codex,
+            Some("parent-a"),
+            None,
+            &carried_batch,
+        )?;
+
+        // Contrast: omitting adopt_prepared_continuation_policy starts corrective attempt 3
+        // from stale Codex choice A and must fail completion.
+        let mut uncarried_policy = stale_policy_before_continuation;
+        let stale_corrective = uncarried_policy.reselect(
+            SupervisorRuntime::Codex,
+            &catalog,
+            SelectorReselectionRequest {
+                roles: &[AgentRole::ChildOrchestrator],
+                assignment_id: Some("parent-a"),
+                attempt: 3,
+                primary_cause: SupervisorSelectionEventCause::Retry,
+                retry_count: 1,
+                budget_signal: uncarried_policy.active_budget_signal,
+                environment_rejections: &[],
+            },
+        )?;
+        let mut stale_batch = initial_events;
+        stale_batch.extend(escalated_codex);
+        stale_batch.extend(continuation_events);
+        stale_batch.extend(stale_corrective);
+        let mut manager_stale = initial_state;
+        assert!(manager_stale
+            .commit_completed_selection_events_for_assignment(
+                SupervisorRuntime::Codex,
+                Some("parent-a"),
+                None,
+                &stale_batch,
+            )
+            .is_err());
         Ok(())
     }
 }

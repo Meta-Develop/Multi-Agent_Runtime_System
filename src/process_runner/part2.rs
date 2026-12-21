@@ -5318,6 +5318,15 @@ fn required_denied_group_representatives() -> [(&'static str, &'static [&'static
     let raw_io_representatives: &[&str] = if cfg!(any(target_arch = "x86", target_arch = "x86_64"))
     {
         &["ioperm", "iopl"]
+    } else if cfg!(target_arch = "aarch64") {
+        // systemd's @raw-io expansion on Linux aarch64 emits these five port/PCI raw-I/O syscalls.
+        &[
+            "ioperm",
+            "iopl",
+            "pciconfig_iobase",
+            "pciconfig_read",
+            "pciconfig_write",
+        ]
     } else if cfg!(target_arch = "s390x") {
         &[
             "s390_pci_mmio_read",

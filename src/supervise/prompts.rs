@@ -1434,7 +1434,12 @@ fn render_researcher_prompt(
     validate_researcher_assignment(context.assignment)?;
     if !matches!(
         runtime,
-        SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli | SupervisorRuntime::DeepSeek
+        SupervisorRuntime::Codex
+            | SupervisorRuntime::GeminiCli
+            | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Antigravity
+            | SupervisorRuntime::ClaudeCode
+            | SupervisorRuntime::Vibe
     ) || context.execution_target.is_some()
     {
         bail!("researcher requires a supported managed read-only worktree");
@@ -1444,6 +1449,12 @@ fn render_researcher_prompt(
         "You are a terminal read-only Researcher. Do not delegate, spawn agents, edit files, mutate Git, or claim acceptance authority. Inspect every assigned path using only native read_file and return a ResearcherReport. The parent records native tool begin/completion and validates the held journal after quiescence. Shell, WriteFile, Edit, checks and delegation are unavailable. Set commands_run=[] and validation_results=[]; never fabricate shell transcripts or check outcomes. Set role=researcher, read_only=true, no_further_delegation=true. files_changed, worker_reports, audit_reports and decomposition_completions must be empty. On successful inspection set status=succeeded, accepted=true, rejected=false. If required inspection is unavailable, return status=failed, accepted=false, rejected=true with the observed cause. Do not emit status=blocked. Include findings objects with severity, message and paths, remaining_risk and next_safe_action.\n"
     } else if runtime == SupervisorRuntime::DeepSeek {
         "You are a terminal read-only Researcher. Do not delegate, spawn agents, edit files, mutate Git, or claim acceptance authority. Inspect each exact assigned file with the native read tool using an absolute file_path: resolve each assigned path against the Worktree below. Relative paths cannot prove inspection because the Harness session directory can change. Keep each read result untruncated, using offset and limit for bounded pages when needed. Only a successful, complete read result proves inspection; shell calls and truncated reads do not. Do not write, edit, delegate, or run mutating commands. Set commands_run=[] and validation_results=[]; never fabricate shell transcripts or check outcomes. Set role=researcher, read_only=true, no_further_delegation=true. files_changed, worker_reports, audit_reports and decomposition_completions must be empty. On successful inspection set status=succeeded, accepted=true, rejected=false. If required inspection is unavailable, return status=failed, accepted=false, rejected=true with the observed cause. Do not emit status=blocked. Include findings objects with severity, message and paths, remaining_risk and next_safe_action.\n"
+    } else if runtime == SupervisorRuntime::Antigravity {
+        "You are a terminal read-only Researcher running in Antigravity plan/sandbox mode. Do not delegate, spawn agents, edit files, call write_file, create implementation_plan.md or any artifact file, run shell commands, mutate Git, or claim acceptance authority. Inspect every assigned path within the Worktree below using only read-only inspection tools (read_file/view_file) and return the ResearcherReport JSON object directly in your final response. Set commands_run=[] and validation_results=[]; never fabricate shell transcripts or check outcomes. Set role=researcher, read_only=true, no_further_delegation=true. files_changed, worker_reports, audit_reports and decomposition_completions must be empty. On successful inspection set status=succeeded, accepted=true, rejected=false. If required inspection is unavailable, return status=failed, accepted=false, rejected=true with the observed cause. Do not emit status=blocked. Include findings objects with severity, message and paths, remaining_risk and next_safe_action.\n"
+    } else if runtime == SupervisorRuntime::ClaudeCode {
+        "You are a terminal read-only Researcher running with Claude read-only tools (Read, Glob, Grep only). Do not delegate, spawn agents, edit files, run shell commands, mutate Git, or claim acceptance authority. Inspect every assigned path within the Worktree below using the Read tool (passing the exact assigned path) and return the ResearcherReport JSON object directly in your final response. The parent validates every successful Read call against assigned_paths. Set commands_run=[] and validation_results=[]; never fabricate shell transcripts or check outcomes. Set role=researcher, read_only=true, no_further_delegation=true. files_changed, worker_reports, audit_reports and decomposition_completions must be empty. On successful inspection set status=succeeded, accepted=true, rejected=false. If required inspection is unavailable, return status=failed, accepted=false, rejected=true with the observed cause. Do not emit status=blocked. Include findings objects with severity, message and paths, remaining_risk and next_safe_action.\n"
+    } else if runtime == SupervisorRuntime::Vibe {
+        "You are a terminal read-only Researcher running with Vibe read-only tools (read_file only). Do not delegate, spawn agents, edit files, run shell commands, mutate Git, or claim acceptance authority. Inspect every assigned path within the Worktree below using read_file and return the ResearcherReport JSON object directly in your final response. The parent validates every successful read_file call against assigned_paths. Set commands_run=[] and validation_results=[]; never fabricate shell transcripts or check outcomes. Set role=researcher, read_only=true, no_further_delegation=true. files_changed, worker_reports, audit_reports and decomposition_completions must be empty. On successful inspection set status=succeeded, accepted=true, rejected=false. If required inspection is unavailable, return status=failed, accepted=false, rejected=true with the observed cause. Do not emit status=blocked. Include findings objects with severity, message and paths, remaining_risk and next_safe_action.\n"
     } else {
         prefix
     };
@@ -4101,5 +4112,58 @@ mod regression_tests {
         ));
         assert!(recovered_rule.contains(crate::supervise::LENIENT_JSON_EXTRACTION_WARNING));
         assert!(!review_auditor_cacheable_prefix().contains(recovered_rule));
+    }
+
+    #[test]
+    fn render_researcher_prompt_admits_antigravity_plan_sandbox_mode() -> Result<()> {
+        let assignment: OrchestratorAssignment = serde_json::from_value(serde_json::json!({
+            "id": "agy-researcher",
+            "phase": "execution",
+            "role": "researcher",
+            "assigned_paths": ["README.md"],
+            "role_category": "read_only_researcher",
+            "worker_assignments": []
+        }))?;
+        let plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Inspect README.md",
+            "assignments": []
+        }))?;
+        let worktree = WorktreeRecord {
+            name: assignment.id.clone(),
+            path: PathBuf::from("/workspace/agy-worktree"),
+            branch: "mars/agy-researcher".to_string(),
+        };
+        let claim = PathClaim {
+            token: ClaimToken::from_u64(1),
+            agent_id: assignment.id.clone(),
+            paths: assignment.assigned_paths.clone(),
+        };
+        let run_dir = Path::new("/workspace/run");
+        let field_guide = SupervisorFieldGuidePrompt::empty()?;
+        let rendered = render_researcher_prompt(
+            ChildOrchestratorPromptContext {
+                plan: &plan,
+                execution_target: None,
+                assignment: &assignment,
+                run_dir,
+                worktree: &worktree,
+                report_path: &run_dir.join("incoming/agy-researcher.json"),
+                schema_path: &run_dir.join("schemas/orchestrator-review-report.schema.json"),
+                worker_schema_path: &run_dir.join("schemas/worker-report.schema.json"),
+                auditor_schema_path: &run_dir.join("schemas/auditor-report.schema.json"),
+                consultant: &SupervisorConsultantPlan::default(),
+                claim_context: ChildPromptClaimContext {
+                    claim: &claim,
+                    semantic_intent_token: None,
+                },
+            },
+            &field_guide,
+            SupervisorRuntime::Antigravity,
+        )?;
+        assert!(rendered.prompt.contains("Antigravity plan/sandbox mode"));
+        assert!(rendered
+            .prompt
+            .contains("Set commands_run=[] and validation_results=[]"));
+        Ok(())
     }
 }
