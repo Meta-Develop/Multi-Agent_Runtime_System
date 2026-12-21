@@ -8436,6 +8436,103 @@ pub fn resume_supervisor_run(
         });
     }
     let Some(plan) = snapshot.final_report.as_ref() else {
+        if let Some(pause) = snapshot.awaiting_human_pause.as_ref() {
+            let awaiting_ids =
+                super::escalation::awaiting_human_proposal_ids(&pause.escalation_records);
+            let missing: Vec<String> = awaiting_ids
+                .iter()
+                .filter(|id| !pause.recorded_decisions.contains_key(*id))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let mut refusal = resume_refusal(
+                    &run_id,
+                    SupervisorRunLifecycle::Resumable,
+                    ResumeCheckpointDenial::UnsupportedLifecycle,
+                    snapshot.completed_assignments,
+                    snapshot.pending_assignments,
+                    snapshot.uncertain_assignments,
+                    Some(format!(
+                        "run '{}' is paused in AwaitingHuman; record authenticated operator decisions for [{}] via `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` before resuming",
+                        run_id.as_str(),
+                        missing.join(", "),
+                        run_id.as_str(),
+                    )),
+                )?;
+                refusal.budget_reconciled_from_checkpoint = recovered_live_budget.is_some();
+                refusal.run_budget = recovered_live_budget;
+                return Ok(refusal);
+            }
+            let approve_ids: Vec<String> = awaiting_ids
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        pause.recorded_decisions.get(*id).map(|d| &d.action),
+                        Some(super::escalation::OperatorEscalationAction::ApproveReplan { .. })
+                    )
+                })
+                .cloned()
+                .collect();
+            if !approve_ids.is_empty() {
+                let mut refusal = resume_refusal(
+                    &run_id,
+                    SupervisorRunLifecycle::Resumable,
+                    ResumeCheckpointDenial::UnsupportedLifecycle,
+                    snapshot.completed_assignments,
+                    snapshot.pending_assignments,
+                    snapshot.uncertain_assignments,
+                    Some(format!(
+                        "run '{}' has human-approved replan decision(s) [{}] that require runner-backed same-run continuation; run `mars supervise resume {} --continue-approved --machine-global-config <PATH> --machine-global-runtime-root-id <ID>`",
+                        run_id.as_str(),
+                        approve_ids.join(", "),
+                        run_id.as_str(),
+                    )),
+                )?;
+                refusal.budget_reconciled_from_checkpoint = recovered_live_budget.is_some();
+                refusal.run_budget = recovered_live_budget;
+                return Ok(refusal);
+            }
+            let manager = WorktreeManager::new(&repo);
+            if let Err(error) = snapshot
+                .verify_primary_binding(&repo, &manager)
+                .and_then(|_| snapshot.verify_completed_worktrees(&manager))
+            {
+                return resume_refusal(
+                    &run_id,
+                    SupervisorRunLifecycle::Interrupted,
+                    ResumeCheckpointDenial::IntegrityFailure,
+                    snapshot.completed_assignments,
+                    snapshot.pending_assignments,
+                    snapshot.uncertain_assignments,
+                    Some(format!("{error:#}")),
+                );
+            }
+            let report = super::scheduler::finalize_paused_run_from_rejections(
+                &repo,
+                &run_id,
+                &mut checkpoint,
+                &snapshot,
+            )?;
+            return Ok(SupervisorResumeReport {
+                run_id,
+                repo: PathBuf::from("."),
+                lifecycle: SupervisorRunLifecycle::Finalized,
+                success: report.success,
+                resumed: true,
+                budget_reconciled_from_checkpoint: recovered_live_budget.is_some(),
+                run_budget: report.run_budget.clone(),
+                completed_assignments: report
+                    .orchestrator_reports
+                    .iter()
+                    .map(|child| child.id.clone())
+                    .collect(),
+                pending_assignments: Vec::new(),
+                uncertain_assignments: Vec::new(),
+                gate_denial: None,
+                diagnostic: None,
+                final_report: Some(report),
+            });
+        }
         let mut refusal = resume_refusal(
             &run_id,
             SupervisorRunLifecycle::Interrupted,
@@ -8799,7 +8896,9 @@ fn supervisor_status_snapshot(
                 )?;
                 (SupervisorRunLifecycle::Uncertain, Some(denial))
             }
-            Ok(snapshot) if snapshot.final_report.is_some() => {
+            Ok(snapshot)
+                if snapshot.final_report.is_some() || snapshot.awaiting_human_pause.is_some() =>
+            {
                 (SupervisorRunLifecycle::Resumable, None)
             }
             Ok(_) => {

@@ -3354,13 +3354,84 @@ fn run_supervise_command(
         }
         SuperviseSubcommand::Resume(args) => {
             pin_cam_authority_socket(args.cam_authority_socket.as_deref())?;
-            let report = supervise::resume_supervisor_run(args.repo, RunId::new(&args.run_id)?)?;
+            let run_id = RunId::new(&args.run_id)?;
+            if args.continue_approved {
+                let retention_config = args.machine_global_config.with_context(|| {
+                    "supervise resume --continue-approved requires --machine-global-config"
+                })?;
+                let retention_root_id = args.machine_global_runtime_root_id.with_context(|| {
+                    "supervise resume --continue-approved requires --machine-global-runtime-root-id"
+                })?;
+                let resolved_repo = crate::artifacts::discover_repo_root(&args.repo)?;
+                let _rolling_guard = args
+                    .budget
+                    .rolling_quota()
+                    .map(|quota| {
+                        crate::budget_ledger::bind_rolling_budget(
+                            &resolved_repo,
+                            quota,
+                            run_id.as_str(),
+                        )
+                    })
+                    .transpose()?;
+                let paused_runtime = supervise::inspect_supervisor_awaiting_human_runtime(
+                    &resolved_repo,
+                    run_id.clone(),
+                )?;
+                let runtime = match args.runtime {
+                    Some(explicit) if explicit != paused_runtime => {
+                        bail!(
+                            "supervise resume --continue-approved --runtime '{}' does not match paused run runtime '{}'",
+                            explicit.as_str(),
+                            paused_runtime.as_str(),
+                        );
+                    }
+                    Some(explicit) => explicit,
+                    None => paused_runtime,
+                };
+                let codex_bin = args.runtime_bin.unwrap_or_else(|| {
+                    if runtime.is_adapter_subprocess() {
+                        PathBuf::from(runtime.default_binary())
+                    } else {
+                        args.codex_bin
+                    }
+                });
+                let report = supervise::resume_supervisor_awaiting_human_run(
+                    supervise::SupervisorRunOptions {
+                        repo: resolved_repo,
+                        plan_file: PathBuf::from("<resumed-awaiting-human-run>"),
+                        run_id: run_id.clone(),
+                        parent_node: None,
+                        codex_bin,
+                        development_codex_network: args.development_codex_network,
+                        runtime,
+                        allow_dirty_primary: args.allow_dirty_primary,
+                        allow_live_run_collision: args.force_live_run,
+                        admission_overrides: supervise::SupervisorAdmissionConfig::default(),
+                        budget_overrides: args.budget.limits(),
+                        budget_max_duration_seconds: args.budget.max_duration_seconds(),
+                        machine_global_retention: Some(MachineGlobalRetentionBinding {
+                            config: retention_config,
+                            root_id: retention_root_id,
+                            owner: "mars-supervise-resume".to_string(),
+                            correction_correlation_id: run_id.as_str().to_string(),
+                        }),
+                    },
+                )?;
+                print_query_report(&report, args.json)?;
+                if !report.success {
+                    bail!("supervise resume --continue-approved failed");
+                }
+                return Ok(());
+            }
+            let report = supervise::resume_supervisor_run(args.repo, run_id)?;
             print_query_report(&report, args.json)?;
             if !report.success {
                 bail!("supervise resume refused");
             }
             Ok(())
         }
+        SuperviseSubcommand::ResolveEscalation(args) => run_resolve_escalation(args),
         SuperviseSubcommand::Collect(args) => {
             let report = supervise::collect_supervisor_run(args.repo, RunId::new(&args.run_id)?)?;
             print_query_report(&report, args.json)?;
@@ -3448,6 +3519,9 @@ enum SuperviseSubcommand {
     Status(StatusSuperviseArgs),
     /// Resume safe finalization from an authenticated scheduler checkpoint.
     Resume(ResumeSuperviseArgs),
+    /// Record an authenticated operator decision (approve or reject) for a paused AwaitingHuman escalation.
+    #[command(name = "resolve-escalation")]
+    ResolveEscalation(ResolveEscalationArgs),
     /// Collect the durable supervisor final report.
     Collect(CollectSuperviseArgs),
     /// File a redacted defect issue for a finished run that did not succeed.
@@ -4023,17 +4097,144 @@ struct StatusSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct ResumeSuperviseArgs {
-    /// Interrupted run id to resume.
+    /// Interrupted or paused run id to resume.
     run_id: String,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+    /// Execute newly human-approved dynamic O1 department(s) in the same paused
+    /// AwaitingHuman run through the production reviewed runner.
+    #[arg(long)]
+    continue_approved: bool,
+    /// Runtime (must match the paused run's runtime when --continue-approved is set).
+    #[arg(long, value_enum)]
+    runtime: Option<supervise::SupervisorRuntime>,
+    /// Codex-compatible executable to invoke when --continue-approved is set.
+    #[arg(long, default_value = "codex")]
+    codex_bin: PathBuf,
+    /// Selected runtime executable override when --continue-approved is set.
+    #[arg(long)]
+    runtime_bin: Option<PathBuf>,
+    /// Allow the primary worktree to be dirty while preserving its exact captured state.
+    #[arg(long)]
+    allow_dirty_primary: bool,
+    /// Override a live same-repository run collision check without interfering with other runs.
+    #[arg(long)]
+    force_live_run: bool,
+    /// Explicit per-invocation development opt-in for the Codex named profile's network.
+    #[arg(long)]
+    development_codex_network: bool,
+    #[command(flatten)]
+    budget: RunBudgetArgs,
+    /// Exact reviewed config used to gate private runtime output-staging cleanup (required with --continue-approved).
+    #[arg(long)]
+    machine_global_config: Option<PathBuf>,
+    /// Reviewed root id whose canonical root must contain `/run/user/<uid>` (required with --continue-approved).
+    #[arg(long)]
+    machine_global_runtime_root_id: Option<String>,
     /// Unix socket path for the headless CAM authority service.
     #[arg(long, env = "MARS_CAM_AUTHORITY_SOCKET")]
     cam_authority_socket: Option<String>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum EscalationDecisionKindArg {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Args)]
+struct ResolveEscalationArgs {
+    /// Paused run identifier containing the AwaitingHuman escalation.
+    #[arg(long)]
+    run_id: String,
+    /// Target escalation proposal_id inside the paused run.
+    #[arg(long)]
+    proposal_id: String,
+    /// Operator decision: approve dynamic O1 replan or reject the escalation.
+    #[arg(long, value_enum)]
+    decision: EscalationDecisionKindArg,
+    /// Operator identity recorded as human-approval provenance.
+    #[arg(long)]
+    decided_by: String,
+    /// Concise approval or disposition note recorded in the authenticated checkpoint.
+    #[arg(long)]
+    note: String,
+    /// Rejection rationale (required when --decision reject).
+    #[arg(long)]
+    rationale: Option<String>,
+    /// Optional repo-relative scope path override (repeatable, allowed only with --decision approve).
+    #[arg(long = "override-path")]
+    override_paths: Vec<PathBuf>,
+    /// Optional bounded operator guidance appended to the synthesized O1 task (approve only).
+    #[arg(long)]
+    guidance: Option<String>,
+    /// Optional expected SHA-256 of the canonical escalation proposal to pin operator review.
+    #[arg(long)]
+    proposal_sha256: Option<String>,
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_resolve_escalation(args: ResolveEscalationArgs) -> Result<()> {
+    let run_id = RunId::new(&args.run_id)?;
+    let awaiting = supervise::inspect_supervisor_awaiting_human(&args.repo, run_id.clone())?;
+    let record = awaiting
+        .iter()
+        .find(|entry| entry.proposal.proposal_id == args.proposal_id)
+        .with_context(|| {
+            format!(
+                "no AwaitingHuman escalation proposal '{}' found in run '{}'",
+                args.proposal_id,
+                run_id.as_str()
+            )
+        })?;
+    let computed_sha = record.proposal.canonical_sha256()?;
+    if let Some(expected_sha) = args.proposal_sha256.as_deref() {
+        if expected_sha != computed_sha {
+            bail!(
+                "--proposal-sha256 '{}' does not match authenticated proposal digest '{}'",
+                expected_sha,
+                computed_sha
+            );
+        }
+    }
+    let action = match args.decision {
+        EscalationDecisionKindArg::Approve => {
+            if args.rationale.is_some() {
+                bail!("--rationale is only valid with --decision reject");
+            }
+            supervise::OperatorEscalationAction::ApproveReplan {
+                override_paths: args.override_paths,
+                additional_guidance: args.guidance,
+            }
+        }
+        EscalationDecisionKindArg::Reject => {
+            if !args.override_paths.is_empty() || args.guidance.is_some() {
+                bail!("--override-path and --guidance are only valid with --decision approve");
+            }
+            let rationale = args.rationale.unwrap_or_else(|| args.note.clone());
+            supervise::OperatorEscalationAction::Reject { rationale }
+        }
+    };
+    let decision = supervise::OperatorEscalationDecision {
+        schema_version: supervise::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+        run_id: run_id.as_str().to_string(),
+        proposal_id: args.proposal_id,
+        proposal_sha256: computed_sha,
+        decided_by: args.decided_by,
+        approval_note: args.note,
+        action,
+    };
+    let receipt = supervise::record_supervisor_escalation_decision(&args.repo, decision)?;
+    print_query_report(&receipt, args.json)
 }
 
 #[derive(Debug, Args)]
@@ -10220,6 +10421,115 @@ mod cli_integration_tests {
             br#"{"access_token":"expired","expiry_date":1000,"refresh_token":"present"}"#,
         )?;
         assert!(antigravity_local_auth_present_at(with_oauth.path(), now));
+        Ok(())
+    }
+
+    #[test]
+    fn supervise_resolve_escalation_cli_parses_approve_and_reject_flags() -> Result<()> {
+        let approve_cli = Cli::try_parse_from([
+            "mars",
+            "supervise",
+            "resolve-escalation",
+            "--run-id",
+            "run-1",
+            "--proposal-id",
+            "esc-arch",
+            "--decision",
+            "approve",
+            "--decided-by",
+            "owner",
+            "--note",
+            "Approved for bounded scope",
+            "--override-path",
+            "src/auth.rs",
+            "--guidance",
+            "Keep changes minimal",
+            "--json",
+        ])?;
+        match approve_cli.command {
+            Command::Supervise(cmd) => match cmd.command {
+                SuperviseSubcommand::ResolveEscalation(args) => {
+                    assert_eq!(args.run_id, "run-1");
+                    assert_eq!(args.proposal_id, "esc-arch");
+                    assert!(matches!(args.decision, EscalationDecisionKindArg::Approve));
+                    assert_eq!(args.decided_by, "owner");
+                    assert_eq!(args.note, "Approved for bounded scope");
+                    assert_eq!(args.override_paths, vec![PathBuf::from("src/auth.rs")]);
+                    assert_eq!(args.guidance.as_deref(), Some("Keep changes minimal"));
+                    assert!(args.json);
+                }
+                other => panic!("expected ResolveEscalation, got {other:?}"),
+            },
+            other => panic!("expected Supervise, got {other:?}"),
+        }
+
+        let reject_cli = Cli::try_parse_from([
+            "mars",
+            "supervise",
+            "resolve-escalation",
+            "--run-id",
+            "run-1",
+            "--proposal-id",
+            "esc-defer",
+            "--decision",
+            "reject",
+            "--decided-by",
+            "owner",
+            "--note",
+            "Defer",
+            "--rationale",
+            "Out of scope",
+        ])?;
+        match reject_cli.command {
+            Command::Supervise(cmd) => match cmd.command {
+                SuperviseSubcommand::ResolveEscalation(args) => {
+                    assert!(matches!(args.decision, EscalationDecisionKindArg::Reject));
+                    assert_eq!(args.rationale.as_deref(), Some("Out of scope"));
+                }
+                other => panic!("expected ResolveEscalation, got {other:?}"),
+            },
+            other => panic!("expected Supervise, got {other:?}"),
+        }
+
+        let continue_cli = Cli::try_parse_from([
+            "mars",
+            "supervise",
+            "resume",
+            "run-1",
+            "--continue-approved",
+            "--runtime",
+            "codex",
+            "--max-rolling-tokens",
+            "50000",
+            "--rolling-window-seconds",
+            "3600",
+            "--machine-global-config",
+            "/tmp/mg.json",
+            "--machine-global-runtime-root-id",
+            "runtime-root",
+            "--json",
+        ])?;
+        match continue_cli.command {
+            Command::Supervise(cmd) => match cmd.command {
+                SuperviseSubcommand::Resume(args) => {
+                    assert_eq!(args.run_id, "run-1");
+                    assert!(args.continue_approved);
+                    assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
+                    assert!(args.budget.rolling_quota().is_some());
+                    assert_eq!(
+                        args.machine_global_config.as_deref(),
+                        Some(Path::new("/tmp/mg.json"))
+                    );
+                    assert_eq!(
+                        args.machine_global_runtime_root_id.as_deref(),
+                        Some("runtime-root")
+                    );
+                    assert!(args.json);
+                }
+                other => panic!("expected Resume, got {other:?}"),
+            },
+            other => panic!("expected Supervise, got {other:?}"),
+        }
         Ok(())
     }
 }

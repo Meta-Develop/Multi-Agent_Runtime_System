@@ -277,6 +277,94 @@ pub(crate) fn bind_resume(
     )))
 }
 
+/// Restores and enforces the authenticated frozen runtime-executable allowlist
+/// archived inside an unfinalized paused `AwaitingHuman` run.
+///
+/// If Wave 0 archived `runtime_executables/binding.json`, this validates the
+/// allowlist against `run_id`, `primary_runtime`, and canonical executable
+/// identity, rejects any conflicting caller override (`requested_primary_bin`),
+/// and installs the thread-local [`RuntimeExecutableGuard`] so all downstream
+/// checks (`validate_plan`, `selected_program`, `runtime_allowed`) remain
+/// enforced across same-run continuation.
+pub(super) fn restore_for_paused_run(
+    artifact_writer: &ArtifactRunWriter,
+    repo: &Path,
+    run_id: &RunId,
+    primary_runtime: SupervisorRuntime,
+    requested_primary_bin: &Path,
+) -> Result<Option<(Option<RuntimeExecutableGuard>, PathBuf)>> {
+    const MAX_SAVED_ALLOWLIST_BYTES: usize = 64 * 1024;
+    let Some(raw) = artifact_writer
+        .read_optional_authenticated(Path::new(ARTIFACT), MAX_SAVED_ALLOWLIST_BYTES)?
+    else {
+        return Ok(None);
+    };
+    require_linux()?;
+    let saved: SavedAllowlist =
+        serde_json::from_slice(&raw).context("invalid archived runtime executable bindings")?;
+    if saved.schema_version != SCHEMA_VERSION || saved.run_id != run_id.as_str() {
+        bail!("archived runtime executable binding version or run id mismatch");
+    }
+    let (first, rest) = saved
+        .bindings
+        .split_first()
+        .context("archived runtime executable allowlist is empty")?;
+    if first.runtime != primary_runtime {
+        bail!("resumed primary runtime differs from frozen runtime binding");
+    }
+    let additional = rest
+        .iter()
+        .map(|entry| (entry.runtime, entry.executable.clone()))
+        .collect::<Vec<_>>();
+    let allowlist = plan_api::freeze_supervise_runtime_allowlist(
+        first.runtime,
+        &first.executable,
+        &additional,
+    )?;
+    let current = allowlist
+        .bindings()
+        .iter()
+        .map(|entry| SavedBinding {
+            runtime: entry.runtime,
+            executable: entry.executable.clone(),
+        })
+        .collect::<Vec<_>>();
+    if current != saved.bindings {
+        bail!("archived runtime executable binding changed after canonicalization");
+    }
+    if requested_primary_bin != Path::new(primary_runtime.default_binary())
+        && requested_primary_bin != first.executable.as_path()
+    {
+        validate_executable(requested_primary_bin)?;
+        let supplied = super::assignment_execution::canonicalize_explicit_runtime_executable(
+            requested_primary_bin,
+        )?;
+        if supplied != first.executable {
+            bail!("resumed runtime executable differs from the frozen supervise executable");
+        }
+    }
+    let primary = first.executable.clone();
+    if let Some(existing) = captured_binding() {
+        let existing_saved = existing
+            .allowlist
+            .bindings()
+            .iter()
+            .map(|entry| SavedBinding {
+                runtime: entry.runtime,
+                executable: entry.executable.clone(),
+            })
+            .collect::<Vec<_>>();
+        if existing.repo != repo || existing.run_id != *run_id || existing_saved != saved.bindings {
+            bail!("active runtime executable binding does not match paused run's frozen allowlist");
+        }
+        return Ok(Some((None, primary)));
+    }
+    Ok(Some((
+        Some(install(Some(bound_from_allowlist(repo, run_id, allowlist)))),
+        primary,
+    )))
+}
+
 fn require_current(options: &SupervisorRunOptions) -> Result<Option<Arc<BoundRuntimeExecutables>>> {
     let Some(binding) = captured_binding() else {
         return Ok(None);
