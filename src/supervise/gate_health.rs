@@ -505,6 +505,7 @@ pub(super) fn assignment_outcome_succeeded(outcome: &AssignmentExecutionOutcome)
             .is_some_and(|report| !report_failed(report))
 }
 
+#[cfg(test)]
 pub(super) fn assignment_admission_state(
     index: usize,
     schedule: &[AssignmentScheduleEntry],

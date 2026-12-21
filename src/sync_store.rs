@@ -3076,11 +3076,10 @@ impl SyncStore {
         })
     }
 
-    /// Non-blocking variant of [`Self::lock_authenticated_snapshot`] for
-    /// recovery paths that already hold the managed-worktree registry lock,
-    /// preventing lock-order inversion with callers that lock claims before
-    /// the registry.
-    /// Non-blocking claims lock for GC recovery and destructive boundaries.
+    /// Non-blocking variant of [`Self::lock_authenticated_snapshot`] for GC
+    /// recovery and destructive boundaries that already hold the
+    /// managed-worktree registry lock, preventing lock-order inversion with
+    /// callers that lock claims before the registry.
     ///
     /// - If `claims.lock` exists, acquires it non-blockingly and reads the
     ///   authenticated claims snapshot.

@@ -382,6 +382,14 @@ pub(super) fn collect_escalation_records_from_orchestrator_reports(
                     .flat_map(|audit| audit.escalation_proposals.iter()),
             );
         for proposal in all_proposals {
+            // Invalid proposals (e.g., empty proposal_id or summary from strict
+            // model decoding where minLength is dropped) are already rejected
+            // fail-closed by `RunEscalationLedger::ingest_idempotent` during
+            // outcome collection; skip them here so `escalation_records` never
+            // violates the published final-report JSON schema (`minLength: 1`).
+            if proposal.validate().is_err() {
+                continue;
+            }
             records
                 .entry(proposal.proposal_id.clone())
                 .or_insert_with(|| EscalationRecord {
@@ -486,5 +494,48 @@ mod tests {
         empty.summary = "   ".to_string();
         assert!(ledger.submit(empty).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn report_collection_skips_schema_invalid_proposals_while_preserving_valid_ones() {
+        let valid = sample_proposal("esc-valid", EscalationProposalKind::NewDomainNeeded);
+        let mut invalid_id = sample_proposal("", EscalationProposalKind::ScopeExpansion);
+        invalid_id.summary = "valid summary".to_string();
+        let mut invalid_summary =
+            sample_proposal("esc-blank-summary", EscalationProposalKind::ScopeExpansion);
+        invalid_summary.summary = "   ".to_string();
+        let orch = OrchestratorReviewReport {
+            id: "o1-test".to_string(),
+            role: AgentRole::ChildOrchestrator,
+            assigned_paths: Vec::new(),
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            claim_token: None,
+            semantic_intent_token: None,
+            commands_run: Vec::new(),
+            environment_failures: Vec::new(),
+            files_changed: Vec::new(),
+            validation_results: Vec::new(),
+            findings: Vec::new(),
+            escalation_proposals: vec![valid.clone(), invalid_id, invalid_summary],
+            field_guide_entries: Vec::new(),
+            worker_reports: Vec::new(),
+            audit_reports: Vec::new(),
+            review_lens_aggregate: None,
+            decomposition_completions: Vec::new(),
+            licensed_breakage_review: None,
+            generated_follow_up_tasks: Vec::new(),
+            gate_denials: Vec::new(),
+            gate_correction_outcomes: Vec::new(),
+            accepted: true,
+            rejected: false,
+            status: super::super::ReviewStatus::Succeeded,
+            remaining_risk: String::new(),
+            next_safe_action: String::new(),
+        };
+        let records = collect_escalation_records_from_orchestrator_reports(&[orch], None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].proposal, valid);
+        assert_eq!(records[0].state, EscalationDispositionState::Pending);
     }
 }
