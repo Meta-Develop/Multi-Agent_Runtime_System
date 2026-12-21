@@ -410,11 +410,34 @@ fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly
     plan.semantic_coordination = SemanticCoordinationMode::Warn;
     inject_priced_process_roles(&mut plan, FRONTIER_PROFILE_MODEL, 1.0);
     let budget = injected_run_budget(None, Some(50_000), None, None, 2_000, 1_000);
-    let options = injected_options(&repo_path, temp.path(), "e2e-awaiting-human-resume");
+    let mut options = injected_options(&repo_path, temp.path(), "e2e-awaiting-human-resume");
     let run_id = options.run_id.clone();
 
-    let _prior = budget::bind_priced_budget_fixture_prior(&repo_path)?;
+    let pinned_bin = temp.path().join("pinned-codex");
+    fs::write(&pinned_bin, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pinned_bin, fs::Permissions::from_mode(0o755))?;
+    }
+    let other_bin = temp.path().join("other-codex");
+    fs::write(&other_bin, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&other_bin, fs::Permissions::from_mode(0o755))?;
+    }
+    options.codex_bin = pinned_bin.clone();
+
+    let prior_guard = budget::bind_priced_budget_fixture_prior(&repo_path)?;
     commit_injected_repository(&repo_path, "commit budget fixture prior");
+    let exec_guard = crate::supervise::runtime_executables::bind_new(
+        &repo_path,
+        &run_id,
+        SupervisorRuntime::Codex,
+        &pinned_bin,
+        &[],
+    )?;
     let _selection = crate::supervise::scheduler::install_selected_child_budget_fixture(
         &plan,
         &options,
@@ -546,6 +569,11 @@ fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly
     let awaiting = crate::supervise::inspect_supervisor_awaiting_human(&repo_path, run_id.clone())?;
     assert_eq!(awaiting.len(), 2);
 
+    // Simulate a separate CLI continuation process: drop Wave 0's thread-local
+    // operator prior and runtime executable bindings before resuming.
+    drop(exec_guard);
+    drop(prior_guard);
+
     // Phase 2: Fail-closed checks before all decisions exist.
     let early_resume = crate::supervise::resume_supervisor_run(&repo_path, run_id.clone())?;
     assert!(!early_resume.success);
@@ -661,11 +689,33 @@ fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly
         "resume must refuse mismatched options.runtime"
     );
 
+    // Substituting a different runtime executable must fail closed against the frozen allowlist.
+    let mut wrong_bin_options = options.clone();
+    wrong_bin_options.codex_bin = other_bin;
+    assert!(
+        crate::supervise::scheduler::resume_supervisor_run_with_runner_and_creation(
+            &repo_path,
+            run_id.clone(),
+            wrong_bin_options,
+            SupervisorExecutionRuntime::NonpublishableSimulation,
+            SupervisorWorktreeCreation::TestOnly,
+            Ok(runtime_model_catalog.clone()),
+            &runner,
+        )
+        .is_err(),
+        "resume must refuse substituting a different runtime executable"
+    );
+
+    // Passing default "codex" automatically restores the paused run's pinned executable allowlist
+    // and archived operator prior data from its authenticated unfinalized artifacts.
+    let mut resume_options = options.clone();
+    resume_options.codex_bin = PathBuf::from("codex");
+
     // Phase 4: Same-run continuation dispatches ONLY the approved dynamic O1 and finalizes cleanly.
     let final_report = crate::supervise::scheduler::resume_supervisor_run_with_runner_and_creation(
         &repo_path,
         run_id.clone(),
-        options,
+        resume_options,
         SupervisorExecutionRuntime::NonpublishableSimulation,
         SupervisorWorktreeCreation::TestOnly,
         Ok(runtime_model_catalog),

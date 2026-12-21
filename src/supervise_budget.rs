@@ -1211,7 +1211,8 @@ impl RunBudgetLedger {
         cli_max_duration_seconds: Option<u64>,
         paused_report: &RunBudgetReport,
     ) -> Result<Self> {
-        if paused_report.active_reservations != 0
+        if !paused_report.new_dispatch_allowed
+            || paused_report.active_reservations != 0
             || paused_report.reserved.tokens != 0
             || paused_report
                 .reserved
@@ -7857,6 +7858,20 @@ mod tests {
                 None,
                 None,
                 &bad_reserved,
+            ),
+            Err(BudgetError::InconsistentState)
+        ));
+
+        // A paused budget that already forbade new dispatch (e.g. force-stop) must fail closed.
+        let mut stopped = paused.clone();
+        stopped.new_dispatch_allowed = false;
+        assert!(matches!(
+            RunBudgetLedger::from_paused_report(
+                RunBudgetLimits::default(),
+                RunBudgetLimits::default(),
+                None,
+                None,
+                &stopped,
             ),
             Err(BudgetError::InconsistentState)
         ));

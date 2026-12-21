@@ -112,7 +112,7 @@ impl FrozenOperatorPricing {
         Ok(pricing)
     }
 
-    fn require_current(&self) -> Result<()> {
+    pub(super) fn require_current(&self) -> Result<()> {
         let validated = self.validated()?;
         let date = current_date()?;
         if date < validated.contract().effective_date || date > validated.contract().valid_through {
