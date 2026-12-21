@@ -392,7 +392,7 @@ fn assert_unknown_nested_field_rejected(
 fn published_schemas_and_fixtures_follow_the_manifest_contract() -> Result<()> {
     let root = repo_root();
     let schema_dir = root.join("schemas");
-    let fixture_dir = root.join("fixtures/schemas");
+    let fixture_dir = root.join("tests/fixtures/schemas");
     let manifest_path = fixture_dir.join("manifest.json");
     let manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)
         .with_context(|| format!("parse strict manifest {}", manifest_path.display()))?;
@@ -522,7 +522,7 @@ fn supervisor_final_contract_is_recursive_and_rejects_representative_nested_drif
         .context("compiled schema")?;
     let base = load_json(
         &repo_root()
-            .join("fixtures/schemas")
+            .join("tests/fixtures/schemas")
             .join("supervisor-final-report-v1.valid.json"),
     )?;
 

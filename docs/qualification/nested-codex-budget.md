@@ -2,7 +2,7 @@
 
 Status: Linux contained qualification accepted on 2026-11-02: run -06 on `e8eae357`,
 under the owner's final helper-scope decision below. Windows/WSL remain unproven.
-Preserve `qualification-nested-budget-ct101-01`, `-03`, AUD714 and the earlier failure records.
+Preserve earlier qualification records (`qualification-nested-budget-01`, `-03`, AUD714 and the earlier failure records).
 Follow the [shared evidence contract](README.md); never run in the owner desktop
 or an occupied checkout. The [fixture](../../examples/supervise/nested-codex-budget-qualification.json)
 uses two execution parents, three terminal Workers, and effective width one.
@@ -26,7 +26,7 @@ refused after exhaustion. The whole run is expected to be rejected even though
 the first stage produced an accepted candidate. Preserve the first stage's
 acceptance separately from final run acceptance; never publish the failed run.
 
-The CT101 harness must assert **hard_tokens = 650000** (previously 65000).
+The Linux qualification harness must assert **hard_tokens = 650000** (previously 65000).
 Admission estimates remain 4000 per parent/Auditor and 1000 per Worker.
 `worker_live_token_limits` explicitly bounds the granted allowance to 240000
 for `admission-worker` and 1000 for each second-stage Worker. These are
@@ -103,7 +103,7 @@ included. A `local_auth` route must not be relabelled as a selected account.
 
 ```bash
 fixture=examples/supervise/nested-codex-budget-qualification.json
-run_id=qualification-nested-budget-ct101-02
+run_id=qualification-nested-budget-02
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
 "$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \

@@ -41,7 +41,7 @@ distinguishes published xhigh scores from the announcement's high-only DeepSWE
 cell. Its strict operator snapshot adds no eligible rows and does not unblock
 this fixture.
 
-Before release, retain non-secret evidence for the selected CAM `work2`
+Before release, retain non-secret evidence for the selected Grok CAM account
 principal/incarnation and selection revision, valid Codex control account,
 exact Grok executable/version/digest, current 4.7/xhigh catalog and available
 capacity. Require verified Linux containment and account-confined credential

@@ -1002,7 +1002,7 @@ fn cli_literal_entrypoint_accepts_machine_global_environment_bindings() -> Resul
 }
 
 #[cfg(unix)]
-const ISSUE33_CLAIMS_V1: &[u8] = include_bytes!("fixtures/issue33/agent-files-claims-v1.json");
+const ISSUE33_CLAIMS_V1: &[u8] = include_bytes!("fixtures/issue33/legacy-claims-v1.json");
 #[cfg(unix)]
 const ISSUE33_CLAIMS_V1_SHA256: &str =
     "58076fb067d6bbc560926628b8930075d0674eae025b945619f0890000995291";

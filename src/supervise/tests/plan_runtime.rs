@@ -179,7 +179,7 @@ fn operator_prior_binding_rejects_unsupported_path_confinement() {
 
 fn operator_summary_report() -> SupervisorFinalReport {
     serde_json::from_str(include_str!(
-        "../../../fixtures/schemas/supervisor-final-report-v1.valid.json"
+        "../../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
     ))
     .unwrap()
 }
@@ -451,8 +451,8 @@ fn operator_contract_plan_loader_is_strict_bounded_and_schema_visible() {
     unknown_field["unexpected"] = json!(true);
     assert!(schemas.validate(&unknown_field, index).is_err());
     for fixture in [
-        include_str!("../../../fixtures/schemas/operator-pricing-plan-v1.valid.json"),
-        include_str!("../../../fixtures/schemas/operator-pricing-plan-zero-v1.valid.json"),
+        include_str!("../../../tests/fixtures/schemas/operator-pricing-plan-v1.valid.json"),
+        include_str!("../../../tests/fixtures/schemas/operator-pricing-plan-zero-v1.valid.json"),
     ] {
         let mut fixture_plan: SupervisorPlan = serde_json::from_str(fixture).unwrap();
         assert!(operator_pricing::load(fixture, &mut fixture_plan)

@@ -1565,7 +1565,7 @@ mod external_migration {
 }
 
 const ISSUE33_CLAIMS_V1: &[u8] =
-    include_bytes!("../../tests/fixtures/issue33/agent-files-claims-v1.json");
+    include_bytes!("../../tests/fixtures/issue33/legacy-claims-v1.json");
 const ISSUE33_CLAIMS_V1_SHA256: &str =
     "58076fb067d6bbc560926628b8930075d0674eae025b945619f0890000995291";
 
@@ -1714,8 +1714,8 @@ fn literal_issue33_claims_v1_fixture_matches_the_pinned_writer_bytes() {
     assert_eq!(ISSUE33_CLAIMS_V1.len(), 524);
     assert_eq!(sha256_hex(ISSUE33_CLAIMS_V1), ISSUE33_CLAIMS_V1_SHA256);
     assert_eq!(
-        include_str!("../../tests/fixtures/issue33/agent-files-claims-v1.sha256"),
-        format!("{ISSUE33_CLAIMS_V1_SHA256}  agent-files-claims-v1.json\n")
+        include_str!("../../tests/fixtures/issue33/legacy-claims-v1.sha256"),
+        format!("{ISSUE33_CLAIMS_V1_SHA256}  legacy-claims-v1.json\n")
     );
 
     let decoded =

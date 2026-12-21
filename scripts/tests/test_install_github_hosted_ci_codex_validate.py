@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.install_github_hosted_ci_codex_validate import (
+from scripts.ci.install_github_hosted_ci_codex_validate import (
     ValidationError,
     refuse_destination_symlink,
     require_digest_match_or_absent,

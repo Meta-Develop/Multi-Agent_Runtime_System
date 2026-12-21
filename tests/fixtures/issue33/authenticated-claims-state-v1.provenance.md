@@ -50,12 +50,7 @@ without the flag restores the publishable fixture.
 
 ## Historical MACO reproduction
 
-The retired same-state regression used the registry-backed
-`.agents/scripts/maco` wrapper at SHA-256
-`93b76ebff318fb75e44f8ce48b5b48b4bad5435045d9fe736c4e1fc587a0d814` and
-package checkout `66f59aa253868d1dd909b012e04c548e7b669d2f`.
-
 The MARS regression uses this pinned journal in the MARS state directory.
 Repository authentication retains the original v1 frame and claim domain bytes.
-The attested import still uses the pinned `agent-files-claims-v1.json` bytes,
+The attested import still uses the pinned `legacy-claims-v1.json` bytes,
 including the original `.maco` claim.

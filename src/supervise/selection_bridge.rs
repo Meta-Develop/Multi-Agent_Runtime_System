@@ -15611,7 +15611,7 @@ pub(super) mod tests {
             CategoryObservation::unknown(),
             Some(CategoryObservation::unknown()),
         );
-        observation.binding.account_id = "work2".to_string();
+        observation.binding.account_id = "example-account".to_string();
         observation.observed_at = "2026-10-17T05:39:11.151129602Z".to_string();
         // A separate CLI listing must not replace missing CAM-bound metadata.
         let advertised = advertised_with_grok(discover_grok_observation(CAPTURED_GROK_CATALOG)?);

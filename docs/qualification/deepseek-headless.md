@@ -106,10 +106,10 @@ proofs exist; missing counters, identity mismatch or incomplete captures retain
 conservative accounting. No operator flag, offline fixture or static capability
 assertion supplies the missing implementation or live acceptance.
 
-[Issue #840](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/840#issuecomment-7433673298)
-reports an unprovisioned launch key and an unpaired
-Bitwarden access route on the earlier qualification host; these remain open
-until current non-secret provisioning evidence establishes otherwise.
+[Issue #840](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/840)
+tracks credential provisioning on the qualification host; live provider
+qualification remains open until current non-secret provisioning evidence
+establishes otherwise.
 
 Selection requires a routing prior file containing a dated prior for the exact
 `deepseek:<model>` pair and effort, plus a frozen canonical DeepSeek executable

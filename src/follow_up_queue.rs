@@ -4794,7 +4794,7 @@ mod tests {
             let source_run_id =
                 crate::orchestrator::RunId::new(source.source_supervisor_run_id()).unwrap();
             let mut report: serde_json::Value = serde_json::from_str(include_str!(
-                "../fixtures/schemas/supervisor-final-report-v1.valid.json"
+                "../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
             ))
             .unwrap();
             report["run_id"] = serde_json::json!(source_run_id.as_str());

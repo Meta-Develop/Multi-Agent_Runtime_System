@@ -21,7 +21,7 @@ for help_exit in (0, 127):
         program.parent.mkdir()
         program.write_text('#!/bin/sh\nexit 99\n')
         program.chmod(0o700)
-        cam = home / '.local/share/coding-agent-manager/accounts/grok-cli/work2'
+        cam = home / '.local/share/coding-agent-manager/accounts/grok-cli/example-account'
         cam.mkdir(parents=True)
         auth = cam / 'auth.json'
         for name in ('auth.json', 'config.toml', 'models_cache.json'):
@@ -106,6 +106,7 @@ for help_exit in (0, 127):
 
         namespace = {'__name__': '__main__'}
         with mock.patch.dict(os.environ, {'OUT': str(out), 'MARS_GROK_BIN': str(program),
+                'MARS_GROK_ACCOUNT': 'example-account',
                 'R38_SUMMARY': str(summary), 'XDG_RUNTIME_DIR': str(runtime),
                 'HTTPS_PROXY': 'http://fixture.invalid:8080',
                 'R38_SECRET': 'ambient-secret-fixture'}, clear=True), \

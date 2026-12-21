@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 
 
 SPEC = importlib.util.spec_from_file_location(
-    'mars_wsl_run', Path(__file__).resolve().parents[1] / 'mars-wsl-run.py')
+    'mars_wsl_run', Path(__file__).resolve().parents[1] / 'wsl' / 'mars-wsl-run.py')
 RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
 

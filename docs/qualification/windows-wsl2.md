@@ -19,15 +19,15 @@ dedicated fixture repository.
 
 ~~~powershell
 $distro = 'ExampleLinux'
-$fixture = 'I:\fixtures\mars-qualification'
-$windowsMars = 'I:\tools\mars.exe'
+$fixture = 'C:\fixtures\mars-qualification'
+$windowsMars = 'C:\tools\mars.exe'
 $guestMars = '/usr/local/bin/mars'
 $env:MARS_WSL_DISTRO = $distro
 
 & $windowsMars doctor --repo $fixture --json
 $route = @('--distro', $distro, '--repo', $fixture, '--windows-mars', $windowsMars, '--wsl-mars', $guestMars)
-python -B scripts/mars-wsl-run.py @route --plan -- doctor --repo . --json
-python -B scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
+python -B scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
+python -B scripts/wsl/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ~~~
 
 - In the native doctor JSON, inspect `storage.observations.wsl_route`.
@@ -49,7 +49,7 @@ python -B scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
 
 ~~~bash
 systemd-run --user --scope --quiet -p Delegate=yes -- \
-  /usr/local/bin/mars doctor --repo /mnt/i/fixtures/mars-qualification --json
+  /usr/local/bin/mars doctor --repo /mnt/c/fixtures/mars-qualification --json
 ~~~
 
 ## Placement and retention
@@ -88,29 +88,11 @@ unpushed refs and stashes before considering any reclaim.
 
 ## Evidence and remaining qualification
 
-Historical measurements from the December 2, 2026 issue report used DrvFs
-without `metadata`. Creating, statting and deleting 2,000 files took 5.25 s
-on `/mnt/i` and 0.06 s on guest ext4. Warm `git status` took about 1.95 s on
-`/mnt/d`. The report did not time `git status` on `/mnt/i` or publish numeric
-ext4 Git timing. The December 5 report at `d1217056` measured 96,223,432,704
-guest root bytes used. These are dated observations of an existing distro.
-[Storage issue evidence][storage]
-
-On December 11, 2026, a read-only audit measured 123,273,535,488 bytes used
-on the guest root and a 181,764,358,144-byte root VHDX file. The Windows API
-reported 181,432,418,304 allocated bytes. The selected guest had a running
-systemd user manager and cgroup v2. Its Windows NVMe mount used DrvFs over
-9p without `metadata,umask=077`. The legacy checkout had no stash ref and
-no reported tracked changes. Local branches contained 1,251 commits absent
-from locally cached remote refs. No network comparison was performed.
-Preserve the existing guest and checkout pending a separate ownership audit.
-
-In the same guest, a bounded fixture ran three warm samples in alternating
-filesystem order. Median create/stat/delete time for 32 files was 0.675 s on
-Windows NVMe over 9p and 0.00103 s on the guest root ext4. Median `git status`
-for the equivalent 256-file repositories was 0.585 s on 9p and 0.00456 s on
-ext4. These timings include the ambient load and mount settings. Neither
-the Cargo comparison nor a supervised run was measured.
+Qualification on a physical Windows/WSL2 host remains open. Measure DrvFs
+versus guest ext4 small-file creation and warm `git status` timings on the
+target host, and confirm guest root `statvfs` stays below the 5 GiB budget
+alongside the host VHDX allocated size. See [Storage issue evidence][storage]
+for tracking details.
 
 Keep Option A as the baseline. Evaluate Option A′ for `CARGO_TARGET_DIR`
 after measuring the current route. Use the

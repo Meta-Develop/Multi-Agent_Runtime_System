@@ -12,7 +12,7 @@ initialization error.
 The repository must remain offline for the entire procedure: stop every MARS
 writer and verify that none can restart. Do not delete, replace, or "repair"
 `claims.lock`; a lock error is a reason to abort. Run the commands below from
-one Bash session, replace the two absolute placeholders, and stop on every
+one Bash session, replace the placeholder paths and SHA-256, and stop on every
 unexpected result:
 
 ```bash
@@ -24,7 +24,8 @@ unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 REPO=/absolute/path/to/repository
 REPO=$(realpath -e -- "$REPO")
 DEV=/absolute/path/to/reviewed-current-dev-mars
-PINNED_PATH="$REPO/.agents/scripts/maco"
+PINNED_PATH=/absolute/path/to/reviewed-previous-mars
+PINNED_SHA256='REPLACE_WITH_64_LOWERCASE_HEX_SHA256'
 test -x "$PINNED_PATH"
 test -f "$PINNED_PATH"
 test ! -L "$PINNED_PATH"
@@ -84,44 +85,26 @@ chmod 0600 -- "$RECOVERY/claims-v1.reviewed.json"
 cmp -s -- "$STATE/claims.json" "$RECOVERY/claims-v1.reviewed.json"
 ```
 
-The registry pin must never run against the live repository: its legacy
+The previous-version binary must never run against the live repository: its legacy
 create-new PID lock is incompatible with the live persistent kernel lock and
 could otherwise fail on or remove a stale parseable `claims.lock`. Instead,
 create an isolated throwaway Git repository under the owner-private recovery
 directory, prove that it has a different Git common directory, and give it only
-the copied plaintext claims-v1. For this incident, the exact reviewed wrapper
-has SHA-256
-`93b76ebff318fb75e44f8ce48b5b48b4bad5435045d9fe736c4e1fc587a0d814`.
-Its own project-root resolution must bind it to `REPO`, and its manifest path
-must resolve inside the reviewed attached checkout. That checkout must be
-commit `373550870f9986224bc8b57a9b13019a3da02516` with a clean index and
-worktree, including no untracked files. The commit reads and writes plaintext
-claims-v1 and contains no authenticated-claims journal writer. Its isolated
-output therefore proves only which copied plaintext claim view it interpreted;
-it does not prove that the captured orphan journal was emitted by that pin.
+the copied plaintext claims-v1. Use a standalone, independently reviewed
+pre-migration MARS executable pinned by its exact SHA-256 (`PINNED_SHA256`).
+That pre-migration binary reads and writes plaintext claims-v1 and contains no
+authenticated-claims journal writer. Its isolated output therefore proves only
+which copied plaintext claim view it interpreted; it does not prove that the
+captured orphan journal was emitted by that build.
 
 ```bash
-PINNED_WRAPPER_SHA256=93b76ebff318fb75e44f8ce48b5b48b4bad5435045d9fe736c4e1fc587a0d814
+test "${#PINNED_SHA256}" -eq 64
+case "$PINNED_SHA256" in
+  *[!0-9a-f]*) exit 1 ;;
+esac
 test "$(sha256sum -- "$PINNED" | cut -d ' ' -f 1)" \
-  = "$PINNED_WRAPPER_SHA256"
-PINNED_WRAPPER_ID=$(stat -c '%d:%i:%s:%f:%h' -- "$PINNED")
-PINNED_PROJECT_ROOT=$(cd -- "$(dirname -- "$PINNED")/../.." && pwd -P)
-test "$PINNED_PROJECT_ROOT" = "$REPO"
-
-PINNED_CHECKOUT=$(realpath -e -- \
-  "$PINNED_PROJECT_ROOT/.agents/external/multi-agent-coding-orchestrator")
-test "$(realpath -e -- \
-  "$PINNED_PROJECT_ROOT/.agents/external/multi-agent-coding-orchestrator/Cargo.toml")" \
-  = "$PINNED_CHECKOUT/Cargo.toml"
-test "$(realpath -e -- "$(git -C "$PINNED_CHECKOUT" rev-parse --show-toplevel)")" \
-  = "$PINNED_CHECKOUT"
-PINNED_HEAD=$(git -C "$PINNED_CHECKOUT" rev-parse --verify 'HEAD^{commit}')
-printf '%s\n' "$PINNED_HEAD" >"$RECOVERY/pinned-head.txt"
-test "$PINNED_HEAD" = 373550870f9986224bc8b57a9b13019a3da02516
-git -C "$PINNED_CHECKOUT" status --porcelain=v1 \
-  --untracked-files=all --ignore-submodules=none \
-  >"$RECOVERY/pinned-checkout-status.before"
-test ! -s "$RECOVERY/pinned-checkout-status.before"
+  = "$PINNED_SHA256"
+PINNED_ID=$(stat -c '%d:%i:%s:%f:%h' -- "$PINNED")
 
 PINNED_STAGE="$RECOVERY/pinned-plaintext-stage"
 test ! -e "$PINNED_STAGE"
@@ -143,25 +126,13 @@ cmp -s -- \
   "$RECOVERY/claims-v1.reviewed.json" \
   "$PINNED_STATE/claims.json"
 
-CARGO_NET_OFFLINE=true \
-CARGO_INCREMENTAL=0 \
-CARGO_TARGET_DIR="$RECOVERY/pinned-cargo-target" \
-  "$PINNED" sync status --repo "$PINNED_STAGE" --json \
+"$PINNED" sync status --repo "$PINNED_STAGE" --json \
   >"$RECOVERY/pinned-claims-view.json" \
   2>"$RECOVERY/pinned-claims-view.stderr"
 test ! -e "$PINNED_STATE/claims.lock"
-test "$(stat -c '%d:%i:%s:%f:%h' -- "$PINNED")" = "$PINNED_WRAPPER_ID"
+test "$(stat -c '%d:%i:%s:%f:%h' -- "$PINNED")" = "$PINNED_ID"
 test "$(sha256sum -- "$PINNED" | cut -d ' ' -f 1)" \
-  = "$PINNED_WRAPPER_SHA256"
-test "$(git -C "$PINNED_CHECKOUT" rev-parse --verify 'HEAD^{commit}')" \
-  = "$PINNED_HEAD"
-git -C "$PINNED_CHECKOUT" status --porcelain=v1 \
-  --untracked-files=all --ignore-submodules=none \
-  >"$RECOVERY/pinned-checkout-status.after"
-test ! -s "$RECOVERY/pinned-checkout-status.after"
-cmp -s -- \
-  "$RECOVERY/pinned-checkout-status.before" \
-  "$RECOVERY/pinned-checkout-status.after"
+  = "$PINNED_SHA256"
 cmp -s -- "$STATE/claims.json" "$RECOVERY/claims-v1.reviewed.json"
 test "$(stat -c '%d:%i:%s:%f:%h' -- "$STATE/claims.lock")" \
   = "$LIVE_CLAIMS_LOCK_ID"
@@ -326,16 +297,14 @@ sync -f -- "$STATE" "$RECOVERY"
 ```
 
 Review the migration, sync-status, and GC reports and keep the full quarantine
-before resuming writers. Never run the registry-pinned writer against the live
+before resuming writers. Never run the previous-version writer against the live
 repository at any point; its only permitted invocation is against the isolated
 pre-migration staging repository above. After migration, resume only the
 reviewed development binary. The new authenticated claims snapshot is
 supported by the attested claims-v1 migration; the captured orphan journal
 remains unanchored and unadopted. Neither its writer provenance nor its
-authorization as the current logical state was established. The wrapper checks
-bind the reviewed script bytes, its project root, its resolved manifest, and the
-clean pinned source checkout before and after the isolated invocation. They do
-not independently attest Cargo, rustc, cached dependencies, or the wider
-toolchain, and they do not defend against a hostile same-UID process racing and
-restoring checked paths during execution; the exclusive offline operator
-boundary remains a prerequisite.
+authorization as the current logical state was established. The pinning checks
+bind the reviewed standalone executable's inode and bytes before and after the
+isolated invocation. They do not defend against a hostile same-UID process
+racing and restoring checked paths during execution; the exclusive offline
+operator boundary remains a prerequisite.

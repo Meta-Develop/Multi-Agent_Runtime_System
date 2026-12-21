@@ -398,7 +398,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             "platform",
             if blocked { Status::Fail } else { Status::Warn },
             &format!("Windows WSL2 route: {platform_reason}; observations do not qualify supervised launches"),
-            "resolve storage.observations.wsl_route diagnostics with scripts/mars-wsl-setup.ps1 -Check -Distro <name>; run matching Linux mars doctor and qualify containment inside a delegated systemd user service",
+            "resolve storage.observations.wsl_route diagnostics with scripts/wsl/mars-wsl-setup.ps1 -Check -Distro <name>; run matching Linux mars doctor and qualify containment inside a delegated systemd user service",
         );
         for (index, id) in [
             (2, "wsl_runtime_executable"),

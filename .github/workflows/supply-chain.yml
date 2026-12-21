@@ -49,10 +49,10 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Require encrypted keyring sessions and no global advisory exceptions
-        run: python3 scripts/check_keyring_crypto.py
+        run: python3 scripts/ci/check_keyring_crypto.py
 
       - name: Validate version-exact desktop advisory exceptions
-        run: python3 scripts/check_desktop_supply_chain.py --check-only
+        run: python3 scripts/ci/check_desktop_supply_chain.py --check-only
 
       - name: Verify the locked release package
         run: cargo package --locked --workspace --no-default-features
@@ -65,12 +65,12 @@ jobs:
           import tomllib
 
           pins = tomllib.loads(
-              pathlib.Path("scripts/supply_chain_pins.toml").read_text(encoding="utf-8")
+              pathlib.Path("scripts/ci/supply_chain_pins.toml").read_text(encoding="utf-8")
           )
           for name in ("cargo_audit", "cargo_deny"):
               value = pins.get(name)
               if not isinstance(value, str) or not value:
-                  raise SystemExit(f"scripts/supply_chain_pins.toml missing {name}")
+                  raise SystemExit(f"scripts/ci/supply_chain_pins.toml missing {name}")
               print(f"{name.upper()}={value}")
           PY
           )"
@@ -96,4 +96,4 @@ jobs:
         run: cargo deny --locked check -D warnings advisories bans licenses sources
 
       - name: Audit desktop lockfile and enforce desktop dependency policy
-        run: python3 scripts/check_desktop_supply_chain.py
+        run: python3 scripts/ci/check_desktop_supply_chain.py

@@ -687,7 +687,7 @@ mod tests {
     fn merge_preview_v2_valid_fixture_digest_matches_semantic_base_preview() {
         let mut report: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/fixtures/schemas/merge-preview-report-v2.valid.json"
+            "/tests/fixtures/schemas/merge-preview-report-v2.valid.json"
         )))
         .expect("merge preview v2 valid fixture");
         let watermark: MergePreviewFreshnessWatermark =

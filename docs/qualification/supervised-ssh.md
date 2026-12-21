@@ -332,14 +332,14 @@ are refused.
 
 ## Deterministic checks
 
-On the assigned build lane, with no SSH host or provider:
+In a clean checkout with the pinned toolchain and no SSH host or provider:
 
 ```sh
-lane-check s1 120 'cargo fmt --check'
-lane-check s1 1200 'cargo clippy --locked --all-targets -- -D warnings'
-lane-check s1 1200 'cargo test --locked --lib external_agent::executor'
-lane-check s1 1200 'cargo test --locked --lib supervise::remote_execution'
-lane-check s1 1200 'cargo test --locked --test supervised_ssh_lifecycle -- --test-threads=1'
+nix develop . -c cargo fmt --check
+nix develop . -c cargo clippy --locked --all-targets -- -D warnings
+nix develop . -c cargo test --locked --lib external_agent::executor
+nix develop . -c cargo test --locked --lib supervise::remote_execution
+nix develop . -c cargo test --locked --test supervised_ssh_lifecycle -- --test-threads=1
 ```
 
 The integration test runs the actual helper through a local fake SSH executable.
@@ -356,14 +356,9 @@ safe prelaunch discard and admission expiry across launch reconciliation.
 
 ## Live operator gate (not yet qualified)
 
-On 2026-12-11, a noninteractive SSH probe from the Windows coordinator reached
-the second host's SSH service and received a tailnet policy denial for the
-configured account. A WSL2 probe with strict host-key checking also received
-a policy denial. The documented ephemeral guest route uses an inbound-deny
-network policy and does not expose a guest SSH target. No guest was provisioned
-and no second-host assignment was executed. These observations establish an
-access blocker only. Injected transport and local-helper tests are separate
-from physical two-host qualification.
+Injected transport and local-helper tests are separate from physical two-host
+qualification; a verified two-host SSH run on an admitted target host remains
+open.
 
 Use only an already trusted second host and a disposable repository. No live
 commands are part of deterministic testing. `MARS_BIN`, `SSH_PLAN`, `SSH_TRUST`,
@@ -397,7 +392,7 @@ cancellation, use an operator-authored typed request bound to the live assignmen
 Lost-reply qualification currently has exact offline commands only:
 
 ```sh
-lane-check s1 1200 'cargo test --locked --test supervised_ssh_lifecycle lost_launch_and_collection_replies_reuse_identity_without_relaunch -- --exact'
+nix develop . -c cargo test --locked --test supervised_ssh_lifecycle lost_launch_and_collection_replies_reuse_identity_without_relaunch -- --exact
 ```
 
 There is no production reply-loss switch. A live fault wrapper, immutable frozen

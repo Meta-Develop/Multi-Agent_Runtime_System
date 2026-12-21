@@ -126,11 +126,11 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
 
     await user.click(screen.getByRole('tab', { name: 'macOS (Lima)' }))
     expect(
-      screen.getByText('python3 scripts/mars-macos-setup.py --plan'),
+      screen.getByText('python3 scripts/macos/mars-macos-setup.py --plan'),
     ).toBeInTheDocument()
     expect(
       screen.getByText(
-        'python3 scripts/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
+        'python3 scripts/macos/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
       ),
     ).toBeInTheDocument()
     expect(
@@ -145,7 +145,7 @@ describe('Providers page onboarding & dual GUI/CLI guidance', () => {
     await user.click(screen.getByRole('tab', { name: 'Windows (WSL2)' }))
     expect(
       screen.getByText(
-        String.raw`.\scripts\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
+        String.raw`.\scripts\wsl\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
       ),
     ).toBeInTheDocument()
     expect(

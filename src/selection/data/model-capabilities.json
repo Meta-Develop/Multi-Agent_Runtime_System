@@ -1,7 +1,7 @@
 {
   "id": "mars-default-model-capability-v2",
   "version": 2,
-  "source": "agent-registry#38 dated 2026-07/08 priors; cost per accepted task; owner-policy gpt-6.1-sol all-Codex-role baseline dated 2026-10-22; owner request 2026-11-18 prefers gpt-6.2-sol; owner request 2026-12-19 prefers gpt-6.3-astra and admits DeepSeek for low-cost bounded tasks",
+  "source": "bundled dated 2026-07/08 priors; cost per accepted task; owner-policy gpt-6.1-sol all-Codex-role baseline dated 2026-10-22; owner request 2026-11-18 prefers gpt-6.2-sol; owner request 2026-12-19 prefers gpt-6.3-astra and admits DeepSeek for low-cost bounded tasks",
   "models": [
     {"model":"gpt-6.3-astra","capability":"critical_judgment","eligible":true,"evidence":"owner request 2026-12-19: preferred Codex model (codex-cli >= 0.177.0) with strong low/medium/high/xhigh cost-performance across all roles; outcome ledger remains authoritative for local calibration","as_of":"2026-12-19"},
     {"model":"gpt-6.2-sol","capability":"critical_judgment","eligible":true,"evidence":"owner request 2026-11-18: preferred model for every Codex role when the observed catalog offers it; judgment baseline inherited from gpt-6.1-sol, not measured local accepted-task evidence; retain xhigh no-evidence gate floor","as_of":"2026-11-18"},

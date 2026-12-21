@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 
 SPEC = importlib.util.spec_from_file_location(
-    "workbench_session", Path(__file__).resolve().parents[1] / "workbench-session.py")
+    "workbench_session", Path(__file__).resolve().parents[1] / "workbench" / "workbench-session.py")
 SESSION = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SESSION)
 
