@@ -106,6 +106,7 @@ for help_exit in (0, 127):
 
         namespace = {'__name__': '__main__'}
         with mock.patch.dict(os.environ, {'OUT': str(out), 'MARS_GROK_BIN': str(program),
+                'MARS_GROK_ACCOUNT': 'example-account',
                 'R38_SUMMARY': str(summary), 'XDG_RUNTIME_DIR': str(runtime),
                 'HTTPS_PROXY': 'http://fixture.invalid:8080',
                 'R38_SECRET': 'ambient-secret-fixture'}, clear=True), \
