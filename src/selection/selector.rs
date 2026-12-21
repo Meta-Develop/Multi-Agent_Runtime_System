@@ -1271,8 +1271,13 @@ fn evaluate_candidate(
                     "no exact task-class and effort prior exists",
                 ),
                 Some(class_fit) => {
-                    let calibrated_fit =
-                        effective_class_fit(class_fit, &input.priors, &candidate, &input.task);
+                    let calibrated_fit = effective_class_fit(
+                        class_fit,
+                        prior,
+                        &input.priors,
+                        &candidate,
+                        &input.task,
+                    )?;
                     let class_fit = &calibrated_fit;
                     if class_fit.sample_size < profile.minimum_class_fit_samples {
                         reject(
@@ -1375,6 +1380,7 @@ fn evaluate_candidate(
         let switch = resolve_switch_cost(input, &candidate, switch_cost_evidence)?;
         pool.map(|pool| {
             score_candidate(CandidateScoringInput {
+                selection_input: input,
                 profile,
                 routing_weights: &input.resolved_objective_profile.profile.tradeoffs,
                 switch,
@@ -1537,13 +1543,17 @@ fn evaluate_loaded_policy_candidate(
             "candidate has an evidenced environment rejection",
         );
     }
-    let fit = prior.and_then(|prior| {
-        prior
-            .class_fit
-            .iter()
-            .find(|fit| fit.task_class == input.task.task_class && fit.effort == candidate.effort)
-            .map(|fit| effective_class_fit(fit, &input.priors, &candidate, &input.task))
-    });
+    let fit = prior
+        .and_then(|prior| {
+            prior
+                .class_fit
+                .iter()
+                .find(|fit| {
+                    fit.task_class == input.task.task_class && fit.effort == candidate.effort
+                })
+                .map(|fit| effective_class_fit(fit, prior, &input.priors, &candidate, &input.task))
+        })
+        .transpose()?;
     let fit = fit.as_ref();
     let public_applies = fit.is_none()
         && input
@@ -1632,8 +1642,16 @@ fn evaluate_loaded_policy_candidate(
         Some(ledger.total_cycle_cost_microunits / u64::from(ledger.accepted))
     } else if let Some(fit) = fit {
         Some(expected_cost_per_accepted(fit, &ledger)?)
+    } else if let Some(cost) = public.and_then(|prior| prior.cost_per_task_microunits) {
+        Some(cost)
+    } else if let Some(pricing) = prior.and_then(|prior| prior.api_pricing) {
+        Some(estimated_api_cost_microunits(
+            pricing,
+            &input.task,
+            candidate.effort,
+        )?)
     } else {
-        public.and_then(|prior| prior.cost_per_task_microunits)
+        None
     };
     let score = if reasons.is_empty() {
         let switch = resolve_switch_cost(input, &candidate, switch_evidence)?;
@@ -1813,6 +1831,14 @@ fn evaluate_loaded_policy_candidate(
             quality_for_pressure,
             "loaded-policy observed-consumption cost per accepted task",
         )?;
+        let pool_opportunity_cost_microunits = shared_pool_opportunity_cost_microunits(
+            input,
+            profile,
+            pool,
+            prior,
+            &candidate,
+            quality_for_pressure,
+        )?;
         let trait_risk_cost_microunits = behavioral_trait_risk_cost_microunits(
             profile,
             &input.task,
@@ -1833,6 +1859,7 @@ fn evaluate_loaded_policy_candidate(
                 pool_pressure_cost_microunits,
                 entitlement_scarcity_cost_microunits,
                 observed_consumption_cost_microunits,
+                pool_opportunity_cost_microunits,
                 pool.marginal_cost_microunits,
                 applied_switch_cost,
                 retry_cost_microunits,
@@ -1858,6 +1885,7 @@ fn evaluate_loaded_policy_candidate(
             pool_pressure_cost_microunits,
             entitlement_scarcity_cost_microunits,
             observed_consumption_cost_microunits,
+            pool_opportunity_cost_microunits,
             marginal_cost_microunits: pool.marginal_cost_microunits,
             retry_cost_microunits,
             degrade_cost_microunits: effort_penalty,
@@ -2122,6 +2150,7 @@ fn quota_decision_provenance(
 }
 
 struct CandidateScoringInput<'a> {
+    selection_input: &'a SelectionInput,
     profile: &'a SelectorCalibration,
     routing_weights: &'a crate::objective_profile::TradeoffWeights,
     switch: ResolvedSwitchCost,
@@ -2208,6 +2237,7 @@ fn resolve_switch_cost(
 
 fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, SelectionError> {
     let CandidateScoringInput {
+        selection_input,
         profile,
         routing_weights,
         switch,
@@ -2251,6 +2281,14 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         )?,
         posterior_quality_basis_points,
         "observed-consumption cost per accepted task",
+    )?;
+    let pool_opportunity_cost_microunits = shared_pool_opportunity_cost_microunits(
+        selection_input,
+        profile,
+        pool,
+        prior,
+        candidate,
+        posterior_quality_basis_points,
     )?;
     let marginal_cost_microunits = normalize_cost_per_accepted(
         pool.marginal_cost_microunits,
@@ -2316,6 +2354,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
             pool_pressure_cost_microunits,
             entitlement_scarcity_cost_microunits,
             observed_consumption_cost_microunits,
+            pool_opportunity_cost_microunits,
             marginal_cost_microunits,
             retry_cost_microunits,
             degrade_cost_microunits,
@@ -2368,6 +2407,7 @@ fn score_candidate(input: CandidateScoringInput<'_>) -> Result<ScoreBreakdown, S
         pool_pressure_cost_microunits,
         entitlement_scarcity_cost_microunits,
         observed_consumption_cost_microunits,
+        pool_opportunity_cost_microunits,
         marginal_cost_microunits,
         retry_cost_microunits,
         degrade_cost_microunits,
@@ -2750,19 +2790,265 @@ fn ledger_summary(
 /// Calibrate provisional (`sample_size == 1`) class-fit priors with weighted multi-benchmark
 /// relative quality when fresh `TaskQuality` public benchmarks match the lane and task class.
 /// Measured operator priors (`sample_size > 1`) are preserved verbatim.
+fn estimated_api_cost_microunits(
+    pricing: ApiTokenPricing,
+    task: &TaskProfile,
+    effort: ReasoningEffort,
+) -> Result<u64, SelectionError> {
+    let uncached_input_tokens: u128 = match task.context {
+        ContextSize::Small => 2_000,
+        ContextSize::Medium | ContextSize::Unknown => 4_000,
+        ContextSize::Large => 8_000,
+        ContextSize::Long => 16_000,
+    };
+    let cached_turns: u128 = match task.horizon {
+        TaskHorizon::Short => 2,
+        TaskHorizon::Medium | TaskHorizon::Unknown => 3,
+        TaskHorizon::Long => 4,
+    };
+    let cached_input_tokens = uncached_input_tokens * cached_turns;
+    let base_output_tokens: u128 = match effort {
+        ReasoningEffort::None => 800,
+        ReasoningEffort::Minimal => 1_000,
+        ReasoningEffort::Low => 1_500,
+        ReasoningEffort::Medium => 2_500,
+        ReasoningEffort::High => 4_000,
+        ReasoningEffort::Xhigh => 5_800,
+        ReasoningEffort::Max => 8_500,
+        ReasoningEffort::Ultra => 12_000,
+    };
+    let boundedness_percent: u128 = match task.boundedness {
+        Boundedness::TightlyBounded => 100,
+        Boundedness::Bounded | Boundedness::Unknown => 125,
+        Boundedness::CrossCutting => 150,
+    };
+    let output_tokens = (base_output_tokens * boundedness_percent) / 100;
+    let total_pico_usd = uncached_input_tokens
+        .checked_mul(u128::from(pricing.input_microusd_per_mtok))
+        .and_then(|input_cost| {
+            cached_input_tokens
+                .checked_mul(u128::from(pricing.cached_input_microusd_per_mtok))
+                .and_then(|cached_cost| input_cost.checked_add(cached_cost))
+        })
+        .and_then(|input_total| {
+            output_tokens
+                .checked_mul(u128::from(pricing.output_microusd_per_mtok))
+                .and_then(|output_cost| input_total.checked_add(output_cost))
+        })
+        .ok_or_else(|| SelectionError::InvalidInput("API token cost overflowed".to_string()))?;
+    let micro_usd = total_pico_usd / 1_000_000;
+    let has_nonzero_price = pricing.input_microusd_per_mtok > 0
+        || pricing.cached_input_microusd_per_mtok > 0
+        || pricing.output_microusd_per_mtok > 0;
+    u128_to_u64(
+        if has_nonzero_price {
+            micro_usd.max(1)
+        } else {
+            micro_usd
+        },
+        "API-equivalent task cost",
+    )
+}
+
+fn task_review_baseline_microunits(task: &TaskProfile) -> u64 {
+    match task.boundedness {
+        Boundedness::TightlyBounded => 10_000,
+        Boundedness::Bounded | Boundedness::Unknown => 15_000,
+        Boundedness::CrossCutting => 25_000,
+    }
+}
+
 fn effective_class_fit(
     class_fit: &ClassFitPrior,
+    prior: &ModelPrior,
     priors: &PriorDataset,
     candidate: &CandidateKey,
     task: &TaskProfile,
-) -> ClassFitPrior {
+) -> Result<ClassFitPrior, SelectionError> {
     let mut calibrated = class_fit.clone();
     if calibrated.sample_size == 1 {
         if let Some(bench_quality_bp) = priors.benchmark_calibrated_quality_bp(candidate, task) {
             calibrated.quality_basis_points = bench_quality_bp;
         }
     }
-    calibrated
+    let has_explicit_prior_costs = calibrated.execution_cost_microunits > 0
+        || calibrated.review_cost_microunits > 0
+        || calibrated.rework_cost_microunits > 0
+        || calibrated.rereview_cost_microunits > 0;
+    if !has_explicit_prior_costs {
+        if let Some(pricing) = prior.api_pricing {
+            let execution_cost = estimated_api_cost_microunits(pricing, task, candidate.effort)?;
+            let failure_bp = 10_000u16.saturating_sub(calibrated.quality_basis_points);
+            let rework_cost =
+                scale_basis_points(execution_cost, failure_bp, "API-derived rework cost")?;
+            let base_review_cost = task_review_baseline_microunits(task);
+            let defect_audit_cost = u128_to_u64(
+                (u128::from(base_review_cost) * u128::from(failure_bp)) / 1_000,
+                "API-derived defect audit review cost",
+            )?;
+            let review_cost = checked_sum_costs(
+                [base_review_cost, defect_audit_cost],
+                "API-derived quality-scaled review cost",
+            )?;
+            let rereview_cost =
+                scale_basis_points(review_cost, failure_bp, "API-derived rereview cost")?;
+            calibrated.execution_cost_microunits = execution_cost;
+            calibrated.rework_cost_microunits = rework_cost;
+            calibrated.review_cost_microunits = review_cost;
+            calibrated.rereview_cost_microunits = rereview_cost;
+        }
+    }
+    Ok(calibrated)
+}
+
+/// Computes the opportunity cost of spending an entitlement-bounded subscription pool
+/// that is shared across multiple models (e.g., a flagship subscription containing both
+/// a frontier model and a weaker sibling model).
+///
+/// - Metered / unbounded pools (`!entitlement_bounded` or `PoolKind::Metered`, such as
+///   pay-as-you-go APIs) incur zero shared-subscription opportunity cost.
+/// - For entitlement-bounded pools, all available non-prohibited sibling models sharing
+///   the same pool (`pool_reference` when present, otherwise `runtime`) define the pool's
+///   flagship API-equivalent value `pool_flagship_api_cost` and `pool_max_strength_rank`.
+/// - Spending that shared subscription on a weaker sibling model (`strength_rank <
+///   pool_max_strength_rank`) incurs a subscription-dilution surcharge proportional to
+///   `(pool_flagship_api_cost - candidate_api_cost)`, discounted to zero when the quota
+///   window is about to reset (`reset_remaining_basis_points == 0`), and rising to full
+///   gap under usage pressure.
+/// - Under usage pressure, all models in the bounded pool also incur flagship-scaled
+///   scarcity cost proportional to `pool_flagship_api_cost * usage_scarcity_bp`.
+fn shared_pool_opportunity_cost_microunits(
+    input: &SelectionInput,
+    profile: &SelectorCalibration,
+    pool: &RuntimePoolState,
+    prior: Option<&ModelPrior>,
+    candidate: &CandidateKey,
+    quality_bp: u16,
+) -> Result<u64, SelectionError> {
+    if !pool.entitlement_bounded
+        || matches!(
+            pool.pool_kind,
+            Some(crate::optimizer::quota_pools::PoolKind::Metered)
+        )
+    {
+        return Ok(0);
+    }
+    let Some(candidate_prior) = prior else {
+        return Ok(0);
+    };
+    let Some(candidate_pricing) = candidate_prior.api_pricing else {
+        return Ok(0);
+    };
+    let candidate_api_cost =
+        estimated_api_cost_microunits(candidate_pricing, &input.task, candidate.effort)?;
+
+    let matching_runtimes: BTreeSet<&str> = match pool.pool_reference.as_ref() {
+        Some(reference) => input
+            .pools
+            .iter()
+            .filter(|other| other.pool_reference.as_ref() == Some(reference))
+            .map(|other| other.runtime.as_str())
+            .collect(),
+        None => BTreeSet::from([pool.runtime.as_str()]),
+    };
+
+    let mut pool_max_strength_rank = candidate_prior.strength_rank;
+    let mut pool_flagship_api_cost = candidate_api_cost;
+    for catalog in &input.catalogs {
+        if !matching_runtimes.contains(catalog.runtime.as_str())
+            || input
+                .constraints
+                .forbidden_runtimes
+                .contains(&catalog.runtime)
+        {
+            continue;
+        }
+        for model in &catalog.models {
+            if !model.available || input.constraints.forbidden_models.contains(&model.model) {
+                continue;
+            }
+            let Some(peer_prior) = input
+                .priors
+                .models
+                .iter()
+                .find(|entry| entry.runtime == catalog.runtime && entry.model == model.model)
+            else {
+                continue;
+            };
+            if peer_prior.prohibited {
+                continue;
+            }
+            pool_max_strength_rank = pool_max_strength_rank.max(peer_prior.strength_rank);
+            if let Some(peer_pricing) = peer_prior.api_pricing {
+                let representative_effort = model
+                    .supported_efforts
+                    .iter()
+                    .copied()
+                    .filter(|effort| *effort <= ReasoningEffort::High)
+                    .max()
+                    .or_else(|| model.supported_efforts.iter().copied().min())
+                    .unwrap_or(candidate.effort);
+                let peer_api_cost = estimated_api_cost_microunits(
+                    peer_pricing,
+                    &input.task,
+                    representative_effort,
+                )?;
+                pool_flagship_api_cost = pool_flagship_api_cost.max(peer_api_cost);
+            }
+        }
+    }
+
+    let retention_bp = if pool.exhausted {
+        10_000
+    } else {
+        pool.reset_remaining_basis_points
+            .unwrap_or(10_000)
+            .min(10_000)
+    };
+    let usage_scarcity_bp =
+        effective_pool_pressure_bp(pool).max(effective_entitlement_scarcity_bp(pool)?);
+
+    let dilution_microunits = if candidate_prior.strength_rank < pool_max_strength_rank
+        && pool_flagship_api_cost > candidate_api_cost
+    {
+        let gap = pool_flagship_api_cost - candidate_api_cost;
+        let capped_base_gap = gap.min(profile.pool_pressure_full_cost_microunits);
+        let base_dilution = scale_basis_points(
+            scale_basis_points(
+                capped_base_gap,
+                2_500,
+                "shared-pool baseline dilution score",
+            )?,
+            retention_bp,
+            "shared-pool retention-weighted dilution score",
+        )?;
+        let scarcity_dilution = scale_basis_points(
+            gap,
+            usage_scarcity_bp,
+            "shared-pool scarcity dilution score",
+        )?;
+        base_dilution.max(scarcity_dilution)
+    } else {
+        0
+    };
+
+    let flagship_scarcity_microunits = scale_basis_points(
+        pool_flagship_api_cost,
+        usage_scarcity_bp,
+        "shared-pool flagship scarcity score",
+    )?;
+    let raw_opportunity_cost = checked_sum_costs(
+        [dilution_microunits, flagship_scarcity_microunits],
+        "shared-pool opportunity cost",
+    )?;
+    if raw_opportunity_cost == 0 {
+        return Ok(0);
+    }
+    normalize_cost_per_accepted(
+        raw_opportunity_cost,
+        quality_bp.max(1),
+        "shared-pool opportunity cost per accepted task",
+    )
 }
 
 fn posterior_quality_basis_points(

@@ -50,36 +50,41 @@
         "xhigh"
       ],
       "strength_rank": 100,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 10,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 20000,
-          "rework_cost_microunits": 10000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9600,
           "sample_size": 10,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 120000,
-          "review_cost_microunits": 20000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -120,16 +125,21 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 20,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1500000,
+        "cached_input_microusd_per_mtok": 375000,
+        "output_microusd_per_mtok": 6000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 10,
-          "execution_cost_microunits": 50000,
-          "review_cost_microunits": 30000,
-          "rework_cost_microunits": 10000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -176,16 +186,21 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1250000,
+        "cached_input_microusd_per_mtok": 312500,
+        "output_microusd_per_mtok": 5000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 4070,
           "sample_size": 10,
-          "execution_cost_microunits": 40000,
-          "review_cost_microunits": 40000,
-          "rework_cost_microunits": 40000,
-          "rereview_cost_microunits": 20000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -225,16 +240,21 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 30,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2000000,
+        "cached_input_microusd_per_mtok": 500000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 8800,
           "sample_size": 3,
-          "execution_cost_microunits": 100000,
-          "review_cost_microunits": 30000,
-          "rework_cost_microunits": 15000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -274,16 +294,21 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 25,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 8600,
           "sample_size": 3,
-          "execution_cost_microunits": 105000,
-          "review_cost_microunits": 30000,
-          "rework_cost_microunits": 15000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -323,16 +348,21 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 25,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 8600,
           "sample_size": 3,
-          "execution_cost_microunits": 105000,
-          "review_cost_microunits": 30000,
-          "rework_cost_microunits": 15000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -372,16 +402,21 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 25,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 8600,
           "sample_size": 3,
-          "execution_cost_microunits": 105000,
-          "review_cost_microunits": 30000,
-          "rework_cost_microunits": 15000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -418,286 +453,291 @@
         "xhigh"
       ],
       "strength_rank": 140,
+      "api_pricing": {
+        "input_microusd_per_mtok": 3000000,
+        "cached_input_microusd_per_mtok": 750000,
+        "output_microusd_per_mtok": 15000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 10,
-          "execution_cost_microunits": 72000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 10,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 10,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 10,
-          "execution_cost_microunits": 145000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 75000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 93000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 115000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 150000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 72000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 145000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 72000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 145000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 72000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 145000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "low",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 72000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 145000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 75000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "medium",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 93000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9800,
           "sample_size": 1,
-          "execution_cost_microunits": 115000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "xhigh",
           "quality_basis_points": 9900,
           "sample_size": 1,
-          "execution_cost_microunits": 150000,
-          "review_cost_microunits": 10000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -733,36 +773,41 @@
         "xhigh"
       ],
       "strength_rank": 120,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 10,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 20000,
-          "rework_cost_microunits": 10000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9600,
           "sample_size": 10,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 120000,
-          "review_cost_microunits": 20000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -798,36 +843,41 @@
         "xhigh"
       ],
       "strength_rank": 110,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 10000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 10,
-          "execution_cost_microunits": 90000,
-          "review_cost_microunits": 20000,
-          "rework_cost_microunits": 10000,
-          "rereview_cost_microunits": 5000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9600,
           "sample_size": 10,
-          "execution_cost_microunits": 110000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9600,
           "sample_size": 1,
-          "execution_cost_microunits": 120000,
-          "review_cost_microunits": 20000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -868,6 +918,11 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
+      "api_pricing": {
+        "input_microusd_per_mtok": 3000000,
+        "cached_input_microusd_per_mtok": 750000,
+        "output_microusd_per_mtok": 15000000
+      },
       "class_fit": [],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -907,6 +962,11 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
+      "api_pricing": {
+        "input_microusd_per_mtok": 3000000,
+        "cached_input_microusd_per_mtok": 750000,
+        "output_microusd_per_mtok": 15000000
+      },
       "class_fit": [],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -946,6 +1006,11 @@
       },
       "strong_gate_fallback_efforts": [],
       "strength_rank": 0,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1250000,
+        "cached_input_microusd_per_mtok": 312500,
+        "output_microusd_per_mtok": 5000000
+      },
       "class_fit": [],
       "authority_evidence": [],
       "one_shot_environment_fallbacks": []
@@ -980,146 +1045,151 @@
         "xhigh"
       ],
       "strength_rank": 35,
+      "api_pricing": {
+        "input_microusd_per_mtok": 1000000,
+        "cached_input_microusd_per_mtok": 250000,
+        "output_microusd_per_mtok": 3000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 34000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 68000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 34000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 34000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 34000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 34000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 65000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "xhigh",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 68000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -1155,146 +1225,151 @@
         "xhigh"
       ],
       "strength_rank": 50,
+      "api_pricing": {
+        "input_microusd_per_mtok": 3000000,
+        "cached_input_microusd_per_mtok": 300000,
+        "output_microusd_per_mtok": 15000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 48000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 82000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 85000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 48000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 82000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 48000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 82000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 48000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 82000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 48000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 82000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9400,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "xhigh",
           "quality_basis_points": 9650,
           "sample_size": 1,
-          "execution_cost_microunits": 85000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -1330,146 +1405,151 @@
         "xhigh"
       ],
       "strength_rank": 60,
+      "api_pricing": {
+        "input_microusd_per_mtok": 15000000,
+        "cached_input_microusd_per_mtok": 1500000,
+        "output_microusd_per_mtok": 75000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 140000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 98000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 142000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 140000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 140000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 140000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 95000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 140000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9750,
           "sample_size": 1,
-          "execution_cost_microunits": 98000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 3000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "xhigh",
           "quality_basis_points": 9880,
           "sample_size": 1,
-          "execution_cost_microunits": 142000,
-          "review_cost_microunits": 12000,
-          "rework_cost_microunits": 2000,
-          "rereview_cost_microunits": 1000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -1505,146 +1585,151 @@
         "xhigh"
       ],
       "strength_rank": 45,
+      "api_pricing": {
+        "input_microusd_per_mtok": 2500000,
+        "cached_input_microusd_per_mtok": 625000,
+        "output_microusd_per_mtok": 15000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 88000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 56000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 92000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 88000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 88000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 88000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 52000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 88000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9450,
           "sample_size": 1,
-          "execution_cost_microunits": 56000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "xhigh",
           "quality_basis_points": 9700,
           "sample_size": 1,
-          "execution_cost_microunits": 92000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 4000,
-          "rereview_cost_microunits": 2000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -1679,146 +1764,151 @@
         "high"
       ],
       "strength_rank": 35,
+      "api_pricing": {
+        "input_microusd_per_mtok": 500000,
+        "cached_input_microusd_per_mtok": 125000,
+        "output_microusd_per_mtok": 3000000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "medium",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 26000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 36000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "medium",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 28000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9150,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "medium",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 26000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 36000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "medium",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 26000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 36000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "medium",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 26000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 36000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "medium",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 26000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9200,
           "sample_size": 1,
-          "execution_cost_microunits": 36000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "medium",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 28000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9150,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -1852,146 +1942,151 @@
         "high"
       ],
       "strength_rank": 32,
+      "api_pricing": {
+        "input_microusd_per_mtok": 140000,
+        "cached_input_microusd_per_mtok": 30000,
+        "output_microusd_per_mtok": 280000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "low",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 10000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 16000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 12000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9050,
           "sample_size": 1,
-          "execution_cost_microunits": 18000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "low",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 10000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 16000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "low",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 10000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 16000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "low",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 10000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 16000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "low",
           "quality_basis_points": 8900,
           "sample_size": 1,
-          "execution_cost_microunits": 10000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 16000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 12000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 7000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9050,
           "sample_size": 1,
-          "execution_cost_microunits": 18000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -2025,126 +2120,131 @@
         "high"
       ],
       "strength_rank": 30,
+      "api_pricing": {
+        "input_microusd_per_mtok": 270000,
+        "cached_input_microusd_per_mtok": 70000,
+        "output_microusd_per_mtok": 1100000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 14000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 8000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 20000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 8950,
           "sample_size": 1,
-          "execution_cost_microunits": 22000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 14000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 8000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 20000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 14000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 8000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 20000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 14000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 8000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 20000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "low",
           "quality_basis_points": 8800,
           "sample_size": 1,
-          "execution_cost_microunits": 14000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 8000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9000,
           "sample_size": 1,
-          "execution_cost_microunits": 20000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 8950,
           "sample_size": 1,
-          "execution_cost_microunits": 22000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
@@ -2179,126 +2279,131 @@
         "high"
       ],
       "strength_rank": 55,
+      "api_pricing": {
+        "input_microusd_per_mtok": 550000,
+        "cached_input_microusd_per_mtok": 140000,
+        "output_microusd_per_mtok": 2190000
+      },
       "class_fit": [
         {
           "task_class": "localized_code_change",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 24000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "localized_code_change",
           "effort": "high",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "review_gate",
           "effort": "high",
           "quality_basis_points": 9250,
           "sample_size": 1,
-          "execution_cost_microunits": 40000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 24000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "architecture_planning",
           "effort": "high",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 24000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "precision_implementation",
           "effort": "high",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 24000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "bounded_mechanical_edit",
           "effort": "high",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "low",
           "quality_basis_points": 9100,
           "sample_size": 1,
-          "execution_cost_microunits": 24000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 6000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "research_synthesis",
           "effort": "high",
           "quality_basis_points": 9300,
           "sample_size": 1,
-          "execution_cost_microunits": 38000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         },
         {
           "task_class": "strict_audit_gate",
           "effort": "high",
           "quality_basis_points": 9250,
           "sample_size": 1,
-          "execution_cost_microunits": 40000,
-          "review_cost_microunits": 15000,
-          "rework_cost_microunits": 5000,
-          "rereview_cost_microunits": 3000
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
         }
       ],
       "authority_evidence": [],
