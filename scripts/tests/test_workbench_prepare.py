@@ -49,7 +49,7 @@ class PrepareTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name).resolve()
         self.user_home = self.base / "home"
         self.user_home.mkdir(mode=0o700)
         self.root = self.user_home / PREPARE.RELATIVE_ROOT
@@ -635,11 +635,12 @@ runpy.run_path(entry, run_name='__main__')
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+@unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "non-root Linux fixtures")
 class WslTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name).resolve()
         self.root = self.base / WSL.RELATIVE_ROOT
         self.root.mkdir(parents=True, mode=0o700)
         self.entry = self.root / "entry.pyz"
