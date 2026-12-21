@@ -193,12 +193,13 @@ ungated route exists for the same provider and target model. The process stops
 gracefully on `SIGINT` and `SIGTERM` (and `Ctrl+C` / `Ctrl+Break` on Windows).
 In a container, copy only the non-secret `route-rules.json` and
 `relay-settings.json` into a dedicated staging directory (never bind-mount the
-desktop application data directory itself) and make the staged copies readable
-by the non-root `relay` user (UID `10001`)—for example with `chmod 0644` or
-`chown 10001` on the staged copies, or by running the container with
-`--user "$(id -u):$(id -g)"`—because desktop-saved files use Unix mode `0600`
-and Linux bind mounts preserve host ownership and permissions. Mount that
-staging directory read-only, supply one
+desktop application data directory itself) and ensure the non-root `relay` user
+(UID `10001`) has directory search (`x`) permission on the staging directory and
+read permission on both files—for example `chmod 0755` on the staging directory
+with `chmod 0644` on the staged copies, `chown -R 10001` on the dedicated
+staging directory, or running the container with `--user "$(id -u):$(id -g)"`
+matching the host owner—because desktop-saved files use Unix mode `0600` and
+Linux bind mounts preserve host ownership and permissions. Mount that staging directory read-only, supply one
 `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` group for every provider named in
 `route-rules.json`, and bind `0.0.0.0` only together with `--allow-non-loopback`
 and an auth token:

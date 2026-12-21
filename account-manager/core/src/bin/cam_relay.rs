@@ -408,18 +408,22 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                     "a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration",
                 ));
             }
-            let ungated_pairs: HashSet<(&str, &str)> = rules
+            let reachable_ungated_pairs: HashSet<(&str, &str)> = rules
                 .iter()
-                .filter(|rule| rule.max_utilization.is_none())
-                .map(|rule| (rule.provider_id.as_str(), rule.target_model.as_str()))
+                .enumerate()
+                .filter(|(index, rule)| {
+                    rule.max_utilization.is_none()
+                        && !is_shadowed_by_earlier_same_provider_ungated(&rules, *index)
+                })
+                .map(|(_, rule)| (rule.provider_id.as_str(), rule.target_model.as_str()))
                 .collect();
             if rules.iter().any(|rule| {
                 rule.max_utilization.is_some()
-                    && !ungated_pairs
+                    && !reachable_ungated_pairs
                         .contains(&(rule.provider_id.as_str(), rule.target_model.as_str()))
             }) {
                 return Err(fail(
-                    "a route rule sets maxUtilization without an ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers",
+                    "a route rule sets maxUtilization without a reachable ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers",
                 ));
             }
             Ok(Plan::Routed {
@@ -428,6 +432,31 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                 targets,
             })
         }
+    }
+}
+
+/// True when an earlier ungated rule for the same provider matches every model
+/// matched by `rules[index]`. Because 429 rate-limit throttling applies to the
+/// whole `(provider_id, account_id)` pair, such an earlier rule permanently
+/// prevents `rules[index]` from ever executing to seed quota observations.
+fn is_shadowed_by_earlier_same_provider_ungated(
+    rules: &[coding_agent_manager_lib::model::RouteRule],
+    index: usize,
+) -> bool {
+    let candidate = &rules[index];
+    rules[..index].iter().any(|earlier| {
+        earlier.max_utilization.is_none()
+            && earlier.provider_id == candidate.provider_id
+            && pattern_covers(&earlier.match_model, &candidate.match_model)
+    })
+}
+
+fn pattern_covers(earlier: &str, later: &str) -> bool {
+    match (earlier.strip_suffix('*'), later.strip_suffix('*')) {
+        (Some(earlier_prefix), Some(later_prefix)) => later_prefix.starts_with(earlier_prefix),
+        (Some(earlier_prefix), None) => later.starts_with(earlier_prefix),
+        (None, Some(_)) => false,
+        (None, None) => earlier == later,
     }
 }
 

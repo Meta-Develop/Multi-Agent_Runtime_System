@@ -1001,6 +1001,10 @@ mod tests {
                 "provider",
                 r#"{"schemaVersion":1,"rules":[{"matchModel":"a","providerId":"nope","targetModel":"m"}]}"#,
             ),
+            (
+                "padded-target-model",
+                r#"{"schemaVersion":1,"rules":[{"matchModel":"a","providerId":"codex-cli","targetModel":" m "}]}"#,
+            ),
             ("garbage", "not json"),
         ] {
             let path = write(dir.path(), name, body);

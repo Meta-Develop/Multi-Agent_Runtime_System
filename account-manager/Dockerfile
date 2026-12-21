@@ -11,8 +11,10 @@
 # configuration. Supply those at run time (environment variables and a mounted,
 # read-only staging directory containing only the non-secret route-rules.json
 # and relay-settings.json). Desktop-saved files use mode 0600, whereas this
-# image runs as UID 10001 (`relay`), so stage copies readable by UID 10001
-# (e.g. `chmod 0644` or `chown 10001`, or pass `--user "$(id -u):$(id -g)"`)
+# image runs as UID 10001 (`relay`), so ensure UID 10001 has search (`x`)
+# permission on the staging directory and read permission on both files (e.g.
+# `chmod 0755` on the directory and `chmod 0644` on the staged copies,
+# `chown -R 10001` on the staging directory, or pass `--user "$(id -u):$(id -g)"`)
 # and never bind-mount the desktop data directory itself. The relay serves plain
 # HTTP on loopback by default, which is unreachable from outside a container, so
 # a published port needs `--bind 0.0.0.0 --allow-non-loopback`, a non-empty RFC

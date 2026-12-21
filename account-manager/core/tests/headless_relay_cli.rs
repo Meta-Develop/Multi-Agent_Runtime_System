@@ -1339,9 +1339,55 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
     assert_failure(
         &refused,
         1,
-        "cam-relay: a route rule sets maxUtilization without an ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n",
+        "cam-relay: a route rule sets maxUtilization without a reachable ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n",
     );
     assert_clean(&refused, &sandbox);
+
+    // An ungated seed rule shadowed by an earlier catch-all ungated rule for
+    // another model on the same provider can never execute and is rejected.
+    let shadowed_seed = sandbox.file(
+        "shadowed-seed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"*","providerId":"codex-cli","targetModel":"other-model"},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let shadowed = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            shadowed_seed.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert_failure(
+        &shadowed,
+        1,
+        "cam-relay: a route rule sets maxUtilization without a reachable ungated route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n",
+    );
+    assert_clean(&shadowed, &sandbox);
+
+    // Surrounding whitespace in `targetModel` is rejected so rule lookup and
+    // trimmed header observations cannot silently disagree.
+    let padded_model = sandbox.file(
+        "padded-model.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model ","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":" upstream-model "}]}"#,
+    );
+    let padded = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            padded_model.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert_failure(
+        &padded,
+        1,
+        "cam-relay: configuration for `router` could not be read: rule 1: invalid target model\n",
+    );
+    assert_clean(&padded, &sandbox);
 
     let gated_with_seed = sandbox.file(
         "gated-with-seed.json",
@@ -1891,6 +1937,106 @@ mod live_tests {
             0,
             "loopback HTTP upstream must never traverse an inherited proxy"
         );
+
+        let (status, log) = relay_ref.terminate("TERM");
+        assert!(status.success(), "{status:?}\n{log}");
+        assert!(!log.contains(UPSTREAM_TOKEN));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_ungated_seed_populates_quota_cache_and_unlocks_gated_rule() {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let state = Arc::clone(&state);
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).expect("upstream json");
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    state.lock().expect("lock").push((parsed, auth));
+                    let mut out = HeaderMap::new();
+                    out.insert("content-type", HeaderValue::from_static("application/json"));
+                    // 10% utilization (`(100 - 90) / 100 = 0.1 <= 0.8`), which unlocks the gated rule.
+                    out.insert(
+                        "x-ratelimit-limit-requests",
+                        HeaderValue::from_static("100"),
+                    );
+                    out.insert(
+                        "x-ratelimit-remaining-requests",
+                        HeaderValue::from_static("90"),
+                    );
+                    let body = serde_json::to_vec(&json!({
+                        "id": "chatcmpl-seed",
+                        "object": "chat.completion",
+                        "model": "upstream-model",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                    }))
+                    .expect("json");
+                    (StatusCode::OK, out, body).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let upstream = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let sandbox = Sandbox::new();
+        let seeded_rules = sandbox.file(
+            "seeded-rules.json",
+            r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8,"reasoningBudget":{"kind":"effort","effort":"high"}},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","reasoningBudget":{"kind":"effort","effort":"low"}}]}"#,
+        );
+        let (_, empty_settings) = sandbox.empty_documents();
+        let envs = routed_envs(&format!("http://{upstream}/"));
+        let mut relay = start_in_background(
+            sandbox,
+            vec![
+                "--port".into(),
+                "0".into(),
+                "--route-rules".into(),
+                path_str(&seeded_rules).to_owned(),
+                "--relay-settings".into(),
+                path_str(&empty_settings).to_owned(),
+            ],
+            envs,
+        )
+        .await;
+        let relay_ref = &mut relay.0;
+
+        let client = loopback_client();
+        let payload =
+            json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]});
+
+        // First request: cache is empty, so rule 1 (`maxUtilization: 0.8`) is
+        // skipped and ungated rule 2 (`low`) executes and seeds the cache.
+        let first = client
+            .post(relay_ref.url())
+            .json(&payload)
+            .send()
+            .await
+            .expect("first request");
+        assert_eq!(first.status(), StatusCode::OK);
+
+        // Second request: cached utilization `0.1 <= 0.8` unlocks gated rule 1 (`high`).
+        let second = client
+            .post(relay_ref.url())
+            .json(&payload)
+            .send()
+            .await
+            .expect("second request");
+        assert_eq!(second.status(), StatusCode::OK);
+
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].0["reasoning_effort"], "low");
+            assert_eq!(seen[1].0["reasoning_effort"], "high");
+        }
 
         let (status, log) = relay_ref.terminate("TERM");
         assert!(status.success(), "{status:?}\n{log}");
