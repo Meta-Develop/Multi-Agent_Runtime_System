@@ -18,7 +18,7 @@ use axum::http::header::{
     ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_TYPE, EXPECT, HOST, RETRY_AFTER, TRANSFER_ENCODING, VIA, WWW_AUTHENTICATE,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Version};
 use axum::routing::any;
 use axum::Router;
 use futures_util::stream::{self, Stream};
@@ -516,6 +516,15 @@ fn endpoint_targets_listener(
     listener_ip: IpAddr,
     listener_port: u16,
 ) -> bool {
+    endpoint_targets_listener_with_local_ips(endpoint, listener_ip, listener_port, &[])
+}
+
+fn endpoint_targets_listener_with_local_ips(
+    endpoint: &reqwest::Url,
+    listener_ip: IpAddr,
+    listener_port: u16,
+    explicit_local_ips: &[IpAddr],
+) -> bool {
     let Some(target_port) = endpoint.port_or_known_default() else {
         return false;
     };
@@ -540,12 +549,23 @@ fn endpoint_targets_listener(
     };
     let target_ip = canonical_ip(target_ip);
     if listener_ip.is_unspecified() {
-        return match listener_ip {
-            IpAddr::V4(_) => {
-                matches!(target_ip, IpAddr::V4(v4) if v4.is_loopback() || v4.is_unspecified())
-            }
-            IpAddr::V6(_) => target_ip.is_loopback() || target_ip.is_unspecified(),
+        let family_matches = match listener_ip {
+            IpAddr::V4(_) => matches!(target_ip, IpAddr::V4(_)),
+            IpAddr::V6(_) => true,
         };
+        if !family_matches {
+            return false;
+        }
+        if target_ip.is_loopback() || target_ip.is_unspecified() {
+            return true;
+        }
+        if explicit_local_ips
+            .iter()
+            .any(|ip| canonical_ip(*ip) == target_ip)
+        {
+            return true;
+        }
+        return is_local_interface_ip(target_ip);
     }
     if target_ip.is_unspecified() {
         return match target_ip {
@@ -554,6 +574,51 @@ fn endpoint_targets_listener(
         };
     }
     target_ip == listener_ip
+}
+
+#[cfg(unix)]
+fn is_local_interface_ip(target_ip: IpAddr) -> bool {
+    local_interface_ips().contains(&canonical_ip(target_ip))
+}
+
+#[cfg(unix)]
+fn local_interface_ips() -> Vec<IpAddr> {
+    let mut result = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a valid linked list pointer (or null on error)
+    // to `head`, and `freeifaddrs` frees the list before returning.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return result;
+    }
+    let mut current = head;
+    while !current.is_null() {
+        // SAFETY: `current` points to a live `ifaddrs` node owned by `head`.
+        let node = unsafe { &*current };
+        if !node.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a socket address whose family is in `sa_family`.
+            let family = i32::from(unsafe { (*node.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+                // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
+                let sin = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
+                let ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                result.push(canonical_ip(ip));
+            } else if family == libc::AF_INET6 {
+                // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout.
+                let sin6 = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in6) };
+                let ip = IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr));
+                result.push(canonical_ip(ip));
+            }
+        }
+        current = node.ifa_next;
+    }
+    // SAFETY: `head` was allocated by `getifaddrs` above.
+    unsafe { libc::freeifaddrs(head) };
+    result
+}
+
+#[cfg(not(unix))]
+fn is_local_interface_ip(target_ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((target_ip, 0)).is_ok()
 }
 
 fn parse_dialect(value: &str) -> Result<WireFormat> {
@@ -747,7 +812,7 @@ struct ServerState {
     client: reqwest::Client,
     direct_client: reqwest::Client,
     relay_auth_token: Option<Secret>,
-    via_token: String,
+    via_pseudonym: String,
 }
 
 impl ServerState {
@@ -845,7 +910,7 @@ impl RelayServer {
         let listener = TcpListener::bind((bind_address, config.port)).await?;
         let local_address = listener.local_addr()?;
         reject_self_targeting_mode(&mode, local_address.ip(), local_address.port())?;
-        let via_token = generate_via_token()?;
+        let via_pseudonym = generate_via_pseudonym()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -862,7 +927,7 @@ impl RelayServer {
             client,
             direct_client,
             relay_auth_token: config.auth_token.map(String::into_bytes).map(Secret::new),
-            via_token,
+            via_pseudonym,
         });
         let app = Router::new()
             .fallback(any(handle_request))
@@ -1060,7 +1125,7 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
     if !request_is_authorized(&state, request.headers()) {
         return unauthorized();
     }
-    if has_forwarding_loop(request.headers(), &state.via_token) {
+    if has_forwarding_loop(request.headers(), &state.via_pseudonym) {
         return json_error(StatusCode::LOOP_DETECTED, "relay forwarding loop detected");
     }
     if request.method() != Method::POST {
@@ -1137,10 +1202,11 @@ async fn handle_fixed_request(
         .body(translated.body);
     let headers = match outbound_headers(
         &parts.headers,
+        parts.version,
         state.relay_auth_token.is_some(),
         inbound.dialect,
         target,
-        &state.via_token,
+        &state.via_pseudonym,
     ) {
         Ok(headers) => headers,
         Err(_) => {
@@ -1248,7 +1314,12 @@ async fn handle_routed_request(
             Ok(endpoint) => endpoint,
             Err(error) => return translation_error(error),
         };
-        let headers = match routed_outbound_headers(&parts.headers, target, &state.via_token) {
+        let headers = match routed_outbound_headers(
+            &parts.headers,
+            parts.version,
+            target,
+            &state.via_pseudonym,
+        ) {
             Ok(headers) => headers,
             Err(_) => {
                 return json_error(
@@ -1462,10 +1533,11 @@ fn upstream_endpoint(
 
 fn outbound_headers(
     inbound: &HeaderMap,
+    inbound_version: Version,
     relay_auth_used: bool,
     inbound_dialect: WireFormat,
     target: &RelayTarget,
-    via_token: &str,
+    via_pseudonym: &str,
 ) -> Result<HeaderMap> {
     let connection_scoped = connection_scoped_headers(inbound);
     let mut outbound = HeaderMap::new();
@@ -1496,15 +1568,22 @@ fn outbound_headers(
     }
     outbound.insert(
         VIA,
-        outbound_via_header(inbound, &connection_scoped, via_token, true)?,
+        outbound_via_header(
+            inbound,
+            inbound_version,
+            &connection_scoped,
+            via_pseudonym,
+            true,
+        )?,
     );
     Ok(outbound)
 }
 
 fn routed_outbound_headers(
     inbound: &HeaderMap,
+    inbound_version: Version,
     target: &RelayTarget,
-    via_token: &str,
+    via_pseudonym: &str,
 ) -> Result<HeaderMap> {
     let connection_scoped = connection_scoped_headers(inbound);
     let mut outbound = HeaderMap::new();
@@ -1523,7 +1602,13 @@ fn routed_outbound_headers(
     }
     outbound.insert(
         VIA,
-        outbound_via_header(inbound, &connection_scoped, via_token, false)?,
+        outbound_via_header(
+            inbound,
+            inbound_version,
+            &connection_scoped,
+            via_pseudonym,
+            false,
+        )?,
     );
     if let Some(auth) = &target.auth {
         apply_upstream_auth(&mut outbound, auth)?;
@@ -1541,10 +1626,18 @@ fn reject_self_targeting_mode(
             target.targets_listener(listener_ip, listener_port)
         }
         RelayRequestMode::Fixed(None) => false,
-        RelayRequestMode::Routed(routed) => routed
-            .targets
-            .values()
-            .any(|target| target.targets_listener(listener_ip, listener_port)),
+        RelayRequestMode::Routed(routed) => {
+            let active_providers: HashSet<&str> = routed
+                .rules
+                .iter()
+                .map(|rule| rule.provider_id.as_str())
+                .collect();
+            routed
+                .targets
+                .iter()
+                .filter(|((provider_id, _), _)| active_providers.contains(provider_id.as_str()))
+                .any(|(_, target)| target.targets_listener(listener_ip, listener_port))
+        }
     };
     if self_targeted {
         return Err(relay_error(
@@ -1554,40 +1647,120 @@ fn reject_self_targeting_mode(
     Ok(())
 }
 
-fn generate_via_token() -> Result<String> {
+fn generate_via_pseudonym() -> Result<String> {
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce)
         .map_err(|_| relay_error("relay loop-guard token could not be initialized"))?;
-    let mut token = String::from("1.1 cam-relay-");
+    let mut pseudonym = String::from("cam-relay-");
     for byte in nonce {
         use std::fmt::Write;
-        let _ = write!(&mut token, "{byte:02x}");
+        let _ = write!(&mut pseudonym, "{byte:02x}");
     }
-    Ok(token)
+    Ok(pseudonym)
 }
 
-fn is_relay_via_entry(entry: &str) -> bool {
-    let Some(hex) = entry.strip_prefix("1.1 cam-relay-") else {
+fn via_received_protocol(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_09 => "0.9",
+        Version::HTTP_10 => "1.0",
+        Version::HTTP_11 => "1.1",
+        Version::HTTP_2 => "2",
+        Version::HTTP_3 => "3",
+        _ => "1.1",
+    }
+}
+
+/// Split an RFC 9110 §7.6.3 `Via` field value on commas outside nested
+/// `(...)` comments (honoring `\` quoted-pairs inside comments).
+fn split_via_entries(raw: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if depth > 0 => escaped = true,
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ',' if depth == 0 => {
+                let entry = raw[start..idx].trim();
+                if !entry.is_empty() {
+                    entries.push(entry);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        entries.push(tail);
+    }
+    entries
+}
+
+/// Extract `(received-protocol, received-by pseudonym)` from one RFC 9110
+/// §7.6.3 `Via` entry (`received-protocol RWS received-by [ RWS comment ]`).
+fn parse_via_entry(entry: &str) -> Option<(&str, &str)> {
+    let trimmed = entry.trim();
+    let proto_end = trimmed.find([' ', '\t'])?;
+    let proto = &trimmed[..proto_end];
+    if proto.is_empty() {
+        return None;
+    }
+    let rest = trimmed[proto_end..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() {
+        return None;
+    }
+    let by_end = rest.find([' ', '\t', '(']).unwrap_or(rest.len());
+    let received_by = &rest[..by_end];
+    if received_by.is_empty() {
+        return None;
+    }
+    let host_or_pseudonym = if received_by.starts_with('[') {
+        received_by
+    } else {
+        match received_by.rsplit_once(':') {
+            Some((host, port))
+                if !host.is_empty()
+                    && !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                host
+            }
+            _ => received_by,
+        }
+    };
+    Some((proto, host_or_pseudonym))
+}
+
+fn is_relay_pseudonym(pseudonym: &str) -> bool {
+    let Some(rest) = pseudonym.get(10..) else {
         return false;
     };
-    hex.len() == 32
-        && hex
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    pseudonym[..10].eq_ignore_ascii_case("cam-relay-")
+        && rest.len() == 32
+        && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn has_forwarding_loop(headers: &HeaderMap, own_via_token: &str) -> bool {
+fn has_forwarding_loop(headers: &HeaderMap, own_pseudonym: &str) -> bool {
     let mut relay_hops = 0usize;
     for value in headers.get_all(VIA) {
         let Ok(raw) = value.to_str() else {
             continue;
         };
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed == own_via_token {
+        for entry in split_via_entries(raw) {
+            let Some((_, pseudonym)) = parse_via_entry(entry) else {
+                continue;
+            };
+            if pseudonym.eq_ignore_ascii_case(own_pseudonym) {
                 return true;
             }
-            if is_relay_via_entry(trimmed) {
+            if is_relay_pseudonym(pseudonym) {
                 relay_hops = relay_hops.saturating_add(1);
                 if relay_hops >= MAX_RELAY_HOPS {
                     return true;
@@ -1600,29 +1773,34 @@ fn has_forwarding_loop(headers: &HeaderMap, own_via_token: &str) -> bool {
 
 fn outbound_via_header(
     inbound: &HeaderMap,
+    inbound_version: Version,
     connection_scoped: &HashSet<HeaderName>,
-    own_via_token: &str,
+    own_pseudonym: &str,
     preserve_non_relay_entries: bool,
 ) -> Result<HeaderValue> {
-    let via_is_connection_scoped = connection_scoped.contains(&VIA);
     let mut entries: Vec<String> = Vec::new();
-    for value in inbound.get_all(VIA) {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        for part in raw.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
+    // Honor RFC 9110 §7.6.1: when `Connection` nominates `Via`, remove all
+    // inbound `Via` entries rather than forwarding them onward.
+    if !connection_scoped.contains(&VIA) {
+        for value in inbound.get_all(VIA) {
+            let Ok(raw) = value.to_str() else {
                 continue;
-            }
-            if is_relay_via_entry(trimmed)
-                || (preserve_non_relay_entries && !via_is_connection_scoped)
-            {
-                entries.push(trimmed.to_owned());
+            };
+            for entry in split_via_entries(raw) {
+                if preserve_non_relay_entries {
+                    entries.push(entry.to_owned());
+                } else if let Some((proto, pseudonym)) = parse_via_entry(entry) {
+                    if is_relay_pseudonym(pseudonym) {
+                        entries.push(format!("{proto} {}", pseudonym.to_ascii_lowercase()));
+                    }
+                }
             }
         }
     }
-    entries.push(own_via_token.to_owned());
+    entries.push(format!(
+        "{} {own_pseudonym}",
+        via_received_protocol(inbound_version)
+    ));
     HeaderValue::from_str(&entries.join(", "))
         .map_err(|_| relay_error("relay Via header could not be constructed"))
 }
@@ -2966,16 +3144,21 @@ mod tests {
 
     #[test]
     fn connection_scoped_headers_are_stripped_before_relay_defaults() {
-        let via = "1.1 cam-relay-0123456789abcdef0123456789abcdef";
+        let pseudonym = "cam-relay-0123456789abcdef0123456789abcdef";
+        let expected_via = format!("1.1 {pseudonym}");
         let mut inbound = HeaderMap::new();
         inbound.insert(
             CONNECTION,
-            HeaderValue::from_static("Accept, Anthropic-Version"),
+            HeaderValue::from_static("Accept, Anthropic-Version, Via"),
         );
         inbound.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         inbound.insert(
             HeaderName::from_static("anthropic-version"),
             HeaderValue::from_static("2024-01-01"),
+        );
+        inbound.insert(
+            VIA,
+            HeaderValue::from_static("1.1 cam-relay-fedcba9876543210fedcba9876543210"),
         );
         inbound.insert(
             HeaderName::from_static("proxy-connection"),
@@ -2997,7 +3180,8 @@ mod tests {
                 )
                 .expect("with auth");
 
-        let out = routed_outbound_headers(&inbound, &anthropic_target, via).expect("routed");
+        let out = routed_outbound_headers(&inbound, Version::HTTP_11, &anthropic_target, pseudonym)
+            .expect("routed");
         assert!(
             out.get(ACCEPT).is_none(),
             "connection-scoped Accept must be stripped: {out:?}"
@@ -3011,19 +3195,60 @@ mod tests {
             out.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
             Some("application/json")
         );
-        assert_eq!(out.get(VIA).and_then(|v| v.to_str().ok()), Some(via));
+        // `Connection: Via` drops the inbound relay Via entry and emits only our own hop.
+        assert_eq!(
+            out.get(VIA).and_then(|v| v.to_str().ok()),
+            Some(expected_via.as_str())
+        );
+
+        // Actual inbound HTTP/1.0 version is reflected in emitted `Via`.
+        let out_http10 = routed_outbound_headers(
+            &HeaderMap::new(),
+            Version::HTTP_10,
+            &anthropic_target,
+            pseudonym,
+        )
+        .expect("http10 routed");
+        assert_eq!(
+            out_http10.get(VIA).and_then(|v| v.to_str().ok()),
+            Some(format!("1.0 {pseudonym}").as_str())
+        );
+
+        // RFC 9110 §7.6.3 `Via` parsing matches our pseudonym across protocol
+        // formatting, whitespace, comments with commas, port suffixes, and case.
+        let mut formatted_via = HeaderMap::new();
+        formatted_via.insert(
+            VIA,
+            HeaderValue::from_static(
+                "HTTP/1.1  other-proxy (a, b), 1.0\tCAM-RELAY-0123456789ABCDEF0123456789ABCDEF:8787 (hop, note)",
+            ),
+        );
+        assert!(has_forwarding_loop(&formatted_via, pseudonym));
+
+        let mut max_hops_via = HeaderMap::new();
+        let hops = (0..MAX_RELAY_HOPS)
+            .map(|i| format!("HTTP/1.0  cam-relay-{i:032x}:8080 (hop {i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        max_hops_via.insert(VIA, HeaderValue::from_str(&hops).expect("via"));
+        assert!(has_forwarding_loop(&max_hops_via, pseudonym));
 
         let fixed_out = outbound_headers(
             &inbound,
+            Version::HTTP_11,
             false,
             WireFormat::AnthropicMessages,
             &anthropic_target,
-            via,
+            pseudonym,
         )
         .expect("fixed headers");
         assert!(fixed_out.get("proxy-connection").is_none());
         assert!(fixed_out.get("proxy-authentication-info").is_none());
         assert!(fixed_out.get(ACCEPT).is_none());
+        assert_eq!(
+            fixed_out.get(VIA).and_then(|v| v.to_str().ok()),
+            Some(expected_via.as_str())
+        );
 
         let mut upstream_resp = HeaderMap::new();
         upstream_resp.insert(
@@ -3089,6 +3314,121 @@ mod tests {
                 .expect("target");
         assert!(wildcard_target.targets_listener(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787));
         assert!(wildcard_target.targets_listener(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8787));
+
+        // Wildcard binds must catch same-port HTTPS targets using a local
+        // non-loopback interface IP while still allowing remote hosts on the
+        // same port.
+        let local_lan = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let remote_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+        let lan_url = reqwest::Url::parse("https://192.0.2.10:8787/").expect("lan url");
+        let remote_url = reqwest::Url::parse("https://203.0.113.5:8787/").expect("remote url");
+        assert!(endpoint_targets_listener_with_local_ips(
+            &lan_url,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            8787,
+            &[local_lan],
+        ));
+        assert!(endpoint_targets_listener_with_local_ips(
+            &lan_url,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            8787,
+            &[local_lan],
+        ));
+        assert!(!endpoint_targets_listener_with_local_ips(
+            &remote_url,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            8787,
+            &[local_lan],
+        ));
+        assert!(!endpoint_targets_listener_with_local_ips(
+            &lan_url,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            8788,
+            &[local_lan],
+        ));
+        assert_ne!(local_lan, remote_ip);
+
+        // Extra unused targets in `start_routed` remain inert even if they
+        // happen to point to the listener address/port, whereas a referenced
+        // provider targeting the listener is refused.
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.expect("probe");
+        let chosen_port = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+        let active_target = RoutedRelayTarget::new(
+            "codex-cli",
+            "acct-1",
+            RelayTarget::new("http://127.0.0.1:9/", WireFormat::OpenAiChatCompletions)
+                .expect("active target"),
+        )
+        .expect("routed active");
+        let unused_self_target = RoutedRelayTarget::new(
+            "unused-provider",
+            "acct-unused",
+            RelayTarget::new(
+                &format!("http://127.0.0.1:{chosen_port}/"),
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("unused self target"),
+        )
+        .expect("routed unused");
+        let cache = Arc::new(ObservedQuotaCache::new());
+        let with_unused = RelayServer::start_routed_with_settings(
+            RelayConfig {
+                bind_address: "127.0.0.1".to_owned(),
+                port: chosen_port,
+                auth_token: None,
+            },
+            vec![RouteRule {
+                match_model: "gpt-*".to_owned(),
+                provider_id: "codex-cli".to_owned(),
+                target_model: "gpt-5".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            }],
+            RelaySettings::default(),
+            vec![active_target, unused_self_target],
+            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+            Arc::clone(&cache),
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("unused target pointing at listener must remain inert");
+        with_unused.stop().await.expect("stop with_unused");
+
+        let used_self_target = RoutedRelayTarget::new(
+            "codex-cli",
+            "acct-1",
+            RelayTarget::new(
+                &format!("http://127.0.0.1:{chosen_port}/"),
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("used self target"),
+        )
+        .expect("routed used");
+        assert!(
+            RelayServer::start_routed_with_settings(
+                RelayConfig {
+                    bind_address: "127.0.0.1".to_owned(),
+                    port: chosen_port,
+                    auth_token: None,
+                },
+                vec![RouteRule {
+                    match_model: "gpt-*".to_owned(),
+                    provider_id: "codex-cli".to_owned(),
+                    target_model: "gpt-5".to_owned(),
+                    max_utilization: None,
+                    reasoning_budget: None,
+                }],
+                RelaySettings::default(),
+                vec![used_self_target],
+                Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+                cache,
+                Arc::new(CoreTranslator),
+            )
+            .await
+            .is_err(),
+            "referenced self-targeting provider must be refused"
+        );
 
         let relay_port_cell: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
         let proxy_port_cell = Arc::clone(&relay_port_cell);
@@ -3392,7 +3732,8 @@ mod tests {
             HeaderValue::from_static("FAKE-custom-secret"),
         );
 
-        let via = "1.1 cam-relay-0123456789abcdef0123456789abcdef";
+        let pseudonym = "cam-relay-0123456789abcdef0123456789abcdef";
+        let expected_via = format!("1.1 {pseudonym}");
         inbound.insert(VIA, HeaderValue::from_static("1.1 fake-inbound-proxy"));
 
         let openai_target =
@@ -3407,7 +3748,8 @@ mod tests {
                 )
                 .expect("with auth");
         let openai_out =
-            routed_outbound_headers(&inbound, &openai_target, via).expect("openai headers");
+            routed_outbound_headers(&inbound, Version::HTTP_11, &openai_target, pseudonym)
+                .expect("openai headers");
         assert_eq!(
             openai_out.get(ACCEPT).and_then(|v| v.to_str().ok()),
             Some("text/event-stream")
@@ -3420,7 +3762,10 @@ mod tests {
             openai_out.get("api-key").and_then(|v| v.to_str().ok()),
             Some("FAKE-target-azure-key")
         );
-        assert_eq!(openai_out.get(VIA).and_then(|v| v.to_str().ok()), Some(via));
+        assert_eq!(
+            openai_out.get(VIA).and_then(|v| v.to_str().ok()),
+            Some(expected_via.as_str())
+        );
         assert_eq!(openai_out.len(), 4, "unexpected headers: {openai_out:?}");
 
         let anthropic_target =
@@ -3435,7 +3780,8 @@ mod tests {
                 )
                 .expect("with auth");
         let anthropic_out =
-            routed_outbound_headers(&inbound, &anthropic_target, via).expect("anthropic headers");
+            routed_outbound_headers(&inbound, Version::HTTP_11, &anthropic_target, pseudonym)
+                .expect("anthropic headers");
         assert_eq!(
             anthropic_out
                 .get("anthropic-version")
@@ -3448,7 +3794,7 @@ mod tests {
         );
         assert_eq!(
             anthropic_out.get(VIA).and_then(|v| v.to_str().ok()),
-            Some(via)
+            Some(expected_via.as_str())
         );
         assert!(anthropic_out.get("api-key").is_none());
         assert_eq!(
@@ -3457,9 +3803,13 @@ mod tests {
             "unexpected headers: {anthropic_out:?}"
         );
 
-        let default_version_out =
-            routed_outbound_headers(&HeaderMap::new(), &anthropic_target, via)
-                .expect("default version");
+        let default_version_out = routed_outbound_headers(
+            &HeaderMap::new(),
+            Version::HTTP_11,
+            &anthropic_target,
+            pseudonym,
+        )
+        .expect("default version");
         assert_eq!(
             default_version_out
                 .get("anthropic-version")

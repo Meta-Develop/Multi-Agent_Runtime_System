@@ -1740,6 +1740,62 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
         "{allowed_partial_blocker:?}"
     );
     assert_clean(&allowed_partial_blocker, &sandbox);
+
+    // Skipped fallback: when image providers A and B each have distinct seeds,
+    // ordering `[A unforwardable, B unforwardable, B forwardable, A gated]` on
+    // one work model requires BOTH A and B to be throttled to pass the first
+    // two rules, so `select_next` skips B's forwardable rule in-memory without
+    // advancing the clock and A's gated rule remains unreachable.
+    let two_image_envs = vec![
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_DIALECT".to_owned(),
+            "openai-images-generations".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_ACCOUNT_ID".to_owned(),
+            "acct-img-a".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_DIALECT".to_owned(),
+            "openai-images-generations".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_ACCOUNT_ID".to_owned(),
+            "acct-img-b".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ];
+    let skipped_fallback = sandbox.file(
+        "skipped-fallback-unreachable.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"seed-a","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"seed-b","providerId":"claude-code","targetModel":"gpt-image-1"},{"matchModel":"work","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"work","providerId":"claude-code","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"work","providerId":"claude-code","targetModel":"gpt-image-1"},{"matchModel":"work","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8}]}"#,
+    );
+    let refused_skipped_fallback = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            skipped_fallback.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&two_image_envs),
+    );
+    assert_failure(&refused_skipped_fallback, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_skipped_fallback, &sandbox);
     blocked_overlap_envs.clear();
 }
 
