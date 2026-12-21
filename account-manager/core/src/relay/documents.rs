@@ -490,7 +490,6 @@ fn forbidden_document_roots_with(
         roots.push(config.join("cursor"));
     }
     for env_name in [
-        "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "GROK_HOME",
@@ -503,6 +502,18 @@ fn forbidden_document_roots_with(
             if !value.is_empty() {
                 roots.push(PathBuf::from(value));
             }
+        }
+    }
+    let base_cwd = cwd.unwrap_or_else(|| Path::new(""));
+    // `CodexCliAdapter` treats an empty `CODEX_HOME=""` as present and resolves
+    // `auth.json` and `config.toml` directly under `cwd`. Protect those active
+    // files without blocking unrelated relay documents in `cwd`.
+    if let Some(value) = env_lookup("CODEX_HOME") {
+        if value.is_empty() {
+            roots.push(base_cwd.join("auth.json"));
+            roots.push(base_cwd.join("config.toml"));
+        } else {
+            roots.push(PathBuf::from(value));
         }
     }
     if let Some(value) = env_lookup("XDG_CONFIG_HOME") {
@@ -520,7 +531,6 @@ fn forbidden_document_roots_with(
     // defaults, explicit overrides, and derived sibling `system-defaults.json`
     // (including when `GEMINI_CLI_SYSTEM_SETTINGS_PATH` is explicitly empty)
     // are all refused without blocking unrelated files in `cwd`.
-    let base_cwd = cwd.unwrap_or_else(|| Path::new(""));
     let (default_system, default_system_defaults) =
         providers::gemini_cli::resolve_system_settings_paths(base_cwd, None, None);
     roots.push(default_system);
@@ -788,6 +798,38 @@ mod tests {
         assert!(!matches_any_forbidden_root(
             &fs::canonicalize(&cwd_rules).expect("canonicalize"),
             empty_override_roots,
+        ));
+
+        // Explicitly empty `CODEX_HOME=""` causes Codex CLI to resolve
+        // `<cwd>/auth.json` and `<cwd>/config.toml`: refuse both while still
+        // allowing unrelated relay documents in `<cwd>`.
+        let cwd_codex_auth = write(dir.path(), "auth.json", r#"{"schemaVersion":1,"rules":[]}"#);
+        let cwd_codex_config = write(
+            dir.path(),
+            "config.toml",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let empty_codex_roots = forbidden_document_roots_with(
+            Some(&data_dir),
+            Some(&home_dir),
+            Some(&config_dir),
+            Some(dir.path()),
+            |name| match name {
+                "CODEX_HOME" => Some(OsString::new()),
+                _ => None,
+            },
+        );
+        assert!(matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_codex_auth).expect("canonicalize"),
+            empty_codex_roots.clone(),
+        ));
+        assert!(matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_codex_config).expect("canonicalize"),
+            empty_codex_roots.clone(),
+        ));
+        assert!(!matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_rules).expect("canonicalize"),
+            empty_codex_roots,
         ));
 
         for file in &allowed_files {
