@@ -171,7 +171,7 @@ impl RouterState {
                 rule_index,
                 provider_id: rule.provider_id.clone(),
                 account_id: account.account_id.clone(),
-                target_model: rule.target_model.clone(),
+                target_model: rule.target_model.trim().to_owned(),
                 quota_resets_at: quota.and_then(|quota| quota.resets_at),
                 reasoning_budget: rule.reasoning_budget.clone(),
             });
