@@ -33,7 +33,7 @@ class ScratchTests(unittest.TestCase):
             self.addCleanup(stub.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name).resolve()
         self.path = self.base / 'cargo-scratch.vhdx'
         self.config = SCRATCH.configuration(str(self.path), 'ExampleLinux', 4)
         self.paths = SCRATCH.sidecars(self.config)
