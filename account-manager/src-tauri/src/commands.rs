@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::model::{
     Account, AccountListError, AccountListErrorKind, AccountListOutcome, AuthKind,
     ProviderAccountList, ProviderDescriptor, ProviderQuotaList, QuotaListError, QuotaListErrorKind,
-    QuotaListOutcome, QuotaSnapshot, RelayStatus, RouteRule, StoredAccountMetadata,
+    QuotaListOutcome, QuotaSnapshot, RelaySettings, RelayStatus, RouteRule, StoredAccountMetadata,
     StoredAccountState,
 };
 use crate::orca_accounts_commands;
@@ -27,6 +27,7 @@ use crate::relay;
 use crate::router::{self, RouteError, RouteRuleField};
 use crate::storage;
 use crate::workbench_commands;
+use coding_agent_manager_core::quota_cache;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
 use crate::authority_client;
@@ -49,12 +50,21 @@ const API_KEY_ONLY_LISTING: &[&str] = &[];
 
 const ROUTE_RULES_SCHEMA_VERSION: u32 = 1;
 const ROUTE_RULES_FILE: &str = "route-rules.json";
+const RELAY_SETTINGS_SCHEMA_VERSION: u32 = 1;
+const RELAY_SETTINGS_FILE: &str = "relay-settings.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RouteRulesDocument {
     schema_version: u32,
     rules: Vec<RouteRule>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RelaySettingsDocument {
+    schema_version: u32,
+    settings: RelaySettings,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +168,7 @@ fn remote_account_rows(
                 is_stored: true,
                 is_incomplete: !complete,
                 expires_at: None,
+                account_incarnation: Some(record.account_incarnation),
             }
         })
         .collect())
@@ -332,70 +343,403 @@ fn add_account_with_authority(
 
 /// Make `account_id` the account `provider_id`'s tool will use on its next start.
 ///
-/// Account ids are per-provider. The caller must name the adapter; scanning
-/// every adapter for an id is both wasteful and ambiguous.
+/// Account ids are per-provider. `expected_incarnation` carries the exact
+/// incarnation or `legacy:<sha256>` identity token shown in the UI confirmation
+/// so a replacement occupying the same slot cannot be enrolled or selected under
+/// a stale confirmation.
 #[tauri::command]
-pub async fn activate_account(provider_id: String, account_id: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || activate_account_blocking(provider_id, account_id))
-        .await
-        .expect("activate_account worker")
+pub async fn activate_account(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        activate_account_blocking(provider_id, account_id, expected_incarnation)
+    })
+    .await
+    .expect("activate_account worker")
 }
 
-fn activate_account_blocking(provider_id: String, account_id: String) -> Result<()> {
+fn activate_account_blocking(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
     let adapter = adapter_for(&provider_id)?;
     let authority = account_authority()?;
-    activate_account_with_authority(adapter.as_ref(), &authority, &account_id)
+    activate_account_with_authority(
+        adapter.as_ref(),
+        &authority,
+        &account_id,
+        expected_incarnation.as_deref(),
+    )
 }
 
 fn activate_account_with_authority(
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
     account_id: &str,
+    expected_incarnation: Option<&str>,
 ) -> Result<()> {
+    let expected = match expected_incarnation {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     if matches!(authority, AccountAuthority::Remote(_)) {
-        return select_launch_account(authority, adapter, account_id);
+        return select_launch_account(authority, adapter, account_id, expected);
     }
     match adapter.activation_mechanism() {
         ActivationMechanism::ToolConfiguration => adapter.activate_account(account_id),
         ActivationMechanism::LaunchEnvironment => {
-            select_launch_account(authority, adapter, account_id)
+            if adapter.managed_account_plan().is_none()
+                && adapter.managed_account_plan_for(AuthKind::OAuth).is_some()
+            {
+                let Some(confirmed) = expected else {
+                    return Err(Error::StaleAccount {
+                        account_id: account_id.to_owned(),
+                    });
+                };
+                if confirmed.starts_with("legacy:") {
+                    let registry = authority.in_process_registry()?;
+                    let enrolled_incarnation =
+                        enroll_legacy_oauth_slot_fenced(registry, adapter, account_id, confirmed)?;
+                    return select_launch_account(
+                        authority,
+                        adapter,
+                        account_id,
+                        Some(&enrolled_incarnation),
+                    );
+                }
+                return select_launch_account(authority, adapter, account_id, Some(confirmed));
+            }
+            select_launch_account(authority, adapter, account_id, expected)
         }
+    }
+}
+
+/// Explicitly enroll a pre-existing complete disk-only OAuth slot (for hybrid
+/// adapters such as Claude Code or Codex CLI) into `StoredAccountRegistry`
+/// atomically under the registry write lock, verifying the confirmed
+/// `legacy:<sha256>` identity token before enrollment and returning the newly
+/// created registered incarnation so selection commits against that exact row.
+fn enroll_legacy_oauth_slot_fenced(
+    registry: &crate::account_authority::StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    account_id: &str,
+    expected_legacy_token: &str,
+) -> Result<String> {
+    let data_dir = registry
+        .metadata_path()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| Error::ConfigWrite {
+            provider: adapter.id().to_owned(),
+            reason: "account authority directory is unavailable".to_owned(),
+        })?;
+    let credential_files: &[&str] = match adapter.id() {
+        "codex-cli" => &["auth.json"],
+        "claude-code" => &[".credentials.json", ".claude.json"],
+        _ => &[],
+    };
+    let enrolled = registry.enroll_complete_under_lock(
+        adapter.id(),
+        account_id,
+        AuthKind::OAuth,
+        crate::model::StoredAccountMaterial::VendorHome,
+        |registered| {
+            ensure_no_registered_path_alias(registry, registered, adapter.id(), account_id)?;
+            let slot_dir = providers::managed_account_dir(data_dir, adapter.id(), account_id);
+            let current_token = providers::legacy_slot_identity_token(&slot_dir, credential_files);
+            if current_token.as_deref() != Some(expected_legacy_token) {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            let Some(legacy) = adapter.list_accounts()?.into_iter().find(|account| {
+                account.id == account_id
+                    && account.is_stored
+                    && !account.is_incomplete
+                    && account.auth_kind == AuthKind::OAuth
+                    && account.account_incarnation.as_deref() == Some(expected_legacy_token)
+            }) else {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            };
+            let candidate = crate::model::StoredAccountMetadata {
+                id: account_id.to_owned(),
+                provider_id: adapter.id().to_owned(),
+                label: legacy.label.clone(),
+                auth_kind: AuthKind::OAuth,
+                state: crate::model::StoredAccountState::Complete,
+                material: crate::model::StoredAccountMaterial::VendorHome,
+                is_selected: false,
+                account_incarnation: "legacy-probe".to_owned(),
+            };
+            // Validate structural OAuth material and safe path while holding the registry lock.
+            adapter.validate_legacy_oauth_enrollment(account_id)?;
+            let _ = adapter.launch_spec(&candidate)?;
+            Ok(Some(legacy.label))
+        },
+    )?;
+    enrolled.ok_or_else(|| Error::StaleAccount {
+        account_id: account_id.to_owned(),
+    })
+}
+
+/// Refuse legacy fallback when `account_id` aliases a registered account under
+/// case-insensitive or Unicode-folding filesystems (such as macOS APFS or Windows NTFS).
+fn ensure_no_registered_path_alias(
+    registry: &crate::account_authority::StoredAccountRegistry,
+    registered: &[crate::model::StoredAccountMetadata],
+    provider_id: &str,
+    account_id: &str,
+) -> Result<()> {
+    let provider_accounts: Vec<&crate::model::StoredAccountMetadata> = registered
+        .iter()
+        .filter(|account| account.provider_id == provider_id)
+        .collect();
+    if provider_accounts
+        .iter()
+        .any(|existing| existing.id.eq_ignore_ascii_case(account_id))
+    {
+        return Err(Error::ConfigWrite {
+            provider: provider_id.to_owned(),
+            reason: "account id differs only by letter case from a registered account; use the exact registered id".to_owned(),
+        });
+    }
+    if let Some(data_dir) = registry.metadata_path().parent() {
+        let candidate_dir = data_dir.join("accounts").join(provider_id).join(account_id);
+        for existing in provider_accounts {
+            let existing_dir = data_dir
+                .join("accounts")
+                .join(provider_id)
+                .join(&existing.id);
+            if directories_refer_to_same_inode(&candidate_dir, &existing_dir).map_err(|error| {
+                Error::ConfigWrite {
+                    provider: provider_id.to_owned(),
+                    reason: format!(
+                        "could not verify backing directory uniqueness ({})",
+                        error.kind()
+                    ),
+                }
+            })? {
+                return Err(Error::ConfigWrite {
+                    provider: provider_id.to_owned(),
+                    reason: "account path aliases a registered account directory; use the exact registered id".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn metadata_if_exists(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn canonicalize_if_exists(path: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::canonicalize(path) {
+        Ok(canon) => Ok(Some(canon)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn directories_refer_to_same_inode(left: &Path, right: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Inspect both paths independently (following symlinks via `fs::metadata`)
+        // so a missing path on one side never hides a permission or symlink-loop
+        // error on the other side.
+        let left_meta = metadata_if_exists(left)?;
+        let right_meta = metadata_if_exists(right)?;
+        Ok(match (left_meta, right_meta) {
+            (Some(l), Some(r)) => l.dev() == r.dev() && l.ino() == r.ino(),
+            _ => false,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let left_canon = canonicalize_if_exists(left)?;
+        let right_canon = canonicalize_if_exists(right)?;
+        Ok(match (left_canon, right_canon) {
+            (Some(l), Some(r)) => l == r,
+            _ => false,
+        })
     }
 }
 
 /// Forget a stored account. Core-managed deletion clears selection first,
 /// deletes credential-store material when present, and retains vendor homes.
+///
+/// `expected_incarnation` carries the authority incarnation shown in the UI
+/// confirmation so stale confirmations cannot delete a replacement account.
 #[tauri::command]
-pub async fn delete_account(provider_id: String, account_id: String) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || delete_account_blocking(provider_id, account_id))
-        .await
-        .expect("delete_account worker")
+pub async fn delete_account(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_account_blocking(provider_id, account_id, expected_incarnation)
+    })
+    .await
+    .expect("delete_account worker")
 }
 
-fn delete_account_blocking(provider_id: String, account_id: String) -> Result<()> {
+fn delete_account_blocking(
+    provider_id: String,
+    account_id: String,
+    expected_incarnation: Option<String>,
+) -> Result<()> {
     let adapter = adapter_for(&provider_id)?;
     let authority = account_authority()?;
-    delete_account_with_authority(&provider_id, &account_id, adapter.as_ref(), &authority)
+    delete_account_with_authority(
+        &provider_id,
+        &account_id,
+        expected_incarnation.as_deref(),
+        adapter.as_ref(),
+        &authority,
+    )
 }
 
 fn delete_account_with_authority(
     provider_id: &str,
     account_id: &str,
+    expected_incarnation: Option<&str>,
     adapter: &dyn ProviderAdapter,
     authority: &AccountAuthority,
 ) -> Result<()> {
     if matches!(authority, AccountAuthority::Remote(_)) {
         return Err(Error::NotImplemented("remote delete_account"));
     }
-    if adapter.managed_account_plan().is_none() {
+    let supports_managed = adapter.managed_account_plan().is_some()
+        || adapter.managed_account_plan_for(AuthKind::OAuth).is_some()
+        || adapter.managed_account_plan_for(AuthKind::ApiKey).is_some();
+    if !supports_managed {
         return adapter.delete_account(account_id);
     }
     let registry = authority.in_process_registry()?;
-    let account = registry.account(provider_id, account_id)?;
-    let store = (account.material == crate::model::StoredAccountMaterial::CredentialStore)
-        .then(storage::default_store)
-        .transpose()?;
-    providers::delete_managed_account(registry, adapter, account_id, store.as_deref())
+    if adapter.managed_account_plan().is_some() {
+        let Some(expected) = expected_incarnation else {
+            return Err(Error::StaleAccount {
+                account_id: account_id.to_owned(),
+            });
+        };
+        let deleted_incarnation = providers::delete_managed_account_fenced(
+            registry,
+            adapter,
+            account_id,
+            Some(expected),
+            storage::default_store,
+        )?;
+        quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
+            provider_id,
+            account_id,
+            Some(&deleted_incarnation),
+        );
+        return Ok(());
+    }
+    // Hybrid adapters (Codex / Claude) list managed directories on disk while
+    // participating in `StoredAccountRegistry` selection and `SelectedUseLease`
+    // protection. Every confirmation must carry the exact identity token from the
+    // listing: either a registered incarnation or a `legacy:<sha256>` filesystem
+    // identity token for unregistered legacy slots. Missing or mismatched tokens
+    // always fail closed with `Error::StaleAccount`.
+    let Some(expected) = expected_incarnation
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(Error::StaleAccount {
+            account_id: account_id.to_owned(),
+        });
+    };
+    if expected.starts_with("legacy:") {
+        let data_dir = registry
+            .metadata_path()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| Error::ConfigWrite {
+                provider: provider_id.to_owned(),
+                reason: "account authority directory is unavailable".to_owned(),
+            })?;
+        let credential_files: &[&str] = match provider_id {
+            "codex-cli" => &["auth.json"],
+            "claude-code" => &[".credentials.json", ".claude.json"],
+            _ => &[],
+        };
+        registry.with_registry_lock(|registered| {
+            if registered
+                .iter()
+                .any(|account| account.provider_id == provider_id && account.id == account_id)
+            {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            ensure_no_registered_path_alias(registry, registered, provider_id, account_id)?;
+            let slot_dir = providers::managed_account_dir(data_dir, provider_id, account_id);
+            let current_token = providers::legacy_slot_identity_token(&slot_dir, credential_files);
+            if current_token.as_deref() != Some(expected) {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_owned(),
+                });
+            }
+            adapter.delete_account(account_id)
+        })?;
+        // Unregistered legacy disk slots never persist observations under
+        // `account_incarnation: None` in `ObservedQuotaCache`; that namespace is
+        // reserved for explicit runtime relay targets and must not be evicted here.
+        return Ok(());
+    }
+    let deleted_incarnation = registry.delete_hybrid_under_lock(
+        provider_id,
+        account_id,
+        Some(expected),
+        |account| {
+            if account.material == crate::model::StoredAccountMaterial::VendorHome {
+                adapter.validate_stored_account_delete(account)?;
+            }
+            Ok(())
+        },
+        |account| {
+            if account.material == crate::model::StoredAccountMaterial::CredentialStore {
+                let store = storage::default_store()?;
+                store.delete(&crate::storage::SecretRef::for_account(
+                    provider_id,
+                    account_id,
+                ))?;
+            } else {
+                match adapter.delete_account(account_id) {
+                    Ok(()) | Err(Error::UnknownAccount(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        },
+    )?;
+    quota_cache::global_observed_quota_cache().invalidate_account_incarnation(
+        provider_id,
+        account_id,
+        Some(&deleted_incarnation),
+    );
+    Ok(())
 }
 
 /// Start a provider tool with the environment of its selected stored account.
@@ -406,12 +750,18 @@ fn delete_account_with_authority(
 #[tauri::command]
 pub async fn launch_provider(
     provider_id: String,
+    expected_incarnation: Option<String>,
     service: tauri::State<'_, ManagedLaunchService>,
 ) -> Result<DesktopLaunch> {
     let service = service.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || service.start(adapter_for(&provider_id)?.as_ref()))
-        .await
-        .expect("launch_provider worker")
+    tauri::async_runtime::spawn_blocking(move || {
+        service.start_fenced(
+            adapter_for(&provider_id)?.as_ref(),
+            expected_incarnation.as_deref(),
+        )
+    })
+    .await
+    .expect("launch_provider worker")
 }
 
 /// Refresh only a launch reference issued by this desktop process.
@@ -455,7 +805,9 @@ fn collect_quota_listings() -> Vec<ProviderQuotaList> {
     providers::registry()
         .iter()
         .map(|adapter| match &authority {
-            Ok(AccountAuthority::InProcess(_)) => quota_listing_for(adapter.as_ref()),
+            Ok(AccountAuthority::InProcess(registry)) => {
+                quota_listing_for(adapter.as_ref(), registry)
+            }
             // There is no unbound remote quota operation. Do not substitute the
             // Windows user's ambient provider account for the Linux selection.
             Ok(AccountAuthority::Remote(_)) => {
@@ -466,14 +818,263 @@ fn collect_quota_listings() -> Vec<ProviderQuotaList> {
         .collect()
 }
 
-fn quota_listing_for(adapter: &dyn ProviderAdapter) -> ProviderQuotaList {
-    quota_listing_from_results(adapter.id(), adapter.quota(), adapter.plan_label())
+fn quota_listing_for(
+    adapter: &dyn ProviderAdapter,
+    registry: &crate::account_authority::StoredAccountRegistry,
+) -> ProviderQuotaList {
+    quota_listing_for_with_cache(
+        adapter,
+        registry,
+        quota_cache::global_observed_quota_cache().as_ref(),
+        None,
+    )
+}
+
+fn quota_listing_for_with_cache(
+    adapter: &dyn ProviderAdapter,
+    registry: &crate::account_authority::StoredAccountRegistry,
+    cache: &quota_cache::ObservedQuotaCache,
+    codex_override: Option<&CodexCliAdapter>,
+) -> ProviderQuotaList {
+    let snapshot = match registry.acquire_quota_observation_snapshot(adapter.id()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return failed_quota_listing(adapter.id(), quota_list_error(&error)),
+    };
+    let selected = snapshot.selected.as_ref().map(|(account, _lease)| account);
+    let selected_incarnation = selected.map(|account| account.account_incarnation.as_str());
+    let mut live_incarnations_for_cache = snapshot.live_incarnations.clone();
+
+    let mut observed_override: Option<Vec<QuotaSnapshot>> = None;
+    let (primary_snapshots, plan_label, ambient_owner) = if adapter.id() == "codex-cli" {
+        let owned_codex_adapter = if codex_override.is_none() {
+            registry
+                .metadata_path()
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(CodexCliAdapter::for_authority_root)
+        } else {
+            None
+        };
+        let codex_adapter = codex_override.or(owned_codex_adapter.as_ref());
+        let unselected_accounts: Vec<&crate::model::StoredAccountMetadata> = snapshot
+            .complete_accounts
+            .iter()
+            .filter(|account| {
+                !selected.is_some_and(|sel| {
+                    sel.id == account.id && sel.account_incarnation == account.account_incarnation
+                })
+            })
+            .collect();
+        let unselected_pairs: Vec<(String, String)> = unselected_accounts
+            .iter()
+            .map(|account| (account.id.clone(), account.account_incarnation.clone()))
+            .collect();
+
+        match selected {
+            Some(account) => {
+                let probe_result = match codex_adapter {
+                    Some(codex) => codex.quota_and_plan_for_account_verified(account, None),
+                    None => Ok(providers::codex_cli::ManagedQuotaObservation::Unverified),
+                };
+                match probe_result {
+                    Ok(providers::codex_cli::ManagedQuotaObservation::Verified {
+                        snapshots,
+                        plan_label,
+                        auth_fingerprint,
+                    }) => {
+                        // Commit the verified observation, revalidate every unselected
+                        // complete Codex account, and read the IPC snapshot set inside
+                        // one cache lock so concurrent rotations can never mix windows
+                        // or pair a predecessor plan label with replacement snapshots.
+                        let (outcome, observed_ipc) = cache.commit_verified_and_read_provider_ipc(
+                            adapter.id(),
+                            Some(quota_cache::SelectedCredentialCommit {
+                                account_id: &account.id,
+                                account_incarnation: &account.account_incarnation,
+                                expected_fingerprint: auth_fingerprint,
+                                snapshots,
+                            }),
+                            None,
+                            &unselected_pairs,
+                            &mut live_incarnations_for_cache,
+                            || {
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(account).ok().flatten()
+                                })
+                            },
+                            |id, inc| {
+                                let meta = unselected_accounts.iter().find(|acct| {
+                                    acct.id == id && acct.account_incarnation == inc
+                                })?;
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(meta).ok().flatten()
+                                })
+                            },
+                        );
+                        observed_override = Some(observed_ipc);
+                        match outcome {
+                            Some(quota_cache::VerifiedCredentialCommit::Recorded) => {
+                                (Ok(Vec::new()), Ok(plan_label), None)
+                            }
+                            _ => (Ok(Vec::new()), Ok(None), None),
+                        }
+                    }
+                    Ok(providers::codex_cli::ManagedQuotaObservation::Unverified) => {
+                        let (_, observed_ipc) = cache.commit_verified_and_read_provider_ipc(
+                            adapter.id(),
+                            None,
+                            Some((&account.id, &account.account_incarnation)),
+                            &unselected_pairs,
+                            &mut live_incarnations_for_cache,
+                            || None,
+                            |id, inc| {
+                                let meta = unselected_accounts.iter().find(|acct| {
+                                    acct.id == id && acct.account_incarnation == inc
+                                })?;
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(meta).ok().flatten()
+                                })
+                            },
+                        );
+                        observed_override = Some(observed_ipc);
+                        (Ok(Vec::new()), Ok(None), None)
+                    }
+                    Err(error) => {
+                        cache.invalidate_account_incarnation(
+                            adapter.id(),
+                            &account.id,
+                            Some(&account.account_incarnation),
+                        );
+                        return failed_quota_listing(adapter.id(), quota_list_error(&error));
+                    }
+                }
+            }
+            None => {
+                let obs = match codex_override {
+                    Some(custom) => custom.quota_and_plan_with_owner(),
+                    None => CodexCliAdapter::default().quota_and_plan_with_owner(),
+                };
+                match obs {
+                    Ok(observation) => {
+                        let (_, observed_ipc) = cache.commit_verified_and_read_provider_ipc(
+                            adapter.id(),
+                            None,
+                            None,
+                            &unselected_pairs,
+                            &mut live_incarnations_for_cache,
+                            || None,
+                            |id, inc| {
+                                let meta = unselected_accounts.iter().find(|acct| {
+                                    acct.id == id && acct.account_incarnation == inc
+                                })?;
+                                codex_adapter.and_then(|codex| {
+                                    codex.managed_auth_fingerprint(meta).ok().flatten()
+                                })
+                            },
+                        );
+                        observed_override = Some(observed_ipc);
+                        (
+                            Ok(observation.snapshots),
+                            Ok(observation.plan_label),
+                            observation.owner,
+                        )
+                    }
+                    Err(error) => {
+                        return failed_quota_listing(adapter.id(), quota_list_error(&error));
+                    }
+                }
+            }
+        }
+    } else if let Some(account) = selected {
+        (
+            adapter.quota_for_account(account),
+            adapter.plan_label_for_account(account),
+            None,
+        )
+    } else {
+        let snapshots = adapter.quota();
+        let (plan, owner) = match adapter.ambient_plan_with_owner() {
+            Ok((plan, owner)) => (Ok(plan), owner),
+            Err(error) => (Err(error), None),
+        };
+        (snapshots, plan, owner)
+    };
+
+    // Load cached observations AFTER probe verification / fingerprint
+    // reconciliation, sanitizing unbound explicit relay target IDs to opaque
+    // identifiers before they cross webview IPC (NFR-1). Managed Codex reads
+    // its consistent snapshot set atomically inside the lock above.
+    let observed = observed_override.unwrap_or_else(|| {
+        cache
+            .snapshots_for_provider_incarnations_for_ipc(adapter.id(), &live_incarnations_for_cache)
+    });
+
+    let (plan_owner_id, plan_owner_incarnation) = if let Some(account) = selected {
+        (
+            Some(account.id.clone()),
+            Some(account.account_incarnation.clone()),
+        )
+    } else {
+        let verified_owner = ambient_owner.or_else(|| {
+            primary_snapshots.as_ref().ok().and_then(|rows| {
+                let first = rows.first()?;
+                let same_owner = rows.iter().all(|snap| {
+                    snap.account_id == first.account_id
+                        && snap.account_incarnation == first.account_incarnation
+                });
+                same_owner.then(|| (first.account_id.clone(), first.account_incarnation.clone()))
+            })
+        });
+        match verified_owner {
+            Some((id, inc)) => (Some(id), inc),
+            None => (None, None),
+        }
+    };
+
+    let merged = primary_snapshots.map(|mut primary| {
+        if let Some(incarnation) = selected_incarnation {
+            for snap in &mut primary {
+                snap.account_incarnation = Some(incarnation.to_owned());
+            }
+            // Only persist observations into the reusable cross-request cache when
+            // bound to a verified leased incarnation. Managed Codex snapshots are
+            // already atomically committed under their credential fingerprint above,
+            // so skip unfenced insertion for `codex-cli`.
+            if adapter.id() != "codex-cli" && !primary.is_empty() {
+                cache.record_all_for_incarnation(adapter.id(), Some(incarnation), primary.clone());
+            }
+        }
+        quota_cache::merge_quota_snapshots(primary, observed)
+    });
+    drop(snapshot);
+    let plan_label = match plan_label {
+        Ok(Some(label)) if plan_owner_id.is_some() => Ok(Some(label)),
+        Ok(_) => Ok(None),
+        Err(error) => Err(error),
+    };
+    quota_listing_from_results_with_owner(
+        adapter.id(),
+        merged,
+        plan_label,
+        plan_owner_id,
+        plan_owner_incarnation,
+    )
 }
 
 fn quota_listing_from_results(
     provider_id: &str,
     snapshots: Result<Vec<QuotaSnapshot>>,
     plan_label: Result<Option<String>>,
+) -> ProviderQuotaList {
+    quota_listing_from_results_with_owner(provider_id, snapshots, plan_label, None, None)
+}
+
+fn quota_listing_from_results_with_owner(
+    provider_id: &str,
+    snapshots: Result<Vec<QuotaSnapshot>>,
+    plan_label: Result<Option<String>>,
+    plan_account_id: Option<String>,
+    plan_account_incarnation: Option<String>,
 ) -> ProviderQuotaList {
     let snapshots = match snapshots {
         Ok(snapshots) => snapshots,
@@ -491,9 +1092,16 @@ fn quota_listing_from_results(
     } else {
         QuotaListOutcome::Available
     };
+    let has_plan = plan_label.is_some();
     ProviderQuotaList {
         provider_id: provider_id.to_string(),
         plan_label,
+        plan_account_id: if has_plan { plan_account_id } else { None },
+        plan_account_incarnation: if has_plan {
+            plan_account_incarnation
+        } else {
+            None
+        },
         snapshots,
         outcome,
     }
@@ -538,6 +1146,8 @@ fn failed_quota_listing(provider_id: &str, error: QuotaListError) -> ProviderQuo
     ProviderQuotaList {
         provider_id: provider_id.to_string(),
         plan_label: None,
+        plan_account_id: None,
+        plan_account_incarnation: None,
         snapshots: Vec::new(),
         outcome: QuotaListOutcome::Failed { error },
     }
@@ -658,6 +1268,7 @@ fn route_rule_field_category(field: RouteRuleField) -> &'static str {
         RouteRuleField::ProviderId => "invalid provider id",
         RouteRuleField::TargetModel => "invalid target model",
         RouteRuleField::MaxUtilization => "invalid quota ceiling",
+        RouteRuleField::ReasoningBudget => "invalid reasoning budget",
     }
 }
 
@@ -679,15 +1290,105 @@ fn route_rules_write_error(issue: RouteRulesValidationError) -> Error {
     }
 }
 
+/// Return persisted user defaults for the local relay (FR-9).
+#[tauri::command]
+pub fn get_relay_settings() -> Result<RelaySettings> {
+    load_relay_settings(&relay_settings_path()?)
+}
+
+/// Atomically persist validated user defaults for the local relay (FR-9).
+#[tauri::command]
+pub fn update_relay_settings(settings: RelaySettings) -> Result<()> {
+    save_relay_settings_at(&relay_settings_path()?, settings)
+}
+
+fn relay_settings_path() -> Result<PathBuf> {
+    crate::paths::project_dirs()
+        .map(|dirs| dirs.data_dir().join(RELAY_SETTINGS_FILE))
+        .ok_or_else(|| Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: "the application data directory could not be resolved".to_owned(),
+        })
+}
+
+fn load_relay_settings(path: &Path) -> Result<RelaySettings> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RelaySettings::default())
+        }
+        Err(error) => return Err(crate::fsx::io_at(path, error)),
+    };
+    let document: RelaySettingsDocument =
+        serde_json::from_slice(&bytes).map_err(|_| Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: format!("{}: invalid or unsupported relay settings", path.display()),
+        })?;
+    if document.schema_version != RELAY_SETTINGS_SCHEMA_VERSION {
+        return Err(Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: format!("{}: unsupported relay settings version", path.display()),
+        });
+    }
+    if document
+        .settings
+        .default_reasoning_budget
+        .as_ref()
+        .is_some_and(|budget| !router::reasoning_budget_is_valid(budget))
+    {
+        return Err(Error::ConfigRead {
+            provider: "relay".to_owned(),
+            reason: format!("{}: invalid default reasoning budget", path.display()),
+        });
+    }
+    Ok(document.settings)
+}
+
+fn save_relay_settings_at(path: &Path, settings: RelaySettings) -> Result<()> {
+    let _existing = load_relay_settings(path)?;
+    if settings
+        .default_reasoning_budget
+        .as_ref()
+        .is_some_and(|budget| !router::reasoning_budget_is_valid(budget))
+    {
+        return Err(Error::ConfigWrite {
+            provider: "relay".to_owned(),
+            reason: "invalid default reasoning budget".to_owned(),
+        });
+    }
+    let document = RelaySettingsDocument {
+        schema_version: RELAY_SETTINGS_SCHEMA_VERSION,
+        settings,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&document)?;
+    bytes.push(b'\n');
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        crate::fsx::create_dir_all_private(parent)?;
+    }
+    crate::fsx::write_atomic(path, &bytes)
+}
+
 /// Start the rule-driven relay with its safe default loopback configuration.
 ///
-/// Rules come only from the validated durable native document. No listener
-/// configuration, account target, or authentication token crosses IPC, and
-/// the legacy singleton target can never become an implicit fallback.
+/// Rules and FR-9 defaults come only from validated durable native documents.
+/// No listener configuration, account target, or authentication token crosses
+/// IPC, and the legacy singleton target can never become an implicit fallback.
 #[tauri::command]
 pub async fn start_relay() -> Result<RelayStatus> {
-    let rules = load_route_rules(&route_rules_path()?)?;
-    relay::start_routed_relay(rules).await
+    let (rules, settings) = tauri::async_runtime::spawn_blocking(|| {
+        let rules = load_route_rules(&route_rules_path()?)?;
+        let settings = load_relay_settings(&relay_settings_path()?)?;
+        Ok::<_, Error>((rules, settings))
+    })
+    .await
+    .map_err(|_| Error::ConfigRead {
+        provider: "relay".to_owned(),
+        reason: "relay setup worker failed".to_owned(),
+    })??;
+    relay::start_routed_relay_with_settings(rules, settings).await
 }
 
 /// Stop the relay listener and return its resulting state.
@@ -740,6 +1441,8 @@ pub fn invoke_handler<R: tauri::Runtime>(
         list_quota,
         list_route_rules,
         replace_route_rules,
+        get_relay_settings,
+        update_relay_settings,
         start_relay,
         stop_relay,
         relay_status,
@@ -888,6 +1591,7 @@ mod tests {
             is_stored: false,
             is_incomplete: false,
             expires_at: None,
+            account_incarnation: None,
         }
     }
 
@@ -900,6 +1604,7 @@ mod tests {
             resets_at: None,
             captured_at: "2030-01-01T00:00:00Z".to_string(),
             source: QuotaSource::LocalFile,
+            account_incarnation: None,
         }
     }
 
@@ -909,6 +1614,7 @@ mod tests {
             provider_id: provider_id.to_owned(),
             target_model: target_model.to_owned(),
             max_utilization: None,
+            reasoning_budget: None,
         }
     }
 
@@ -1327,6 +2033,7 @@ mod tests {
         let error = tauri::async_runtime::block_on(activate_account(
             "not-a-provider".into(),
             "acct-work".into(),
+            None,
         ))
         .expect_err("unknown provider");
         assert!(matches!(
@@ -1340,6 +2047,7 @@ mod tests {
         let error = tauri::async_runtime::block_on(delete_account(
             "not-a-provider".into(),
             "acct-work".into(),
+            None,
         ))
         .expect_err("unknown provider");
         assert!(matches!(
@@ -1359,10 +2067,11 @@ mod tests {
         );
         let add = add_account_with_authority(&adapter, &authority, "acct-work", None)
             .expect_err("unimplemented add");
-        let activate = activate_account_with_authority(&adapter, &authority, "acct-work")
+        let activate = activate_account_with_authority(&adapter, &authority, "acct-work", None)
             .expect_err("unimplemented activate");
-        let delete = delete_account_with_authority(adapter.id(), "acct-work", &adapter, &authority)
-            .expect_err("unimplemented delete");
+        let delete =
+            delete_account_with_authority(adapter.id(), "acct-work", None, &adapter, &authority)
+                .expect_err("unimplemented delete");
         assert!(matches!(add, Error::NotImplemented(_)), "got {add:?}");
         assert!(
             matches!(activate, Error::NotImplemented(_)),
@@ -1377,5 +2086,1040 @@ mod tests {
             !metadata_path.exists(),
             "inert operations must not create metadata"
         );
+    }
+
+    #[test]
+    fn relay_settings_roundtrip_and_refuse_corrupt_or_oversized_budget() {
+        use crate::model::{ReasoningBudgetConfig, ReasoningEffort};
+
+        let temp = tempfile::tempdir().expect("relay settings TempDir");
+        let path = temp.path().join("private/relay-settings.json");
+        assert_eq!(
+            load_relay_settings(&path).expect("missing file defaults empty"),
+            RelaySettings::default()
+        );
+
+        let settings = RelaySettings {
+            default_reasoning_budget: Some(ReasoningBudgetConfig::Effort {
+                effort: ReasoningEffort::High,
+            }),
+        };
+        save_relay_settings_at(&path, settings.clone()).expect("save effort");
+        assert_eq!(load_relay_settings(&path).expect("read effort"), settings);
+
+        let invalid = RelaySettings {
+            default_reasoning_budget: Some(ReasoningBudgetConfig::BudgetTokens {
+                budget_tokens: 9_999_999,
+            }),
+        };
+        assert!(save_relay_settings_at(&path, invalid).is_err());
+
+        fs::write(&path, b"{not valid json").expect("corrupt");
+        assert!(save_relay_settings_at(&path, RelaySettings::default()).is_err());
+    }
+
+    #[test]
+    fn delete_account_blocks_while_leased_and_removes_hybrid_codex_disk_and_metadata() {
+        let temp = tempfile::tempdir().expect("isolated codex delete");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin codex");
+        let managed_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&managed_dir).expect("mkdir managed");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok"}}"#,
+        )
+        .expect("write auth");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+        let binding = registry
+            .selected_binding("codex-cli")
+            .expect("binding")
+            .expect("selected");
+        let lease = registry
+            .acquire_selected_use(&binding)
+            .expect("acquire lease");
+
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        let busy = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&binding.account_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect_err("active lease must block delete");
+        assert!(
+            matches!(busy, Error::AccountAuthorityBusy { .. }),
+            "expected AccountAuthorityBusy, got {busy:?}"
+        );
+        // Case-insensitive alias must never bypass the lease check on macOS/Windows FS.
+        let alias_err = delete_account_with_authority(
+            "codex-cli",
+            "WORK",
+            Some("legacy:deadbeef"),
+            &adapter,
+            &authority,
+        )
+        .expect_err("case alias must be refused while registered");
+        assert!(
+            matches!(alias_err, Error::ConfigWrite { .. }),
+            "expected ConfigWrite for case alias, got {alias_err:?}"
+        );
+        // Missing expected incarnation for a registered account must reject as stale.
+        let missing_inc =
+            delete_account_with_authority("codex-cli", "work", None, &adapter, &authority)
+                .expect_err("registered account requires matching incarnation");
+        assert!(
+            matches!(missing_inc, Error::StaleAccount { .. }),
+            "expected StaleAccount, got {missing_inc:?}"
+        );
+        // Stale incarnation must reject without touching disk even after lease release.
+        assert!(managed_dir.is_dir(), "managed dir must remain while leased");
+        assert!(
+            registry.account("codex-cli", "work").is_ok(),
+            "registry entry must remain while leased"
+        );
+
+        drop(lease);
+
+        let stale_err = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some("stale-incarnation"),
+            &adapter,
+            &authority,
+        )
+        .expect_err("stale incarnation must reject without deleting replacement");
+        assert!(
+            matches!(stale_err, Error::StaleAccount { .. }),
+            "expected StaleAccount, got {stale_err:?}"
+        );
+        assert!(
+            managed_dir.is_dir(),
+            "managed dir must remain on stale delete"
+        );
+
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&binding.account_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect("delete after lease release");
+        assert!(
+            !managed_dir.exists(),
+            "hybrid codex delete must remove managed dir"
+        );
+        assert!(
+            matches!(
+                registry.account("codex-cli", "work"),
+                Err(Error::UnknownAccount(_))
+            ),
+            "registry entry must be removed after delete"
+        );
+
+        // Recreating a legacy unregistered directory must NOT be deleted by a stale incarnation.
+        fs::create_dir_all(&managed_dir).expect("recreate legacy dir");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-replacement"}}"#,
+        )
+        .expect("write replacement auth");
+        let stale_missing = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&binding.account_incarnation),
+            &adapter,
+            &authority,
+        )
+        .expect_err("stale incarnation must never fall back to legacy disk deletion");
+        assert!(matches!(stale_missing, Error::StaleAccount { .. }));
+        assert!(
+            managed_dir.is_dir(),
+            "legacy replacement dir must remain intact"
+        );
+
+        // Legacy-to-legacy replacement fencing: a confirmation token captured from
+        // the first unregistered legacy slot must NOT delete a recreated replacement.
+        let listed_v1 = adapter.list_accounts().expect("list legacy v1");
+        let legacy_v1_token = listed_v1
+            .iter()
+            .find(|acct| acct.id == "work")
+            .and_then(|acct| acct.account_incarnation.clone())
+            .expect("legacy slot must emit legacy identity token");
+        assert!(legacy_v1_token.starts_with("legacy:"));
+
+        fs::remove_dir_all(&managed_dir).expect("remove legacy v1");
+        fs::create_dir_all(&managed_dir).expect("recreate legacy v2");
+        fs::write(
+            managed_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-replacement-v2"}}"#,
+        )
+        .expect("write legacy v2 auth");
+
+        let stale_legacy = delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&legacy_v1_token),
+            &adapter,
+            &authority,
+        )
+        .expect_err("stale legacy token must reject replacement legacy slot");
+        assert!(matches!(stale_legacy, Error::StaleAccount { .. }));
+        assert!(
+            managed_dir.is_dir(),
+            "replacement legacy directory must remain intact"
+        );
+
+        let listed_v2 = adapter.list_accounts().expect("list legacy v2");
+        let legacy_v2_token = listed_v2
+            .iter()
+            .find(|acct| acct.id == "work")
+            .and_then(|acct| acct.account_incarnation.clone())
+            .expect("legacy v2 token");
+        assert_ne!(legacy_v1_token, legacy_v2_token);
+        delete_account_with_authority(
+            "codex-cli",
+            "work",
+            Some(&legacy_v2_token),
+            &adapter,
+            &authority,
+        )
+        .expect("fresh legacy token deletes legacy v2 cleanly");
+        assert!(!managed_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_refer_to_same_inode_propagates_errors_in_both_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        let symlink_loop = dir.path().join("loop");
+        std::os::unix::fs::symlink(&symlink_loop, &symlink_loop).expect("symlink loop");
+        assert!(
+            directories_refer_to_same_inode(&missing, &symlink_loop).is_err(),
+            "(missing, symlink_loop) must propagate error"
+        );
+        assert!(
+            directories_refer_to_same_inode(&symlink_loop, &missing).is_err(),
+            "(symlink_loop, missing) must propagate error"
+        );
+    }
+
+    #[test]
+    fn ambient_quota_listing_does_not_cache_across_identity_changes() {
+        struct AmbientOnceAdapter(std::sync::atomic::AtomicBool);
+        impl ProviderAdapter for AmbientOnceAdapter {
+            fn id(&self) -> &'static str {
+                "ambient-test-provider"
+            }
+            fn descriptor(&self) -> ProviderDescriptor {
+                unimplemented!("unused")
+            }
+            fn config_paths(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn detect(&self) -> crate::model::InstallState {
+                crate::model::InstallState::Unknown
+            }
+            fn list_accounts(&self) -> Result<Vec<Account>> {
+                Ok(Vec::new())
+            }
+            fn activate_account(&self, _account_id: &str) -> Result<()> {
+                Err(Error::NotImplemented("activate"))
+            }
+            fn quota(&self) -> Result<Vec<QuotaSnapshot>> {
+                if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    Ok(vec![sample_quota()])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry =
+            crate::account_authority::StoredAccountRegistry::new(dir.path().join("accounts.json"));
+        let adapter = AmbientOnceAdapter(std::sync::atomic::AtomicBool::new(true));
+
+        let first = quota_listing_for(&adapter, &registry);
+        assert_eq!(first.outcome, QuotaListOutcome::Available);
+        assert_eq!(first.snapshots.len(), 1);
+
+        // Next refresh returns empty (e.g., ambient account changed); old ambient snapshot
+        // must NOT survive in the global cache and leak into the new listing.
+        let second = quota_listing_for(&adapter, &registry);
+        assert_eq!(second.outcome, QuotaListOutcome::NoSignal);
+        assert!(second.snapshots.is_empty());
+    }
+
+    #[test]
+    fn activate_account_enrolls_legacy_disk_only_claude_slot_for_launch_selection() {
+        let temp = tempfile::tempdir().expect("isolated legacy claude");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let slot_dir = data.join("accounts/claude-code/legacy-work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-legacy","subscriptionType":"max"}}"#,
+        )
+        .expect("write creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"legacy@example.com","billingType":"max"}}"#,
+        )
+        .expect("write identity");
+
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        let adapter =
+            providers::claude_code::ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        // Before selection, legacy disk slot is not yet in stored-accounts.json.
+        assert!(matches!(
+            registry.account("claude-code", "legacy-work"),
+            Err(Error::UnknownAccount(_))
+        ));
+        let listed = adapter.list_accounts().expect("list legacy");
+        let legacy_token = listed
+            .iter()
+            .find(|account| account.id == "legacy-work")
+            .and_then(|account| account.account_incarnation.clone())
+            .expect("legacy token");
+        assert!(legacy_token.starts_with("legacy:"));
+
+        // Missing or mismatched incarnation must fail closed without enrolling.
+        assert!(matches!(
+            activate_account_with_authority(&adapter, &authority, "legacy-work", None),
+            Err(Error::StaleAccount { .. })
+        ));
+        assert!(matches!(
+            activate_account_with_authority(
+                &adapter,
+                &authority,
+                "legacy-work",
+                Some("legacy:0000000000000000000000000000000000000000000000000000000000000000"),
+            ),
+            Err(Error::StaleAccount { .. })
+        ));
+        assert!(matches!(
+            registry.account("claude-code", "legacy-work"),
+            Err(Error::UnknownAccount(_))
+        ));
+
+        // Confirmed legacy token enrolls and selects the exact slot.
+        activate_account_with_authority(&adapter, &authority, "legacy-work", Some(&legacy_token))
+            .expect("explicit launch selection enrolls legacy slot");
+
+        let selected = registry
+            .selected("claude-code")
+            .expect("selected lookup")
+            .expect("legacy slot selected");
+        assert_eq!(selected.id, "legacy-work");
+        assert_eq!(
+            adapter
+                .plan_label_for_account(&selected)
+                .expect("plan label")
+                .as_deref(),
+            Some("max")
+        );
+
+        // Replacing the enrolled account before selection commit must fail with StaleAccount.
+        let enrolled_inc = selected.account_incarnation.clone();
+        delete_account_with_authority(
+            "claude-code",
+            "legacy-work",
+            Some(&enrolled_inc),
+            &adapter,
+            &authority,
+        )
+        .expect("delete enrolled");
+        fs::create_dir_all(&slot_dir).expect("recreate slot");
+        fs::write(
+            slot_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-replacement","subscriptionType":"pro"}}"#,
+        )
+        .expect("write replacement creds");
+        fs::write(
+            slot_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"replacement@example.com","billingType":"pro"}}"#,
+        )
+        .expect("write replacement id");
+        // Stale legacy token from predecessor fails closed against replacement slot.
+        assert!(matches!(
+            activate_account_with_authority(
+                &adapter,
+                &authority,
+                "legacy-work",
+                Some(&legacy_token),
+            ),
+            Err(Error::StaleAccount { .. })
+        ));
+        // Re-enroll replacement and verify committing selection with predecessor registered
+        // incarnation fails closed atomically.
+        let replacement_token = adapter
+            .list_accounts()
+            .expect("list replacement")
+            .into_iter()
+            .find(|account| account.id == "legacy-work")
+            .and_then(|account| account.account_incarnation)
+            .expect("replacement legacy token");
+        let replacement_inc =
+            enroll_legacy_oauth_slot_fenced(&registry, &adapter, "legacy-work", &replacement_token)
+                .expect("enroll replacement");
+        assert_ne!(replacement_inc, enrolled_inc);
+        assert!(matches!(
+            select_launch_account(&authority, &adapter, "legacy-work", Some(&enrolled_inc)),
+            Err(Error::StaleAccount { .. })
+        ));
+        assert!(registry
+            .selected("claude-code")
+            .expect("selected")
+            .is_none());
+        select_launch_account(&authority, &adapter, "legacy-work", Some(&replacement_inc))
+            .expect("exact enrolled incarnation commits selection");
+    }
+
+    #[test]
+    fn interrupted_hybrid_deletion_tombstone_is_visible_and_recovers_idempotently() {
+        let temp = tempfile::tempdir().expect("isolated interrupted delete");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin add");
+        let slot_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-work","account_id":"acct-work-0001"}}"#,
+        )
+        .expect("write auth");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        let inc = registry
+            .account("codex-cli", "work")
+            .expect("registered")
+            .account_incarnation;
+
+        // Simulate crash after persisting `Deleting` and removing disk directory, before final commit.
+        registry
+            .begin_delete("codex-cli", "work")
+            .expect("begin delete");
+        fs::remove_dir_all(&slot_dir).expect("remove dir");
+
+        // Listing surfaces the metadata-only tombstone with its registered incarnation.
+        let listed = adapter.list_accounts().expect("list tombstone");
+        let row = listed
+            .iter()
+            .find(|account| account.id == "work")
+            .expect("tombstone must remain visible");
+        assert!(row.is_incomplete);
+        assert_eq!(row.account_incarnation.as_deref(), Some(inc.as_str()));
+
+        // Retrying deletion with the surfaced incarnation succeeds idempotently and clears metadata.
+        delete_account_with_authority("codex-cli", "work", Some(&inc), &adapter, &authority)
+            .expect("idempotent tombstone recovery succeeds");
+        assert!(matches!(
+            registry.account("codex-cli", "work"),
+            Err(Error::UnknownAccount(_))
+        ));
+
+        // The account ID can now be reused cleanly.
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work Reborn",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("id reuse succeeds after tombstone cleanup");
+    }
+
+    #[test]
+    fn claude_ambient_quota_listing_binds_plan_owner_atomically_without_post_hoc_listing() {
+        let temp = tempfile::tempdir().expect("isolated claude ambient");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        fs::create_dir_all(home.join(".claude")).expect("mkdir .claude");
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"tok-ambient"},"organizationUuid":"org-amb-0001"}"#,
+        )
+        .expect("write creds");
+        fs::write(
+            home.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"amb@example.com","billingType":"pro"}}"#,
+        )
+        .expect("write identity");
+
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        let adapter =
+            providers::claude_code::ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let listed = adapter.list_accounts().expect("list claude");
+        let expected_inc = listed[0].account_incarnation.clone();
+        assert!(expected_inc
+            .as_deref()
+            .is_some_and(|inc| inc.starts_with("ambient:")));
+
+        let quota = quota_listing_for(&adapter, &registry);
+        assert_eq!(quota.plan_label.as_deref(), Some("pro"));
+        assert_eq!(
+            quota.plan_account_id.as_deref(),
+            Some("claude-code-on-disk")
+        );
+        assert_eq!(quota.plan_account_incarnation, expected_inc);
+
+        // Removing live credentials while leaving stale .claude.json must discard the plan.
+        fs::remove_file(home.join(".claude/.credentials.json")).expect("remove creds");
+        let orphan = quota_listing_for(&adapter, &registry);
+        assert_eq!(orphan.plan_label, None);
+        assert_eq!(orphan.plan_account_id, None);
+        assert_eq!(orphan.plan_account_incarnation, None);
+    }
+
+    #[test]
+    fn legacy_enrollment_rejects_structurally_unusable_oauth_slots() {
+        let temp = tempfile::tempdir().expect("isolated bad legacy enrollment");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+
+        // Codex slot with empty `{"tokens":{}}` must fail enrollment and remain unregistered.
+        let codex_dir = data.join("accounts/codex-cli/bad-codex");
+        fs::create_dir_all(&codex_dir).expect("mkdir codex");
+        fs::write(codex_dir.join("auth.json"), br#"{"tokens":{}}"#).expect("write bad codex");
+        let codex_adapter =
+            providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let codex_token = codex_adapter
+            .list_accounts()
+            .expect("list codex")
+            .into_iter()
+            .find(|account| account.id == "bad-codex")
+            .and_then(|account| account.account_incarnation)
+            .expect("codex legacy token");
+        assert!(activate_account_with_authority(
+            &codex_adapter,
+            &authority,
+            "bad-codex",
+            Some(&codex_token),
+        )
+        .is_err());
+        assert!(matches!(
+            registry.account("codex-cli", "bad-codex"),
+            Err(Error::UnknownAccount(_))
+        ));
+        assert!(registry.selected("codex-cli").expect("selected").is_none());
+
+        // Claude slot with blank `accessToken` must fail enrollment and remain unregistered.
+        let claude_dir = data.join("accounts/claude-code/bad-claude");
+        fs::create_dir_all(&claude_dir).expect("mkdir claude");
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            br#"{"claudeAiOauth":{"accessToken":"   "}}"#,
+        )
+        .expect("write bad claude creds");
+        fs::write(
+            claude_dir.join(".claude.json"),
+            br#"{"oauthAccount":{"emailAddress":"bad@example.com"}}"#,
+        )
+        .expect("write bad claude id");
+        let claude_adapter =
+            providers::claude_code::ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        let claude_token = claude_adapter
+            .list_accounts()
+            .expect("list claude")
+            .into_iter()
+            .find(|account| account.id == "bad-claude")
+            .and_then(|account| account.account_incarnation)
+            .expect("claude legacy token");
+        assert!(activate_account_with_authority(
+            &claude_adapter,
+            &authority,
+            "bad-claude",
+            Some(&claude_token),
+        )
+        .is_err());
+        assert!(matches!(
+            registry.account("claude-code", "bad-claude"),
+            Err(Error::UnknownAccount(_))
+        ));
+        assert!(registry
+            .selected("claude-code")
+            .expect("selected")
+            .is_none());
+    }
+
+    #[test]
+    fn managed_codex_credential_change_or_deletion_evicts_cached_predecessor_quota() {
+        fn healthy_probe(_codex_home: &Path) -> io::Result<Vec<u8>> {
+            Ok(concat!(
+                "{\"id\":2,\"result\":{\"rateLimits\":{",
+                "\"limitId\":\"codex\",\"planType\":\"pro\",",
+                "\"primary\":{\"usedPercent\":42,\"windowDurationMins\":300}",
+                "}}}\n"
+            )
+            .as_bytes()
+            .to_vec())
+        }
+
+        fn empty_probe(_codex_home: &Path) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        let temp = tempfile::tempdir().expect("isolated codex cache test");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        let slot_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-initial","account_id":"acct-0001"}}"#,
+        )
+        .expect("write initial auth");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+
+        let cache = quota_cache::ObservedQuotaCache::new();
+        let initial_adapter = providers::codex_cli::CodexCliAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_quota_runner(healthy_probe);
+        let first = quota_listing_for_with_cache(
+            &initial_adapter,
+            &registry,
+            &cache,
+            Some(&initial_adapter),
+        );
+        assert_eq!(first.outcome, QuotaListOutcome::Available);
+        assert_eq!(first.snapshots.len(), 1);
+
+        // Case 1: Replacing backing auth.json under the same registry incarnation must
+        // evict the cached predecessor observation even when the new probe returns empty.
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-replaced","account_id":"acct-0002"}}"#,
+        )
+        .expect("replace auth");
+        let empty_adapter = providers::codex_cli::CodexCliAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_quota_runner(empty_probe);
+        let after_replace =
+            quota_listing_for_with_cache(&empty_adapter, &registry, &cache, Some(&empty_adapter));
+        assert_eq!(after_replace.outcome, QuotaListOutcome::NoSignal);
+        assert!(after_replace.snapshots.is_empty());
+
+        // Re-populate cache with the replacement credential, then delete auth.json.
+        let repop = quota_listing_for_with_cache(
+            &initial_adapter,
+            &registry,
+            &cache,
+            Some(&initial_adapter),
+        );
+        assert_eq!(repop.snapshots.len(), 1);
+        fs::remove_file(slot_dir.join("auth.json")).expect("delete auth");
+
+        // Case 2: Missing credentials must invalidate cache and never resurrect predecessor quota.
+        let after_delete = quota_listing_for_with_cache(
+            &initial_adapter,
+            &registry,
+            &cache,
+            Some(&initial_adapter),
+        );
+        assert_eq!(after_delete.outcome, QuotaListOutcome::NoSignal);
+        assert!(after_delete.snapshots.is_empty());
+    }
+
+    #[test]
+    fn explicit_relay_email_account_id_never_crosses_quota_ipc_unmasked() {
+        let temp = tempfile::tempdir().expect("isolated ipc mask test");
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(temp.path()),
+        );
+        let cache = quota_cache::ObservedQuotaCache::new();
+        let captured_at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("ts");
+        cache.record_all(
+            "claude-code",
+            [QuotaSnapshot {
+                account_id: "alice.secret@corp.example".to_owned(),
+                model: Some("claude-sonnet".to_owned()),
+                utilization: 0.35,
+                window_label: Some("requests".to_owned()),
+                resets_at: None,
+                captured_at,
+                source: crate::model::QuotaSource::Header,
+                account_incarnation: None,
+            }],
+        );
+        let adapter =
+            providers::claude_code::ClaudeCodeAdapter::with_home(temp.path().join("home"))
+                .with_data_dir(temp.path());
+        let listing = quota_listing_for_with_cache(&adapter, &registry, &cache, None);
+        assert_eq!(listing.outcome, QuotaListOutcome::Available);
+        assert_eq!(listing.snapshots.len(), 1);
+        assert!(listing.snapshots[0].account_id.starts_with("relay-"));
+        let serialized = serde_json::to_string(&listing).expect("serialize");
+        assert!(!serialized.contains("alice"));
+        assert!(!serialized.contains("corp.example"));
+        assert!(!serialized.contains('@'));
+    }
+
+    #[test]
+    fn unselected_codex_account_credential_change_or_deletion_evicts_cached_quota() {
+        fn probe_by_account(codex_home: &Path) -> io::Result<Vec<u8>> {
+            let pct = if codex_home.ends_with("acct-a") {
+                42
+            } else {
+                18
+            };
+            Ok(format!(
+                "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\"planType\":\"pro\",\"primary\":{{\"usedPercent\":{pct},\"windowDurationMins\":300}}}}}}}}\n"
+            )
+            .into_bytes())
+        }
+
+        let temp = tempfile::tempdir().expect("isolated unselected codex test");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        for (id, tok) in [("acct-a", "tok-a-1"), ("acct-b", "tok-b-1")] {
+            registry
+                .begin_add(
+                    "codex-cli",
+                    id,
+                    id,
+                    AuthKind::OAuth,
+                    crate::model::StoredAccountMaterial::VendorHome,
+                )
+                .expect("begin");
+            let slot_dir = data.join("accounts/codex-cli").join(id);
+            fs::create_dir_all(&slot_dir).expect("mkdir");
+            fs::write(
+                slot_dir.join("auth.json"),
+                format!(r#"{{"tokens":{{"access_token":"{tok}","account_id":"{id}"}}}}"#),
+            )
+            .expect("write auth");
+            registry.complete_add("codex-cli", id).expect("complete");
+        }
+        registry
+            .select_complete("codex-cli", "acct-a")
+            .expect("select a");
+
+        let cache = quota_cache::ObservedQuotaCache::new();
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_quota_runner(probe_by_account);
+
+        // 1. Collect quota while acct-a is selected.
+        let first = quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(first.snapshots.len(), 1);
+        assert_eq!(first.snapshots[0].account_id, "acct-a");
+
+        // 2. Select acct-b; unchanged acct-a remains cached and visible alongside acct-b.
+        registry
+            .select_complete("codex-cli", "acct-b")
+            .expect("select b");
+        let both = quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(both.snapshots.len(), 2);
+        assert!(both.snapshots.iter().any(|s| s.account_id == "acct-a"));
+        assert!(both.snapshots.iter().any(|s| s.account_id == "acct-b"));
+
+        // 3. Replace unselected acct-a's auth.json under the same registry incarnation ->
+        // next refresh must evict acct-a's predecessor quota immediately.
+        let slot_a = data.join("accounts/codex-cli/acct-a");
+        fs::write(
+            slot_a.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-a-replaced","account_id":"acct-a-new"}}"#,
+        )
+        .expect("replace acct-a auth");
+        let after_replace =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(after_replace.snapshots.len(), 1);
+        assert_eq!(after_replace.snapshots[0].account_id, "acct-b");
+
+        // 4. Re-collect acct-a under replacement credentials, select acct-b, then delete
+        // unselected acct-a's auth.json -> next refresh must evict and exclude acct-a.
+        registry
+            .select_complete("codex-cli", "acct-a")
+            .expect("reselect a");
+        let repop = quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert!(repop.snapshots.iter().any(|s| s.account_id == "acct-a"));
+        registry
+            .select_complete("codex-cli", "acct-b")
+            .expect("reselect b");
+        fs::remove_file(slot_a.join("auth.json")).expect("delete acct-a auth");
+        let after_delete =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(after_delete.snapshots.len(), 1);
+        assert_eq!(after_delete.snapshots[0].account_id, "acct-b");
+    }
+
+    #[test]
+    fn concurrent_codex_refresh_cannot_resurrect_invalidated_predecessor_quota() {
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        struct RaceState {
+            slot_dir: PathBuf,
+            swapped: bool,
+        }
+        static RACE_STATE: OnceLock<Mutex<Option<RaceState>>> = OnceLock::new();
+
+        fn rotating_probe(codex_home: &Path) -> io::Result<Vec<u8>> {
+            let auth = fs::read_to_string(codex_home.join("auth.json"))?;
+            if auth.contains("tok-initial") {
+                if let Some(lock) = RACE_STATE.get() {
+                    if let Ok(mut guard) = lock.lock() {
+                        if let Some(state) = guard.as_mut() {
+                            if !state.swapped && state.slot_dir == codex_home {
+                                state.swapped = true;
+                                fs::write(
+                                    codex_home.join("auth.json"),
+                                    br#"{"tokens":{"access_token":"tok-replacement","account_id":"acct-2"}}"#,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                Ok(concat!(
+                    "{\"id\":2,\"result\":{\"rateLimits\":{",
+                    "\"limitId\":\"codex\",\"planType\":\"pro\",",
+                    "\"primary\":{\"usedPercent\":88,\"windowDurationMins\":300}",
+                    "}}}\n"
+                )
+                .as_bytes()
+                .to_vec())
+            } else {
+                Ok(concat!(
+                    "{\"id\":2,\"result\":{\"rateLimits\":{",
+                    "\"limitId\":\"codex\",\"planType\":\"team\",",
+                    "\"primary\":{\"usedPercent\":12,\"windowDurationMins\":300}",
+                    "}}}\n"
+                )
+                .as_bytes()
+                .to_vec())
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("isolated concurrent codex refresh");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let registry = crate::account_authority::StoredAccountRegistry::new(
+            crate::paths::stored_accounts_path(&data),
+        );
+        registry
+            .begin_add(
+                "codex-cli",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                crate::model::StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        let slot_dir = data.join("accounts/codex-cli/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-initial","account_id":"acct-1"}}"#,
+        )
+        .expect("write initial");
+        registry
+            .complete_add("codex-cli", "work")
+            .expect("complete");
+        registry
+            .select_complete("codex-cli", "work")
+            .expect("select");
+
+        let cache = Arc::new(quota_cache::ObservedQuotaCache::new());
+        let state_cell = RACE_STATE.get_or_init(|| Mutex::new(None));
+        *state_cell.lock().expect("lock race state") = Some(RaceState {
+            slot_dir: slot_dir.clone(),
+            swapped: false,
+        });
+
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home)
+            .with_data_dir(&data)
+            .with_quota_runner(rotating_probe);
+        let work_meta = registry.account("codex-cli", "work").expect("work meta");
+        let initial_fp = adapter
+            .managed_auth_fingerprint(&work_meta)
+            .expect("initial fp")
+            .expect("some initial fp");
+
+        // Refresh A sees auth rotate mid-probe -> must NOT persist or return 88% predecessor quota.
+        let rotated_refresh =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert!(
+            rotated_refresh.snapshots.is_empty(),
+            "rotated mid-probe refresh must not expose predecessor quota: {:?}",
+            rotated_refresh.snapshots
+        );
+
+        // Next refresh observes replacement credential cleanly and records 12%.
+        let replacement_refresh =
+            quota_listing_for_with_cache(&adapter, &registry, &cache, Some(&adapter));
+        assert_eq!(replacement_refresh.snapshots.len(), 1);
+        assert!((replacement_refresh.snapshots[0].utilization - 0.12).abs() < 1e-6);
+
+        // Even if a stale caller tries to commit predecessor fingerprint afterward,
+        // cache rejects it atomically and retains only the replacement 12% observation.
+        let mut stale_snap = replacement_refresh.snapshots[0].clone();
+        stale_snap.utilization = 0.88;
+        assert_eq!(
+            cache.commit_verified_credential_observation(
+                "codex-cli",
+                "work",
+                &work_meta.account_incarnation,
+                initial_fp,
+                [stale_snap],
+                || adapter.managed_auth_fingerprint(&work_meta).ok().flatten(),
+            ),
+            quota_cache::VerifiedCredentialCommit::StaleCredential
+        );
+        let live = cache.snapshots_for_provider_incarnations(
+            "codex-cli",
+            &[("work".to_owned(), work_meta.account_incarnation)],
+        );
+        assert_eq!(live.len(), 1);
+        assert!((live[0].utilization - 0.12).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deleting_unregistered_legacy_slot_preserves_unrelated_relay_target_quota_and_cooldown() {
+        let temp = tempfile::tempdir().expect("isolated legacy delete vs relay test");
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        let shared_id = "shared-relay-legacy-acct";
+        let slot_dir = data.join("accounts/codex-cli").join(shared_id);
+        fs::create_dir_all(&slot_dir).expect("mkdir legacy slot");
+        fs::write(
+            slot_dir.join("auth.json"),
+            br#"{"tokens":{"access_token":"tok-legacy-delete","account_id":"legacy-1"}}"#,
+        )
+        .expect("write legacy auth");
+
+        let metadata_path = crate::paths::stored_accounts_path(&data);
+        let authority = AccountAuthority::InProcess(
+            crate::account_authority::StoredAccountRegistry::new(metadata_path),
+        );
+        let adapter = providers::codex_cli::CodexCliAdapter::with_home(&home).with_data_dir(&data);
+        let legacy_token = adapter
+            .list_accounts()
+            .expect("list legacy")
+            .into_iter()
+            .find(|account| account.id == shared_id)
+            .and_then(|account| account.account_incarnation)
+            .expect("legacy token");
+        assert!(legacy_token.starts_with("legacy:"));
+
+        // Seed an independent explicit relay target using the same (provider, account_id)
+        // under incarnation `None` in the global observed quota cache.
+        let now = time::OffsetDateTime::now_utc();
+        let captured_at = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("captured");
+        let reset_at = now + time::Duration::minutes(5);
+        let global = quota_cache::global_observed_quota_cache();
+        global.record_all(
+            "codex-cli",
+            [QuotaSnapshot {
+                account_id: shared_id.to_owned(),
+                model: Some("gpt-5".to_owned()),
+                utilization: 0.30,
+                window_label: Some("requests".to_owned()),
+                resets_at: Some(
+                    reset_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .expect("reset"),
+                ),
+                captured_at,
+                source: crate::model::QuotaSource::Header,
+                account_incarnation: None,
+            }],
+        );
+        global.record_throttle_until("codex-cli", shared_id, reset_at);
+
+        // Deleting the unregistered legacy disk slot must NOT evict the independent relay target.
+        delete_account_with_authority(
+            "codex-cli",
+            shared_id,
+            Some(&legacy_token),
+            &adapter,
+            &authority,
+        )
+        .expect("delete legacy slot");
+        assert!(!slot_dir.exists());
+        let remaining_snaps =
+            global.snapshots_for_account_incarnation_at("codex-cli", shared_id, None, now);
+        assert_eq!(remaining_snaps.len(), 1);
+        assert!((remaining_snaps[0].utilization - 0.30).abs() < 1e-6);
+        assert!(global.is_throttled_at("codex-cli", shared_id, now));
+
+        // Clean up the test-specific synthetic entry from the process-wide cache.
+        global.invalidate_account_incarnation("codex-cli", shared_id, None);
     }
 }

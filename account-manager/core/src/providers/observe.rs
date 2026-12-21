@@ -1,6 +1,7 @@
 //! Account-scoped observation for one frozen selection binding.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -24,6 +25,18 @@ pub fn observe_selected_account(
     request: AccountObserveRequest,
     credential_store: Option<&dyn CredentialStore>,
 ) -> Result<AccountObserveResult> {
+    observe_selected_account_with_deadline(registry, adapter, request, credential_store, None)
+}
+
+/// Observe only the account named by `request.binding`, bounding provider probes
+/// to an optional caller request `deadline`.
+pub fn observe_selected_account_with_deadline(
+    registry: &StoredAccountRegistry,
+    adapter: &dyn ProviderAdapter,
+    request: AccountObserveRequest,
+    credential_store: Option<&dyn CredentialStore>,
+    deadline: Option<Instant>,
+) -> Result<AccountObserveResult> {
     if request.categories.is_empty() {
         return Err(Error::ConfigRead {
             provider: request.binding.provider_id.clone(),
@@ -41,8 +54,19 @@ pub fn observe_selected_account(
         return Err(Error::UnknownProvider(request.binding.provider_id.clone()));
     }
 
-    let _lease = registry.acquire_selected_use(&request.binding)?;
-    let account = registry.complete(adapter.id(), &request.binding.account_id)?;
+    const RESPONSE_IO_RESERVE: std::time::Duration = std::time::Duration::from_millis(350);
+    let (_lease, account) = match deadline {
+        Some(request_deadline) => {
+            let Some(lock_deadline) = request_deadline.checked_sub(RESPONSE_IO_RESERVE) else {
+                return Err(Error::AccountAuthorityBusy {
+                    reason: "account observation deadline elapsed before lease acquisition"
+                        .to_string(),
+                });
+            };
+            registry.acquire_selected_use_snapshot_with_deadline(&request.binding, lock_deadline)?
+        }
+        None => registry.acquire_selected_use_snapshot(&request.binding)?,
+    };
 
     let payload = observe_bound_account(
         adapter,
@@ -50,6 +74,7 @@ pub fn observe_selected_account(
         &request.binding,
         &categories,
         credential_store,
+        deadline,
     )?;
     let observed_at = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -74,9 +99,15 @@ fn observe_bound_account(
     binding: &SelectedAccountBinding,
     categories: &BTreeSet<ObserveCategory>,
     credential_store: Option<&dyn CredentialStore>,
+    deadline: Option<Instant>,
 ) -> Result<AdapterObservePayload> {
-    let payload =
-        adapter.observe_account_for_binding(account, binding, categories, credential_store)?;
+    let payload = adapter.observe_account_for_binding_with_deadline(
+        account,
+        binding,
+        categories,
+        credential_store,
+        deadline,
+    )?;
     if let Some(models) = &payload.models {
         if models.outcome == ObservationOutcome::Observed {
             let content = models.content.as_ref().ok_or_else(|| Error::ConfigRead {
@@ -239,6 +270,7 @@ mod tests {
                 resets_at: Some("not-rfc3339".to_string()),
                 captured_at: "2030-01-01T00:00:00Z".to_string(),
                 source: QuotaSource::LocalFile,
+                account_incarnation: None,
             }])
         }
     }
@@ -398,6 +430,7 @@ mod tests {
             &fixture_binding(),
             &BTreeSet::from([ObserveCategory::Models]),
             None,
+            None,
         )
     }
 
@@ -408,6 +441,17 @@ mod tests {
             models: Some(CategoryObservation::observed(cache_models())),
         };
         assert_eq!(observe_fixture(&adapter).unwrap().models, adapter.models);
+        // Deadline-bearing socket dispatch must preserve binding-aware adapter overrides.
+        let with_deadline = observe_bound_account(
+            &adapter,
+            &fixture_account(),
+            &fixture_binding(),
+            &BTreeSet::from([ObserveCategory::Models]),
+            None,
+            Some(Instant::now() + std::time::Duration::from_secs(5)),
+        )
+        .expect("deadline-bearing bound dispatch");
+        assert_eq!(with_deadline.models, adapter.models);
     }
 
     #[test]

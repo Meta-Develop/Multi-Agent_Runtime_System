@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 
@@ -19,12 +20,38 @@ pub(crate) struct RegistryFileLock {
 
 impl RegistryFileLock {
     pub(crate) fn acquire(metadata_path: &Path) -> Result<Self> {
+        Self::acquire_impl(metadata_path, None)
+    }
+
+    pub(crate) fn acquire_until(metadata_path: &Path, deadline: Instant) -> Result<Self> {
+        Self::acquire_impl(metadata_path, Some(deadline))
+    }
+
+    fn acquire_impl(metadata_path: &Path, deadline: Option<Instant>) -> Result<Self> {
         let lock_path = registry_lock_path(metadata_path);
         if let Some(parent) = lock_path.parent() {
             fsx::create_dir_all_private(parent)?;
         }
         let file = open_regular_lock_file(&lock_path, "stored-account registry lock")?;
-        FileExt::lock_exclusive(&file).map_err(|error| lock_error(&lock_path, error))?;
+        if let Some(deadline) = deadline {
+            loop {
+                match FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => break,
+                    Err(error) if is_lock_contention(&error) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(Error::AccountAuthorityBusy {
+                                reason: "stored-account registry lock timed out".to_string(),
+                            });
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                    }
+                    Err(error) => return Err(lock_error(&lock_path, error)),
+                }
+            }
+        } else {
+            FileExt::lock_exclusive(&file).map_err(|error| lock_error(&lock_path, error))?;
+        }
         let held = Self {
             path: lock_path,
             file,

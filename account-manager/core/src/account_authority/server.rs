@@ -11,8 +11,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use crate::account_authority::protocol::{
-    decode_request, dispatch_for_peer, AuthorityResponse, ErrorCode, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES,
+    decode_request, dispatch_for_peer_with_deadline, AuthorityResponse, ErrorCode,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 };
 use crate::account_authority::protocol::{AuthorityContext, LoginPort};
 use crate::account_authority::{SafeSocketPath, SocketPathError};
@@ -404,7 +404,12 @@ impl AuthorityListener {
         };
 
         let response = match decode_request(&request) {
-            Ok(decoded) => dispatch_for_peer(&config.context, &decoded, Some(&caller)),
+            Ok(decoded) => dispatch_for_peer_with_deadline(
+                &config.context,
+                &decoded,
+                Some(&caller),
+                Some(deadline),
+            ),
             Err(failure) => AuthorityResponse::from_failure(failure),
         };
         let _ = write_response(

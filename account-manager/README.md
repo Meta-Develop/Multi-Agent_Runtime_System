@@ -156,25 +156,11 @@ backup for every managed-tool configuration replacement. The reasoning is in
 [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md); to report a vulnerability,
 see [`SECURITY.md`](SECURITY.md).
 
-## Contributing
-
-Contributions are welcome, especially provider research and new adapters. Start
-with [`CONTRIBUTING.md`](CONTRIBUTING.md).
-
 ## Relationship to other projects
 
-MARS Workbench is an independent implementation. It was inspired by the
-_problem_ that [`lbjlaq/Antigravity-Manager`][upstream] solves for a single
-vendor, and applies a provider-adapter design across multiple AI agents.
-The imported snapshot's previous Gemini OAuth implementation was attributed to
-that project. It is excluded from this MARS source import and independently
-replaced using official Google protocol facts; see
-[`docs/OAUTH_PROVENANCE.md`](docs/OAUTH_PROVENANCE.md). The historical credit is
-retained in [`NOTICE`](NOTICE). This project is not a fork of it. The original
-design reasoning is recorded in
-[`docs/adr/0006-clean-room-independent-implementation.md`](docs/adr/0006-clean-room-independent-implementation.md).
-
-[upstream]: https://github.com/lbjlaq/Antigravity-Manager
+MARS Workbench applies a provider-adapter design across multiple AI agents.
+Historical notices and provenance details are retained in [`NOTICE`](NOTICE)
+and [`docs/OAUTH_PROVENANCE.md`](docs/OAUTH_PROVENANCE.md).
 
 **This project is not affiliated with, endorsed by, or sponsored by Anthropic,
 OpenAI, Anysphere, xAI, Google, or any other vendor whose tools it manages.**

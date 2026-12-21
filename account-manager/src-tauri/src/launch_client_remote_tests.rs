@@ -416,6 +416,166 @@ fn lost_start_reply_retries_frozen_binding_and_key() {
 }
 
 #[test]
+fn lost_start_reply_reconciles_and_unblocks_replacement_account_launch() {
+    let fixture = Fixture::new(false);
+    // Drop the reply for `work`'s launch while the remote child actually starts.
+    fixture.drop_reply.store(true, Ordering::SeqCst);
+    assert!(fixture.service.start(&fixture.adapter).is_err());
+    until(|| fixture.root.join("ready").exists());
+
+    // Switch selection to a replacement account `other` and call start_fenced with `other`'s incarnation.
+    fixture
+        .registry
+        .begin_add(
+            PROVIDER,
+            "other",
+            "Other",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .unwrap();
+    fixture.registry.complete_add(PROVIDER, "other").unwrap();
+    fixture.registry.select_complete(PROVIDER, "other").unwrap();
+    let other_inc = fixture
+        .registry
+        .selected_binding(PROVIDER)
+        .unwrap()
+        .unwrap()
+        .account_incarnation;
+
+    // First fenced click reconciles the pending lost start instead of deadlocking with StaleSelection.
+    let DesktopLaunch::Remote(recovered) = fixture
+        .service
+        .start_fenced(&fixture.adapter, Some(&other_inc))
+        .expect("fenced launch must reconcile pending lost reply rather than deadlocking")
+    else {
+        panic!("expected remote launch");
+    };
+    assert_eq!(recovered.state, LaunchOperationState::Running);
+
+    // Cancel the recovered original child and confirm the next fenced click launches `other`.
+    until(|| {
+        matches!(
+            fixture.status(&recovered.handle, true).state,
+            LaunchOperationState::Cancelled | LaunchOperationState::Exited
+        )
+    });
+    let DesktopLaunch::Remote(replacement) = fixture
+        .service
+        .start_fenced(&fixture.adapter, Some(&other_inc))
+        .expect("replacement account must launch after pending recovery")
+    else {
+        panic!("expected remote launch for replacement");
+    };
+    assert_ne!(replacement.handle, recovered.handle);
+    assert_eq!(replacement.state, LaunchOperationState::Running);
+    until(|| {
+        matches!(
+            fixture.status(&replacement.handle, true).state,
+            LaunchOperationState::Cancelled | LaunchOperationState::Exited
+        )
+    });
+}
+
+#[test]
+fn pending_confirmed_terminal_stale_status_unblocks_replacement_immediately() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("stale-pending.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let service = ManagedLaunchService::new(AccountAuthority::Remote(
+        AuthorityClient::connect(&socket).unwrap(),
+    ));
+    let adapter = Adapter {
+        root,
+        declarations: Arc::new(AtomicUsize::new(0)),
+        missing_program: true,
+    };
+    let inc_a = "a".repeat(32);
+    let inc_b = "b".repeat(32);
+    let inc_a_srv = inc_a.clone();
+    let inc_b_srv = inc_b.clone();
+    let server = std::thread::spawn(move || {
+        // Call 1 (start A): describe -> selection.get (A) -> launch.start (drop connection!)
+        // Call 2 (start_fenced B):
+        //   reconcile pending A -> launch.start returns Ok(state: "failed", failureCode: "stale-selection")
+        //   then fall through -> describe -> selection.get (B) -> launch.start (B) returns running!
+        let mut start_calls = 0usize;
+        for step in 0..7 {
+            let (mut stream, _) = listener.accept().unwrap();
+            prepare_peer(&stream);
+            let request: Value = serde_json::from_slice(&read(&mut stream)).unwrap();
+            let op = request["operation"].as_str().unwrap();
+            let mut response = json!({
+                "protocolVersion": 1, "requestId": request["requestId"],
+            });
+            match op {
+                "authority.describe" => {
+                    response["result"] = json!({
+                        "authorityId": "authority",
+                        "launchServiceId": "service-1",
+                        "operations": ["launch.start", "launch.status", "launch.cancel"],
+                    });
+                    write(&mut stream, &serde_json::to_vec(&response).unwrap());
+                }
+                "selection.get" => {
+                    let inc = if step < 3 { &inc_a_srv } else { &inc_b_srv };
+                    response["result"] = json!({
+                        "selected": true,
+                        "providerId": PROVIDER,
+                        "accountId": if step < 3 { "work" } else { "other" },
+                        "accountIncarnation": inc,
+                        "selectionRevision": if step < 3 { 1 } else { 2 },
+                    });
+                    write(&mut stream, &serde_json::to_vec(&response).unwrap());
+                }
+                "launch.start" => {
+                    start_calls += 1;
+                    if start_calls == 1 {
+                        // Drop reply without writing to simulate lost reply.
+                        drop(stream);
+                    } else if start_calls == 2 {
+                        // Reconciling A returns a terminal Failed/stale-selection status.
+                        response["result"] = json!({
+                            "handle": "1".repeat(32),
+                            "state": "failed",
+                            "processId": null,
+                            "exitCode": null,
+                            "failureCode": "stale-selection",
+                        });
+                        write(&mut stream, &serde_json::to_vec(&response).unwrap());
+                    } else {
+                        // Replacement B succeeds cleanly in the same call!
+                        assert_eq!(request["binding"]["accountIncarnation"], inc_b_srv);
+                        response["result"] = json!({
+                            "handle": "2".repeat(32),
+                            "state": "running",
+                            "processId": 99,
+                            "exitCode": null,
+                            "failureCode": null,
+                        });
+                        write(&mut stream, &serde_json::to_vec(&response).unwrap());
+                    }
+                }
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    });
+
+    assert!(service.start_fenced(&adapter, Some(&inc_a)).is_err());
+    let DesktopLaunch::Remote(launched) = service
+        .start_fenced(&adapter, Some(&inc_b))
+        .expect("terminal stale-selection pending status must unblock replacement launch")
+    else {
+        panic!("expected remote launch");
+    };
+    assert_eq!(launched.state, LaunchOperationState::Running);
+    assert_eq!(launched.process_id, Some(99));
+    server.join().unwrap();
+}
+
+#[test]
 fn confirmed_start_refusals_refresh_service_and_retry_key() {
     for (failure, refresh) in [
         ("access-denied", true),

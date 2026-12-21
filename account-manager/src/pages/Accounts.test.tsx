@@ -24,13 +24,15 @@ import type {
 describe('Accounts page', () => {
   it('opens a provider from its quota card and binds each gauge to its account', async () => {
     const user = userEvent.setup()
+    const freshCapturedAt = new Date(Date.now() - 60_000).toISOString()
+    const staleCapturedAt = new Date(Date.now() - 16 * 60_000).toISOString()
     const snapshot = {
       accountId: 'work',
       model: null,
       utilization: 0.205,
       windowLabel: '5 hours',
       resetsAt: null,
-      capturedAt: '2026-11-30T00:00:00Z',
+      capturedAt: freshCapturedAt,
       source: 'api' as const,
     }
     stubInvoke({
@@ -52,6 +54,12 @@ describe('Accounts page', () => {
             { ...snapshot, utilization: 0 },
             snapshot,
             { ...snapshot, utilization: 1.2 },
+            {
+              ...snapshot,
+              accountId: 'other',
+              utilization: 0.9,
+              capturedAt: staleCapturedAt,
+            },
           ],
         },
       ],
@@ -181,14 +189,36 @@ describe('Accounts page', () => {
           const destinationName =
             direction === 'Back' ? 'Codex CLI' : 'Claude Code'
           const origin = direction === 'Back' ? 'claude-code' : 'codex-cli'
-          const actionLabel =
-            kind === 'switch' ? 'Switch to Work' : 'Delete Work'
-          const cancelLabel =
-            kind === 'switch' ? 'Cancel switch' : 'Cancel deletion'
+          const originActionLabel =
+            kind === 'switch'
+              ? origin === 'claude-code'
+                ? 'Select Work for app launch'
+                : 'Switch to Work'
+              : 'Delete Work'
+          const originCancelLabel =
+            kind === 'switch'
+              ? origin === 'claude-code'
+                ? 'Cancel launch selection'
+                : 'Cancel switch'
+              : 'Cancel deletion'
+          const destinationActionLabel =
+            kind === 'switch'
+              ? destination === 'claude-code'
+                ? 'Select Work for app launch'
+                : 'Switch to Work'
+              : 'Delete Work'
+          const destinationCancelLabel =
+            kind === 'switch'
+              ? destination === 'claude-code'
+                ? 'Cancel launch selection'
+                : 'Cancel switch'
+              : 'Cancel deletion'
 
-          await user.click(screen.getByRole('button', { name: actionLabel }))
+          await user.click(
+            screen.getByRole('button', { name: originActionLabel }),
+          )
           expect(
-            screen.getByRole('button', { name: cancelLabel }),
+            screen.getByRole('button', { name: originCancelLabel }),
           ).toBeVisible()
           expect(filter).toBeDisabled()
 
@@ -211,15 +241,17 @@ describe('Accounts page', () => {
           ).toBeNull()
 
           // The destination can open a new confirmation and cancel by keyboard.
-          await user.click(screen.getByRole('button', { name: actionLabel }))
+          await user.click(
+            screen.getByRole('button', { name: destinationActionLabel }),
+          )
           await user.tab()
           expect(
-            screen.getByRole('button', { name: cancelLabel }),
+            screen.getByRole('button', { name: destinationCancelLabel }),
           ).toHaveFocus()
           await user.keyboard('{Enter}')
           expect(filter).toBeEnabled()
           expect(
-            screen.getByRole('button', { name: actionLabel }),
+            screen.getByRole('button', { name: destinationActionLabel }),
           ).toBeEnabled()
 
           await act(async () => {
@@ -231,7 +263,7 @@ describe('Accounts page', () => {
             screen.queryByRole('button', { name: /Confirm|Cancel/ }),
           ).toBeNull()
           expect(
-            screen.getByRole('button', { name: actionLabel }),
+            screen.getByRole('button', { name: originActionLabel }),
           ).toBeEnabled()
           expect(
             vi
@@ -361,21 +393,60 @@ describe('Accounts page', () => {
     })
     expect(callsOf('add_account')).toHaveLength(0)
 
-    await user.click(screen.getByRole('button', { name: 'Switch to Work' }))
-    const switchCopy = screen.getByText(/Switch Claude Code to Work\?/)
-    expect(switchCopy).toHaveTextContent(/rewrites the live tool config/i)
-    expect(switchCopy).toHaveTextContent(/restorable backup/i)
-    expect(switchCopy).not.toHaveTextContent(
-      /app-owned launch|launch environment/i,
+    await user.click(
+      screen.getByRole('button', { name: 'Select Work for app launch' }),
     )
+    const switchCopy = screen.getByText(
+      /Select Work for Claude Code app launches\?/,
+    )
+    expect(switchCopy).toHaveTextContent(/changes manager metadata only/i)
+    expect(switchCopy).not.toHaveTextContent(/rewrites the live tool config/i)
 
-    await user.click(screen.getByRole('button', { name: 'Cancel switch' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Cancel launch selection' }),
+    )
     await user.click(screen.getByRole('button', { name: 'Delete Work' }))
     const deleteCopy = screen.getByText(
       /Forget this application's stored copy of Work\?/,
     )
     expect(deleteCopy).toHaveTextContent(/Claude Code is not signed out/i)
     expect(deleteCopy).toHaveTextContent(/own files are left untouched/i)
+  })
+
+  it('keeps live-config switch copy for non-launch tool-configuration providers', async () => {
+    const user = userEvent.setup()
+    stubInvoke({
+      providers: [
+        provider({
+          id: 'config-switch-tool',
+          displayName: 'Config Switch Tool',
+          vendor: 'Example',
+          capabilities: ['add-account', 'switch-account', 'delete-account'],
+        }),
+      ],
+      listings: [
+        listing('config-switch-tool', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'config-switch-tool',
+              label: 'Work',
+              isStored: true,
+            }),
+          ],
+        }),
+      ],
+    })
+    renderApp()
+
+    await screen.findByRole('heading', { name: 'Config Switch Tool' })
+    await user.click(screen.getByRole('button', { name: 'Switch to Work' }))
+    const switchCopy = screen.getByText(/Switch Config Switch Tool to Work\?/)
+    expect(switchCopy).toHaveTextContent(/rewrites the live tool config/i)
+    expect(switchCopy).toHaveTextContent(/restorable backup/i)
+    expect(switchCopy).not.toHaveTextContent(
+      /app-owned launch|launch environment/i,
+    )
   })
 
   it('rejects the reserved Claude live-slot id before calling add_account', async () => {
@@ -967,6 +1038,53 @@ describe('Accounts page', () => {
     ).toBeInTheDocument()
   })
 
+  it('forwards the confirmed accountIncarnation when activating an account', async () => {
+    const user = userEvent.setup()
+    const activate = vi.fn(async () => {})
+    stubInvoke({
+      providers: [launchProviderDescriptor('claude-code', 'Claude Code')],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'legacy-work',
+              providerId: 'claude-code',
+              label: 'Legacy Work',
+              isStored: true,
+              isSelectedForLaunch: false,
+              accountIncarnation: 'legacy:abcdef0123456789',
+            }),
+          ],
+        }),
+      ],
+      activate,
+    })
+
+    renderApp()
+
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Select Legacy Work for app launch',
+      }),
+    )
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Confirm selection of Legacy Work for app launch',
+      }),
+    )
+
+    expect(activate).toHaveBeenCalledWith(
+      'claude-code',
+      'legacy-work',
+      'legacy:abcdef0123456789',
+    )
+    expect(callsOf('activate_account').at(-1)?.[1]).toEqual({
+      providerId: 'claude-code',
+      accountId: 'legacy-work',
+      expectedIncarnation: 'legacy:abcdef0123456789',
+    })
+  })
+
   it('launches only the selected complete account with provider-id-only IPC', async () => {
     const user = userEvent.setup()
     const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
@@ -1008,6 +1126,42 @@ describe('Accounts page', () => {
     expect(screen.getByText(/app-owned Gemini CLI child/i)).toHaveTextContent(
       /External launches and already-running sessions are unchanged/i,
     )
+  })
+
+  it('forwards expectedIncarnation on launch so a stale row cannot launch a switched account', async () => {
+    const user = userEvent.setup()
+    const launch = vi.fn(async (): Promise<LaunchedProcess> => ({
+      providerId: 'claude-code',
+      accountId: 'work',
+      processId: 7777,
+    }))
+    stubInvoke({
+      providers: [launchProviderDescriptor('claude-code', 'Claude Code')],
+      listings: [
+        listing('claude-code', {
+          accounts: [
+            account({
+              id: 'work',
+              providerId: 'claude-code',
+              label: 'Work',
+              authKind: 'oauth',
+              isSelectedForLaunch: true,
+              accountIncarnation: 'inc-work-0001',
+            }),
+          ],
+        }),
+      ],
+      launch,
+    })
+    renderApp()
+
+    await user.click(await screen.findByRole('button', { name: 'Launch Work' }))
+
+    expect(callsOf('launch_provider')).toHaveLength(1)
+    expect(callsOf('launch_provider')[0]?.[1]).toEqual({
+      providerId: 'claude-code',
+      expectedIncarnation: 'inc-work-0001',
+    })
   })
 
   it('reports launch refusal without claiming an external session changed', async () => {
@@ -1598,6 +1752,34 @@ describe('Accounts page', () => {
     expect(add).toHaveBeenCalledWith('gemini-cli', 'work', 'api-key')
     expect(callsOf('login_start')).toHaveLength(0)
   })
+
+  it('forwards the displayed accountIncarnation when confirming deletion', async () => {
+    const user = userEvent.setup()
+    const remove = vi.fn(async () => {})
+    stubInvoke({
+      providers: [provider()],
+      listings: [
+        listing('codex-cli', {
+          accounts: [
+            account({
+              id: 'work',
+              label: 'Work',
+              accountIncarnation: 'inc-original-1',
+            }),
+          ],
+        }),
+      ],
+      remove,
+    })
+
+    renderApp('/accounts?provider=codex-cli')
+    await user.click(await screen.findByRole('button', { name: 'Delete Work' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm deletion of Work' }),
+    )
+
+    expect(remove).toHaveBeenCalledWith('codex-cli', 'work', 'inc-original-1')
+  })
 })
 
 async function flushReactUpdates() {
@@ -1661,8 +1843,16 @@ function stubInvoke(options: {
     accountId: string,
     authKind?: string,
   ) => Promise<void>
-  activate?: (providerId: string, accountId: string) => Promise<void>
-  remove?: (providerId: string, accountId: string) => Promise<void>
+  activate?: (
+    providerId: string,
+    accountId: string,
+    expectedIncarnation?: string | null,
+  ) => Promise<void>
+  remove?: (
+    providerId: string,
+    accountId: string,
+    expectedIncarnation?: string | null,
+  ) => Promise<void>
   launch?: (providerId: string) => Promise<LaunchedProcess>
   loginStart?: (
     providerId: string,
@@ -1688,6 +1878,7 @@ function stubInvoke(options: {
     const payload = (args ?? {}) as {
       providerId?: string | null
       accountId?: string
+      expectedIncarnation?: string | null
       authKind?: string
       idempotencyKey?: string
       handle?: string
@@ -1715,18 +1906,34 @@ function stubInvoke(options: {
         return undefined
       case 'activate_account':
         if (options.activate) {
-          await options.activate(
-            payload.providerId ?? '',
-            payload.accountId ?? '',
-          )
+          if (payload.expectedIncarnation !== undefined) {
+            await options.activate(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+              payload.expectedIncarnation,
+            )
+          } else {
+            await options.activate(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+            )
+          }
         }
         return undefined
       case 'delete_account':
         if (options.remove) {
-          await options.remove(
-            payload.providerId ?? '',
-            payload.accountId ?? '',
-          )
+          if (payload.expectedIncarnation !== undefined) {
+            await options.remove(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+              payload.expectedIncarnation,
+            )
+          } else {
+            await options.remove(
+              payload.providerId ?? '',
+              payload.accountId ?? '',
+            )
+          }
         }
         return undefined
       case 'launch_provider':
@@ -1790,7 +1997,12 @@ function claudeProviderDescriptor(): ProviderDescriptor {
     id: 'claude-code',
     displayName: 'Claude Code',
     vendor: 'Anthropic',
-    capabilities: ['add-account', 'switch-account', 'delete-account'],
+    capabilities: [
+      'add-account',
+      'switch-account',
+      'delete-account',
+      'launch-tool',
+    ],
   })
 }
 

@@ -191,6 +191,7 @@ pub(crate) fn base_input() -> SelectionInput {
             retry_count: 0,
             budget_signal: BudgetSignal::Continue,
             previous_choice: None,
+            prior_failed_choices: Vec::new(),
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
             review_author_runtime: None,
@@ -5442,4 +5443,849 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         &d7,
     );
     assert_eq!(d7.choice.as_ref().unwrap().candidate.runtime, "codex");
+}
+
+#[test]
+fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    let make_input = |retry_count: u32,
+                      previous_choice: Option<CandidateKey>,
+                      prior_failed_choices: Vec<CandidateKey>| {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        input.signals.retry_count = retry_count;
+        input.signals.previous_choice = previous_choice;
+        input.signals.prior_failed_choices = prior_failed_choices;
+        input
+    };
+
+    // Low-intensity routine worker starts at low and escalates monotonically:
+    // low -> medium -> high -> xhigh (never ping-ponging back to low).
+    let attempt1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("attempt 1 choice")
+            .candidate;
+    assert_eq!(attempt1.effort, ReasoningEffort::Low);
+
+    let attempt2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 2 choice")
+    .candidate;
+    assert_eq!(attempt2.effort, ReasoningEffort::Medium);
+
+    let attempt3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(attempt2.clone()), vec![attempt1.clone()]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 3 choice")
+    .candidate;
+    assert_eq!(
+        attempt3.effort,
+        ReasoningEffort::High,
+        "attempt 3 must escalate to high instead of ping-ponging back to low"
+    );
+
+    let attempt4 = select_with_loaded_routing_policy(
+        &make_input(
+            3,
+            Some(attempt3.clone()),
+            vec![attempt1.clone(), attempt2.clone()],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 4 choice")
+    .candidate;
+    assert_eq!(attempt4.effort, ReasoningEffort::Xhigh);
+
+    // Saturation at ceiling must remain at xhigh instead of falling back to an earlier effort.
+    let attempt5 = select_with_loaded_routing_policy(
+        &make_input(
+            4,
+            Some(attempt4.clone()),
+            vec![attempt1, attempt2, attempt3],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 5 choice")
+    .candidate;
+    assert_eq!(attempt5.effort, ReasoningEffort::Xhigh);
+
+    // Moderate-intensity task starts at medium and escalates monotonically:
+    // medium -> high -> xhigh -> xhigh (never de-escalating to low).
+    receipt.features.complexity = 5_000;
+    let mod1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("moderate attempt 1 choice")
+            .candidate;
+    assert_eq!(mod1.effort, ReasoningEffort::Medium);
+
+    let mod2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(mod1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 2 choice")
+    .candidate;
+    assert_eq!(mod2.effort, ReasoningEffort::High);
+
+    let mod3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(mod2.clone()), vec![mod1.clone()]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 3 choice")
+    .candidate;
+    assert_eq!(mod3.effort, ReasoningEffort::Xhigh);
+
+    let mod4 = select_with_loaded_routing_policy(
+        &make_input(3, Some(mod3), vec![mod1, mod2]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 4 choice")
+    .candidate;
+    assert_eq!(mod4.effort, ReasoningEffort::Xhigh);
+
+    // High-intensity task starts at high, escalates to xhigh, and stays at xhigh
+    // upon saturation (must not de-escalate to medium on attempt 3).
+    receipt.features.complexity = 8_000;
+    let hard1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("complex attempt 1 choice")
+            .candidate;
+    assert_eq!(hard1.effort, ReasoningEffort::High);
+
+    let hard2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(hard1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("complex attempt 2 choice")
+    .candidate;
+    assert_eq!(hard2.effort, ReasoningEffort::Xhigh);
+
+    let hard3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(hard2), vec![hard1]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("complex attempt 3 choice")
+    .candidate;
+    assert_eq!(
+        hard3.effort,
+        ReasoningEffort::Xhigh,
+        "high-intensity retry saturation must stay at xhigh instead of dropping to medium"
+    );
+
+    // Maximum-intensity task starts at xhigh and stays pinned at xhigh on retry.
+    receipt.features.complexity = 10_000;
+    let max1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("max attempt 1 choice")
+            .candidate;
+    assert_eq!(max1.effort, ReasoningEffort::Xhigh);
+
+    let max2 =
+        select_with_loaded_routing_policy(&make_input(1, Some(max1), vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("max attempt 2 choice")
+            .candidate;
+    assert_eq!(max2.effort, ReasoningEffort::Xhigh);
+    Ok(())
+}
+
+#[test]
+fn loaded_policy_continue_retries_never_reduce_effort_across_models() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.features.complexity = 7_500;
+    let mut input = base_input();
+    input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+                true,
+            ),
+        ],
+    )];
+    input.pools = vec![pool("codex", 0)];
+    // Give gpt-6.2-sol Medium a much lower cost than gpt-6.3-astra Xhigh to prove
+    // Continue retry monotonicity hard-rejects lower effort across models rather
+    // than letting a cheaper alternate model drop from High to Medium.
+    if let Some(sol_prior) = input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.2-sol")
+    {
+        sol_prior.class_fit.push(ClassFitPrior {
+            task_class: "localized_code_change".to_string(),
+            effort: ReasoningEffort::Medium,
+            quality_basis_points: 9_500,
+            sample_size: 10,
+            execution_cost_microunits: 1_000,
+            review_cost_microunits: 1_000,
+            rework_cost_microunits: 1_000,
+            rereview_cost_microunits: 1_000,
+        });
+    }
+    input.signals.retry_count = 1;
+    input.signals.budget_signal = BudgetSignal::Continue;
+    input.signals.previous_choice = Some(CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::High,
+    });
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision
+        .choice
+        .as_ref()
+        .expect("Continue retry after High failure must select a candidate")
+        .candidate
+        .clone();
+    assert!(
+        chosen.effort >= ReasoningEffort::High,
+        "Continue retry must never reduce effort across models after High failure, got {:?}",
+        chosen
+    );
+    let sol_medium = decision
+        .candidate_set
+        .iter()
+        .find(|cand| {
+            cand.candidate.runtime == "codex"
+                && cand.candidate.model == "gpt-6.2-sol"
+                && cand.candidate.effort == ReasoningEffort::Medium
+        })
+        .expect("gpt-6.2-sol Medium candidate evaluation");
+    assert!(
+        !sol_medium.eligible,
+        "cheaper cross-model Medium candidate must be ineligible after High failure under Continue"
+    );
+    assert!(
+        sol_medium
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::OperatorConstraint),
+        "expected OperatorConstraint rejection, got {:?}",
+        sol_medium.ineligibility_reasons
+    );
+
+    // Even a data-declared one-shot environment fallback targeting High must not bypass
+    // the Continue monotonicity floor after an Xhigh failure.
+    let mut fallback_input = input.clone();
+    fallback_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            ),
+            ("gpt-5.6-sol", &[ReasoningEffort::High], true),
+        ],
+    )];
+    if let Some(astra_prior) = fallback_input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.3-astra")
+    {
+        astra_prior
+            .one_shot_environment_fallbacks
+            .push(OneShotEnvironmentFallback {
+                rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+                target_runtime: "codex".to_string(),
+                target_model: "gpt-5.6-sol".to_string(),
+                target_effort: ReasoningEffort::High,
+            });
+    }
+    let failed_xhigh = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Xhigh,
+    };
+    fallback_input.signals.retry_count = 1;
+    fallback_input.signals.budget_signal = BudgetSignal::Continue;
+    fallback_input.signals.previous_choice = Some(failed_xhigh.clone());
+    fallback_input.signals.environment_rejections = vec![EnvironmentRejectionState {
+        candidate: failed_xhigh,
+        rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+        evidence_id: "native-rejection-xhigh".to_string(),
+        fallback_transition_used: false,
+    }];
+    let fallback_decision =
+        select_with_loaded_routing_policy(&fallback_input, &[], Some(&receipt))?;
+    assert!(
+        fallback_decision.environment_fallback.is_none(),
+        "Continue retry must not let a High environment fallback reduce effort below failed Xhigh"
+    );
+    let fallback_target = fallback_decision
+        .candidate_set
+        .iter()
+        .find(|cand| {
+            cand.candidate.runtime == "codex"
+                && cand.candidate.model == "gpt-5.6-sol"
+                && cand.candidate.effort == ReasoningEffort::High
+        })
+        .expect("fallback High target candidate evaluation");
+    assert!(!fallback_target.eligible);
+    assert!(fallback_target
+        .ineligibility_reasons
+        .iter()
+        .any(|reason| reason.code == IneligibilityCode::OperatorConstraint));
+    Ok(())
+}
+
+#[test]
+fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_history(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    let make_input = |retry_count: u32,
+                      budget_signal: BudgetSignal,
+                      previous_choice: Option<CandidateKey>,
+                      prior_failed_choices: Vec<CandidateKey>| {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        input.signals.retry_count = retry_count;
+        input.signals.budget_signal = budget_signal;
+        input.signals.previous_choice = previous_choice;
+        input.signals.prior_failed_choices = prior_failed_choices;
+        input
+    };
+
+    // Under BudgetSignal::Degrade, a failed Low attempt must NOT escalate to Medium.
+    let low_attempt1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded initial choice")
+    .candidate;
+    assert_eq!(low_attempt1.effort, ReasoningEffort::Low);
+
+    let degraded_retry = select_with_loaded_routing_policy(
+        &make_input(1, BudgetSignal::Degrade, Some(low_attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?;
+    assert_eq!(
+        degraded_retry
+            .choice
+            .as_ref()
+            .expect("degraded retry choice")
+            .candidate
+            .effort,
+        ReasoningEffort::Low,
+        "BudgetSignal::Degrade must not escalate a failed Low attempt to Medium"
+    );
+    for eval in &degraded_retry.candidate_set {
+        if eval.candidate.effort > ReasoningEffort::Low {
+            assert!(
+                !eval.eligible,
+                "BudgetSignal::Degrade must mark {:?} ineligible above failed Low",
+                eval.candidate.effort
+            );
+        }
+    }
+
+    // High-intensity task under BudgetSignal::Degrade must not escalate High -> Xhigh.
+    receipt.features.complexity = 8_000;
+    let high_attempt1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded high initial choice")
+    .candidate;
+    assert_eq!(high_attempt1.effort, ReasoningEffort::High);
+
+    let degraded_high_retry = select_with_loaded_routing_policy(
+        &make_input(
+            1,
+            BudgetSignal::Degrade,
+            Some(high_attempt1.clone()),
+            vec![],
+        ),
+        &[],
+        Some(&receipt),
+    )?;
+    assert!(
+        degraded_high_retry
+            .choice
+            .as_ref()
+            .expect("degraded high retry choice")
+            .candidate
+            .effort
+            <= ReasoningEffort::High,
+        "BudgetSignal::Degrade must not escalate High to Xhigh"
+    );
+    assert!(degraded_high_retry
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate.effort == ReasoningEffort::Xhigh)
+        .is_some_and(|eval| !eval.eligible));
+
+    // Sequential degraded retries: exact Medium -> Low -> Low sequence (never
+    // bouncing back up to Medium after stepping down under continuous Degrade).
+    receipt.features.complexity = 5_000;
+    let deg_seq_1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 1")
+    .candidate;
+    assert_eq!(deg_seq_1.effort, ReasoningEffort::Medium);
+
+    let deg_seq_2 = select_with_loaded_routing_policy(
+        &make_input(1, BudgetSignal::Degrade, Some(deg_seq_1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 2")
+    .candidate;
+    assert_eq!(deg_seq_2.effort, ReasoningEffort::Low);
+
+    let deg_seq_3 = select_with_loaded_routing_policy(
+        &make_input(
+            2,
+            BudgetSignal::Degrade,
+            Some(deg_seq_2.clone()),
+            vec![deg_seq_1.clone()],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 3")
+    .candidate;
+    assert_eq!(
+        deg_seq_3.effort,
+        ReasoningEffort::Low,
+        "degraded retry 2 must stay at Low instead of bouncing back to Medium"
+    );
+
+    // Cross-model degraded retry monotonicity: after switching from Model A
+    // (Medium) -> Model B (Low), retry 2 must enforce the Low ceiling across
+    // ALL models (so Model A cannot bounce back to Medium).
+    let mut cross_model_input = base_input();
+    cross_model_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[ReasoningEffort::Low, ReasoningEffort::Medium],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[ReasoningEffort::Low, ReasoningEffort::Medium],
+                true,
+            ),
+        ],
+    )];
+    cross_model_input.pools = vec![pool("codex", 0)];
+    cross_model_input.signals.retry_count = 2;
+    cross_model_input.signals.budget_signal = BudgetSignal::Degrade;
+    cross_model_input.signals.previous_choice = Some(CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.2-sol".to_string(),
+        effort: ReasoningEffort::Low,
+    });
+    cross_model_input.signals.prior_failed_choices = vec![CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Medium,
+    }];
+    let cross_model_decision =
+        select_with_loaded_routing_policy(&cross_model_input, &[], Some(&receipt))?;
+    assert_eq!(
+        cross_model_decision
+            .choice
+            .as_ref()
+            .expect("cross-model degraded retry choice")
+            .candidate
+            .effort,
+        ReasoningEffort::Low
+    );
+    assert!(cross_model_decision
+        .candidate_set
+        .iter()
+        .filter(|eval| eval.candidate.effort > ReasoningEffort::Low)
+        .all(|eval| !eval.eligible));
+
+    // Unrelated new assignment (retry_count = 0) under BudgetSignal::Degrade
+    // with a preceding assignment's Low previous_choice must NOT inherit Low.
+    let unrelated_new_assignment = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, Some(low_attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("unrelated new degraded assignment choice")
+    .candidate;
+    assert_eq!(
+        unrelated_new_assignment.effort,
+        ReasoningEffort::Medium,
+        "new assignment (retry_count=0) must not inherit an earlier unrelated assignment's Low cap"
+    );
+
+    // Environment fallback must not bypass Continue escalation by re-selecting
+    // an earlier failed effort (gpt-5.6-sol/High) when gpt-5.6-sol/Xhigh is eligible.
+    receipt.features.complexity = 0;
+    let mut env_fallback_input = base_input();
+    env_fallback_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-5.6-sol",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            ),
+            ("gpt-5.6-luna", &[ReasoningEffort::High], true),
+        ],
+    )];
+    env_fallback_input.pools = vec![pool("codex", 0)];
+    let sol_high = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-sol".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    let luna_high = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-luna".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    env_fallback_input.signals.retry_count = 2;
+    env_fallback_input.signals.budget_signal = BudgetSignal::Continue;
+    env_fallback_input.signals.previous_choice = Some(luna_high.clone());
+    env_fallback_input.signals.prior_failed_choices = vec![sol_high.clone()];
+    env_fallback_input
+        .signals
+        .environment_rejections
+        .push(EnvironmentRejectionState {
+            candidate: luna_high,
+            rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+            evidence_id: "env-luna-rejected".to_string(),
+            fallback_transition_used: false,
+        });
+    let env_decision = select_with_loaded_routing_policy(&env_fallback_input, &[], Some(&receipt))?;
+    let env_choice = env_decision
+        .choice
+        .as_ref()
+        .expect("environment fallback escalated choice");
+    assert_ne!(
+        env_choice.candidate, sol_high,
+        "one-shot environment fallback must not re-select superseded failed effort gpt-5.6-sol/high"
+    );
+    assert_eq!(env_choice.candidate.model, "gpt-5.6-sol");
+    assert_eq!(env_choice.candidate.effort, ReasoningEffort::Xhigh);
+
+    // Strict retry advancement under arbitrary valid costs: even when Medium
+    // costs > 400,000 microunits, retry 1 after Low must still escalate to
+    // Medium whenever an eligible higher effort exists, while falling back to
+    // Low only if every higher effort is independently ineligible.
+    receipt.features.complexity = 0;
+    let mut expensive_input = make_input(
+        1,
+        BudgetSignal::Continue,
+        Some(low_attempt1.clone()),
+        vec![],
+    );
+    for prior in &mut expensive_input.priors.models {
+        if prior.runtime == "codex" && prior.model == "gpt-6.3-astra" {
+            for fit in &mut prior.class_fit {
+                if fit.task_class == "localized_code_change" && fit.effort > ReasoningEffort::Low {
+                    fit.execution_cost_microunits = 450_000;
+                }
+            }
+        }
+    }
+    let strict_escalated =
+        select_with_loaded_routing_policy(&expensive_input, &[], Some(&receipt))?
+            .choice
+            .expect("strict escalation with expensive medium prior")
+            .candidate;
+    assert_eq!(
+        strict_escalated.effort,
+        ReasoningEffort::Medium,
+        "strict retry escalation must advance to an eligible higher effort regardless of prior cost"
+    );
+    let mut higher_ineligible = expensive_input;
+    for effort in [
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+    ] {
+        higher_ineligible
+            .signals
+            .environment_rejections
+            .push(EnvironmentRejectionState {
+                candidate: CandidateKey {
+                    runtime: "codex".to_string(),
+                    model: "gpt-6.3-astra".to_string(),
+                    effort,
+                },
+                rejection_code: "unsupported_effort".to_string(),
+                evidence_id: format!("env-reject-{}", effort.as_str()),
+                fallback_transition_used: false,
+            });
+    }
+    let fallback_when_higher_ineligible =
+        select_with_loaded_routing_policy(&higher_ineligible, &[], Some(&receipt))?
+            .choice
+            .expect("failed effort stays selectable when all higher efforts are ineligible")
+            .candidate;
+    assert_eq!(fallback_when_higher_ineligible.effort, ReasoningEffort::Low);
+
+    // History count consistency checks reject malformed raw retry histories
+    // (including duplicates that exceed retry_count before deduplication).
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(0, BudgetSignal::Continue, None, vec![low_attempt1.clone()]),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(
+                1,
+                BudgetSignal::Continue,
+                Some(high_attempt1.clone()),
+                vec![low_attempt1.clone()],
+            ),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(
+                2,
+                BudgetSignal::Continue,
+                Some(high_attempt1),
+                vec![low_attempt1.clone(), low_attempt1],
+            ),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    Ok(())
+}
+
+#[test]
+fn standard_routing_policy_enforces_auditor_and_gate_minimum_high_effort() -> anyhow::Result<()> {
+    for (role_name, authority_role, task_class, expected_min) in [
+        (
+            "auditor",
+            AuthorityRole::ReviewAuditor,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+        (
+            "gate_classifier",
+            AuthorityRole::FailureClassification,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+        (
+            "supervisor",
+            AuthorityRole::AcceptanceGate,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+    ] {
+        let mut receipt = loaded_policy_test_receipt()?;
+        receipt.role = role_name.to_string();
+        let mut input = base_input();
+        input.task.task_class = task_class.to_string();
+        input.task.authority_role = authority_role;
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            authority_role,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        let chosen = decision
+            .choice
+            .as_ref()
+            .expect("role must select an eligible effort");
+        assert!(
+            chosen.candidate.effort >= expected_min,
+            "role '{role_name}' chose {:?}, expected >= {expected_min:?}",
+            chosen.candidate.effort
+        );
+        for eval in &decision.candidate_set {
+            if eval.candidate.effort < expected_min {
+                assert!(
+                    !eval.eligible,
+                    "role '{role_name}' must mark {:?} ineligible",
+                    eval.candidate.effort
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn degraded_retry_without_previous_choice_still_caps_cross_model_candidates() -> anyhow::Result<()>
+{
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                false,
+            ),
+        ],
+    )];
+    input.pools = vec![pool("codex", 0)];
+    input.signals.retry_count = 1;
+    input.signals.budget_signal = BudgetSignal::Degrade;
+    input.signals.previous_choice = None;
+    input.signals.prior_failed_choices = vec![CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Low,
+    }];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision
+        .choice
+        .as_ref()
+        .expect("degraded retry without previous_choice should still select a low candidate");
+    assert_eq!(
+        chosen.candidate.effort,
+        ReasoningEffort::Low,
+        "degraded retry with prior_failed_choices=[Model A / Low] and no previous_choice must not escalate cross-model to High"
+    );
+    for eval in &decision.candidate_set {
+        if eval.candidate.effort > ReasoningEffort::Low {
+            assert!(
+                !eval.eligible,
+                "candidate {:?} must be capped by cross-model degraded prior_failed_choices ceiling",
+                eval.candidate
+            );
+        }
+    }
+    Ok(())
 }

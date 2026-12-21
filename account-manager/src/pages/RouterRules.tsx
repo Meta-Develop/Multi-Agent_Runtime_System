@@ -1,11 +1,25 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
 import { listProviders, listRouteRules, replaceRouteRules } from '@/lib/tauri'
-import type { ProviderDescriptor, RouteRule } from '@/types'
+import type {
+  ProviderDescriptor,
+  ReasoningBudgetConfig,
+  ReasoningEffort,
+  RouteRule,
+} from '@/types'
 
 const inputClass = 'field mt-1'
 const buttonClass = 'btn'
 const primaryButtonClass = 'btn btn-primary'
+const MAX_BUDGET_TOKENS = 1_000_000
+const EFFORT_OPTIONS: readonly ReasoningEffort[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+]
+
+type ReasoningOverrideMode = 'inherit' | 'effort' | 'budget-tokens'
 
 interface DraftRule {
   key: number
@@ -13,6 +27,9 @@ interface DraftRule {
   providerId: string
   targetModel: string
   maxUtilizationPercent: string
+  reasoningMode: ReasoningOverrideMode
+  reasoningEffort: ReasoningEffort
+  reasoningBudgetTokens: string
 }
 
 let nextDraftKey = 0
@@ -287,6 +304,83 @@ export default function RouterRules() {
                           skipped when no numeric quota signal is available.
                         </p>
                       </div>
+
+                      <div>
+                        <label
+                          htmlFor={`${id}-reasoning-mode`}
+                          className="block text-sm font-medium"
+                        >
+                          Reasoning override
+                        </label>
+                        <select
+                          id={`${id}-reasoning-mode`}
+                          value={rule.reasoningMode}
+                          className={inputClass}
+                          onChange={(event) =>
+                            updateRule(rule.key, {
+                              reasoningMode: event.target
+                                .value as ReasoningOverrideMode,
+                            })
+                          }
+                        >
+                          <option value="inherit">Inherit relay default</option>
+                          <option value="effort">Categorical effort</option>
+                          <option value="budget-tokens">Token budget</option>
+                        </select>
+                      </div>
+
+                      {rule.reasoningMode === 'effort' && (
+                        <div>
+                          <label
+                            htmlFor={`${id}-reasoning-effort`}
+                            className="block text-sm font-medium"
+                          >
+                            Route reasoning effort
+                          </label>
+                          <select
+                            id={`${id}-reasoning-effort`}
+                            value={rule.reasoningEffort}
+                            className={inputClass}
+                            onChange={(event) =>
+                              updateRule(rule.key, {
+                                reasoningEffort: event.target
+                                  .value as ReasoningEffort,
+                              })
+                            }
+                          >
+                            {EFFORT_OPTIONS.map((effort) => (
+                              <option key={effort} value={effort}>
+                                {effort}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {rule.reasoningMode === 'budget-tokens' && (
+                        <div>
+                          <label
+                            htmlFor={`${id}-reasoning-tokens`}
+                            className="block text-sm font-medium"
+                          >
+                            Route thinking token budget
+                          </label>
+                          <input
+                            id={`${id}-reasoning-tokens`}
+                            type="number"
+                            min="0"
+                            max={MAX_BUDGET_TOKENS}
+                            step="1"
+                            value={rule.reasoningBudgetTokens}
+                            className={inputClass}
+                            onChange={(event) =>
+                              updateRule(rule.key, {
+                                reasoningBudgetTokens: event.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                      )}
                     </div>
 
                     <div className="mt-4 flex flex-wrap gap-2">
@@ -374,10 +468,14 @@ function emptyDraftRule(): DraftRule {
     providerId: '',
     targetModel: '',
     maxUtilizationPercent: '',
+    reasoningMode: 'inherit',
+    reasoningEffort: 'medium',
+    reasoningBudgetTokens: '2048',
   }
 }
 
 function toDraftRule(rule: RouteRule): DraftRule {
+  const budget = rule.reasoningBudget ?? null
   return {
     key: nextDraftKey++,
     matchModel: rule.matchModel,
@@ -385,6 +483,15 @@ function toDraftRule(rule: RouteRule): DraftRule {
     targetModel: rule.targetModel,
     maxUtilizationPercent:
       rule.maxUtilization === null ? '' : String(rule.maxUtilization * 100),
+    reasoningMode:
+      budget === null
+        ? 'inherit'
+        : budget.kind === 'effort'
+          ? 'effort'
+          : 'budget-tokens',
+    reasoningEffort: budget?.kind === 'effort' ? budget.effort : 'medium',
+    reasoningBudgetTokens:
+      budget?.kind === 'budget-tokens' ? String(budget.budgetTokens) : '2048',
   }
 }
 
@@ -425,7 +532,29 @@ function validatedRules(
       maxUtilization = percent / 100
     }
 
-    rules.push({ matchModel, providerId, targetModel, maxUtilization })
+    let reasoningBudget: ReasoningBudgetConfig | undefined
+    if (draft.reasoningMode === 'effort') {
+      reasoningBudget = { kind: 'effort', effort: draft.reasoningEffort }
+    } else if (draft.reasoningMode === 'budget-tokens') {
+      const trimmed = draft.reasoningBudgetTokens.trim()
+      const tokens = trimmed === '' ? Number.NaN : Number(trimmed)
+      if (
+        !Number.isInteger(tokens) ||
+        tokens < 0 ||
+        tokens > MAX_BUDGET_TOKENS
+      ) {
+        return `Rule ${position}: reasoning token budget must be an integer between 0 and ${MAX_BUDGET_TOKENS}.`
+      }
+      reasoningBudget = { kind: 'budget-tokens', budgetTokens: tokens }
+    }
+
+    rules.push({
+      matchModel,
+      providerId,
+      targetModel,
+      maxUtilization,
+      ...(reasoningBudget !== undefined ? { reasoningBudget } : {}),
+    })
   }
 
   return rules

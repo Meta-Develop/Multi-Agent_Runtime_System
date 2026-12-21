@@ -59,6 +59,7 @@ export interface PendingConfirmation {
   accountId: string
   kind: PendingKind
   authKind?: AuthKind
+  expectedIncarnation?: string
 }
 
 export interface Notice {
@@ -83,10 +84,12 @@ interface AccountMutationValue {
     accountId: string,
     accountName: string,
     authKind?: AuthKind,
+    expectedIncarnation?: string,
   ) => Promise<boolean>
   runLaunch: (
     provider: ProviderDescriptor,
     accountName: string,
+    expectedIncarnation?: string,
   ) => Promise<boolean>
   cancelOAuthLogin: () => void
   checkOAuthLoginStatus: () => void
@@ -436,6 +439,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       accountId: string,
       accountName: string,
       authKind?: AuthKind,
+      expectedIncarnation?: string,
     ): Promise<boolean> => {
       if (busyRef.current) {
         return false
@@ -465,9 +469,9 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
           if (kind === 'add') {
             await addAccount(provider.id, accountId, authKind)
           } else if (kind === 'switch') {
-            await activateAccount(provider.id, accountId)
+            await activateAccount(provider.id, accountId, expectedIncarnation)
           } else {
-            await deleteAccount(provider.id, accountId)
+            await deleteAccount(provider.id, accountId, expectedIncarnation)
           }
         } catch (cause: unknown) {
           setNotice({
@@ -665,6 +669,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
     async (
       provider: ProviderDescriptor,
       accountName: string,
+      expectedIncarnation?: string,
     ): Promise<boolean> => {
       if (busyRef.current) {
         return false
@@ -678,7 +683,7 @@ export function AccountMutationProvider({ children }: { children: ReactNode }) {
       })
       try {
         try {
-          const process = await launchProvider(provider.id)
+          const process = await launchProvider(provider.id, expectedIncarnation)
           if ('handle' in process) {
             updateRemoteLaunch(process)
             setNotice({

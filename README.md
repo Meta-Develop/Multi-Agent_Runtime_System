@@ -1089,9 +1089,9 @@ Full verification is a one-shot sweep, so CI and this recipe disable Cargo's
 incremental cache; ordinary edit/build cycles retain Cargo's default incremental
 behavior. This reproduces the Linux CI toolchain and tracked-path portability
 gate. It cannot compile or link target-specific code on actual macOS or Windows runners.
-Before treating a branch as fully CI-green, push it or open a draft pull request
-and wait for both the `macos-latest` and `windows-latest` `portable-build` jobs;
-a draft pull request is the cheapest honest way to close that residual gap.
+Validate platform-specific changes locally on native macOS, Linux, and Windows
+hosts when those targets are affected; hosted GitHub Actions runs are optional
+unless required by repository branch protection.
 
 GitHub-hosted Linux CI explicitly configures the user manager and sandbox
 prerequisites. The test partition runner,
@@ -3690,9 +3690,9 @@ must attest `no_further_delegation=true` in their WorkerReport, and review
 auditors must attest it in their AuditorReport. Embedded worker prompt
 templates begin with `ROLE: TERMINAL_WORKER`; embedded review auditor prompt
 templates begin with `ROLE: REVIEW_AUDITOR`; both must be passed to terminal
-sessions without preamble. Native SubAgent/delegated-worker use is limited to
-lightweight terminal worker and researcher roles; O1 child orchestrators must
-not bind O1 or O2 roles to native SubAgent sessions. Durable roles use canonical
+sessions without preamble. Native SubAgent launches are prohibited across all
+roles; O1 child orchestrators and terminal roles must not use native SubAgent
+sessions, `spawn_agent`, raw provider CLIs, or nested MARS launches. Durable roles use canonical
 role names only; runtime labels belong in the runtime bridge and `AGENT_LABEL`,
 never in `ROLE`. O1 child orchestrators must not spawn peer O2 supervisors;
 when they discover newly large cross-cutting problems, they report peer-O2

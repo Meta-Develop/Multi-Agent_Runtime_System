@@ -1,5 +1,5 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { OverviewContext, type OverviewSession } from '@/App'
 import Analytics from '@/pages/Analytics'
@@ -59,6 +59,10 @@ describe('Analytics page', () => {
     vi.clearAllMocks()
   })
 
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('renders runtime share donut, pagination disclosure, truncated notice, and quota issues', async () => {
     vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
       routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
@@ -89,8 +93,8 @@ describe('Analytics page', () => {
             model: 'gpt-6.3-astra',
             utilization: 0.65,
             windowLabel: '5h',
-            resetsAt: '2026-12-18T18:00:00Z',
-            capturedAt: '2026-12-18T13:00:00Z',
+            resetsAt: new Date(Date.now() + 5 * 60 * 60_000).toISOString(),
+            capturedAt: new Date(Date.now() - 60_000).toISOString(),
             source: 'api',
           },
         ],
@@ -125,7 +129,76 @@ describe('Analytics page', () => {
       screen.getByText(/had truncated operator evidence/i),
     ).toBeInTheDocument()
     expect(screen.getByText(/65% used/i)).toBeInTheDocument()
+    expect(screen.getByText(/codex · acc-1 · Plus/i)).toBeInTheDocument()
     expect(screen.getByText(/no-signal/i)).toBeInTheDocument()
+  })
+
+  it('drops expired quota rows automatically and attributes planLabel only to its owner', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
+
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [],
+      selected: null,
+      local: 'not_configured',
+      remote: 'not_configured',
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([
+      {
+        providerId: 'codex-cli',
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-work',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work',
+            model: 'gpt-5',
+            utilization: 0.7,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T00:00:10Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'personal',
+            accountIncarnation: 'inc-personal',
+            model: 'gpt-5',
+            utilization: 0.3,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T01:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+    ])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(screen.getByText(/codex-cli · work · Pro/i)).toBeInTheDocument()
+    expect(
+      screen.getByText(/codex-cli · personal · gpt-5/i),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/personal · Pro/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/70% used/i)).toBeInTheDocument()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_000)
+    })
+
+    expect(screen.queryByText(/70% used/i)).not.toBeInTheDocument()
+    expect(screen.getByText(/30% used/i)).toBeInTheDocument()
   })
 
   it('falls back to OverviewContext single observation when no session route is selected', async () => {
@@ -350,5 +423,103 @@ describe('Analytics page', () => {
         /1 of 2 run\(s\) had no observable operator evidence; review totals reflect observed evidence only\./i,
       ),
     ).toBeInTheDocument()
+  })
+
+  it('renders short discriminators and distinct accessible labels for same-ID colliding incarnations', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-20T00:00:00Z'))
+
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [],
+      selected: null,
+      local: 'not_configured',
+      remote: 'not_configured',
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([
+      {
+        providerId: 'codex-cli',
+        planLabel: 'Pro',
+        planAccountId: 'work',
+        planAccountIncarnation: 'inc-work-2',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-1',
+            model: 'gpt-5',
+            utilization: 0.75,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+          {
+            accountId: 'work',
+            accountIncarnation: 'inc-work-2',
+            model: 'gpt-5',
+            utilization: 0.25,
+            windowLabel: '5h',
+            resetsAt: '2026-12-20T05:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'api',
+          },
+        ],
+      },
+      {
+        providerId: 'claude-code',
+        planLabel: 'UnownedPlan',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: 'solo',
+            accountIncarnation: 'ambient:abcdef0123456789',
+            model: 'claude-sonnet',
+            utilization: 0.1,
+            windowLabel: '7d',
+            resetsAt: '2026-12-27T00:00:00Z',
+            capturedAt: '2026-12-20T00:00:00Z',
+            source: 'header',
+          },
+        ],
+      },
+    ])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Colliding same-ID rows must be visually and accessibly distinguishable.
+    expect(
+      screen.getByText(/codex-cli · work \(#inc-work-1\) · gpt-5 \(5h\)/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /codex-cli · work \(#inc-work-2\) · Pro · gpt-5 \(5h\)/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('progressbar', {
+        name: 'codex-cli · work · #inc-work-1 · gpt-5 · 5h · quota utilization',
+      }),
+    ).toHaveAttribute('aria-valuenow', '75')
+    expect(
+      screen.getByRole('progressbar', {
+        name: 'codex-cli · work · #inc-work-2 · gpt-5 · 5h · quota utilization',
+      }),
+    ).toHaveAttribute('aria-valuenow', '25')
+    expect(
+      screen.getByRole('progressbar', {
+        name: 'claude-code · solo · claude-sonnet · 7d · quota utilization',
+      }),
+    ).toHaveAttribute('aria-valuenow', '10')
+    // Incarnation-bearing observation without explicit plan owner must not display unowned plan.
+    expect(screen.queryByText(/UnownedPlan/i)).not.toBeInTheDocument()
   })
 })

@@ -42,6 +42,8 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
           port: 8317,
           prefixes: [],
         }
+      case 'get_relay_settings':
+        return { defaultReasoningBudget: null }
       default:
         throw new Error(`Unexpected startup IPC: ${command}`)
     }
@@ -111,6 +113,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
             'list_quota',
             'list_route_rules',
             'relay_status',
+            'get_relay_settings',
           ].includes(name),
         ),
     ).toBe(true)
