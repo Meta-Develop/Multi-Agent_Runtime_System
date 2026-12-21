@@ -2723,3 +2723,29 @@ mod live_tests {
         assert!(!log.contains(UPSTREAM_TOKEN));
     }
 }
+
+#[test]
+fn headless_relay_refuses_desktop_managed_api_key_targets_opt_in() {
+    let sandbox = Sandbox::new();
+    let rules = sandbox.file("rules.json", r#"{"schemaVersion":1,"rules":[]}"#);
+    let settings = sandbox.file(
+        "settings.json",
+        r#"{"schemaVersion":1,"settings":{"allowManagedApiKeyTargets":true}}"#,
+    );
+    let output = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            rules.to_str().expect("utf8"),
+            "--relay-settings",
+            settings.to_str().expect("utf8"),
+        ],
+        &[],
+    );
+    assert_failure(
+        &output,
+        1,
+        "cam-relay: headless cam-relay never reads CredentialStore; disable allowManagedApiKeyTargets in relay-settings.json and supply CODING_AGENT_MANAGER_RELAY_TARGET_* variables\n",
+    );
+    assert_clean(&output, &sandbox);
+}
