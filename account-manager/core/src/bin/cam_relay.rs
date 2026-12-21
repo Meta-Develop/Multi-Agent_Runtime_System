@@ -414,6 +414,11 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                 None => load_relay_settings(&default_data_file(RELAY_SETTINGS_FILE)?),
             }
             .map_err(|e| fail(e.to_string()))?;
+            if relay_settings.allow_managed_api_key_targets {
+                return Err(fail(
+                    "headless cam-relay never reads CredentialStore; disable allowManagedApiKeyTargets in relay-settings.json and supply CODING_AGENT_MANAGER_RELAY_TARGET_* variables",
+                ));
+            }
             let targets =
                 routed_targets_from_environment(&rules).map_err(|e| fail(e.to_string()))?;
             if settings.config.port != 0

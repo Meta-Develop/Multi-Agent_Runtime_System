@@ -5,7 +5,8 @@
 //! - Strictly opt-in: headless `cam-relay` and `routed_targets_from_environment`
 //!   never invoke this module and never read `CredentialStore` or vendor homes.
 //! - Only `Complete`, selected `CredentialStore`-backed `ApiKey` accounts with
-//!   a verified wire profile (currently `gemini-cli`) are resolved here.
+//!   a verified wire profile (currently `gemini-cli` and `claude-code`) are
+//!   resolved here.
 //! - Vendor-written OAuth homes (`StoredAccountMaterial::VendorHome`, e.g.
 //!   Grok CLI, Codex CLI, Claude Code) are explicitly refused without ever
 //!   reading, parsing, or extracting files from those directories.
@@ -30,6 +31,9 @@ use super::{
 
 /// Pinned official HTTPS base URL for Gemini API-key relay targets.
 pub const GEMINI_OFFICIAL_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/";
+
+/// Pinned official HTTPS base URL for Anthropic Claude API-key relay targets.
+pub const ANTHROPIC_OFFICIAL_API_BASE_URL: &str = "https://api.anthropic.com/";
 
 /// Bounded wait for acquiring a shared [`SelectedUseLease`] during managed
 /// relay target resolution so exclusive registry leases never stall startup
@@ -108,6 +112,12 @@ fn managed_api_key_profile(provider_id: &str) -> Result<ManagedApiKeyProfile> {
             default_base_url: GEMINI_OFFICIAL_API_BASE_URL,
             allowed_vendor_hosts: &["generativelanguage.googleapis.com"],
             auth_header: Some("x-goog-api-key"),
+        }),
+        "claude-code" => Ok(ManagedApiKeyProfile {
+            dialect: WireFormat::AnthropicMessages,
+            default_base_url: ANTHROPIC_OFFICIAL_API_BASE_URL,
+            allowed_vendor_hosts: &["api.anthropic.com"],
+            auth_header: Some("x-api-key"),
         }),
         _ => Err(managed_relay_error(format!(
             "provider `{provider_id}` does not support direct managed-account relay credential binding; configure an explicit runtime target environment group"

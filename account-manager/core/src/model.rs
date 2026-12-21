@@ -194,12 +194,22 @@ pub enum ReasoningBudgetConfig {
     },
 }
 
-/// Persisted user defaults for the local relay (FR-9).
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Persisted user defaults for the local relay (FR-9 & M5).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelaySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning_budget: Option<ReasoningBudgetConfig>,
+    /// Explicit desktop opt-in allowing the desktop relay to resolve uncovered
+    /// routing-rule providers from `Complete`, selected `CredentialStore`
+    /// API-key accounts (`gemini-cli`, `claude-code`). Defaults to `false`
+    /// (environment-only targets); headless `cam-relay` fails closed if `true`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_managed_api_key_targets: bool,
 }
 
 /// One user-authored routing rule, evaluated in list order (FR-7, FR-9).
