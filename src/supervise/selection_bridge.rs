@@ -4225,6 +4225,7 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
         strength_rank: 40,
         omission_risk_bp: 0,
         reward_hack_risk_bp: 0,
+        api_pricing: None,
         class_fit: vec![selection::ClassFitPrior {
             task_class: AUTOMATIC_SELECTION_TASK_CLASS.to_string(),
             effort,

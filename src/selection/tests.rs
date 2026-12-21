@@ -6328,14 +6328,8 @@ fn loaded_routing_policy_applies_pool_pressure_and_entitlement_scarcity_to_steer
             )],
         ),
     ];
-    // Make codex artificially cheaper than claude-code so only quota pressure can steer away.
-    for prior in &mut input.priors.models {
-        if prior.runtime == "codex" && prior.model == "gpt-6.3-astra" {
-            for fit in &mut prior.class_fit {
-                fit.execution_cost_microunits = 10_000;
-            }
-        }
-    }
+    // Keep factual API pricing and put Codex under usage pressure so quota pressure +
+    // shared-pool flagship scarcity steer away to idle Claude Code.
     let mut pressured_codex = pool("codex", 8_500);
     pressured_codex.entitlement_bounded = true;
     pressured_codex.entitlement_capacity_units = 1_000;
@@ -6370,12 +6364,47 @@ fn loaded_routing_policy_applies_pool_pressure_and_entitlement_scarcity_to_steer
         codex_score.observed_consumption_cost_microunits > 0,
         "loaded routing policy must include observed consumption cost"
     );
+    assert!(
+        codex_score.pool_opportunity_cost_microunits > 0,
+        "pressured bounded pool must include flagship-scaled opportunity cost"
+    );
     let chosen = decision.choice.as_ref().expect("choice");
     assert_eq!(
         chosen.candidate.runtime, "claude-code",
         "pressured codex pool must steer to spare non-codex runtime"
     );
     assert_eq!(chosen.candidate.model, "claude-sonnet-4-6");
+    Ok(())
+}
+
+#[test]
+fn built_in_priors_carry_factual_api_pricing_and_no_hand_coded_task_costs() -> anyhow::Result<()> {
+    let priors = built_in_prior_dataset()?;
+    validate_prior_dataset(&priors)?;
+    for model in &priors.models {
+        assert!(
+            model.api_pricing.is_some(),
+            "built-in prior {}:{} must declare factual api_pricing",
+            model.runtime,
+            model.model
+        );
+        for fit in &model.class_fit {
+            assert_eq!(
+                (
+                    fit.execution_cost_microunits,
+                    fit.review_cost_microunits,
+                    fit.rework_cost_microunits,
+                    fit.rereview_cost_microunits,
+                ),
+                (0, 0, 0, 0),
+                "built-in prior {}:{} ({}/{:?}) must not hardcode hand-tuned task costs",
+                model.runtime,
+                model.model,
+                fit.task_class,
+                fit.effort
+            );
+        }
+    }
     Ok(())
 }
 
@@ -6416,36 +6445,144 @@ fn routine_task_prefers_lower_cost_non_codex_models_over_gpt_6_3_astra() -> anyh
             )],
         ),
         catalog(
-            "claude-code",
-            "claude-2.0.0",
+            "vibe",
+            "vibe-1.0.0",
             "localized_code_change",
             AuthorityRole::TerminalLeaf,
             &[(
-                "claude-sonnet-4-6",
+                "mistral-large-4-0",
                 &[ReasoningEffort::High, ReasoningEffort::Xhigh],
                 true,
             )],
         ),
     ];
-    input.pools = vec![
-        pool("codex", 0),
-        pool("antigravity", 0),
-        pool("claude-code", 0),
-    ];
+    input.pools = vec![pool("codex", 0), pool("antigravity", 0), pool("vibe", 0)];
 
     let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
     let chosen = decision.choice.as_ref().expect("choice");
     assert_eq!(chosen.candidate.runtime, "antigravity");
     assert_eq!(chosen.candidate.model, "gemini-4-carbon-medium");
 
-    // Even when only codex and claude-code are available, routine work should not burn Astra.
+    // Without Antigravity, cheaper Vibe still beats Codex Astra on routine tasks via API pricing.
     input
         .catalogs
         .retain(|entry| entry.runtime != "antigravity");
     input.pools.retain(|entry| entry.runtime != "antigravity");
-    let claude_vs_codex = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
-    let claude_choice = claude_vs_codex.choice.as_ref().expect("choice");
-    assert_eq!(claude_choice.candidate.runtime, "claude-code");
-    assert_eq!(claude_choice.candidate.model, "claude-sonnet-4-6");
+    let vibe_vs_codex = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let vibe_choice = vibe_vs_codex.choice.as_ref().expect("choice");
+    assert_eq!(vibe_choice.candidate.runtime, "vibe");
+    assert_eq!(vibe_choice.candidate.model, "mistral-large-4-0");
+    Ok(())
+}
+
+#[test]
+fn shared_subscription_pool_opportunity_cost_prevents_wasting_flagship_pool_on_weaker_sibling(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[
+                (
+                    "gpt-6.3-astra",
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::Xhigh,
+                    ],
+                    true,
+                ),
+                ("gpt-5.6-luna", &[ReasoningEffort::High], false),
+            ],
+        ),
+        catalog(
+            "deepseek",
+            "dsh-1.0.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "deepseek-chat",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                false,
+            )],
+        ),
+    ];
+    // Even if Luna had artificially lower raw API pricing than DeepSeek, burning a
+    // bounded Codex subscription that also holds Astra carries shared-pool opportunity cost.
+    for prior in &mut input.priors.models {
+        if prior.runtime == "codex" && prior.model == "gpt-5.6-luna" {
+            prior.api_pricing = Some(ApiTokenPricing {
+                input_microusd_per_mtok: 50_000,
+                cached_input_microusd_per_mtok: 10_000,
+                output_microusd_per_mtok: 100_000,
+            });
+        }
+    }
+    let mut codex_sub = pool("codex", 0);
+    codex_sub.entitlement_bounded = true;
+    codex_sub.reset_remaining_basis_points = Some(10_000);
+
+    let mut deepseek_api = pool("deepseek", 0);
+    deepseek_api.entitlement_bounded = false;
+    deepseek_api.entitlement_capacity_units = 0;
+    deepseek_api.entitlement_remaining_units = 0;
+
+    input.pools = vec![codex_sub, deepseek_api];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let luna_score = decision
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate.runtime == "codex" && eval.candidate.model == "gpt-5.6-luna")
+        .and_then(|eval| eval.score.as_ref())
+        .expect("codex luna score");
+    let deepseek_score = decision
+        .candidate_set
+        .iter()
+        .find(|eval| {
+            eval.candidate.runtime == "deepseek"
+                && eval.candidate.model == "deepseek-chat"
+                && eval.candidate.effort == ReasoningEffort::Low
+        })
+        .and_then(|eval| eval.score.as_ref())
+        .expect("deepseek-chat score");
+    assert!(
+        luna_score.pool_opportunity_cost_microunits > 0,
+        "weaker sibling inside Astra subscription must incur shared-pool opportunity cost"
+    );
+    assert_eq!(
+        deepseek_score.pool_opportunity_cost_microunits, 0,
+        "metered API pool must not incur shared-subscription opportunity cost"
+    );
+    let chosen = decision.choice.as_ref().expect("choice");
+    assert_eq!(
+        chosen.candidate.runtime, "deepseek",
+        "metered DeepSeek must beat wasting an Astra-capable GPT subscription on Luna"
+    );
+    assert_eq!(chosen.candidate.model, "deepseek-chat");
+
+    // When the Codex subscription reset is imminent (0 bp remaining), use-it-or-lose-it
+    // drops shared-pool conservation opportunity cost to 0.
+    input.pools[0].reset_remaining_basis_points = Some(0);
+    let imminent = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let luna_imminent = imminent
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate.runtime == "codex" && eval.candidate.model == "gpt-5.6-luna")
+        .and_then(|eval| eval.score.as_ref())
+        .expect("imminent luna score");
+    assert_eq!(
+        luna_imminent.pool_opportunity_cost_microunits, 0,
+        "imminent quota reset must drop opportunity cost to zero"
+    );
     Ok(())
 }
