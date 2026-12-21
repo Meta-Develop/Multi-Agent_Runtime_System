@@ -2773,6 +2773,7 @@ fn scheduler_retires_suppressed_descendant_dispatch_owners() -> Result<()> {
         &mut outcomes,
         &plan,
         &schedule,
+        &[],
         &ledger,
         |_, _| Ok(()),
     )?;
@@ -2815,6 +2816,7 @@ fn scheduler_retires_removed_descendant_owners_when_suppression_recording_fails(
         &mut outcomes,
         &plan,
         &schedule,
+        &[],
         &ledger,
         |assignment, _| {
             if assignment.id == "second-child" {
