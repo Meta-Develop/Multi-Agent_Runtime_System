@@ -559,19 +559,50 @@ impl AuthorityClient {
             .map_err(|_| authority_decode_error("invalid login.cancel result"))
     }
 
+    #[cfg(test)]
     pub fn select_launch_account(
         &self,
         adapter: &dyn ProviderAdapter,
         account_id: &str,
     ) -> Result<()> {
-        let target = self.complete_account(adapter.id(), account_id)?;
+        self.select_launch_account_fenced(adapter, account_id, None)
+    }
+
+    pub fn select_launch_account_fenced(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        account_id: &str,
+        expected_incarnation: Option<&str>,
+    ) -> Result<()> {
+        if let Some(expected) = expected_incarnation {
+            if expected.trim().is_empty() {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+        }
+        let target = match self.complete_account(adapter.id(), account_id) {
+            Ok(account) => account,
+            Err(Error::UnknownAccount(_)) if expected_incarnation.is_some() => {
+                return Err(Error::StaleAccount {
+                    account_id: account_id.to_string(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let incarnation = match expected_incarnation {
+            Some(expected) => {
+                if target.account_incarnation != expected {
+                    return Err(Error::StaleAccount {
+                        account_id: account_id.to_string(),
+                    });
+                }
+                expected
+            }
+            None => target.account_incarnation.as_str(),
+        };
         let revision = self.selection_revision(adapter.id())?;
-        self.selection_set(
-            adapter.id(),
-            account_id,
-            &target.account_incarnation,
-            Some(revision),
-        )?;
+        self.selection_set(adapter.id(), account_id, incarnation, Some(revision))?;
         Ok(())
     }
 
@@ -624,12 +655,18 @@ pub fn select_launch_account(
     authority: &AccountAuthority,
     adapter: &dyn ProviderAdapter,
     account_id: &str,
+    expected_incarnation: Option<&str>,
 ) -> Result<()> {
     match authority {
-        AccountAuthority::InProcess(registry) => {
-            providers::select_launch_account(registry, adapter, account_id)
+        AccountAuthority::InProcess(registry) => providers::select_launch_account_fenced(
+            registry,
+            adapter,
+            account_id,
+            expected_incarnation,
+        ),
+        AccountAuthority::Remote(client) => {
+            client.select_launch_account_fenced(adapter, account_id, expected_incarnation)
         }
-        AccountAuthority::Remote(client) => client.select_launch_account(adapter, account_id),
     }
 }
 
@@ -2018,6 +2055,13 @@ mod tests {
             let (_guard, root) = private_tempdir();
             let socket = root.join("account.sock");
             let path = resolve_socket_path(&socket).unwrap();
+            let server_slot = root.join("data/accounts/codex-cli/work");
+            std::fs::create_dir_all(&server_slot).unwrap();
+            std::fs::write(
+                server_slot.join("auth.json"),
+                br#"{"tokens":{"access_token":"FAKE-server-oauth","account_id":"acct-work"}}"#,
+            )
+            .unwrap();
             let adapter = CodexCliAdapter::with_home(root.join("vendor-home"))
                 .with_data_dir(root.join("data"));
             let ctx = AuthorityContext::new(registry)

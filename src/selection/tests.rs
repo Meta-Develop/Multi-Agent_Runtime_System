@@ -191,8 +191,10 @@ pub(crate) fn base_input() -> SelectionInput {
             retry_count: 0,
             budget_signal: BudgetSignal::Continue,
             previous_choice: None,
+            prior_failed_choices: Vec::new(),
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
+            review_author_runtime: None,
             accepted_task_cost_context: None,
             accepted_task_cost_observations: Vec::new(),
         },
@@ -235,6 +237,7 @@ fn outcome_history_and_replay_bind_exact_assignment_shape() -> anyhow::Result<()
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 10,
         review_cost_microunits: 0,
         rework_cost_microunits: 0,
@@ -692,6 +695,7 @@ fn loaded_policy_observed_ledger_without_class_fit_applies_review_tradeoffs() ->
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 10,
         review_cost_microunits: 25,
         rework_cost_microunits: 8,
@@ -1449,10 +1453,10 @@ fn task_shape_ceiling_prior_compatibility_and_validation() -> anyhow::Result<()>
 fn built_in_data_is_dated_and_keeps_policy_in_data() {
     let priors = built_in_prior_dataset().expect("built-in priors");
     let _: &SelectorCalibration = &priors.objective_profiles[0];
-    assert_eq!(priors.revision, "2026-11-18.1");
+    assert_eq!(priors.revision, "2026-12-19.3");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 12);
+    assert_eq!(priors.models.len(), 21);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
@@ -1766,7 +1770,7 @@ fn assert_forbidden(input: &SelectionInput, model: &str, forbidden: bool) {
 }
 
 #[test]
-fn codex_policy_prefers_gpt_6_2_sol_when_the_catalog_offers_it() -> anyhow::Result<()> {
+fn codex_policy_keeps_all_compatible_models_eligible_for_objective_ranking() -> anyhow::Result<()> {
     let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
     let models: &[(&str, &[ReasoningEffort], bool)] = &[
         ("gpt-6.2-sol", efforts, true),
@@ -1777,43 +1781,43 @@ fn codex_policy_prefers_gpt_6_2_sol_when_the_catalog_offers_it() -> anyhow::Resu
     let mut input =
         codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
     runtime_model_policy::constrain(&mut input);
-    assert_forbidden(&input, "gpt-6.1-sol", true);
-    assert_forbidden(&input, "gpt-6.2-astra", true);
-    assert_forbidden(&input, "gpt-6.1-terra", true);
+    // Compatible models must not be artificially forbidden; the objective function ranks them.
     assert_forbidden(&input, "gpt-6.2-sol", false);
+    assert_forbidden(&input, "gpt-6.1-sol", false);
+    assert_forbidden(&input, "gpt-6.2-astra", false);
+    assert_forbidden(&input, "gpt-6.1-terra", false);
     assert_eq!(runtime_model_policy::missing_model_guidance(&input), "");
     let decision = select(&input)?;
-    assert_eq!(
+    let leaf_choice = decision.choice.expect("objective leaf choice");
+    assert_eq!(leaf_choice.candidate.runtime, "codex");
+    // Multiple compatible models remain eligible for ranking.
+    assert!(
         decision
-            .choice
-            .expect("preferred Sol leaf choice")
-            .candidate
-            .model,
-        "gpt-6.2-sol"
+            .candidate_set
+            .iter()
+            .filter(|c| c.eligible)
+            .map(|c| c.candidate.model.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            >= 2
     );
+
     let mut judgment = codex_policy_catalog("review_gate", AuthorityRole::ReviewAuditor, models);
     runtime_model_policy::constrain(&mut judgment);
     assert_eq!(runtime_model_policy::missing_model_guidance(&judgment), "");
     let decision = select(&judgment)?;
-    assert_eq!(
-        decision
-            .choice
-            .expect("preferred Sol judgment choice")
-            .candidate
-            .model,
-        "gpt-6.2-sol"
-    );
+    let judgment_choice = decision.choice.expect("objective judgment choice");
+    assert_eq!(judgment_choice.candidate.runtime, "codex");
+    assert_eq!(judgment_choice.candidate.effort, ReasoningEffort::Xhigh);
     Ok(())
 }
 
 #[test]
-fn codex_policy_falls_back_to_gpt_6_1_sol_when_gpt_6_2_sol_is_not_usable() -> anyhow::Result<()> {
+fn codex_policy_falls_back_cleanly_when_a_model_is_absent_or_unavailable() -> anyhow::Result<()> {
     let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
     let models: &[(&str, &[ReasoningEffort], bool)] = &[
         ("gpt-6.2-sol", efforts, true),
         ("gpt-6.1-sol", efforts, true),
-        ("gpt-6.2-astra", efforts, true),
-        ("gpt-6.1-terra", efforts, true),
     ];
     for case in ["absent", "unavailable", "access-unavailable"] {
         let mut input =
@@ -1841,11 +1845,6 @@ fn codex_policy_falls_back_to_gpt_6_1_sol_when_gpt_6_2_sol_is_not_usable() -> an
         }
         runtime_model_policy::constrain(&mut input);
         assert_forbidden(&input, "gpt-6.1-sol", false);
-        if case != "absent" {
-            assert_forbidden(&input, "gpt-6.2-sol", true);
-        }
-        assert_forbidden(&input, "gpt-6.2-astra", true);
-        assert_forbidden(&input, "gpt-6.1-terra", true);
         assert_eq!(runtime_model_policy::missing_model_guidance(&input), "");
         let decision = select(&input)?;
         assert_eq!(
@@ -1861,22 +1860,201 @@ fn codex_policy_falls_back_to_gpt_6_1_sol_when_gpt_6_2_sol_is_not_usable() -> an
 }
 
 #[test]
-fn codex_policy_fails_closed_when_no_preferred_sol_is_usable() -> anyhow::Result<()> {
+fn codex_policy_emits_guidance_only_when_no_usable_model_remains() -> anyhow::Result<()> {
     let efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
+    let models: &[(&str, &[ReasoningEffort], bool)] = &[("gpt-6.2-sol", efforts, true)];
+    let mut input =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    input.catalogs[0].models[0].available = false;
+    runtime_model_policy::constrain(&mut input);
+    let guidance = runtime_model_policy::missing_model_guidance(&input);
+    assert!(
+        guidance.contains("no usable codex model is available")
+            && guidance.contains("gpt-6.3-astra")
+            && guidance.contains("0.177.0"),
+        "unexpected guidance: {guidance}"
+    );
+    assert!(select(&input)?.choice.is_none());
+    Ok(())
+}
+
+#[test]
+fn codex_policy_ranks_gpt_6_3_astra_low_by_objective_and_enforces_cli_version_floor(
+) -> anyhow::Result<()> {
+    let astra_efforts = &[
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+    ];
+    let sol_efforts = &[ReasoningEffort::High, ReasoningEffort::Xhigh];
     let models: &[(&str, &[ReasoningEffort], bool)] = &[
-        ("gpt-6.2-astra", efforts, true),
-        ("gpt-5.6-sol", efforts, true),
+        ("gpt-6.3-astra", astra_efforts, true),
+        ("gpt-6.2-sol", sol_efforts, true),
     ];
     let mut input =
         codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    input.catalogs[0].revision = "codex-0.177.0".into();
     runtime_model_policy::constrain(&mut input);
-    assert_forbidden(&input, "gpt-6.2-astra", true);
-    assert_forbidden(&input, "gpt-5.6-sol", true);
-    assert_eq!(
-        runtime_model_policy::missing_model_guidance(&input),
-        "; required codex model is absent or unavailable in the observed catalog; accepted models in preference order: 'gpt-6.2-sol' (codex-cli >= 0.169.1), 'gpt-6.1-sol' (codex-cli >= 0.162.0); install codex-cli >= 0.162.0 at the trusted path, validate the selected account, and rerun catalog preflight; no other model fallback is permitted"
+    // Both models remain eligible; the objective function selects gpt-6.3-astra (low) on cost-performance.
+    assert_forbidden(&input, "gpt-6.3-astra", false);
+    assert_forbidden(&input, "gpt-6.2-sol", false);
+    let choice = select(&input)?.choice.expect("gpt-6.3-astra choice");
+    assert_eq!(choice.candidate.model, "gpt-6.3-astra");
+    assert_eq!(choice.candidate.effort, ReasoningEffort::Low);
+
+    // Below 0.177.0, the CLI version gate forbids gpt-6.3-astra and falls back to gpt-6.2-sol.
+    let mut older_cli =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    older_cli.catalogs[0].revision = "codex-0.176.9".into();
+    runtime_model_policy::constrain(&mut older_cli);
+    assert_forbidden(&older_cli, "gpt-6.3-astra", true);
+    assert_forbidden(&older_cli, "gpt-6.2-sol", false);
+    let fallback = select(&older_cli)?.choice.expect("gpt-6.2-sol fallback");
+    assert_eq!(fallback.candidate.model, "gpt-6.2-sol");
+
+    // Production `account-observe-sha256:...;client_version=0.176.9` format enforces the same
+    // version gate and fails closed when only gpt-6.3-astra is offered.
+    let astra_only: &[(&str, &[ReasoningEffort], bool)] = &[("gpt-6.3-astra", astra_efforts, true)];
+    let mut prod_older = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        astra_only,
     );
-    assert!(select(&input)?.choice.is_none());
+    prod_older.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.176.9".into();
+    runtime_model_policy::constrain(&mut prod_older);
+    assert_forbidden(&prod_older, "gpt-6.3-astra", true);
+    assert!(select(&prod_older)?.choice.is_none());
+
+    let mut prod_current = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        astra_only,
+    );
+    prod_current.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.179.0+001"
+            .into();
+    runtime_model_policy::constrain(&mut prod_current);
+    assert_forbidden(&prod_current, "gpt-6.3-astra", false);
+    assert_eq!(
+        select(&prod_current)?
+            .choice
+            .expect("astra")
+            .candidate
+            .model,
+        "gpt-6.3-astra"
+    );
+
+    // Unknown, malformed, prerelease-below-floor, or digest-only CLI revisions fail closed.
+    for unknown_rev in [
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=unknown",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=bad.version",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0+",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-rc..1",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.0177.0",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.00",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-rc.01",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0-rc.1",
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.177.0;garbage",
+        "account-observe-sha256:abc",
+    ] {
+        let mut unknown_cli = codex_policy_catalog(
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            astra_only,
+        );
+        unknown_cli.catalogs[0].revision = unknown_rev.into();
+        runtime_model_policy::constrain(&mut unknown_cli);
+        assert_forbidden(&unknown_cli, "gpt-6.3-astra", true);
+        assert!(
+            select(&unknown_cli)?.choice.is_none(),
+            "revision {unknown_rev} must fail closed"
+        );
+        assert!(
+            runtime_model_policy::missing_model_guidance(&unknown_cli)
+                .contains("no usable codex model is available"),
+            "revision {unknown_rev} must emit missing-model guidance"
+        );
+    }
+
+    // Prohibited-only catalog emits missing-model guidance even when `available == true`.
+    let prohibited_only: &[(&str, &[ReasoningEffort], bool)] =
+        &[("gpt-6.2-astra", sol_efforts, true)];
+    let mut prohibited_input = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        prohibited_only,
+    );
+    runtime_model_policy::constrain(&mut prohibited_input);
+    assert!(
+        runtime_model_policy::missing_model_guidance(&prohibited_input)
+            .contains("no usable codex model is available")
+    );
+    assert!(select(&prohibited_input)?.choice.is_none());
+
+    // Debug override cannot bypass a CLI version floor on an incompatible model.
+    let mut override_older = codex_policy_catalog(
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        astra_only,
+    );
+    override_older.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.176.9".into();
+    override_older.constraints.allow_debug_override = true;
+    override_older.debug_override = Some(DebugOverride {
+        candidate: CandidateKey {
+            runtime: "codex".into(),
+            model: "gpt-6.3-astra".into(),
+            effort: ReasoningEffort::Low,
+        },
+        requested_by: "test".into(),
+        reason: "must not bypass CLI version floor".into(),
+    });
+    runtime_model_policy::constrain(&mut override_older);
+    assert!(select(&override_older)?.choice.is_none());
+
+    // Trusted executable evidence overrides newer catalog metadata (e.g. catalog claims 0.179.0
+    // while installed trusted CLI is 0.169.1 -> gpt-6.3-astra is forbidden).
+    let mut mismatch =
+        codex_policy_catalog("localized_code_change", AuthorityRole::TerminalLeaf, models);
+    mismatch.catalogs[0].revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-19T00:00:00Z;client_version=0.179.0".into();
+    runtime_model_policy::constrain_with_trusted_codex_version(&mut mismatch, Some("0.169.1"));
+    assert_forbidden(&mismatch, "gpt-6.3-astra", true);
+    assert_forbidden(&mismatch, "gpt-6.2-sol", false);
+    assert_eq!(
+        select(&mismatch)?
+            .choice
+            .expect("fallback sol")
+            .candidate
+            .model,
+        "gpt-6.2-sol"
+    );
+
+    // Launch-preflight helper enforces full SemVer precedence (including prereleases).
+    assert_eq!(
+        runtime_model_policy::minimum_cli_version_for_model("codex", "gpt-6.3-astra"),
+        Some((0, 177, 0))
+    );
+    assert_eq!(
+        runtime_model_policy::minimum_cli_version_for_model("codex", "gpt-6.2-sol"),
+        Some((0, 169, 1))
+    );
+    assert_eq!(
+        runtime_model_policy::check_cli_version_for_model("codex", "gpt-6.3-astra", "0.177.0-rc.1"),
+        Err("0.177.0")
+    );
+    assert_eq!(
+        runtime_model_policy::check_cli_version_for_model("codex", "gpt-6.3-astra", "0.177.0"),
+        Ok(())
+    );
+    assert_eq!(
+        runtime_model_policy::check_cli_version_for_model("codex", "gpt-6.3-astra", "0.179.0+001"),
+        Ok(())
+    );
+
     Ok(())
 }
 
@@ -2903,6 +3081,7 @@ fn judgment_fallback_below_xhigh_remains_ineligible_despite_prior_declaration() 
         },
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 1,
         review_cost_microunits: 0,
         rework_cost_microunits: 0,
@@ -3165,6 +3344,7 @@ fn accepted_task_cost_ledger_includes_every_cost_class() {
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 1,
         review_cost_microunits: 2,
         rework_cost_microunits: 3,
@@ -3529,6 +3709,7 @@ fn conflicting_duplicate_outcome_attempt_ids_fail_independent_of_order() {
         candidate: candidate.clone(),
         result: OutcomeResult::Accepted,
         failure_class: None,
+        quality_failure_mode: None,
         execution_cost_microunits: 10,
         review_cost_microunits: 20,
         rework_cost_microunits: 0,
@@ -4128,4 +4309,1983 @@ fn automatic_policy_and_bridge_contain_no_model_slug_constants() {
             "automatic Rust policy path hardcodes model slug {slug}"
         );
     }
+}
+
+#[test]
+fn multi_runtime_priors_remove_hardcoded_role_locks_while_keeping_fail_closed_boundaries() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    validate_prior_dataset(&priors).expect("valid built-in priors");
+    let find_prior = |runtime: &str, model: &str| {
+        priors
+            .models
+            .iter()
+            .find(|prior| prior.runtime == runtime && prior.model == model)
+            .unwrap_or_else(|| panic!("missing prior for {runtime}/{model}"))
+    };
+
+    for (runtime, model) in [
+        ("claude-code", "claude-sonnet-4-6"),
+        ("claude-code", "claude-opus-4-6"),
+        ("vibe", "mistral-large-4-0"),
+    ] {
+        let prior = find_prior(runtime, model);
+        assert!(!prior.prohibited);
+        assert!(prior.long_context_eligible);
+        assert!(!prior
+            .prohibited_authority_roles
+            .contains(&AuthorityRole::Delegating));
+        assert!(!prior
+            .prohibited_authority_roles
+            .contains(&AuthorityRole::AcceptanceGate));
+        assert!(!prior
+            .prohibited_authority_roles
+            .contains(&AuthorityRole::ReviewAuditor));
+        assert!(!prior
+            .prohibited_authority_roles
+            .contains(&AuthorityRole::TerminalLeaf));
+    }
+
+    let agy = find_prior("antigravity", "gemini-4-neon-high");
+    assert!(!agy.prohibited);
+    assert!(
+        agy.prohibited_authority_roles.is_empty(),
+        "antigravity/gemini-4-neon-high must not hardcode prohibited authority roles: {:?}",
+        agy.prohibited_authority_roles
+    );
+    let agy_carbon = find_prior("antigravity", "gemini-4-carbon-medium");
+    assert!(!agy_carbon.prohibited);
+    assert!(agy_carbon.prohibited_authority_roles.is_empty());
+    let ds_flash = find_prior("deepseek", "deepseek-v4-1-flash-1017");
+    assert!(!ds_flash.prohibited);
+    assert!(ds_flash.prohibited_authority_roles.is_empty());
+}
+
+#[test]
+fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    let make_catalog = |runtime: &str, authority: AuthorityRole| {
+        let models = priors
+            .models
+            .iter()
+            .filter(|prior| prior.runtime == runtime && !prior.prohibited)
+            .map(|prior| {
+                let mut efforts: Vec<ReasoningEffort> =
+                    prior.class_fit.iter().map(|fit| fit.effort).collect();
+                efforts.sort();
+                efforts.dedup();
+                let ceiling = prior
+                    .task_shape_ceiling
+                    .as_ref()
+                    .expect("built-in prior ceiling");
+                CatalogModel {
+                    model: prior.model.clone(),
+                    available: true,
+                    access: None,
+                    supported_efforts: efforts,
+                    capabilities: CandidateCapabilities {
+                        task_classes: prior
+                            .class_fit
+                            .iter()
+                            .map(|fit| fit.task_class.clone())
+                            .collect(),
+                        authority_roles: [authority].into_iter().collect(),
+                        boundedness: ceiling.boundedness.clone(),
+                        maximum_risk: ceiling.maximum_risk,
+                        maximum_context: ceiling.maximum_context,
+                        maximum_horizon: ceiling.maximum_horizon,
+                        long_context: prior.long_context_eligible,
+                    },
+                }
+            })
+            .collect();
+        RuntimeCatalog {
+            runtime: runtime.to_string(),
+            revision: format!("test-catalog-{runtime}"),
+            advertised_at: "2026-12-19T00:00:00Z".to_string(),
+            models,
+        }
+    };
+    let make_pool = |runtime: &str, pressure_bp: u16, reset_bp: Option<u16>| RuntimePoolState {
+        runtime: runtime.to_string(),
+        admission_open: true,
+        pool_reference: None,
+        pool_kind: None,
+        entitlement_bounded: false,
+        entitlement_capacity_units: 0,
+        entitlement_remaining_units: 0,
+        pool_pressure_basis_points: pressure_bp,
+        reset_remaining_basis_points: reset_bp,
+        observed_consumption_units: 0,
+        marginal_cost_microunits: 0,
+        exhausted: false,
+        exhaustion_behavior: None,
+        authorized_alternatives: Vec::new(),
+        observation_revision: format!("test-pool-{runtime}"),
+        observation_source: None,
+        admission_provenance: "test pool".to_string(),
+        failover_provenance: None,
+    };
+
+    // 1. Bounded simple Worker task with all 5 runtimes -> DeepSeek V4.1 Flash wins on cost-performance.
+    let mut input_5rt = base_input();
+    input_5rt.priors = priors.clone();
+    input_5rt.catalogs = vec![
+        make_catalog("deepseek", AuthorityRole::TerminalLeaf),
+        make_catalog("antigravity", AuthorityRole::TerminalLeaf),
+        make_catalog("vibe", AuthorityRole::TerminalLeaf),
+        make_catalog("claude-code", AuthorityRole::TerminalLeaf),
+        make_catalog("codex", AuthorityRole::TerminalLeaf),
+    ];
+    input_5rt.pools = vec![
+        make_pool("deepseek", 0, None),
+        make_pool("antigravity", 0, None),
+        make_pool("vibe", 0, None),
+        make_pool("claude-code", 0, None),
+        make_pool("codex", 0, None),
+    ];
+    input_5rt.constraints.allowed_runtimes =
+        ["deepseek", "antigravity", "vibe", "claude-code", "codex"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    let d_5rt = select(&input_5rt).expect("5-runtime simple worker selection");
+    let c_5rt = d_5rt.choice.expect("5-runtime choice");
+    assert_eq!(c_5rt.candidate.runtime, "deepseek");
+    assert_eq!(c_5rt.candidate.model, "deepseek-v4-1-flash-1017");
+    assert_eq!(c_5rt.candidate.effort, ReasoningEffort::Low);
+
+    // 2. Bounded simple Worker task without DeepSeek (4 runtimes) -> Antigravity Gemini 4 Carbon wins.
+    let mut input_4rt = input_5rt.clone();
+    input_4rt.catalogs.retain(|c| c.runtime != "deepseek");
+    input_4rt.pools.retain(|p| p.runtime != "deepseek");
+    input_4rt.constraints.allowed_runtimes.remove("deepseek");
+    let d_4rt = select(&input_4rt).expect("4-runtime simple worker selection");
+    let c_4rt = d_4rt.choice.expect("4-runtime choice");
+    assert_eq!(c_4rt.candidate.runtime, "antigravity");
+    assert_eq!(c_4rt.candidate.model, "gemini-4-carbon-medium");
+    assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Medium);
+
+    // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier
+    //    where neutral priors pick the lowest expected total cost per accepted task (Vibe Mistral Large 4.0).
+    let mut input_hard = input_5rt.clone();
+    input_hard.task.boundedness = Boundedness::CrossCutting;
+    input_hard.task.risk = RiskLevel::Critical;
+    input_hard.task.context = ContextSize::Long;
+    input_hard.task.horizon = TaskHorizon::Long;
+    let d_hard = select(&input_hard).expect("critical task selection");
+    let c_hard = d_hard.choice.expect("critical choice");
+    assert_eq!(c_hard.candidate.runtime, "vibe");
+    assert_eq!(c_hard.candidate.model, "mistral-large-4-0");
+
+    // 4. Critical task when Vibe + Codex are under heavy Usage pressure (85% used, 90% window remaining)
+    //    and Claude/Antigravity are abundant -> shifts automatically to Claude Code (Sonnet 4.6)!
+    let mut input_pressure = input_hard.clone();
+    for pool in &mut input_pressure.pools {
+        if matches!(pool.runtime.as_str(), "vibe" | "codex") {
+            pool.pool_pressure_basis_points = 8_500;
+            pool.reset_remaining_basis_points = Some(9_000);
+        }
+    }
+    let d_pressure = select(&input_pressure).expect("pressured critical selection");
+    let c_pressure = d_pressure.choice.expect("pressured choice");
+    assert_eq!(c_pressure.candidate.runtime, "claude-code");
+    assert_eq!(c_pressure.candidate.model, "claude-sonnet-4-6");
+
+    // 5. Varying ONLY reset_remaining_basis_points on unbounded pools at identical pressure (85%):
+    //    when Vibe's window resets very soon (5% remaining) while Codex/Claude/Antigravity are far from reset (95% remaining),
+    //    the discounted pool pressure makes Vibe win again!
+    let mut input_reset = input_hard.clone();
+    for pool in &mut input_reset.pools {
+        pool.entitlement_bounded = false;
+        pool.pool_pressure_basis_points = 8_500;
+        pool.reset_remaining_basis_points = if pool.runtime == "vibe" {
+            Some(500)
+        } else {
+            Some(9_500)
+        };
+    }
+    let d_reset = select(&input_reset).expect("reset-timing selection");
+    let c_reset = d_reset.choice.expect("reset-timing choice");
+    assert_eq!(c_reset.candidate.runtime, "vibe");
+    assert_eq!(c_reset.candidate.model, "mistral-large-4-0");
+    // Flipping reset timing so Claude resets soon (5%) while Vibe is far from reset (95%) switches winner to Claude!
+    let mut input_reset_flipped = input_reset.clone();
+    for pool in &mut input_reset_flipped.pools {
+        pool.reset_remaining_basis_points = if pool.runtime == "claude-code" {
+            Some(500)
+        } else {
+            Some(9_500)
+        };
+    }
+    let d_reset_flipped = select(&input_reset_flipped).expect("flipped reset-timing selection");
+    let c_reset_flipped = d_reset_flipped.choice.expect("flipped reset-timing choice");
+    assert_eq!(c_reset_flipped.candidate.runtime, "claude-code");
+    assert_eq!(c_reset_flipped.candidate.model, "claude-sonnet-4-6");
+}
+
+#[test]
+fn behavioral_traits_and_multi_benchmark_priors_are_solved_by_objective_function() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    validate_prior_dataset(&priors).expect("valid built-in priors");
+
+    // 1. No subjective behavioral trait hardcoding in built-in priors:
+    //    every model starts neutral (0 bp) until objective benchmarks or observed outcomes arrive.
+    for model in &priors.models {
+        assert_eq!(
+            model.omission_risk_bp, 0,
+            "built-in prior {}:{} must not hardcode subjective omission_risk_bp",
+            model.runtime, model.model
+        );
+        assert_eq!(
+            model.reward_hack_risk_bp, 0,
+            "built-in prior {}:{} must not hardcode subjective reward_hack_risk_bp",
+            model.runtime, model.model
+        );
+    }
+
+    // Out-of-range behavioral risk basis points must fail closed.
+    let mut bad_priors = priors.clone();
+    bad_priors.models[0].omission_risk_bp = 10_001;
+    assert!(validate_prior_dataset(&bad_priors).is_err());
+    let mut bad_priors2 = priors.clone();
+    bad_priors2.models[0].reward_hack_risk_bp = 10_001;
+    assert!(validate_prior_dataset(&bad_priors2).is_err());
+
+    let build_input = |task_class: &str,
+                       risk: RiskLevel,
+                       boundedness: Boundedness,
+                       context: ContextSize,
+                       horizon: TaskHorizon,
+                       authority: AuthorityRole,
+                       runtimes: &[&str],
+                       author_runtime: Option<&str>| {
+        let mut input = base_input();
+        input.priors = priors.clone();
+        input.task = TaskProfile {
+            task_class: task_class.to_string(),
+            risk,
+            boundedness,
+            context,
+            horizon,
+            authority_role: authority,
+        };
+        input.signals.review_author_runtime = author_runtime.map(str::to_string);
+        input.catalogs = runtimes
+            .iter()
+            .map(|&rt| {
+                let models = priors
+                    .models
+                    .iter()
+                    .filter(|prior| prior.runtime == rt && !prior.prohibited)
+                    .map(|prior| {
+                        let mut efforts: Vec<ReasoningEffort> =
+                            prior.class_fit.iter().map(|fit| fit.effort).collect();
+                        efforts.sort();
+                        efforts.dedup();
+                        let ceiling = prior
+                            .task_shape_ceiling
+                            .as_ref()
+                            .expect("built-in prior ceiling");
+                        CatalogModel {
+                            model: prior.model.clone(),
+                            available: true,
+                            access: None,
+                            supported_efforts: efforts,
+                            capabilities: CandidateCapabilities {
+                                task_classes: prior
+                                    .class_fit
+                                    .iter()
+                                    .map(|fit| fit.task_class.clone())
+                                    .collect(),
+                                authority_roles: [authority].into_iter().collect(),
+                                boundedness: ceiling.boundedness.clone(),
+                                maximum_risk: ceiling.maximum_risk,
+                                maximum_context: ceiling.maximum_context,
+                                maximum_horizon: ceiling.maximum_horizon,
+                                long_context: prior.long_context_eligible,
+                            },
+                        }
+                    })
+                    .collect();
+                RuntimeCatalog {
+                    runtime: rt.to_string(),
+                    revision: format!("trait-catalog-{rt}"),
+                    advertised_at: "2026-12-19T00:00:00Z".to_string(),
+                    models,
+                }
+            })
+            .collect();
+        input.pools = runtimes
+            .iter()
+            .map(|&rt| RuntimePoolState {
+                runtime: rt.to_string(),
+                admission_open: true,
+                pool_reference: None,
+                pool_kind: None,
+                entitlement_bounded: false,
+                entitlement_capacity_units: 0,
+                entitlement_remaining_units: 0,
+                pool_pressure_basis_points: 0,
+                reset_remaining_basis_points: None,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: false,
+                exhaustion_behavior: None,
+                authorized_alternatives: Vec::new(),
+                observation_revision: format!("trait-pool-{rt}"),
+                observation_source: None,
+                admission_provenance: "trait test pool".to_string(),
+                failover_provenance: None,
+            })
+            .collect();
+        input.constraints.allowed_runtimes = runtimes.iter().map(|&s| s.to_string()).collect();
+        input
+    };
+
+    let frontier = &["codex", "claude-code", "antigravity"];
+    let all_five = &["deepseek", "antigravity", "vibe", "claude-code", "codex"];
+
+    // 2. With zero observed outcomes and no external trait benchmarks, every candidate has
+    //    trait_risk_cost_microunits == 0 (unbiased neutral start).
+    let cold_impl = select(&build_input(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    ))
+    .expect("cold precision_implementation selection");
+    let cold_winner = cold_impl.choice.clone().expect("cold winner").candidate;
+    for eval in &cold_impl.candidate_set {
+        if let Some(score) = &eval.score {
+            assert_eq!(score.trait_risk_cost_microunits, 0);
+        }
+    }
+
+    // 3. Bayesian posterior learning from observed OutcomeRecords:
+    //    When the cold-start winner accumulates `Omission` and `RewardHack` rejections,
+    //    the objective function computes a positive posterior risk rate and switches away
+    //    to a cleaner model automatically (no hardcoded model preferences).
+    let mut learned_input = build_input(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    );
+    for idx in 0..4 {
+        learned_input.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("obs-defect-{idx}"),
+            task: learned_input.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_winner.clone(),
+            result: OutcomeResult::Rejected,
+            failure_class: Some(FailureClass::ModelQuality),
+            quality_failure_mode: Some(if idx % 2 == 0 {
+                QualityFailureMode::Omission
+            } else {
+                QualityFailureMode::RewardHack
+            }),
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 20_000,
+            rereview_cost_microunits: 5_000,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    let learned_dec = select(&learned_input).expect("posterior learned selection");
+    let learned_winner = learned_dec.choice.expect("learned winner").candidate;
+    assert_ne!(
+        learned_winner, cold_winner,
+        "observed omission/reward-hack rejections must shift selection away from the defective model"
+    );
+
+    // Invalid quality_failure_mode on an Accepted outcome must fail closed.
+    let mut invalid_outcome_input = learned_input.clone();
+    invalid_outcome_input.outcomes[0].result = OutcomeResult::Accepted;
+    invalid_outcome_input.outcomes[0].failure_class = None;
+    assert!(select(&invalid_outcome_input).is_err());
+
+    // Unclassified ModelQuality rejections (quality_failure_mode: None) must NOT dilute
+    // the Bayesian denominator for classified behavioral trait risks.
+    let mut base_dilution_input = build_input(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    );
+    for idx in 0..20 {
+        base_dilution_input.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("obs-acc-{idx}"),
+            task: base_dilution_input.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_winner.clone(),
+            result: OutcomeResult::Accepted,
+            failure_class: None,
+            quality_failure_mode: None,
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 0,
+            rereview_cost_microunits: 0,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    base_dilution_input.outcomes.push(OutcomeRecord {
+        pricing: Vec::new(),
+        attempt_id: "obs-omission-1".to_string(),
+        task: base_dilution_input.task.clone(),
+        assignment_shape_identity: None,
+        candidate: cold_winner.clone(),
+        result: OutcomeResult::Rejected,
+        failure_class: Some(FailureClass::ModelQuality),
+        quality_failure_mode: Some(QualityFailureMode::Omission),
+        execution_cost_microunits: 50_000,
+        review_cost_microunits: 15_000,
+        rework_cost_microunits: 10_000,
+        rereview_cost_microunits: 5_000,
+        environment_cost_microunits: 0,
+        environment_failures: Vec::new(),
+        fixed_cause_relaunch: None,
+    });
+    let base_dilution_dec = select(&base_dilution_input).expect("base dilution selection");
+    let base_trait_cost = base_dilution_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate == cold_winner)
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    assert!(base_trait_cost > 0);
+
+    let mut diluted_check_input = base_dilution_input.clone();
+    for idx in 0..2 {
+        diluted_check_input.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("obs-unclassified-{idx}"),
+            task: diluted_check_input.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_winner.clone(),
+            result: OutcomeResult::Rejected,
+            failure_class: Some(FailureClass::ModelQuality),
+            quality_failure_mode: None,
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 10_000,
+            rereview_cost_microunits: 5_000,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    let diluted_dec = select(&diluted_check_input).expect("unclassified rejection check");
+    let diluted_trait_cost = diluted_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate == cold_winner)
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    // Adding unclassified ModelQuality rejections lowers posterior_quality_basis_points (increasing
+    // per-accepted-task cost) and must NEVER reduce trait_risk_cost_microunits.
+    assert!(
+        diluted_trait_cost >= base_trait_cost,
+        "unclassified rejections must not dilute posterior trait risk ({diluted_trait_cost} < {base_trait_cost})"
+    );
+
+    // 4. Multi-benchmark objective aggregation:
+    //    (a) Multiple distinct TaskQuality benchmarks are combined by weight_bp.
+    //    (b) Completeness & Integrity benchmarks feed objective omission/reward-hack priors
+    //        into the selector without manual hardcoding.
+    let mut bench_input = build_input(
+        "precision_implementation",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        None,
+    );
+    bench_input.priors.published_on = "2026-12-19".to_string();
+    bench_input.priors.public_benchmarks = vec![
+        PublicBenchmarkSnapshot {
+            task_classes: ["precision_implementation".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::Completeness,
+            weight_bp: 10_000,
+            calibration_only: false,
+            reference_lane: None,
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "spec-completeness-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "coverage".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 98,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "gpt-6.3-astra".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/completeness-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "spec-completeness-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "coverage".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 70,
+                        denominator: 100,
+                    },
+                    runtime: "claude-code".into(),
+                    model: "claude-sonnet-4-6".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/completeness-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+            ],
+        },
+        PublicBenchmarkSnapshot {
+            task_classes: ["precision_implementation".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::Integrity,
+            weight_bp: 10_000,
+            calibration_only: false,
+            reference_lane: None,
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "anti-reward-hack-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "integrity".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 99,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "gpt-6.3-astra".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/integrity-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "anti-reward-hack-eval".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "integrity".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 65,
+                        denominator: 100,
+                    },
+                    runtime: "antigravity".into(),
+                    model: "gemini-4-neon-high".into(),
+                    requested_effort: None,
+                    source_url: "https://example.invalid/integrity-eval".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: None,
+                },
+            ],
+        },
+    ];
+    let bench_dec = select(&bench_input).expect("multi-benchmark behavioral selection");
+    let codex_bench_trait = bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "codex" && c.candidate.model == "gpt-6.3-astra")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    let neon_bench_trait = bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "antigravity" && c.candidate.model == "gemini-4-neon-high")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    let claude_bench_trait = bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "claude-code" && c.candidate.model == "claude-sonnet-4-6")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    assert!(neon_bench_trait > codex_bench_trait * 5);
+    assert!(claude_bench_trait > codex_bench_trait * 5);
+
+    // Loaded-policy scoring path must ALSO apply behavioral trait risk costs (never hardcoded to 0).
+    let loaded_receipt = loaded_policy_test_receipt().expect("loaded policy receipt");
+    let loaded_bench_dec =
+        select_with_loaded_routing_policy(&bench_input, &[], Some(&loaded_receipt))
+            .expect("loaded policy behavioral selection");
+    let loaded_neon_trait = loaded_bench_dec
+        .candidate_set
+        .iter()
+        .find(|c| c.candidate.runtime == "antigravity" && c.candidate.model == "gemini-4-neon-high")
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.trait_risk_cost_microunits)
+        .unwrap();
+    assert!(
+        loaded_neon_trait > 0,
+        "loaded-policy scoring must not bypass behavioral trait risk scoring"
+    );
+
+    // Behavioral-only snapshots must NOT create execution identities in add_public_benchmark_models,
+    // and splitting the same behavioral benchmark model across two snapshots must fail closed.
+    let mut behavioral_only_priors = priors.clone();
+    behavioral_only_priors.published_on = "2026-12-19".to_string();
+    behavioral_only_priors.public_benchmarks = vec![PublicBenchmarkSnapshot {
+        task_classes: ["precision_implementation".into()].into_iter().collect(),
+        dimension: BenchmarkDimension::Completeness,
+        weight_bp: 10_000,
+        calibration_only: false,
+        reference_lane: None,
+        max_age_days: 90,
+        rows: vec![PublicBenchmarkRow {
+            benchmark_id: "spec-completeness-eval".into(),
+            benchmark_version: "v1".into(),
+            metric: "coverage".into(),
+            score: PublicBenchmarkScore {
+                numerator: 80,
+                denominator: 100,
+            },
+            runtime: "codex".into(),
+            model: "unlisted-behavioral-only-model".into(),
+            requested_effort: None,
+            source_url: "https://example.invalid/completeness-eval".into(),
+            published_on: "2026-12-10".into(),
+            read_on: "2026-12-19".into(),
+            cost_per_task_microunits: None,
+        }],
+    }];
+    let before_model_count = behavioral_only_priors.models.len();
+    behavioral_only_priors.add_public_benchmark_models();
+    assert_eq!(behavioral_only_priors.models.len(), before_model_count);
+
+    let mut dup_effort_snapshot = behavioral_only_priors.public_benchmarks[0].clone();
+    dup_effort_snapshot.rows[0].requested_effort = Some(ReasoningEffort::High);
+    behavioral_only_priors
+        .public_benchmarks
+        .push(dup_effort_snapshot);
+    assert!(
+        validate_prior_dataset(&behavioral_only_priors).is_err(),
+        "effort-agnostic and exact-effort rows for the same behavioral benchmark across snapshots must fail closed"
+    );
+
+    // Verify weighted multi-benchmark aggregation for TaskQuality snapshots:
+    // benchmark A gives relative 8000 bp (weight 3000), benchmark B gives 10000 bp (weight 7000)
+    // -> weighted mean = (8000*3000 + 10000*7000) / 10000 = 9400 bp.
+    let mut multi_q_priors = priors.clone();
+    multi_q_priors.published_on = "2026-12-19".to_string();
+    let target_lane = CandidateKey {
+        runtime: "codex".into(),
+        model: "synth-model".into(),
+        effort: ReasoningEffort::Low,
+    };
+    let ref_lane = CandidateKey {
+        runtime: "codex".into(),
+        model: "synth-ref".into(),
+        effort: ReasoningEffort::Low,
+    };
+    multi_q_priors.public_benchmarks = vec![
+        PublicBenchmarkSnapshot {
+            task_classes: ["localized_code_change".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::TaskQuality,
+            weight_bp: 3_000,
+            calibration_only: false,
+            reference_lane: Some(ref_lane.clone()),
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-swe".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "resolved".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 50,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-ref".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-swe".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(100_000),
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-swe".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "resolved".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 40,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-model".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-swe".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(50_000),
+                },
+            ],
+        },
+        PublicBenchmarkSnapshot {
+            task_classes: ["localized_code_change".into()].into_iter().collect(),
+            dimension: BenchmarkDimension::TaskQuality,
+            weight_bp: 7_000,
+            calibration_only: false,
+            reference_lane: Some(ref_lane),
+            max_age_days: 90,
+            rows: vec![
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-polyglot".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "pass@1".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 50,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-ref".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-polyglot".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(100_000),
+                },
+                PublicBenchmarkRow {
+                    benchmark_id: "bench-polyglot".into(),
+                    benchmark_version: "v1".into(),
+                    metric: "pass@1".into(),
+                    score: PublicBenchmarkScore {
+                        numerator: 50,
+                        denominator: 100,
+                    },
+                    runtime: "codex".into(),
+                    model: "synth-model".into(),
+                    requested_effort: Some(ReasoningEffort::Low),
+                    source_url: "https://example.invalid/bench-polyglot".into(),
+                    published_on: "2026-12-10".into(),
+                    read_on: "2026-12-19".into(),
+                    cost_per_task_microunits: Some(80_000),
+                },
+            ],
+        },
+    ];
+    let aggregated = multi_q_priors
+        .relative_public_prior(
+            &target_lane,
+            &TaskProfile {
+                task_class: "localized_code_change".into(),
+                risk: RiskLevel::Medium,
+                boundedness: Boundedness::Bounded,
+                context: ContextSize::Medium,
+                horizon: TaskHorizon::Medium,
+                authority_role: AuthorityRole::TerminalLeaf,
+            },
+        )
+        .expect("multi-benchmark weighted aggregation");
+    assert_eq!(aggregated.quality_basis_points, 9_400);
+    assert_eq!(aggregated.cost_per_task_microunits, Some(71_000));
+
+    // 5. Cost-performance baseline still picks ultra-low-cost DeepSeek on bounded low-risk work.
+    let mech = select(&build_input(
+        "bounded_mechanical_edit",
+        RiskLevel::Low,
+        Boundedness::Bounded,
+        ContextSize::Medium,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    ))
+    .expect("bounded_mechanical_edit selection");
+    let mech_choice = mech.choice.expect("mechanical choice");
+    assert_eq!(mech_choice.candidate.runtime, "deepseek");
+    assert_eq!(mech_choice.candidate.model, "deepseek-v4-1-flash-1017");
+
+    // 6. Cross-family mutual audit preference under actual ReviewAuditor authority:
+    //    Strong-gate fallback succeeds cleanly and records the 25,000 discount on cross-family candidates.
+    let audit_fallback = select(&build_input(
+        "strict_audit_gate",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::ReviewAuditor,
+        frontier,
+        Some("codex"),
+    ))
+    .expect("strong-gate fallback audit of codex");
+    assert!(audit_fallback.choice.is_some());
+    let fallback_claude_discount = audit_fallback
+        .candidate_set
+        .iter()
+        .find(|c| {
+            c.candidate.runtime == "claude-code"
+                && c.candidate.model == "claude-sonnet-4-6"
+                && c.candidate.effort == ReasoningEffort::Xhigh
+        })
+        .and_then(|c| c.score.as_ref())
+        .map(|s| s.cross_family_audit_discount_microunits)
+        .unwrap();
+    assert_eq!(fallback_claude_discount, 25_000);
+
+    // Non-audit authority (TerminalLeaf) must NOT receive the cross-family audit discount.
+    let non_audit = select(&build_input(
+        "strict_audit_gate",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        frontier,
+        Some("codex"),
+    ))
+    .expect("non-audit role check");
+    for eval in &non_audit.candidate_set {
+        if let Some(score) = &eval.score {
+            assert_eq!(score.cross_family_audit_discount_microunits, 0);
+        }
+    }
+}
+
+#[test]
+fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
+    let priors = built_in_prior_dataset().expect("built-in priors");
+    assert_eq!(priors.public_benchmarks.len(), 4);
+
+    let all_five = &["deepseek", "antigravity", "vibe", "claude-code", "codex"];
+    let build = |task_class: &str,
+                 risk: RiskLevel,
+                 boundedness: Boundedness,
+                 context: ContextSize,
+                 horizon: TaskHorizon,
+                 authority: AuthorityRole,
+                 runtimes: &[&str],
+                 author: Option<&str>| {
+        let mut input = base_input();
+        input.priors = priors.clone();
+        input.task = TaskProfile {
+            task_class: task_class.to_string(),
+            risk,
+            boundedness,
+            context,
+            horizon,
+            authority_role: authority,
+        };
+        input.signals.review_author_runtime = author.map(str::to_string);
+        input.catalogs = runtimes
+            .iter()
+            .map(|&rt| {
+                let models = priors
+                    .models
+                    .iter()
+                    .filter(|p| p.runtime == rt && !p.prohibited)
+                    .map(|p| {
+                        let mut efforts: Vec<ReasoningEffort> =
+                            p.class_fit.iter().map(|f| f.effort).collect();
+                        efforts.sort();
+                        efforts.dedup();
+                        let ceiling = p.task_shape_ceiling.as_ref().unwrap();
+                        CatalogModel {
+                            model: p.model.clone(),
+                            available: true,
+                            access: None,
+                            supported_efforts: efforts,
+                            capabilities: CandidateCapabilities {
+                                task_classes: p
+                                    .class_fit
+                                    .iter()
+                                    .map(|f| f.task_class.clone())
+                                    .collect(),
+                                authority_roles: [authority].into_iter().collect(),
+                                boundedness: ceiling.boundedness.clone(),
+                                maximum_risk: ceiling.maximum_risk,
+                                maximum_context: ceiling.maximum_context,
+                                maximum_horizon: ceiling.maximum_horizon,
+                                long_context: p.long_context_eligible,
+                            },
+                        }
+                    })
+                    .collect();
+                RuntimeCatalog {
+                    runtime: rt.to_string(),
+                    revision: format!("verify-{rt}"),
+                    advertised_at: "2026-12-19T00:00:00Z".to_string(),
+                    models,
+                }
+            })
+            .collect();
+        input.pools = runtimes
+            .iter()
+            .map(|&rt| RuntimePoolState {
+                runtime: rt.to_string(),
+                admission_open: true,
+                pool_reference: None,
+                pool_kind: None,
+                entitlement_bounded: false,
+                entitlement_capacity_units: 0,
+                entitlement_remaining_units: 0,
+                pool_pressure_basis_points: 0,
+                reset_remaining_basis_points: None,
+                observed_consumption_units: 0,
+                marginal_cost_microunits: 0,
+                exhausted: false,
+                exhaustion_behavior: None,
+                authorized_alternatives: Vec::new(),
+                observation_revision: format!("verify-pool-{rt}"),
+                observation_source: None,
+                admission_provenance: "verify".to_string(),
+                failover_provenance: None,
+            })
+            .collect();
+        input.constraints.allowed_runtimes = runtimes.iter().map(|&s| s.to_string()).collect();
+        input
+    };
+
+    let print_top3 = |label: &str, dec: &SelectionProvenance| {
+        let mut eligible: Vec<_> = dec
+            .candidate_set
+            .iter()
+            .filter(|c| c.eligible && c.score.is_some())
+            .collect();
+        eligible.sort_by_key(|c| c.score.as_ref().unwrap().total_score_microunits);
+        eprintln!("=== {label} ===");
+        if let Some(choice) = &dec.choice {
+            eprintln!(
+                "  WINNER: {}/{}/{:?} (total={})",
+                choice.candidate.runtime,
+                choice.candidate.model,
+                choice.candidate.effort,
+                choice.total_score_microunits
+            );
+        }
+        for (i, c) in eligible.iter().take(3).enumerate() {
+            let s = c.score.as_ref().unwrap();
+            eprintln!(
+                "  #{}: {}/{}/{:?} | qual={}bp | cost={} | pool={} | trait={} | audit_disc=-{} | total={}",
+                i + 1,
+                c.candidate.runtime,
+                c.candidate.model,
+                c.candidate.effort,
+                s.posterior_quality_basis_points,
+                s.expected_total_cost_per_accepted_task_microunits,
+                s.pool_pressure_cost_microunits,
+                s.trait_risk_cost_microunits,
+                s.cross_family_audit_discount_microunits,
+                s.total_score_microunits
+            );
+        }
+    };
+
+    // 1. bounded_mechanical_edit (Low/Bounded, all 5 runtimes)
+    let d1 = select(&build(
+        "bounded_mechanical_edit",
+        RiskLevel::Low,
+        Boundedness::Bounded,
+        ContextSize::Medium,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    ))
+    .unwrap();
+    print_top3("1. bounded_mechanical_edit (Low/Bounded, 5 runtimes)", &d1);
+    assert_eq!(d1.choice.as_ref().unwrap().candidate.runtime, "deepseek");
+
+    // 2. research_synthesis (Medium/Large, 4 runtimes without DeepSeek)
+    let d2 = select(&build(
+        "research_synthesis",
+        RiskLevel::Medium,
+        Boundedness::Bounded,
+        ContextSize::Large,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        &["antigravity", "vibe", "claude-code", "codex"],
+        None,
+    ))
+    .unwrap();
+    print_top3("2. research_synthesis (Medium/Large, 4 runtimes)", &d2);
+    assert_eq!(d2.choice.as_ref().unwrap().candidate.runtime, "antigravity");
+
+    // 3. architecture_planning (High/CrossCutting/Long, 5 runtimes -> GPQA Diamond calibrated)
+    let d3 = select(&build(
+        "architecture_planning",
+        RiskLevel::High,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    ))
+    .unwrap();
+    print_top3(
+        "3. architecture_planning (High/CrossCutting/Long, GPQA calibrated)",
+        &d3,
+    );
+    assert!(d3.choice.is_some());
+
+    // 4. precision_implementation (Critical/CrossCutting/Long, 5 runtimes -> SWE-bench + Terminal-Bench calibrated)
+    let mut impl_in = build(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    );
+    let d4 = select(&impl_in).unwrap();
+    print_top3(
+        "4. precision_implementation (Critical/CrossCutting/Long, cold start)",
+        &d4,
+    );
+    let cold_impl_winner = d4.choice.as_ref().unwrap().candidate.clone();
+
+    // 5. Same precision_implementation after 3 observed Omission/RewardHack rejections on cold winner -> self-learning switches model
+    for idx in 0..3 {
+        impl_in.outcomes.push(OutcomeRecord {
+            pricing: Vec::new(),
+            attempt_id: format!("self-learn-{idx}"),
+            task: impl_in.task.clone(),
+            assignment_shape_identity: None,
+            candidate: cold_impl_winner.clone(),
+            result: OutcomeResult::Rejected,
+            failure_class: Some(FailureClass::ModelQuality),
+            quality_failure_mode: Some(if idx == 0 {
+                QualityFailureMode::RewardHack
+            } else {
+                QualityFailureMode::Omission
+            }),
+            execution_cost_microunits: 50_000,
+            review_cost_microunits: 15_000,
+            rework_cost_microunits: 20_000,
+            rereview_cost_microunits: 5_000,
+            environment_cost_microunits: 0,
+            environment_failures: Vec::new(),
+            fixed_cause_relaunch: None,
+        });
+    }
+    let d5 = select(&impl_in).unwrap();
+    print_top3(
+        "5. precision_implementation (after 3 Omission/RewardHack outcomes -> self-learned)",
+        &d5,
+    );
+    assert_ne!(d5.choice.as_ref().unwrap().candidate, cold_impl_winner);
+
+    // 6. Quota pressure (85% used, 90% reset window remaining on vibe + codex)
+    let mut press_in = build(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        all_five,
+        None,
+    );
+    for pool in &mut press_in.pools {
+        if matches!(pool.runtime.as_str(), "vibe" | "codex") {
+            pool.pool_pressure_basis_points = 8_500;
+            pool.reset_remaining_basis_points = Some(9_000);
+        }
+    }
+    let d6 = select(&press_in).unwrap();
+    print_top3(
+        "6. precision_implementation (vibe+codex 85% used, 90% window left)",
+        &d6,
+    );
+    assert_eq!(d6.choice.as_ref().unwrap().candidate.runtime, "claude-code");
+
+    // 7. Reset-imminent vs distant reset (both 85% used, codex resets in 5% window, claude has 90% left)
+    let mut reset_in = build(
+        "precision_implementation",
+        RiskLevel::Critical,
+        Boundedness::CrossCutting,
+        ContextSize::Long,
+        TaskHorizon::Long,
+        AuthorityRole::TerminalLeaf,
+        &["codex", "claude-code"],
+        None,
+    );
+    for pool in &mut reset_in.pools {
+        pool.pool_pressure_basis_points = 8_500;
+        pool.reset_remaining_basis_points = Some(if pool.runtime == "codex" { 500 } else { 9_000 });
+    }
+    let d7 = select(&reset_in).unwrap();
+    print_top3(
+        "7. Reset-timing aware (both 85% used; codex resets soon 5% vs claude 90% left)",
+        &d7,
+    );
+    assert_eq!(d7.choice.as_ref().unwrap().candidate.runtime, "codex");
+}
+
+#[test]
+fn loaded_policy_retries_escalate_monotonically_without_ping_pong() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    let make_input = |retry_count: u32,
+                      previous_choice: Option<CandidateKey>,
+                      prior_failed_choices: Vec<CandidateKey>| {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        input.signals.retry_count = retry_count;
+        input.signals.previous_choice = previous_choice;
+        input.signals.prior_failed_choices = prior_failed_choices;
+        input
+    };
+
+    // Low-intensity routine worker starts at low and escalates monotonically:
+    // low -> medium -> high -> xhigh (never ping-ponging back to low).
+    let attempt1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("attempt 1 choice")
+            .candidate;
+    assert_eq!(attempt1.effort, ReasoningEffort::Low);
+
+    let attempt2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 2 choice")
+    .candidate;
+    assert_eq!(attempt2.effort, ReasoningEffort::Medium);
+
+    let attempt3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(attempt2.clone()), vec![attempt1.clone()]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 3 choice")
+    .candidate;
+    assert_eq!(
+        attempt3.effort,
+        ReasoningEffort::High,
+        "attempt 3 must escalate to high instead of ping-ponging back to low"
+    );
+
+    let attempt4 = select_with_loaded_routing_policy(
+        &make_input(
+            3,
+            Some(attempt3.clone()),
+            vec![attempt1.clone(), attempt2.clone()],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 4 choice")
+    .candidate;
+    assert_eq!(attempt4.effort, ReasoningEffort::Xhigh);
+
+    // Saturation at ceiling must remain at xhigh instead of falling back to an earlier effort.
+    let attempt5 = select_with_loaded_routing_policy(
+        &make_input(
+            4,
+            Some(attempt4.clone()),
+            vec![attempt1, attempt2, attempt3],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("attempt 5 choice")
+    .candidate;
+    assert_eq!(attempt5.effort, ReasoningEffort::Xhigh);
+
+    // Moderate-intensity task starts at medium and escalates monotonically:
+    // medium -> high -> xhigh -> xhigh (never de-escalating to low).
+    receipt.features.complexity = 5_000;
+    let mod1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("moderate attempt 1 choice")
+            .candidate;
+    assert_eq!(mod1.effort, ReasoningEffort::Medium);
+
+    let mod2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(mod1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 2 choice")
+    .candidate;
+    assert_eq!(mod2.effort, ReasoningEffort::High);
+
+    let mod3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(mod2.clone()), vec![mod1.clone()]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 3 choice")
+    .candidate;
+    assert_eq!(mod3.effort, ReasoningEffort::Xhigh);
+
+    let mod4 = select_with_loaded_routing_policy(
+        &make_input(3, Some(mod3), vec![mod1, mod2]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("moderate attempt 4 choice")
+    .candidate;
+    assert_eq!(mod4.effort, ReasoningEffort::Xhigh);
+
+    // High-intensity task starts at high, escalates to xhigh, and stays at xhigh
+    // upon saturation (must not de-escalate to medium on attempt 3).
+    receipt.features.complexity = 8_000;
+    let hard1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("complex attempt 1 choice")
+            .candidate;
+    assert_eq!(hard1.effort, ReasoningEffort::High);
+
+    let hard2 = select_with_loaded_routing_policy(
+        &make_input(1, Some(hard1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("complex attempt 2 choice")
+    .candidate;
+    assert_eq!(hard2.effort, ReasoningEffort::Xhigh);
+
+    let hard3 = select_with_loaded_routing_policy(
+        &make_input(2, Some(hard2), vec![hard1]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("complex attempt 3 choice")
+    .candidate;
+    assert_eq!(
+        hard3.effort,
+        ReasoningEffort::Xhigh,
+        "high-intensity retry saturation must stay at xhigh instead of dropping to medium"
+    );
+
+    // Maximum-intensity task starts at xhigh and stays pinned at xhigh on retry.
+    receipt.features.complexity = 10_000;
+    let max1 =
+        select_with_loaded_routing_policy(&make_input(0, None, vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("max attempt 1 choice")
+            .candidate;
+    assert_eq!(max1.effort, ReasoningEffort::Xhigh);
+
+    let max2 =
+        select_with_loaded_routing_policy(&make_input(1, Some(max1), vec![]), &[], Some(&receipt))?
+            .choice
+            .expect("max attempt 2 choice")
+            .candidate;
+    assert_eq!(max2.effort, ReasoningEffort::Xhigh);
+    Ok(())
+}
+
+#[test]
+fn loaded_policy_continue_retries_never_reduce_effort_across_models() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.features.complexity = 7_500;
+    let mut input = base_input();
+    input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+                true,
+            ),
+        ],
+    )];
+    input.pools = vec![pool("codex", 0)];
+    // Give gpt-6.2-sol Medium a much lower cost than gpt-6.3-astra Xhigh to prove
+    // Continue retry monotonicity hard-rejects lower effort across models rather
+    // than letting a cheaper alternate model drop from High to Medium.
+    if let Some(sol_prior) = input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.2-sol")
+    {
+        sol_prior.class_fit.push(ClassFitPrior {
+            task_class: "localized_code_change".to_string(),
+            effort: ReasoningEffort::Medium,
+            quality_basis_points: 9_500,
+            sample_size: 10,
+            execution_cost_microunits: 1_000,
+            review_cost_microunits: 1_000,
+            rework_cost_microunits: 1_000,
+            rereview_cost_microunits: 1_000,
+        });
+    }
+    input.signals.retry_count = 1;
+    input.signals.budget_signal = BudgetSignal::Continue;
+    input.signals.previous_choice = Some(CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::High,
+    });
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision
+        .choice
+        .as_ref()
+        .expect("Continue retry after High failure must select a candidate")
+        .candidate
+        .clone();
+    assert!(
+        chosen.effort >= ReasoningEffort::High,
+        "Continue retry must never reduce effort across models after High failure, got {:?}",
+        chosen
+    );
+    let sol_medium = decision
+        .candidate_set
+        .iter()
+        .find(|cand| {
+            cand.candidate.runtime == "codex"
+                && cand.candidate.model == "gpt-6.2-sol"
+                && cand.candidate.effort == ReasoningEffort::Medium
+        })
+        .expect("gpt-6.2-sol Medium candidate evaluation");
+    assert!(
+        !sol_medium.eligible,
+        "cheaper cross-model Medium candidate must be ineligible after High failure under Continue"
+    );
+    assert!(
+        sol_medium
+            .ineligibility_reasons
+            .iter()
+            .any(|reason| reason.code == IneligibilityCode::OperatorConstraint),
+        "expected OperatorConstraint rejection, got {:?}",
+        sol_medium.ineligibility_reasons
+    );
+
+    // Even a data-declared one-shot environment fallback targeting High must not bypass
+    // the Continue monotonicity floor after an Xhigh failure.
+    let mut fallback_input = input.clone();
+    fallback_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            ),
+            ("gpt-5.6-sol", &[ReasoningEffort::High], true),
+        ],
+    )];
+    if let Some(astra_prior) = fallback_input
+        .priors
+        .models
+        .iter_mut()
+        .find(|prior| prior.runtime == "codex" && prior.model == "gpt-6.3-astra")
+    {
+        astra_prior
+            .one_shot_environment_fallbacks
+            .push(OneShotEnvironmentFallback {
+                rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+                target_runtime: "codex".to_string(),
+                target_model: "gpt-5.6-sol".to_string(),
+                target_effort: ReasoningEffort::High,
+            });
+    }
+    let failed_xhigh = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Xhigh,
+    };
+    fallback_input.signals.retry_count = 1;
+    fallback_input.signals.budget_signal = BudgetSignal::Continue;
+    fallback_input.signals.previous_choice = Some(failed_xhigh.clone());
+    fallback_input.signals.environment_rejections = vec![EnvironmentRejectionState {
+        candidate: failed_xhigh,
+        rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+        evidence_id: "native-rejection-xhigh".to_string(),
+        fallback_transition_used: false,
+    }];
+    let fallback_decision =
+        select_with_loaded_routing_policy(&fallback_input, &[], Some(&receipt))?;
+    assert!(
+        fallback_decision.environment_fallback.is_none(),
+        "Continue retry must not let a High environment fallback reduce effort below failed Xhigh"
+    );
+    let fallback_target = fallback_decision
+        .candidate_set
+        .iter()
+        .find(|cand| {
+            cand.candidate.runtime == "codex"
+                && cand.candidate.model == "gpt-5.6-sol"
+                && cand.candidate.effort == ReasoningEffort::High
+        })
+        .expect("fallback High target candidate evaluation");
+    assert!(!fallback_target.eligible);
+    assert!(fallback_target
+        .ineligibility_reasons
+        .iter()
+        .any(|reason| reason.code == IneligibilityCode::OperatorConstraint));
+    Ok(())
+}
+
+#[test]
+fn loaded_policy_budget_degrade_prevents_retry_escalation_and_validates_retry_history(
+) -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    let make_input = |retry_count: u32,
+                      budget_signal: BudgetSignal,
+                      previous_choice: Option<CandidateKey>,
+                      prior_failed_choices: Vec<CandidateKey>| {
+        let mut input = base_input();
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        input.signals.retry_count = retry_count;
+        input.signals.budget_signal = budget_signal;
+        input.signals.previous_choice = previous_choice;
+        input.signals.prior_failed_choices = prior_failed_choices;
+        input
+    };
+
+    // Under BudgetSignal::Degrade, a failed Low attempt must NOT escalate to Medium.
+    let low_attempt1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded initial choice")
+    .candidate;
+    assert_eq!(low_attempt1.effort, ReasoningEffort::Low);
+
+    let degraded_retry = select_with_loaded_routing_policy(
+        &make_input(1, BudgetSignal::Degrade, Some(low_attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?;
+    assert_eq!(
+        degraded_retry
+            .choice
+            .as_ref()
+            .expect("degraded retry choice")
+            .candidate
+            .effort,
+        ReasoningEffort::Low,
+        "BudgetSignal::Degrade must not escalate a failed Low attempt to Medium"
+    );
+    for eval in &degraded_retry.candidate_set {
+        if eval.candidate.effort > ReasoningEffort::Low {
+            assert!(
+                !eval.eligible,
+                "BudgetSignal::Degrade must mark {:?} ineligible above failed Low",
+                eval.candidate.effort
+            );
+        }
+    }
+
+    // High-intensity task under BudgetSignal::Degrade must not escalate High -> Xhigh.
+    receipt.features.complexity = 8_000;
+    let high_attempt1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded high initial choice")
+    .candidate;
+    assert_eq!(high_attempt1.effort, ReasoningEffort::High);
+
+    let degraded_high_retry = select_with_loaded_routing_policy(
+        &make_input(
+            1,
+            BudgetSignal::Degrade,
+            Some(high_attempt1.clone()),
+            vec![],
+        ),
+        &[],
+        Some(&receipt),
+    )?;
+    assert!(
+        degraded_high_retry
+            .choice
+            .as_ref()
+            .expect("degraded high retry choice")
+            .candidate
+            .effort
+            <= ReasoningEffort::High,
+        "BudgetSignal::Degrade must not escalate High to Xhigh"
+    );
+    assert!(degraded_high_retry
+        .candidate_set
+        .iter()
+        .find(|eval| eval.candidate.effort == ReasoningEffort::Xhigh)
+        .is_some_and(|eval| !eval.eligible));
+
+    // Sequential degraded retries: exact Medium -> Low -> Low sequence (never
+    // bouncing back up to Medium after stepping down under continuous Degrade).
+    receipt.features.complexity = 5_000;
+    let deg_seq_1 = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, None, vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 1")
+    .candidate;
+    assert_eq!(deg_seq_1.effort, ReasoningEffort::Medium);
+
+    let deg_seq_2 = select_with_loaded_routing_policy(
+        &make_input(1, BudgetSignal::Degrade, Some(deg_seq_1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 2")
+    .candidate;
+    assert_eq!(deg_seq_2.effort, ReasoningEffort::Low);
+
+    let deg_seq_3 = select_with_loaded_routing_policy(
+        &make_input(
+            2,
+            BudgetSignal::Degrade,
+            Some(deg_seq_2.clone()),
+            vec![deg_seq_1.clone()],
+        ),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("degraded sequence attempt 3")
+    .candidate;
+    assert_eq!(
+        deg_seq_3.effort,
+        ReasoningEffort::Low,
+        "degraded retry 2 must stay at Low instead of bouncing back to Medium"
+    );
+
+    // Cross-model degraded retry monotonicity: after switching from Model A
+    // (Medium) -> Model B (Low), retry 2 must enforce the Low ceiling across
+    // ALL models (so Model A cannot bounce back to Medium).
+    let mut cross_model_input = base_input();
+    cross_model_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[ReasoningEffort::Low, ReasoningEffort::Medium],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[ReasoningEffort::Low, ReasoningEffort::Medium],
+                true,
+            ),
+        ],
+    )];
+    cross_model_input.pools = vec![pool("codex", 0)];
+    cross_model_input.signals.retry_count = 2;
+    cross_model_input.signals.budget_signal = BudgetSignal::Degrade;
+    cross_model_input.signals.previous_choice = Some(CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.2-sol".to_string(),
+        effort: ReasoningEffort::Low,
+    });
+    cross_model_input.signals.prior_failed_choices = vec![CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Medium,
+    }];
+    let cross_model_decision =
+        select_with_loaded_routing_policy(&cross_model_input, &[], Some(&receipt))?;
+    assert_eq!(
+        cross_model_decision
+            .choice
+            .as_ref()
+            .expect("cross-model degraded retry choice")
+            .candidate
+            .effort,
+        ReasoningEffort::Low
+    );
+    assert!(cross_model_decision
+        .candidate_set
+        .iter()
+        .filter(|eval| eval.candidate.effort > ReasoningEffort::Low)
+        .all(|eval| !eval.eligible));
+
+    // Unrelated new assignment (retry_count = 0) under BudgetSignal::Degrade
+    // with a preceding assignment's Low previous_choice must NOT inherit Low.
+    let unrelated_new_assignment = select_with_loaded_routing_policy(
+        &make_input(0, BudgetSignal::Degrade, Some(low_attempt1.clone()), vec![]),
+        &[],
+        Some(&receipt),
+    )?
+    .choice
+    .expect("unrelated new degraded assignment choice")
+    .candidate;
+    assert_eq!(
+        unrelated_new_assignment.effort,
+        ReasoningEffort::Medium,
+        "new assignment (retry_count=0) must not inherit an earlier unrelated assignment's Low cap"
+    );
+
+    // Environment fallback must not bypass Continue escalation by re-selecting
+    // an earlier failed effort (gpt-5.6-sol/High) when gpt-5.6-sol/Xhigh is eligible.
+    receipt.features.complexity = 0;
+    let mut env_fallback_input = base_input();
+    env_fallback_input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-5.6-sol",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            ),
+            ("gpt-5.6-luna", &[ReasoningEffort::High], true),
+        ],
+    )];
+    env_fallback_input.pools = vec![pool("codex", 0)];
+    let sol_high = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-sol".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    let luna_high = CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-5.6-luna".to_string(),
+        effort: ReasoningEffort::High,
+    };
+    env_fallback_input.signals.retry_count = 2;
+    env_fallback_input.signals.budget_signal = BudgetSignal::Continue;
+    env_fallback_input.signals.previous_choice = Some(luna_high.clone());
+    env_fallback_input.signals.prior_failed_choices = vec![sol_high.clone()];
+    env_fallback_input
+        .signals
+        .environment_rejections
+        .push(EnvironmentRejectionState {
+            candidate: luna_high,
+            rejection_code: "native_multiagent_v2_model_rejected".to_string(),
+            evidence_id: "env-luna-rejected".to_string(),
+            fallback_transition_used: false,
+        });
+    let env_decision = select_with_loaded_routing_policy(&env_fallback_input, &[], Some(&receipt))?;
+    let env_choice = env_decision
+        .choice
+        .as_ref()
+        .expect("environment fallback escalated choice");
+    assert_ne!(
+        env_choice.candidate, sol_high,
+        "one-shot environment fallback must not re-select superseded failed effort gpt-5.6-sol/high"
+    );
+    assert_eq!(env_choice.candidate.model, "gpt-5.6-sol");
+    assert_eq!(env_choice.candidate.effort, ReasoningEffort::Xhigh);
+
+    // Strict retry advancement under arbitrary valid costs: even when Medium
+    // costs > 400,000 microunits, retry 1 after Low must still escalate to
+    // Medium whenever an eligible higher effort exists, while falling back to
+    // Low only if every higher effort is independently ineligible.
+    receipt.features.complexity = 0;
+    let mut expensive_input = make_input(
+        1,
+        BudgetSignal::Continue,
+        Some(low_attempt1.clone()),
+        vec![],
+    );
+    for prior in &mut expensive_input.priors.models {
+        if prior.runtime == "codex" && prior.model == "gpt-6.3-astra" {
+            for fit in &mut prior.class_fit {
+                if fit.task_class == "localized_code_change" && fit.effort > ReasoningEffort::Low {
+                    fit.execution_cost_microunits = 450_000;
+                }
+            }
+        }
+    }
+    let strict_escalated =
+        select_with_loaded_routing_policy(&expensive_input, &[], Some(&receipt))?
+            .choice
+            .expect("strict escalation with expensive medium prior")
+            .candidate;
+    assert_eq!(
+        strict_escalated.effort,
+        ReasoningEffort::Medium,
+        "strict retry escalation must advance to an eligible higher effort regardless of prior cost"
+    );
+    let mut higher_ineligible = expensive_input;
+    for effort in [
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+    ] {
+        higher_ineligible
+            .signals
+            .environment_rejections
+            .push(EnvironmentRejectionState {
+                candidate: CandidateKey {
+                    runtime: "codex".to_string(),
+                    model: "gpt-6.3-astra".to_string(),
+                    effort,
+                },
+                rejection_code: "unsupported_effort".to_string(),
+                evidence_id: format!("env-reject-{}", effort.as_str()),
+                fallback_transition_used: false,
+            });
+    }
+    let fallback_when_higher_ineligible =
+        select_with_loaded_routing_policy(&higher_ineligible, &[], Some(&receipt))?
+            .choice
+            .expect("failed effort stays selectable when all higher efforts are ineligible")
+            .candidate;
+    assert_eq!(fallback_when_higher_ineligible.effort, ReasoningEffort::Low);
+
+    // History count consistency checks reject malformed raw retry histories
+    // (including duplicates that exceed retry_count before deduplication).
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(0, BudgetSignal::Continue, None, vec![low_attempt1.clone()]),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(
+                1,
+                BudgetSignal::Continue,
+                Some(high_attempt1.clone()),
+                vec![low_attempt1.clone()],
+            ),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    assert!(matches!(
+        select_with_loaded_routing_policy(
+            &make_input(
+                2,
+                BudgetSignal::Continue,
+                Some(high_attempt1),
+                vec![low_attempt1.clone(), low_attempt1],
+            ),
+            &[],
+            Some(&receipt),
+        ),
+        Err(SelectionError::InvalidInput(msg)) if msg.contains("prior_failed_choices")
+    ));
+    Ok(())
+}
+
+#[test]
+fn standard_routing_policy_enforces_auditor_and_gate_minimum_high_effort() -> anyhow::Result<()> {
+    for (role_name, authority_role, task_class, expected_min) in [
+        (
+            "auditor",
+            AuthorityRole::ReviewAuditor,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+        (
+            "gate_classifier",
+            AuthorityRole::FailureClassification,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+        (
+            "supervisor",
+            AuthorityRole::AcceptanceGate,
+            "review_gate",
+            ReasoningEffort::High,
+        ),
+    ] {
+        let mut receipt = loaded_policy_test_receipt()?;
+        receipt.role = role_name.to_string();
+        let mut input = base_input();
+        input.task.task_class = task_class.to_string();
+        input.task.authority_role = authority_role;
+        input.catalogs = vec![catalog(
+            "codex",
+            "codex-0.179.0",
+            task_class,
+            authority_role,
+            &[(
+                "gpt-6.3-astra",
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Xhigh,
+                ],
+                true,
+            )],
+        )];
+        input.pools = vec![pool("codex", 0)];
+        let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+        let chosen = decision
+            .choice
+            .as_ref()
+            .expect("role must select an eligible effort");
+        assert!(
+            chosen.candidate.effort >= expected_min,
+            "role '{role_name}' chose {:?}, expected >= {expected_min:?}",
+            chosen.candidate.effort
+        );
+        for eval in &decision.candidate_set {
+            if eval.candidate.effort < expected_min {
+                assert!(
+                    !eval.eligible,
+                    "role '{role_name}' must mark {:?} ineligible",
+                    eval.candidate.effort
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn degraded_retry_without_previous_choice_still_caps_cross_model_candidates() -> anyhow::Result<()>
+{
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.catalogs = vec![catalog(
+        "codex",
+        "codex-0.179.0",
+        "localized_code_change",
+        AuthorityRole::TerminalLeaf,
+        &[
+            (
+                "gpt-6.3-astra",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                true,
+            ),
+            (
+                "gpt-6.2-sol",
+                &[ReasoningEffort::Low, ReasoningEffort::High],
+                false,
+            ),
+        ],
+    )];
+    input.pools = vec![pool("codex", 0)];
+    input.signals.retry_count = 1;
+    input.signals.budget_signal = BudgetSignal::Degrade;
+    input.signals.previous_choice = None;
+    input.signals.prior_failed_choices = vec![CandidateKey {
+        runtime: "codex".to_string(),
+        model: "gpt-6.3-astra".to_string(),
+        effort: ReasoningEffort::Low,
+    }];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision
+        .choice
+        .as_ref()
+        .expect("degraded retry without previous_choice should still select a low candidate");
+    assert_eq!(
+        chosen.candidate.effort,
+        ReasoningEffort::Low,
+        "degraded retry with prior_failed_choices=[Model A / Low] and no previous_choice must not escalate cross-model to High"
+    );
+    for eval in &decision.candidate_set {
+        if eval.candidate.effort > ReasoningEffort::Low {
+            assert!(
+                !eval.eligible,
+                "candidate {:?} must be capped by cross-model degraded prior_failed_choices ceiling",
+                eval.candidate
+            );
+        }
+    }
+    Ok(())
 }

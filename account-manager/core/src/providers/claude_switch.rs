@@ -124,6 +124,44 @@ pub(super) fn read_optional_object(
     }
 }
 
+/// Read a JSON object only when `path` is a regular non-symlink file.
+///
+/// Missing → `Ok(None)`. Symlink, non-regular file, unreadable, invalid UTF-8,
+/// invalid JSON, or non-object → `Error::ConfigRead` without echoing secret
+/// bytes or serde parse errors (NFR-1, SECURITY_MODEL T13).
+pub(super) fn read_optional_regular_object(
+    path: &Path,
+    provider: &str,
+) -> Result<Option<Map<String, Value>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(config_read(
+                provider,
+                format!("{} ({})", path.display(), error.kind()),
+            ));
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(config_read(
+            provider,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(config_read(
+                provider,
+                format!("{} ({})", path.display(), error.kind()),
+            ));
+        }
+    };
+    parse_object_bytes(&bytes, path, provider).map(Some)
+}
+
 pub(super) fn require_object_member<'a>(
     document: &'a Map<String, Value>,
     key: &str,
@@ -234,11 +272,14 @@ pub(super) fn stored_pair_from_objects(
     provider: &str,
 ) -> Result<StoredPair> {
     let oauth = require_object_member(credentials, OAUTH_KEY, credentials_path, provider)?;
-    if !oauth.get("accessToken").is_some_and(Value::is_string) {
+    if !matches!(
+        oauth.get("accessToken"),
+        Some(Value::String(raw)) if !raw.trim().is_empty()
+    ) {
         return Err(config_read(
             provider,
             format!(
-                "{} {OAUTH_KEY} is missing an accessToken string",
+                "{} {OAUTH_KEY} is missing a non-empty accessToken string",
                 credentials_path.display()
             ),
         ));
@@ -251,16 +292,74 @@ pub(super) fn stored_pair_from_objects(
     })
 }
 
-/// Load a complete managed pair. `None` means the slot is missing or
-/// incomplete (no credentials file). Unreadable files stay errors so a
-/// switch does not guess.
-pub(super) fn load_stored_pair(dir: &Path, provider: &str) -> Result<Option<StoredPair>> {
+/// Parse an already-read JSON document as a JSON object without echoing file
+/// content or serde error text (NFR-1).
+pub(super) fn parse_object_bytes(
+    bytes: &[u8],
+    path: &Path,
+    provider: &str,
+) -> Result<Map<String, Value>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| config_read(provider, format!("{} is not valid UTF-8", path.display())))?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|_| config_read(provider, format!("{} is not valid JSON", path.display())))?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(config_read(
+            provider,
+            format!("{} is not a JSON object", path.display()),
+        )),
+    }
+}
+
+/// Parse a complete managed pair directly from bytes captured in a single
+/// consistent filesystem observation so callers never re-read disk to derive a
+/// legacy slot token.
+pub(super) fn parse_stored_pair_bytes(
+    credentials_bytes: &[u8],
+    identity_bytes: &[u8],
+    dir: &Path,
+    provider: &str,
+) -> Result<StoredPair> {
     let paths = stored_paths(dir);
-    let credentials = match read_optional_object(&paths.credentials, provider)? {
+    let credentials = parse_object_bytes(credentials_bytes, &paths.credentials, provider)?;
+    let identity = parse_object_bytes(identity_bytes, &paths.identity, provider)?;
+    stored_pair_from_objects(
+        &credentials,
+        &identity,
+        &paths.credentials,
+        &paths.identity,
+        provider,
+    )
+}
+
+/// Load a complete managed pair, refusing symlinks or non-regular paths on the
+/// managed slot directory and both credential/identity files (SECURITY_MODEL T13).
+/// `None` means the slot is missing or incomplete. Unreadable or symlinked files
+/// stay errors so neither switching nor launch follows an unexpected path.
+pub(super) fn load_stored_pair(dir: &Path, provider: &str) -> Result<Option<StoredPair>> {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(config_read(
+                provider,
+                format!("{} ({})", dir.display(), error.kind()),
+            ));
+        }
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(config_read(
+            provider,
+            format!("{} is not a regular directory", dir.display()),
+        ));
+    }
+    let paths = stored_paths(dir);
+    let credentials = match read_optional_regular_object(&paths.credentials, provider)? {
         Some(object) => object,
         None => return Ok(None),
     };
-    let identity = match read_optional_object(&paths.identity, provider)? {
+    let identity = match read_optional_regular_object(&paths.identity, provider)? {
         Some(object) => object,
         None => return Ok(None),
     };

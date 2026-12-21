@@ -275,6 +275,27 @@ fn validate_report_binding(
     Ok(())
 }
 
+fn run_nested_worker_attempt_loop<S, T, D, R>(
+    initial_policy: &AssignmentBudgetPolicy,
+    state: &mut S,
+    mut dispatch: D,
+    mut reselect: R,
+) -> Result<T>
+where
+    D: FnMut(&mut S, &AssignmentBudgetPolicy) -> Result<Option<T>>,
+    R: FnMut(&mut S, &mut AssignmentBudgetPolicy) -> Result<()>,
+{
+    let _worker_auth_scope =
+        crate::selection::routing_policy::scope_selected_authorization(AgentRole::Worker.as_str());
+    let mut policy = initial_policy.clone();
+    loop {
+        if let Some(evidence) = dispatch(state, &policy)? {
+            return Ok(evidence);
+        }
+        reselect(state, &mut policy)?;
+    }
+}
+
 /// One execution per worker per enclosing attempt. The exclusive permit borrow
 /// serializes nested execution while frozen evidence shares the preflight lease.
 /// A distinct outcome cannot bypass that one-shot permit. Its caller must
@@ -289,28 +310,32 @@ pub(super) fn execute_nested_worker_attempt(
     worker_id: &str,
 ) -> Result<NestedWorkerAttemptEvidence> {
     let mut capacity_retry_used = false;
-    let mut policy = context.budget_policy.clone();
-    loop {
-        if let Some(evidence) = execute_nested_worker_dispatch(
-            context,
-            preflight,
-            permit,
-            outcome,
-            parent_attempt,
-            worker_id,
-            &mut capacity_retry_used,
-            &policy,
-        )? {
-            return Ok(evidence);
-        }
-        vibe_worker::reselect_capacity_worker(
-            context,
-            outcome,
-            &mut policy,
-            worker_id,
-            parent_attempt.saturating_add(1),
-        )?;
-    }
+    run_nested_worker_attempt_loop(
+        &context.budget_policy,
+        outcome,
+        |outcome, policy| {
+            execute_nested_worker_dispatch(
+                context,
+                preflight,
+                permit,
+                outcome,
+                parent_attempt,
+                worker_id,
+                &mut capacity_retry_used,
+                policy,
+            )
+        },
+        |outcome, policy| {
+            vibe_worker::reselect_capacity_worker(
+                context,
+                outcome,
+                policy,
+                &preflight.assignment.id,
+                worker_id,
+                parent_attempt.saturating_add(1),
+            )
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -812,6 +837,11 @@ fn execute_nested_worker_dispatch(
             bail!("nested worker report differs from observed per-attempt changes");
         }
         require_complete_nested_worker_journals(&journals)?;
+        // Preserve validated nested-worker escalation proposals BEFORE returning
+        // so a subsequent parent retry, rejection, or stop cannot discard them.
+        outcome
+            .escalation_proposals
+            .extend(report.escalation_proposals.iter().cloned());
         vibe_worker::resolve_capacity_retry_for_worker_report(outcome, &run, &command, &report);
         Ok(Some(NestedWorkerAttemptEvidence {
             report,
@@ -2236,6 +2266,297 @@ mod tests {
     fn nested_executor_retains_uncertain_scratch_and_cleans_rejected_report() -> Result<()> {
         for case in ["quiescence", "panic", "report", "scope", "revoked-after"] {
             execution_fixture(case)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod authorization_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nested_worker_capacity_retry_restores_worker_authorization_for_serial_siblings() -> Result<()>
+    {
+        let mut codex =
+            CodexRuntimeModelCatalog::from_slugs(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.6-sol"])?;
+        codex.client_version = Some("0.179.0".to_string());
+        let catalog = RuntimeModelCatalog::Codex(codex);
+        let frozen = crate::selection::routing_policy::load_routing_policy(Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        )))?;
+        let _policy = crate::selection::routing_policy::bind_routing_policy(Some(frozen.clone()))?;
+        let mut plan: SupervisorPlan = serde_json::from_value(json!({
+            "task": "Delegate serial workers",
+            "assignments": [
+                {
+                    "id": "parent-a",
+                    "role": "child_orchestrator",
+                    "phase": "execution",
+                    "task": "Delegate serial workers",
+                    "assigned_paths": ["src/a.rs", "src/b.rs"],
+                    "worker_assignments": [
+                        {
+                            "id": "worker-a",
+                            "role": "worker",
+                            "assigned_paths": ["src/a.rs"]
+                        },
+                        {
+                            "id": "worker-b",
+                            "role": "worker",
+                            "assigned_paths": ["src/b.rs"]
+                        }
+                    ]
+                }
+            ]
+        }))?;
+        let schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "parent-a".to_string(),
+            parent_assignment_id: None,
+            depth: MIN_SUPERVISOR_DEPTH,
+            flattened_index: 0,
+        }];
+        let shapes = AssignmentSelectionShapes::validate(&plan, &schedule, None)?;
+        let proposal: crate::planning::TaskDecompositionProposal = serde_json::from_value(json!({
+            "fragments": [
+                {"id": "f1", "text": "Implement src/a.rs"},
+                {"id": "f2", "text": "Implement src/b.rs"}
+            ],
+            "assignments": [
+                {
+                    "id": "worker-a",
+                    "task": "Implement src/a.rs",
+                    "fragment_ids": ["f1"],
+                    "assigned_paths": ["src/a.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                },
+                {
+                    "id": "worker-b",
+                    "task": "Implement src/b.rs",
+                    "fragment_ids": ["f2"],
+                    "assigned_paths": ["src/b.rs"],
+                    "semantic_symbols": [],
+                    "semantic_modules": []
+                }
+            ],
+            "diagnostics": {"degraded": false, "notes": []},
+            "disjointness": {"disjoint": true, "conflicts": []}
+        }))?;
+        let assessment =
+            super::super::task_routing::assess_task_routing(&plan.task, &proposal, &frozen)?;
+        let admission = SupervisorAdmissionPolicyInput {
+            entrypoint_bound: 1,
+            plan: SupervisorAdmissionConfig::default(),
+            cli: SupervisorAdmissionConfig::default(),
+            effective: SupervisorAdmissionConfig::default(),
+            provider_inflight_bound: 1,
+            provider_inflight_source: AdmissionInputSource::ConservativeDefault,
+            quota_inflight_bound: None,
+            quota_inflight_source: None,
+            quota_config_path: None,
+            host: SupervisorHostResourcePolicyInput {
+                memory_available_mib: None,
+                memory_available_source: AdmissionInputSource::ConservativeDefault,
+                memory_per_child_mib: DEFAULT_HOST_MEMORY_PER_CHILD_MIB,
+                memory_bound: None,
+                fd_available: None,
+                fd_available_source: AdmissionInputSource::ConservativeDefault,
+                fds_per_child: DEFAULT_HOST_FDS_PER_CHILD,
+                fd_bound: None,
+                disk_available_mib: None,
+                disk_available_source: AdmissionInputSource::ConservativeDefault,
+                disk_per_child_mib: DEFAULT_HOST_DISK_PER_CHILD_MIB,
+                disk_bound: None,
+                fallback_children: DEFAULT_HOST_FALLBACK_CHILDREN,
+                resolved_bound: 1,
+            },
+            resolved_bound: 1,
+        };
+        let resolved_objective_profile =
+            crate::objective_profile::default_resolved_objective_profile()?;
+        let resolution =
+            super::super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                &mut plan,
+                SupervisorRuntime::Codex,
+                &catalog,
+                &admission,
+                &AdvertisedCatalogSet::empty(),
+                Some(&resolved_objective_profile),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                &[],
+                Some(&assessment),
+                &shapes,
+            )?;
+        assert!(resolution.selection_preflight_failure.is_none());
+        let state = resolution
+            .automatic_state
+            .context("automatic selection state")?;
+        let budget_report = RunBudgetLedger::new(RunBudgetLimits::default())?.report()?;
+        let parent_policy =
+            super::super::scheduler::assignment_policy_after_completed_settlement_for_test(
+                state,
+                &plan.assignments[0],
+                &budget_report,
+                &plan,
+                &catalog,
+                SupervisorRuntime::Codex,
+            )?;
+        let baseline_effort = parent_policy
+            .apply(&plan)
+            .role_models
+            .get(&AgentRole::Worker)
+            .and_then(|binding| binding.reasoning_effort.clone())
+            .context("baseline Worker effort")?;
+
+        let temp = tempfile::tempdir()?;
+        let options = SupervisorRunOptions {
+            repo: temp.path().to_path_buf(),
+            plan_file: temp.path().join("plan.json"),
+            run_id: RunId::new("serial-sibling-auth-scope")?,
+            parent_node: None,
+            codex_bin: PathBuf::from("unused-codex"),
+            runtime: SupervisorRuntime::Codex,
+            allow_dirty_primary: false,
+            allow_live_run_collision: false,
+            development_codex_network: false,
+            admission_overrides: SupervisorAdmissionConfig::default(),
+            budget_overrides: RunBudgetLimits::default(),
+            budget_max_duration_seconds: None,
+            machine_global_retention: None,
+        };
+        let validate_worker_launch =
+            |worker_id: &str, policy: &AssignmentBudgetPolicy| -> Result<String> {
+                let subject = terminal_subject(&plan.assignments[0], worker_id)?;
+                let effective_plan = policy.apply(&plan);
+                let command = ExternalAgentCommand::codex(
+                    "unused-codex",
+                    temp.path(),
+                    "implement assigned file",
+                    temp.path().join(format!("{worker_id}-events.jsonl")),
+                    temp.path().join(format!("{worker_id}-report.json")),
+                    Duration::from_secs(1),
+                );
+                let (_, bound) =
+                    super::super::assignment_execution::bind_selected_assignment_launch_for_test(
+                        command,
+                        &subject,
+                        policy,
+                        &effective_plan,
+                        &options,
+                        &catalog,
+                    )?;
+                bound
+                    .reasoning_effort
+                    .context("bound launch reasoning effort")
+            };
+
+        // 1. Serial Worker A starts at baseline effort, escalates via capacity retry,
+        //    passes actual launch validation at the escalated effort, and returns Ok.
+        let mut worker_a_attempts = 0usize;
+        let escalated_effort = run_nested_worker_attempt_loop(
+            &parent_policy,
+            &mut worker_a_attempts,
+            |attempts, policy| {
+                let effort = validate_worker_launch("worker-a", policy)?;
+                *attempts += 1;
+                if *attempts == 1 {
+                    assert_eq!(effort, baseline_effort);
+                    Ok(None)
+                } else {
+                    assert_ne!(
+                        effort, baseline_effort,
+                        "Worker A retry must validate at the escalated effort"
+                    );
+                    Ok(Some(effort))
+                }
+            },
+            |_, policy| {
+                vibe_worker::reselect_capacity_worker_with_policy(
+                    SupervisorRuntime::Codex,
+                    &catalog,
+                    policy,
+                    "parent-a",
+                    "worker-a",
+                    2,
+                )?;
+                Ok(())
+            },
+        )?;
+        assert_ne!(escalated_effort, baseline_effort);
+
+        // 2. Serial Worker B starts from the parent's original policy on the same thread;
+        //    actual launch validation must succeed at baseline effort (no leaked authorization).
+        let worker_b_effort = run_nested_worker_attempt_loop(
+            &parent_policy,
+            &mut (),
+            |_, policy| Ok(Some(validate_worker_launch("worker-b", policy)?)),
+            |_, _| bail!("Worker B should not retry"),
+        )?;
+        assert_eq!(worker_b_effort, baseline_effort);
+
+        // 3. Error exit after escalation must also restore Worker authorization.
+        let mut failing_attempts = 0usize;
+        let failed: Result<()> = run_nested_worker_attempt_loop(
+            &parent_policy,
+            &mut failing_attempts,
+            |attempts, policy| {
+                let effort = validate_worker_launch("worker-a", policy)?;
+                *attempts += 1;
+                if *attempts == 1 {
+                    Ok(None)
+                } else {
+                    assert_eq!(effort, escalated_effort);
+                    bail!("simulated retry dispatch failure")
+                }
+            },
+            |_, policy| {
+                vibe_worker::reselect_capacity_worker_with_policy(
+                    SupervisorRuntime::Codex,
+                    &catalog,
+                    policy,
+                    "parent-a",
+                    "worker-a",
+                    2,
+                )?;
+                Ok(())
+            },
+        );
+        assert!(failed.is_err());
+        let after_error_effort = run_nested_worker_attempt_loop(
+            &parent_policy,
+            &mut (),
+            |_, policy| Ok(Some(validate_worker_launch("worker-b", policy)?)),
+            |_, _| bail!("post-error Worker B should not retry"),
+        )?;
+        assert_eq!(after_error_effort, baseline_effort);
+
+        // 4. Contrast: mutating thread-local authorization without a scope guard causes
+        //    launch validation for the original parent policy to fail.
+        {
+            let _cleanup = crate::selection::routing_policy::scope_selected_authorization(
+                AgentRole::Worker.as_str(),
+            );
+            let mut unscoped = parent_policy.clone();
+            vibe_worker::reselect_capacity_worker_with_policy(
+                SupervisorRuntime::Codex,
+                &catalog,
+                &mut unscoped,
+                "parent-a",
+                "worker-a",
+                2,
+            )?;
+            let leaked_err = validate_worker_launch("worker-b", &parent_policy).expect_err(
+                "unscoped capacity retry must cause baseline sibling launch validation to fail",
+            );
+            assert!(
+                leaked_err
+                    .to_string()
+                    .contains("differs from its current selector authorization"),
+                "unexpected error: {leaked_err:#}"
+            );
         }
         Ok(())
     }

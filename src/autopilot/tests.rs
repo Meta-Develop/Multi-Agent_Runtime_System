@@ -1043,6 +1043,7 @@ fn injected_autopilot_child_report(
         )
     };
     OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: id.to_string(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths,
@@ -1097,6 +1098,7 @@ fn injected_autopilot_auditor_report(
         });
     }
     AuditorReport {
+        escalation_proposals: Vec::new(),
         id: format!("{assignment_id}-review-auditor-lens-0"),
         role: AgentRole::Auditor,
         reviewed_worker_ids: vec![assignment_id.to_string()],

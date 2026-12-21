@@ -814,6 +814,7 @@ pub(crate) fn exchange(
 ) -> Result<SessionResponse, SessionError> {
     let mut bytes = request.encode()?;
     let execution = state.resolve(route.as_ref())?;
+    execution.verify_before_exec()?;
     // A raw renderer route handle is not durable recovery authority. Require
     // the original verified domain on every operation except initial discovery.
     if !matches!(

@@ -9,6 +9,10 @@ fn main() -> Result<()> {
     if multi_agent_runtime_system::maybe_run_pinned_helper_from_args()? {
         return Ok(());
     }
+    if let Some(code) = multi_agent_runtime_system::macos_vm_bridge::maybe_bridge_current_process()?
+    {
+        std::process::exit(code);
+    }
     multi_agent_runtime_system::configure_libgit2_repository_extensions()?;
     run_cli()
 }

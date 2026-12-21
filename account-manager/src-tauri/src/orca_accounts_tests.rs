@@ -252,6 +252,8 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "start_relay",
         "stop_relay",
         "relay_status",
+        "get_relay_settings",
+        "update_relay_settings",
         "login_commands::login_start",
         "login_commands::login_status",
         "login_commands::login_cancel",

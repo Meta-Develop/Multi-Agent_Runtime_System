@@ -45,12 +45,18 @@ typed_id!(
     /// Runtime adapter identity (for example `codex_cli`, `grok_build_cli`).
     BackendId
 );
-typed_id!(/// Family label that groups runtime slugs (for example `gpt-5.6`, `grok-4`).
-    ModelFamilyId);
-typed_id!(/// Catalog-advertised runtime slug. Never silently substituted.
-    RuntimeSlug);
-typed_id!(/// Version of the catalog snapshot that advertised a model.
-    CatalogVersion);
+typed_id!(
+    /// Family label that groups runtime slugs (for example `gpt-5.6`, `grok-4`).
+    ModelFamilyId
+);
+typed_id!(
+    /// Catalog-advertised runtime slug. Never silently substituted.
+    RuntimeSlug
+);
+typed_id!(
+    /// Version of the catalog snapshot that advertised a model.
+    CatalogVersion
+);
 typed_id!(PolicyId);
 typed_id!(PolicyNodeId);
 typed_id!(VerifierProfileId);

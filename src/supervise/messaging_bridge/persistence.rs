@@ -170,6 +170,10 @@ pub(crate) fn migration_export(
                     credentials,
                     &hierarchy_from_wire(&body.hierarchy),
                     body.limits.clone(),
+                    |revision, agent_id| {
+                        derive_dynamic_credential(authenticator, &frozen, revision, agent_id)
+                            .map_err(|_| crate::messaging::MessagingError::IntegrityKeyDerivation)
+                    },
                 )?)
             } else {
                 None
@@ -257,7 +261,7 @@ pub(crate) fn migration_import(
         body.repository = authenticator.binding().clone();
         body.state_instance_id = instance_id;
         body.state_directory_identity = instance.identity().clone();
-        let (descriptor, _, _) = sign_descriptor(&authenticator, &body)?;
+        let (descriptor, frozen_target, _) = sign_descriptor(&authenticator, &body)?;
         let source_sha256 = sha256_hex(&session.descriptor_bytes);
         let mac = authenticator.sign(
             MIGRATED_DESCRIPTOR_DOMAIN,
@@ -299,6 +303,9 @@ pub(crate) fn migration_import(
                 &hierarchy_from_wire(&body.hierarchy),
                 body.limits.clone(),
                 events,
+                |revision, agent_id| {
+                    derive_dynamic_credential(&authenticator, &frozen_target, revision, agent_id)
+                },
             )?;
         }
         instance_lock.verify(&instance)?;
@@ -669,6 +676,18 @@ impl PersistentMessagingBinding {
         Ok(tag.as_str().to_string())
     }
 
+    /// Deterministically derives an in-memory messaging credential for a
+    /// dynamically admitted O1 identity bound to `(initial_descriptor, revision, agent_id)`.
+    pub(super) fn dynamic_credential_for(&self, revision: u32, agent_id: &str) -> Result<String> {
+        self.verify()?;
+        derive_dynamic_credential(
+            &self.authenticator,
+            &self.frozen_descriptor_bytes,
+            revision,
+            agent_id,
+        )
+    }
+
     pub(super) fn store_path(&self) -> Result<PathBuf> {
         self.verify()?;
         self.state_instance
@@ -981,6 +1000,24 @@ fn credential_derivation_payload(
     let digest = sha256_hex(frozen_descriptor_bytes);
     serde_json::to_vec(&(digest, agent_id))
         .context("failed to encode supervisor messaging credential derivation payload")
+}
+
+fn derive_dynamic_credential(
+    authenticator: &RepositoryAuthenticator,
+    frozen_descriptor_bytes: &[u8],
+    revision: u32,
+    agent_id: &str,
+) -> Result<String> {
+    if revision == 0 {
+        bail!("dynamic supervisor messaging credential requires revision >= 1");
+    }
+    let digest = sha256_hex(frozen_descriptor_bytes);
+    let payload = serde_json::to_vec(&(digest, revision, agent_id))
+        .context("failed to encode dynamic supervisor messaging credential payload")?;
+    let tag = authenticator
+        .sign(CREDENTIAL_DERIVATION_DOMAIN, &payload)
+        .context("failed to derive dynamic supervisor messaging credential")?;
+    Ok(tag.as_str().to_string())
 }
 
 fn derive_state_instance_id(

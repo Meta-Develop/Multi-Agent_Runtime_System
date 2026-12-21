@@ -405,6 +405,7 @@ fn licensed_auditor_report(
         });
     }
     AuditorReport {
+        escalation_proposals: Vec::new(),
         id: review_lens_auditor_id(assignment, 0),
         role: AgentRole::Auditor,
         reviewed_worker_ids: if assignment.worker_assignments.is_empty() {
@@ -1124,6 +1125,7 @@ fn declared_scoped_breakage_passes_and_journals_dispatchable_follow_up_plan() {
                 backend:
                     ReviewLensBackendConfig::Model {
                         backend_id: expected_backend_id,
+                        model: expected_model,
                         ..
                     },
                 ..
@@ -1132,12 +1134,18 @@ fn declared_scoped_breakage_passes_and_journals_dispatchable_follow_up_plan() {
                 backend:
                     ReviewLensBackendConfig::Model {
                         backend_id: source_backend_id,
+                        model: source_model,
                         ..
                     },
                 ..
             }],
         ) => {
+            assert!(
+                !source_model.trim().is_empty(),
+                "bound source plan must select a non-empty review lens model"
+            );
             *expected_backend_id = source_backend_id.clone();
+            *expected_model = source_model.clone();
         }
         _ => panic!("bound source plan must keep a single Model parent-acceptance lens"),
     }

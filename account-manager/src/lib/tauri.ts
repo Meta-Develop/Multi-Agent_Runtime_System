@@ -24,6 +24,7 @@ import type {
   ProviderAccountList,
   ProviderDescriptor,
   ProviderQuotaList,
+  RelaySettings,
   RelayStatus,
   RouteRule,
   SelectedAccountBinding,
@@ -103,15 +104,27 @@ export function addAccount(
 export function activateAccount(
   providerId: string,
   accountId: string,
+  expectedIncarnation?: string | null,
 ): Promise<void> {
-  return invoke<void>('activate_account', { providerId, accountId })
+  return invoke<void>(
+    'activate_account',
+    expectedIncarnation
+      ? { providerId, accountId, expectedIncarnation }
+      : { providerId, accountId },
+  )
 }
 
 export function deleteAccount(
   providerId: string,
   accountId: string,
+  expectedIncarnation?: string | null,
 ): Promise<void> {
-  return invoke<void>('delete_account', { providerId, accountId })
+  return invoke<void>(
+    'delete_account',
+    expectedIncarnation === undefined || expectedIncarnation === null
+      ? { providerId, accountId }
+      : { providerId, accountId, expectedIncarnation },
+  )
 }
 
 /** Read the authority's current public selection tuple; never selects or resolves a secret. */
@@ -133,10 +146,19 @@ export function observeAccount(
 /**
  * Launches only the account already selected in Rust-owned metadata. Account
  * ids, programs, arguments, environment names, paths, and secret values are
- * deliberately absent from this IPC boundary.
+ * deliberately absent from this IPC boundary. When `expectedIncarnation` is
+ * supplied, Rust refuses to launch if selection moved to a different binding.
  */
-export function launchProvider(providerId: string): Promise<LaunchedProcess> {
-  return invoke<LaunchedProcess>('launch_provider', { providerId })
+export function launchProvider(
+  providerId: string,
+  expectedIncarnation?: string,
+): Promise<LaunchedProcess> {
+  return invoke<LaunchedProcess>(
+    'launch_provider',
+    expectedIncarnation === undefined
+      ? { providerId }
+      : { providerId, expectedIncarnation },
+  )
 }
 
 /** Queries only a handle retained by this desktop process. */
@@ -164,6 +186,14 @@ export function replaceRouteRules(rules: RouteRule[]): Promise<void> {
 
 export function relayStatus(): Promise<RelayStatus> {
   return invoke<RelayStatus>('relay_status')
+}
+
+export function getRelaySettings(): Promise<RelaySettings> {
+  return invoke<RelaySettings>('get_relay_settings')
+}
+
+export function updateRelaySettings(settings: RelaySettings): Promise<void> {
+  return invoke<void>('update_relay_settings', { settings })
 }
 
 /** Starts only the Rust core's safe default loopback configuration. */

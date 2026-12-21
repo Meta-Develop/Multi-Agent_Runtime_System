@@ -3069,6 +3069,189 @@
       },
       "type": "array"
     },
+    "escalation_records": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "proposal": {
+            "additionalProperties": false,
+            "properties": {
+              "blocking": {
+                "type": "boolean"
+              },
+              "evidence": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "new_domain_needed",
+                  "scope_expansion",
+                  "architecture_conflict",
+                  "human_decision_required"
+                ],
+                "type": "string"
+              },
+              "origin_assignment_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "origin_role": {
+                "enum": [
+                  "supervisor",
+                  "child_orchestrator",
+                  "worker",
+                  "researcher",
+                  "gate_classifier",
+                  "auditor"
+                ],
+                "type": "string"
+              },
+              "proposal_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "suggested_paths": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "summary": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "proposal_id",
+              "origin_assignment_id",
+              "origin_role",
+              "kind",
+              "summary",
+              "evidence",
+              "suggested_paths",
+              "blocking"
+            ],
+            "type": "object"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "status": {
+                    "const": "pending",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "replan_round": {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "spawned_assignment_ids": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "status": {
+                    "const": "approved_replan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "replan_round",
+                  "spawned_assignment_ids"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "question": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "awaiting_human",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "question"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "rationale": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "rejected",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "rationale"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "resolution_summary": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "resolved_by_assignment_ids": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "status": {
+                    "const": "resolved",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "resolution_summary",
+                  "resolved_by_assignment_ids"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "proposal",
+          "state"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
     "evidence_only_reaudit": {
       "additionalProperties": false,
       "properties": {
@@ -4339,7 +4522,8 @@
                         "claude-code",
                         "gemini-cli",
                         "deepseek",
-                        "vibe"
+                        "vibe",
+                        "antigravity"
                       ]
                     },
                     "selection_source": {
@@ -8379,6 +8563,72 @@
                   },
                   "type": "array"
                 },
+                "escalation_proposals": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "blocking": {
+                        "type": "boolean"
+                      },
+                      "evidence": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "kind": {
+                        "enum": [
+                          "new_domain_needed",
+                          "scope_expansion",
+                          "architecture_conflict",
+                          "human_decision_required"
+                        ],
+                        "type": "string"
+                      },
+                      "origin_assignment_id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "origin_role": {
+                        "enum": [
+                          "supervisor",
+                          "child_orchestrator",
+                          "worker",
+                          "researcher",
+                          "gate_classifier",
+                          "auditor"
+                        ],
+                        "type": "string"
+                      },
+                      "proposal_id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "suggested_paths": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "summary": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "proposal_id",
+                      "origin_assignment_id",
+                      "origin_role",
+                      "kind",
+                      "summary",
+                      "evidence",
+                      "suggested_paths",
+                      "blocking"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
                 "findings": {
                   "items": {
                     "additionalProperties": false,
@@ -10404,6 +10654,72 @@
             },
             "type": "array"
           },
+          "escalation_proposals": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "blocking": {
+                  "type": "boolean"
+                },
+                "evidence": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "kind": {
+                  "enum": [
+                    "new_domain_needed",
+                    "scope_expansion",
+                    "architecture_conflict",
+                    "human_decision_required"
+                  ],
+                  "type": "string"
+                },
+                "origin_assignment_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "origin_role": {
+                  "enum": [
+                    "supervisor",
+                    "child_orchestrator",
+                    "worker",
+                    "researcher",
+                    "gate_classifier",
+                    "auditor"
+                  ],
+                  "type": "string"
+                },
+                "proposal_id": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "suggested_paths": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "summary": {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "proposal_id",
+                "origin_assignment_id",
+                "origin_role",
+                "kind",
+                "summary",
+                "evidence",
+                "suggested_paths",
+                "blocking"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "field_guide_entries": {
             "items": {
               "additionalProperties": false,
@@ -11587,7 +11903,8 @@
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
-                              "vibe"
+                              "vibe",
+                              "antigravity"
                             ]
                           },
                           "selection_source": {
@@ -16048,6 +16365,72 @@
                   },
                   "type": "array"
                 },
+                "escalation_proposals": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "blocking": {
+                        "type": "boolean"
+                      },
+                      "evidence": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "kind": {
+                        "enum": [
+                          "new_domain_needed",
+                          "scope_expansion",
+                          "architecture_conflict",
+                          "human_decision_required"
+                        ],
+                        "type": "string"
+                      },
+                      "origin_assignment_id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "origin_role": {
+                        "enum": [
+                          "supervisor",
+                          "child_orchestrator",
+                          "worker",
+                          "researcher",
+                          "gate_classifier",
+                          "auditor"
+                        ],
+                        "type": "string"
+                      },
+                      "proposal_id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "suggested_paths": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "summary": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "proposal_id",
+                      "origin_assignment_id",
+                      "origin_role",
+                      "kind",
+                      "summary",
+                      "evidence",
+                      "suggested_paths",
+                      "blocking"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
                 "field_guide_entries": {
                   "items": {
                     "additionalProperties": false,
@@ -16265,6 +16648,64 @@
       },
       "pattern": "^([A-Za-z]($|[^:\\u0000-\\u001F])|[^A-Za-z\\\\/\\u0000-\\u001F])[^\\u0000-\\u001F]*$",
       "type": "string"
+    },
+    "plan_revisions": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "added_dependency_edges": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "added_o1_assignment_ids": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "rationale": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "trigger_proposal_ids": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "trigger_proposal_ids",
+          "added_o1_assignment_ids",
+          "rationale"
+        ],
+        "type": "object"
+      },
+      "type": "array"
     },
     "pre_action_review_metrics": {
       "items": {
@@ -18771,6 +19212,17 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "parent_assignment_id": {
+                    "oneOf": [
+                      {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "primary_cause": {
                     "enum": [
                       "initial",
@@ -19253,6 +19705,10 @@
                                       ],
                                       "type": "string"
                                     },
+                                    "cross_family_audit_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "degrade_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -19687,6 +20143,10 @@
                                       "type": "integer"
                                     },
                                     "total_score_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "trait_risk_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     }
@@ -21144,7 +21604,8 @@
                                                                 "claude-code",
                                                                 "gemini-cli",
                                                                 "deepseek",
-                                                                "vibe"
+                                                                "vibe",
+                                                                "antigravity"
                                                               ]
                                                             }
                                                           },
@@ -21244,6 +21705,21 @@
                                     "type": "object"
                                   },
                                   "type": "array"
+                                },
+                                "quality_failure_mode": {
+                                  "oneOf": [
+                                    {
+                                      "enum": [
+                                        "omission",
+                                        "reward_hack",
+                                        "other"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 },
                                 "rereview_cost_microunits": {
                                   "minimum": 0,
@@ -21750,6 +22226,11 @@
                                       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
                                       "type": "string"
                                     },
+                                    "omission_risk_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "one_shot_environment_fallbacks": {
                                       "items": {
                                         "additionalProperties": false,
@@ -21825,6 +22306,11 @@
                                           "type": "null"
                                         }
                                       ]
+                                    },
+                                    "reward_hack_risk_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 0,
+                                      "type": "integer"
                                     },
                                     "runtime": {
                                       "minLength": 1,
@@ -21939,6 +22425,10 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "cross_family_audit_discount_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "degrade_effort_rank_penalty_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -21972,11 +22462,19 @@
                                       "minimum": 0,
                                       "type": "integer"
                                     },
+                                    "omission_risk_full_cost_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "pool_pressure_full_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
                                     "retry_penalty_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
+                                    "reward_hack_risk_full_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
                                     },
@@ -22006,6 +22504,17 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "calibration_only": {
+                                      "type": "boolean"
+                                    },
+                                    "dimension": {
+                                      "enum": [
+                                        "task_quality",
+                                        "completeness",
+                                        "integrity"
+                                      ],
+                                      "type": "string"
+                                    },
                                     "max_age_days": {
                                       "maximum": 90,
                                       "minimum": 1,
@@ -22160,6 +22669,11 @@
                                       },
                                       "type": "array",
                                       "uniqueItems": true
+                                    },
+                                    "weight_bp": {
+                                      "maximum": 10000,
+                                      "minimum": 1,
+                                      "type": "integer"
                                     }
                                   },
                                   "required": [
@@ -22507,9 +23021,56 @@
                                   }
                                 ]
                               },
+                              "prior_failed_choices": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "effort": {
+                                      "enum": [
+                                        "none",
+                                        "minimal",
+                                        "low",
+                                        "medium",
+                                        "high",
+                                        "xhigh",
+                                        "max",
+                                        "ultra"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "model": {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    },
+                                    "runtime": {
+                                      "minLength": 1,
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "runtime",
+                                    "model",
+                                    "effort"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
                               "retry_count": {
                                 "minimum": 0,
                                 "type": "integer"
+                              },
+                              "review_author_runtime": {
+                                "oneOf": [
+                                  {
+                                    "minLength": 1,
+                                    "pattern": "^\\S(.*\\S)?$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
                               }
                             },
                             "required": [
@@ -26240,7 +26801,8 @@
                                         "claude-code",
                                         "gemini-cli",
                                         "deepseek",
-                                        "vibe"
+                                        "vibe",
+                                        "antigravity"
                                       ]
                                     }
                                   },
@@ -26686,7 +27248,8 @@
                               "claude-code",
                               "gemini-cli",
                               "deepseek",
-                              "vibe"
+                              "vibe",
+                              "antigravity"
                             ]
                           }
                         },
@@ -27005,7 +27568,8 @@
         "claude-code",
         "gemini-cli",
         "deepseek",
-        "vibe"
+        "vibe",
+        "antigravity"
       ],
       "type": "string"
     },

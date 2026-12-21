@@ -170,21 +170,26 @@ fn vibe_worker_admission_refuses_planning_phase() {
 }
 
 #[test]
-fn vibe_worker_admission_refuses_every_other_role() {
-    for role in [
-        "supervisor",
-        "child_orchestrator",
-        "researcher",
-        "gate_classifier",
-        "auditor",
-    ] {
+fn vibe_worker_admission_admits_read_only_and_delegating_roles_and_refuses_invalid_shapes() {
+    let supervisor = assignment_with(json!({ "role": "supervisor", "role_category": null }));
+    let error = validate_assignment(&supervisor, SupervisorRuntime::Vibe)
+        .expect_err("Supervisor assignment role must be refused for Vibe");
+    assert!(
+        error.to_string().contains("non-delegating terminal Worker"),
+        "supervisor refusal must name the admitted shape: {error}"
+    );
+
+    let empty_coordinator = assignment_with(json!({
+        "role": "child_orchestrator",
+        "role_category": null,
+    }));
+    validate_assignment(&empty_coordinator, SupervisorRuntime::Vibe)
+        .expect_err("ChildOrchestrator without worker_assignments must be refused for Vibe");
+
+    for role in ["researcher", "gate_classifier", "auditor"] {
         let assignment = assignment_with(json!({ "role": role, "role_category": null }));
-        let error = validate_assignment(&assignment, SupervisorRuntime::Vibe)
-            .expect_err("a non-Worker Vibe role must be refused");
-        assert!(
-            error.to_string().contains("non-delegating terminal Worker"),
-            "role {role} refusal must name the admitted shape: {error}"
-        );
+        validate_assignment(&assignment, SupervisorRuntime::Vibe)
+            .unwrap_or_else(|error| panic!("read-only Vibe role {role} must be admitted: {error}"));
     }
 }
 
@@ -206,20 +211,16 @@ fn vibe_worker_admission_refuses_every_other_category() {
 }
 
 #[test]
-fn vibe_worker_admission_refuses_nested_worker_assignments() {
+fn vibe_worker_admission_refuses_nested_worker_assignments_on_workers_and_admits_child_orchestrator(
+) {
     let assignment = assignment_with(json!({
         "role": "child_orchestrator",
         "role_category": "delegating_coordinator",
         "worker_assignments": [nested_worker_assignment()],
     }));
     assert_eq!(assignment.worker_assignments.len(), 1);
-    let error = validate_assignment(&assignment, SupervisorRuntime::Vibe)
-        .expect_err("a delegating Vibe coordinator must be refused");
-    assert!(error.to_string().contains("Vibe"), "{error}");
-    assert!(
-        error.to_string().contains("non-delegating terminal Worker"),
-        "{error}"
-    );
+    validate_assignment(&assignment, SupervisorRuntime::Vibe)
+        .expect("a read-only delegating Vibe ChildOrchestrator with workers must be admitted");
 
     let worker_with_children = assignment_with(json!({
         "worker_assignments": [nested_worker_assignment()],
@@ -257,7 +258,7 @@ fn vibe_isolated_managed_parent_worker_subject_is_an_admitted_terminal_worker() 
     validate_assignment(&subject, SupervisorRuntime::Vibe)
         .expect("the isolated Worker subject is a direct terminal Vibe Worker");
     validate_assignment(&parent, SupervisorRuntime::Vibe)
-        .expect_err("the delegating managed parent itself is never admitted for Vibe");
+        .expect("the read-only delegating managed parent is admitted for Vibe");
 }
 
 #[test]

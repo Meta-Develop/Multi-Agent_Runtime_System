@@ -162,7 +162,14 @@ const PROVIDER_GUIDES: Record<string, ProviderOnboardingGuide> = {
     providerId: 'gemini-cli',
     cliInstallCommand: 'npm install -g @google/gemini-cli',
     cliLoginCommand: 'gemini',
-    note: null,
+    note: 'Personal Google Account OAuth for Gemini CLI is deprecated; use Antigravity CLI (`agy`) for personal plans, or GEMINI_API_KEY / Google Cloud Enterprise with Gemini CLI.',
+  },
+  antigravity: {
+    providerId: 'antigravity',
+    cliInstallCommand:
+      'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    cliLoginCommand: 'agy login --no-browser',
+    note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
   },
   'grok-cli': {
     providerId: 'grok-cli',

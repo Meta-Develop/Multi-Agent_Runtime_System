@@ -349,6 +349,7 @@ impl GrokCliAdapter {
                     is_incomplete: !binding_matches
                         || account.state != StoredAccountState::Complete,
                     expires_at: None,
+                    account_incarnation: Some(account.account_incarnation),
                 }
             })
             .collect::<Vec<_>>();
@@ -1169,6 +1170,7 @@ fn account_from_entry(identity_key: &str, value: &Value) -> Result<Account> {
         is_stored: false,
         is_incomplete: false,
         expires_at,
+        account_incarnation: None,
     })
 }
 

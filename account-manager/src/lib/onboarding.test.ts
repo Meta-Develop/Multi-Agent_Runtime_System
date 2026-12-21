@@ -85,6 +85,16 @@ describe('onboarding helpers', () => {
     expect(providerOnboardingGuide('gemini-cli')?.cliLoginCommand).toBe(
       'gemini',
     )
+    expect(providerOnboardingGuide('gemini-cli')?.note).toMatch(
+      /Personal Google Account OAuth for Gemini CLI is deprecated/i,
+    )
+    expect(providerOnboardingGuide('antigravity')).toEqual({
+      providerId: 'antigravity',
+      cliInstallCommand:
+        'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+      cliLoginCommand: 'agy login --no-browser',
+      note: 'Recommended Google CLI for personal Google AI Pro/Ultra and Workspace plans. In-app GUI OAuth is not yet registered for Antigravity.',
+    })
     expect(providerOnboardingGuide('unknown-provider')).toBeNull()
     expect(providerOnboardingGuide('constructor')).toBeNull()
     expect(providerOnboardingGuide('toString')).toBeNull()
