@@ -22,6 +22,17 @@ pub(crate) use identity::effort_matches_request;
 pub use identity::{IdentityBasis, RuntimeIdentityObservation};
 pub(crate) mod vibe;
 
+/// Operator-supplied executable and vendor-closure pins for the managed Gemini bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub(crate) struct GeminiBootstrapPins {
+    pub(crate) node: PathBuf,
+    pub(crate) node_resolved: PathBuf,
+    pub(crate) node_sha256: String,
+    pub(crate) gemini: PathBuf,
+    pub(crate) vendor_root: PathBuf,
+}
+
 /// Exact owned bootstrap selection. This is not a capability or identity claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", test))]
@@ -29,32 +40,76 @@ pub(crate) struct GeminiBootstrapDescriptor;
 
 #[cfg(any(target_os = "linux", test))]
 impl GeminiBootstrapDescriptor {
-    #[cfg(target_os = "linux")]
-    pub(crate) const NODE: &str =
-        "/nix/store/6x6v11xjf0psckgqmyhfyhw9bdma0rn6-nodejs-22.22.2/bin/node";
-    #[cfg(target_os = "linux")]
-    pub(crate) const NODE_RESOLVED: &str =
-        "/nix/store/vs03s8q30qg698zzpbszk08j4shb0gsl-nodejs-slim-22.22.2/bin/node";
-    #[cfg(target_os = "linux")]
-    pub(crate) const NODE_SHA256: &str =
-        "ee614b3f5d9fb5aa59845aa18fb620e5b259a3cd907353b4fd43d904a76c5191";
+    pub(crate) const DEFAULT_VENDOR_ROOT: &str =
+        "/nix/store/00000000000000000000000000000000-gemini-cli-0.41.2/share/gemini-cli";
+    #[cfg(test)]
     pub(crate) const GEMINI: &str =
-        "/nix/store/xxd1smzi0a54ldwpc3l8d4v7k2bgjcpl-gemini-cli-0.41.2/bin/gemini";
+        "/nix/store/00000000000000000000000000000000-gemini-cli-0.41.2/bin/gemini";
     pub(crate) const BOOTSTRAP: &str = include_str!("gemini_managed_bootstrap.mjs");
     pub(crate) const WIRE: &str = include_str!("gemini_code_assist_wire.mjs");
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn select(config: &RuntimeAdapterConfig, program: &Path) -> Result<Self> {
+    fn require_absolute_env_path(name: &str) -> Result<PathBuf> {
+        let value = env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .with_context(|| {
+                format!(
+                    "Gemini managed bootstrap requires explicit operator pin environment variable {name}"
+                )
+            })?;
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            bail!("{name} must be an absolute path");
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_pins() -> Result<GeminiBootstrapPins> {
+        let node = Self::require_absolute_env_path("MARS_GEMINI_PINNED_NODE")?;
+        let node_resolved = match env::var_os("MARS_GEMINI_PINNED_NODE_RESOLVED") {
+            Some(value) if !value.is_empty() => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    bail!("MARS_GEMINI_PINNED_NODE_RESOLVED must be an absolute path");
+                }
+                path
+            }
+            _ => node.clone(),
+        };
+        let node_sha256 = env::var("MARS_GEMINI_PINNED_NODE_SHA256")
+            .ok()
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .context(
+                "Gemini managed bootstrap requires 64-lowercase-hex MARS_GEMINI_PINNED_NODE_SHA256",
+            )?;
+        let gemini = Self::require_absolute_env_path("MARS_GEMINI_PINNED_BIN")?;
+        let vendor_root = Self::require_absolute_env_path("MARS_GEMINI_PINNED_VENDOR_ROOT")?;
+        Ok(GeminiBootstrapPins {
+            node,
+            node_resolved,
+            node_sha256,
+            gemini,
+            vendor_root,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn select(
+        config: &RuntimeAdapterConfig,
+        program: &Path,
+    ) -> Result<GeminiBootstrapPins> {
+        let pins = Self::resolve_pins()?;
         let mut expected = RuntimeAdapterConfig::defaults_for(AdapterId::GeminiCli);
         expected.binary = config.binary.clone();
         if config != &expected
-            || std::fs::canonicalize(program)? != std::fs::canonicalize(Self::GEMINI)?
+            || std::fs::canonicalize(program)? != std::fs::canonicalize(&pins.gemini)?
         {
             bail!(
                 "Gemini managed bootstrap requires the exact pinned executable and default adapter arguments"
             );
         }
-        Ok(Self)
+        Ok(pins)
     }
 }
 

@@ -1,6 +1,6 @@
 {
   "command": [
-    "/nix/store/g746irddpf0rqq3hv0aiyk8x3640dc2v-codex-cli-0.162.0/bin/codex",
+    "/nix/store/00000000000000000000000000000000-codex-cli-0.162.0/bin/codex",
     "app-server",
     "--stdio",
     "--strict-config",

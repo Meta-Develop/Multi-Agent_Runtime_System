@@ -15,7 +15,8 @@ import dgram from "node:dgram";
 import childProcess from "node:child_process";
 import { attachCodeAssist0412, bindCodeAssistClient0412, createCodeAssistWireUnit } from "./gemini_code_assist_wire.mjs";
 
-export const VENDOR_ROOT = "/nix/store/xxd1smzi0a54ldwpc3l8d4v7k2bgjcpl-gemini-cli-0.41.2/share/gemini-cli";
+export const DEFAULT_VENDOR_ROOT = "/nix/store/00000000000000000000000000000000-gemini-cli-0.41.2/share/gemini-cli";
+export const VENDOR_ROOT = process.env.MARS_GEMINI_PINNED_VENDOR_ROOT || DEFAULT_VENDOR_ROOT;
 export const CLOSURE = Object.freeze({
   "chunk-NWPRPA5T.js": "b63fba1de60ac1725785b27ec761c5085fa1dcc02a38f04bb300e07a769333b8",
   "chunk-34MYV7JD.js": "019fd0819c9e85555d6a6fbe468a53f647955dca2b5d629c6a920ef9ca8de6de",
@@ -142,8 +143,13 @@ export function createNativeToolJournal(parent, candidate) {
 async function loadGuardedCodeAssist({
   parent, physicalSink, profile, candidate,
   authorizedPersonalOAuth = false, writableWorker = false,
+  vendorRoot = VENDOR_ROOT,
 }) {
   if (globalThis[guardKey]) throw new Error("bootstrap: offline_sink_or_duplicate");
+  if (typeof vendorRoot !== "string" || !path.isAbsolute(vendorRoot)) {
+    throw new Error("bootstrap: vendor_root");
+  }
+  const activeVendorRoot = vendorRoot.replace(/\/+$/, "");
   const unit = createCodeAssistWireUnit({ parent });
   let stopped = false;
   let firstRefusal;
@@ -157,7 +163,7 @@ async function loadGuardedCodeAssist({
   let actualOAuth2Client;
   let toolMutationObserved = false;
   const toolJournal = createNativeToolJournal(parent, candidate);
-  const source = readFileSync(`${VENDOR_ROOT}/${zName}`);
+  const source = readFileSync(`${activeVendorRoot}/${zName}`);
   if (digest(source) !== CLOSURE[zName]) deny("source_drift");
   // All ordinary external I/O is denied before vendor evaluation. The only
   // online handles retained are the original fetch functions passed through
@@ -167,7 +173,7 @@ async function loadGuardedCodeAssist({
     [childProcess, ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]]]) {
     for (const name of names) object[name] = () => deny("external_io");
   }
-  const extensionBytes = readFileSync(`${VENDOR_ROOT}/chunk-NWPRPA5T.js`);
+  const extensionBytes = readFileSync(`${activeVendorRoot}/chunk-NWPRPA5T.js`);
   if (digest(extensionBytes) !== CLOSURE["chunk-NWPRPA5T.js"]) deny("source_drift");
   const embedded = [...extensionBytes.toString("utf8").matchAll(/H2 = "(data:application\/octet-stream;base64,[A-Za-z0-9+/=]+)";/g)];
   if (embedded.length !== 1) deny("embedded_wasm_shape");
@@ -265,7 +271,7 @@ async function loadGuardedCodeAssist({
     if (parsed.search || parsed.hash) deny("import_alias");
     const filename = fileURLToPath(parsed);
     const name = path.basename(filename);
-    if (filename !== `${VENDOR_ROOT}/${name}` || !Object.hasOwn(CLOSURE, name)
+    if (filename !== `${activeVendorRoot}/${name}` || !Object.hasOwn(CLOSURE, name)
         || realpathSync(filename) !== filename || lstatSync(filename).isSymbolicLink()) deny("import_closure");
     return name;
   }
@@ -276,7 +282,7 @@ async function loadGuardedCodeAssist({
       // protobuf inquire (Z:24203/24485). Always deny, even if installed.
       // No optional bytes execute; all other resolution failures latch.
       const optionalOwners = { encoding: zName, long: zName, bufferutil: "chunk-664ZODQF.js", "utf-8-validate": "chunk-664ZODQF.js" };
-      if (Object.hasOwn(optionalOwners, specifier) && context.parentURL === pathToFileURL(`${VENDOR_ROOT}/${specifier === "long" ? zName : "chunk-34MYV7JD.js"}`).href
+      if (Object.hasOwn(optionalOwners, specifier) && context.parentURL === pathToFileURL(`${activeVendorRoot}/${specifier === "long" ? zName : "chunk-34MYV7JD.js"}`).href
           && receipts.has(optionalOwners[specifier]) && receipts.has("chunk-34MYV7JD.js")) {
         deniedOptionalImports.add(specifier);
         throw Object.assign(new Error("bootstrap: optional_dependency_absent"), { code: "MODULE_NOT_FOUND" });
@@ -297,11 +303,11 @@ async function loadGuardedCodeAssist({
       return { ...loaded, source: transformed.source };
     },
   });
-  core = await import(pathToFileURL(`${VENDOR_ROOT}/core-3VUBXSSG.js`).href);
-  const extensions = await import(pathToFileURL(`${VENDOR_ROOT}/chunk-NWPRPA5T.js`).href);
-  const z = await import(pathToFileURL(`${VENDOR_ROOT}/${zName}`).href);
+  core = await import(pathToFileURL(`${activeVendorRoot}/core-3VUBXSSG.js`).href);
+  const extensions = await import(pathToFileURL(`${activeVendorRoot}/chunk-NWPRPA5T.js`).href);
+  const z = await import(pathToFileURL(`${activeVendorRoot}/${zName}`).href);
   actualOAuth2Client = z.MARS_TEST_ONLY_OAuth2Client;
-  const sdk = await import(pathToFileURL(`${VENDOR_ROOT}/${xName}`).href);
+  const sdk = await import(pathToFileURL(`${activeVendorRoot}/${xName}`).href);
   if (receipts.size !== Object.keys(CLOSURE).length) deny("prior_evaluation_or_closure_loss");
   for (const name of Object.keys(CLOSURE)) if (!receipts.has(name)) deny("prior_evaluation");
   function replace(prototype, name, value) {
@@ -572,10 +578,11 @@ async function managedEntry(manifestPath) {
       || metadata.uid !== process.getuid() || (metadata.mode & 0o077) || metadata.size > 16384) throw new Error("bootstrap: manifest_binding");
   const m = JSON.parse(readFileSync(manifestPath, "utf8"));
   const manifestKeys = Object.keys(m).sort().join(",");
-  const offline = manifestKeys === "bootstrapSha256,candidate,model,nonce,promptSha256,wireSha256";
-  const online = manifestKeys === "bootstrapSha256,candidate,model,nonce,promptPath,promptSha256,resultPath,wireSha256,workspaceAccess";
+  const offline = manifestKeys === "bootstrapSha256,candidate,model,nonce,promptSha256,vendorRoot,wireSha256";
+  const online = manifestKeys === "bootstrapSha256,candidate,model,nonce,promptPath,promptSha256,resultPath,vendorRoot,wireSha256,workspaceAccess";
   if ((!offline && !online) || !path.isAbsolute(m.candidate) || process.cwd() !== m.candidate
       || realpathSync(m.candidate) !== m.candidate || root.startsWith(`${m.candidate}/`)
+      || typeof m.vendorRoot !== "string" || !path.isAbsolute(m.vendorRoot)
       || (online && (!["read_only", "read_write"].includes(m.workspaceAccess) || !path.isAbsolute(m.promptPath)
         || !path.isAbsolute(m.resultPath)))
       || typeof m.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(m.model)
@@ -604,7 +611,8 @@ async function managedEntry(manifestPath) {
         wireSha256: m.wireSha256, promptSha256: m.promptSha256 });
       privateHandshakeAcknowledged = true;
       const loaded = await loadGuardedCodeAssist({ parent: offlineParent, candidate: m.candidate,
-        profile: Object.freeze({ productionEvidence: false, network: "parent_verified_offline" }) });
+        profile: Object.freeze({ productionEvidence: false, network: "parent_verified_offline" }),
+        vendorRoot: m.vendorRoot });
       offlineUnit = loaded.unit;
       new loaded.core.Config({ sessionId: "mars-private-bootstrap", model: m.model,
         targetDir: m.candidate, cwd: m.candidate, debugMode: false });
@@ -625,7 +633,8 @@ async function managedEntry(manifestPath) {
     await parent.send({ type: "hello", bootstrapSha256: m.bootstrapSha256, wireSha256: m.wireSha256, promptSha256: m.promptSha256 });
     privateHandshakeAcknowledged = true;
     const loaded = await loadGuardedCodeAssist({ parent, candidate: m.candidate,
-      profile, authorizedPersonalOAuth: true, writableWorker: m.workspaceAccess === "read_write" });
+      profile, authorizedPersonalOAuth: true, writableWorker: m.workspaceAccess === "read_write",
+      vendorRoot: m.vendorRoot });
     unit = loaded.unit;
     const config = new loaded.core.Config({ sessionId: "mars-private-bootstrap", model: m.model,
       targetDir: m.candidate, cwd: m.candidate, debugMode: false });

@@ -2731,7 +2731,7 @@ mod tests {
         let host_evidence = OfflineHostEvidence {
             arch: Some(DarwinArch::Aarch64),
             macos_build: Some("24E263"),
-            hardware_model: Some("Mac15,9"),
+            hardware_model: Some("MacTest,1"),
         };
 
         let (_, dup_m, _, dup_p) = inspect_install_root_offline_separated(
@@ -2806,7 +2806,7 @@ mod tests {
                 expires_at_unix_secs: 1_766_000_000,
                 revoked_before_generation: 1,
                 macos_build: "24E263".to_owned(),
-                hardware_model: "Mac15,9".to_owned(),
+                hardware_model: "MacTest,1".to_owned(),
                 hardware_arch: DarwinArch::Aarch64,
                 package_version: manifest.package_version.clone(),
                 source_revision: manifest.source_revision.clone(),

@@ -1,6 +1,9 @@
 # Gemini managed bootstrap
 
-The managed route pins Gemini CLI 0.41.2 and Node 22.22.2. The supervisor launches
+The managed route pins Gemini CLI 0.41.2 and Node 22.22.2 via operator-supplied
+environment variables (`MARS_GEMINI_PINNED_NODE`, optional
+`MARS_GEMINI_PINNED_NODE_RESOLVED`, `MARS_GEMINI_PINNED_NODE_SHA256`,
+`MARS_GEMINI_PINNED_BIN`, and `MARS_GEMINI_PINNED_VENDOR_ROOT`). The supervisor launches
 Node directly, verifies the imported package closure and its in-memory guard
 transformations, and authenticates a private Unix socket to the contained PID,
 process start identity and guardian cgroup. Nonce, sequence and acknowledged

@@ -21,7 +21,7 @@ SHARDS = (
     "supervise-fixtures-licensed", "supervise-fixtures-runtime", "external-agent", "external-agent-journal",
     "worktree", "rest",
 )
-# Balance the former 2,285-second hosted job using CT101's full fixture run:
+# Balance the former 2,285-second hosted job using a full Linux fixture run:
 # approximately 824/668/875/755 summed test seconds (three test threads).
 # Keep related modules together; new modules stay in supervise-fixtures.
 FIXTURE_MODULE_SHARDS = {

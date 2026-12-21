@@ -704,6 +704,7 @@ struct Protocol {
     release_requires_revalidation: bool,
     read_only: bool,
     result_sha256: Option<String>,
+    vendor_root: String,
     #[cfg(target_os = "linux")]
     native_journal: Option<NativeToolJournal>,
 }
@@ -773,6 +774,7 @@ impl Protocol {
             release_requires_revalidation: false,
             read_only: false,
             result_sha256: None,
+            vendor_root: Descriptor::DEFAULT_VENDOR_ROOT.to_string(),
             #[cfg(target_os = "linux")]
             native_journal: None,
         }
@@ -912,7 +914,7 @@ impl Protocol {
                 if !self.hello || self.evidence.ready {
                     bail!("Gemini duplicate or premature readiness");
                 }
-                verify_closure(&closure)?;
+                verify_closure(&closure, &self.vendor_root)?;
                 self.evidence.ready = true;
             }
             Body::Refused { reason } => {
@@ -1226,9 +1228,8 @@ fn is_digest(value: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn verify_closure(closure: &[ClosureEntry]) -> Result<()> {
-    const ROOT: &str =
-        "/nix/store/xxd1smzi0a54ldwpc3l8d4v7k2bgjcpl-gemini-cli-0.41.2/share/gemini-cli/";
+fn verify_closure(closure: &[ClosureEntry], vendor_root: &str) -> Result<()> {
+    let root = format!("{}/", vendor_root.trim_end_matches('/'));
     let expected: BTreeMap<_, _> = Descriptor::BOOTSTRAP
         .lines()
         .filter_map(|line| {
@@ -1244,7 +1245,7 @@ fn verify_closure(closure: &[ClosureEntry]) -> Result<()> {
     for entry in closure {
         let name = entry
             .path
-            .strip_prefix(ROOT)
+            .strip_prefix(&root)
             .context("Gemini foreign import path")?;
         let original = expected.get(name).context("Gemini unknown import")?;
         let instrumented = match name {
@@ -1511,22 +1512,24 @@ fn run_linux_offline(
     use crate::process_runner::GeminiOfflineBridgeProfile;
     use std::io::Write;
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
-    Descriptor::select(
+    let pins = Descriptor::select(
         spec.runtime_adapter
             .as_ref()
             .context("Gemini adapter configuration missing")?,
         &spec.program,
     )?;
-    if fs::canonicalize(Descriptor::NODE)? != Path::new(Descriptor::NODE_RESOLVED) {
+    if fs::canonicalize(&pins.node)? != pins.node_resolved {
         bail!("Gemini pinned Node entry changed target");
     }
-    let node = read_bounded_regular_file_nofollow(
-        Path::new(Descriptor::NODE_RESOLVED),
-        128 * 1024 * 1024,
-    )?;
-    if sha256_hex(&node) != Descriptor::NODE_SHA256 {
+    let node = read_bounded_regular_file_nofollow(&pins.node_resolved, 128 * 1024 * 1024)?;
+    if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
     }
+    let vendor_root = pins
+        .vendor_root
+        .to_str()
+        .context("Gemini pinned vendor root must be valid UTF-8")?
+        .to_string();
     let grant = spec
         .verified_live_token_grant()
         .map_err(anyhow::Error::msg)?
@@ -1574,6 +1577,7 @@ fn run_linux_offline(
     let prompt_hash = sha256_hex(&prompt);
     let manifest = serde_json::to_vec(&serde_json::json!({ "nonce": nonce,
         "candidate": fs::canonicalize(&spec.cwd)?, "model": spec.model.as_deref().context("Gemini requested model missing")?,
+        "vendorRoot": &vendor_root,
         "promptSha256": prompt_hash, "bootstrapSha256": sha256_hex(Descriptor::BOOTSTRAP.as_bytes()), "wireSha256": sha256_hex(Descriptor::WIRE.as_bytes()) }))?;
     let mut file = control.reserve(OsStr::new("launch.json"))?;
     file.write_bytes_atomic(&manifest, 16384)?;
@@ -1614,14 +1618,14 @@ fn run_linux_offline(
     ]);
     let sealed = seal_assignment_process_launch_grant(
         spec,
-        Path::new(Descriptor::NODE),
+        &pins.node,
         &argv,
         staging.path()?,
         &spec.cwd,
     )?;
     let mut process = ProcessSpec::direct(
         "Gemini managed bootstrap",
-        Descriptor::NODE,
+        &pins.node,
         argv,
         &spec.cwd,
         65536,
@@ -1648,6 +1652,7 @@ fn run_linux_offline(
     }
     let child_cancel = cancellation.child_scope();
     let mut protocol = Protocol::new(nonce.clone(), prompt_hash, grant);
+    protocol.vendor_root = vendor_root;
     protocol.budget_stop = spec.live_budget_stop.clone();
     report.stdout.target_launch_attempted = true;
     let output = run_process_interactive(process, &child_cancel, |session| {
@@ -1774,22 +1779,24 @@ fn run_linux_online(
     use std::io::Write;
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
     let model = managed_model(spec)?;
-    Descriptor::select(
+    let pins = Descriptor::select(
         spec.runtime_adapter
             .as_ref()
             .context("Gemini adapter configuration missing")?,
         &spec.program,
     )?;
-    if fs::canonicalize(Descriptor::NODE)? != Path::new(Descriptor::NODE_RESOLVED) {
+    if fs::canonicalize(&pins.node)? != pins.node_resolved {
         bail!("Gemini pinned Node entry changed target");
     }
-    let node = read_bounded_regular_file_nofollow(
-        Path::new(Descriptor::NODE_RESOLVED),
-        128 * 1024 * 1024,
-    )?;
-    if sha256_hex(&node) != Descriptor::NODE_SHA256 {
+    let node = read_bounded_regular_file_nofollow(&pins.node_resolved, 128 * 1024 * 1024)?;
+    if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
     }
+    let vendor_root = pins
+        .vendor_root
+        .to_str()
+        .context("Gemini pinned vendor root must be valid UTF-8")?
+        .to_string();
     let read_only = spec.workspace_access == WorkspaceAccess::ReadOnly;
     if !read_only && spec.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree {
         bail!("managed Gemini OAuth is restricted to a writable managed child worktree");
@@ -1905,7 +1912,7 @@ fn run_linux_online(
     let manifest = serde_json::to_vec(&serde_json::json!({ "nonce": nonce,
         "candidate": fs::canonicalize(&spec.cwd)?, "model": model,
         "workspaceAccess": if read_only { "read_only" } else { "read_write" }, "promptPath": control.path().join("prompt.txt"),
-        "resultPath": result_file.path(), "promptSha256": prompt_hash,
+        "resultPath": result_file.path(), "vendorRoot": &vendor_root, "promptSha256": prompt_hash,
         "bootstrapSha256": sha256_hex(Descriptor::BOOTSTRAP.as_bytes()),
         "wireSha256": sha256_hex(Descriptor::WIRE.as_bytes()) }))?;
     let mut file = control.reserve(OsStr::new("launch.json"))?;
@@ -1969,14 +1976,14 @@ fn run_linux_online(
     }
     let sealed = seal_assignment_process_launch_grant(
         spec,
-        Path::new(Descriptor::NODE),
+        &pins.node,
         &argv,
         staging.path()?,
         &spec.cwd,
     )?;
     let mut process = ProcessSpec::direct(
         "Gemini managed bootstrap",
-        Descriptor::NODE,
+        &pins.node,
         argv,
         &spec.cwd,
         65536,
@@ -2004,6 +2011,7 @@ fn run_linux_online(
     authority.verify_binding_unchanged()?;
     let child_cancel = cancellation.child_scope();
     let mut protocol = Protocol::new(nonce.clone(), prompt_hash, Some(grant));
+    protocol.vendor_root = vendor_root;
     protocol.budget_stop = spec.live_budget_stop.clone();
     protocol.release_authority = ReleaseAuthority::ManagedOAuth;
     protocol.evidence.usage_binding = Some(UsageBinding::bind(spec));

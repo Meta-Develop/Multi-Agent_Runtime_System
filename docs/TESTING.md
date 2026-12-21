@@ -1,25 +1,23 @@
 # Rust test review loop
 
-Use the repository toolchain and a delegated systemd user scope on Linux. On
-the shared CT101 build host, **every** build/test/lint command goes through
-`lane-check <assigned-slot> <timeout-seconds> '<command>'`. It supplies the Nix
-development environment, target directory, disk guard and slot lock. Run Cargo
-sequentially within your slot. Do not run the hosted-runner setup scripts on a
-developer machine.
+Use the repository toolchain (`nix develop . -c ...` or the toolchain pinned in
+`rust-toolchain.toml`) and a delegated systemd user scope on Linux. Run Cargo
+commands sequentially per checkout target directory. Do not run the
+hosted-runner setup scripts on a developer machine.
 
-For example, with slot `s2` assigned:
+For example:
 
 ```sh
-lane-check s2 120 'cargo fmt --all -- --check'
-lane-check s2 1200 'cargo clippy --locked --all-targets -- -D warnings'
-lane-check s2 2700 'bash .github/scripts/run-linux-ci-cargo-test-partition.sh lib supervise-fixtures-budget'
+nix develop . -c cargo fmt --all -- --check
+nix develop . -c cargo clippy --locked --all-targets -- -D warnings
+nix develop . -c bash .github/scripts/run-linux-ci-cargo-test-partition.sh lib supervise-fixtures-budget
 ```
 
 For a focused change, use the narrowest relevant module first, then its complete
 shard before handing off. A module filter includes all its tests:
 
 ```sh
-lane-check s2 1200 'cargo test --locked --lib supervise::tests::budget::'
+nix develop . -c cargo test --locked --lib supervise::tests::budget::
 ```
 
 | Changed module / tests | Complete partition command suffix |
@@ -50,7 +48,7 @@ For the authoritative exact names in a library shard, build/enumerate without
 running any test bodies:
 
 ```sh
-lane-check s2 1200 'python3 .github/scripts/linux_ci_library_shards.py supervise-fixtures-runtime --list'
+nix develop . -c python3 .github/scripts/linux_ci_library_shards.py supervise-fixtures-runtime --list
 ```
 
 Every invocation derives the full library inventory from libtest, partitions it
@@ -70,8 +68,8 @@ Missing, duplicated or extra test occurrences fail the check, including newly
 added doctests.
 
 ```sh
-lane-check s2 1800 'python3 .github/scripts/linux_ci_cargo_test_partition.py verify-inventory'
-lane-check s2 1200 'cargo test --locked --doc'
+nix develop . -c python3 .github/scripts/linux_ci_cargo_test_partition.py verify-inventory
+nix develop . -c cargo test --locked --doc
 ```
 
 The inventory command builds and lists tests without running their bodies. Use
@@ -110,7 +108,7 @@ it differs from the test's default Nix store path, then run:
 cargo test --locked --lib normal_intake_cursor_checks_bound_node_before_account_scoring -- --ignored
 ```
 
-On CT101, use the `lane-check` wrapper above. This test only copies and hashes
+This test only copies and hashes
 the pinned sources in a temporary package layout. Marker scripts stand in for
 the launcher and Node; neither is executed. It checks writable Node files and
 ancestors, qualification refusal before account observation, and selection of
@@ -119,7 +117,7 @@ an eligible alternative.
 Repository script checks (also required when changing partition ownership):
 
 ```sh
-lane-check s2 300 'python3 -m unittest discover -s scripts/tests -p "test_*.py"'
-lane-check s2 300 'python3 -m unittest discover -s .github/scripts -p "test_*.py"'
-lane-check s2 120 'python3 scripts/check_repository_portability.py'
+nix develop . -c python3 -m unittest discover -s scripts/tests -p "test_*.py"
+nix develop . -c python3 -m unittest discover -s .github/scripts -p "test_*.py"
+nix develop . -c python3 scripts/check_repository_portability.py
 ```

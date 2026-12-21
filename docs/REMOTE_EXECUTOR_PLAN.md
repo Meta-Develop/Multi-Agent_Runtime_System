@@ -172,13 +172,13 @@ Non-patch output is allowed only through declared bundles. Each bundle has a sch
 
 ## Phase C: inventory-selected execution fabric
 
-Phase C selects an executor host from operator-reviewed inventory instead of requiring a host choice in each assignment. The selector consumes opaque host IDs and capabilities from `agent_files/inventory/hosts.yaml`: platform, available executor/runtime capabilities, access class, cost class, and concurrency capacity. Endpoint details and secrets remain in machine-local configuration or a credential manager and never appear in plans, checkpoints, logs, patches, or public artifacts.
+Phase C selects an executor host from operator-reviewed inventory instead of requiring a host choice in each assignment. The selector consumes opaque host IDs and capabilities from an operator-configured host inventory file (for example, `inventory/hosts.yaml`): platform, available executor/runtime capabilities, access class, cost class, and concurrency capacity. Endpoint details and secrets remain in machine-local configuration or a credential manager and never appear in plans, checkpoints, logs, patches, or public artifacts.
 
 ### Scheduling and power lifecycle
 
 Before dispatch, the selector filters hosts by required platform/capability/access, excludes hosts without available concurrency, and applies the configured cost preference. It records the selected opaque host ID and the inventory revision/digest used for the decision.
 
-Pre-dispatch power-on and post-collection power-off hooks integrate with WS2 through a narrow provider boundary rather than implementing Proxmox lifecycle logic inside MARS. Both hooks are idempotent and return receipts. The run records the environment state observed before power-on and whether this run's receipt proves that it started the environment. Safe stop is permitted only for an environment recorded as started by this run; a previously running environment, unknown start result, foreign receipt, active dependent lease, or uncertain ownership blocks automatic power-off.
+Pre-dispatch power-on and post-collection power-off hooks integrate with an external power-lifecycle provider through a narrow boundary rather than implementing hypervisor lifecycle logic inside MARS. Both hooks are idempotent and return receipts. The run records the environment state observed before power-on and whether this run's receipt proves that it started the environment. Safe stop is permitted only for an environment recorded as started by this run; a previously running environment, unknown start result, foreign receipt, active dependent lease, or uncertain ownership blocks automatic power-off.
 
 The coordinator updates `live_claim` heartbeat evidence while selection, power transition, execution, collection, and cleanup are in progress, and it writes durable run artifacts for each state transition. Those heartbeats communicate liveness only. Claims remain the single coordinator's local Git common-directory authority. A claim RPC or distributed claim service is documented future work only and is not introduced in Phase C.
 
@@ -186,7 +186,7 @@ The coordinator updates `live_claim` heartbeat evidence while selection, power t
 
 - [ ] One assignment selects an opaque host from the reviewed inventory using capability, access, platform, cost, and concurrency fields without serializing endpoint secrets.
 - [ ] Repeated power-on, status, collection, and safe-stop calls reconcile by idempotency key rather than duplicating effects.
-- [ ] The lifecycle records inventory selection, WS2 power-on receipt, live heartbeat, execution identity, patch/output collection, and cleanup receipts.
+- [ ] The lifecycle records inventory selection, power-on receipt, live heartbeat, execution identity, patch/output collection, and cleanup receipts.
 - [ ] Patch collection re-enters the Phase B local isolated import and all coordinator safety gates.
 - [ ] Safe stop powers off only the environment whose start receipt proves it was started by this run; pre-existing, foreign, or uncertain environments remain running and produce an actionable reconciliation state.
 - [ ] One full selected-host -> power-on -> heartbeat -> execute -> patch -> collect -> safe-stop lifecycle completes with no automatic primary merge/apply.
@@ -208,22 +208,22 @@ Remote execution adds external effects whose result can become uncertain even wh
 - No Rust implementation is included now.
 - No claim RPC or distributed lock is included now.
 - No executor, SSH helper, inventory service, or power hook is publicly exposed.
-- No Proxmox lifecycle implementation is added inside MARS; WS2 remains an adapter boundary.
+- No hypervisor lifecycle implementation is added inside MARS; power management remains an external adapter boundary.
 - No automatic merge or apply is introduced.
 - No general filesystem synchronization is supported outside patches and declared bounded output bundles.
-- No laptop pilot begins until the owner's NixOS laptop is repaired.
+- No pilot begins until the designated remote pilot host passes preflight checks.
 - No sibling repository is edited by this plan.
 
 ## Implementation sequence and dependencies
 
-1. **Repair and preflight the pilot host.** Confirm the owner's NixOS laptop is healthy before effectful pilot work. This is a release dependency, not a reason to weaken tests or simulate production evidence.
+1. **Preflight the pilot host.** Confirm the designated pilot host is healthy before effectful pilot work. This is a release dependency, not a reason to weaken tests or simulate production evidence.
 2. **Freeze the Phase A protocol.** Define the manifest, launch/status/termination receipts, identity tuple, checksums, bounds, and uncertain-state vocabulary. Run only the manual/out-of-band or nonpublishable protocol spike.
 3. **Introduce the Phase B seam.** Add `AgentExecutor`, route the callback and the two invocation sites through it, and land `LocalExecutor` parity before enabling SSH selection.
 4. **Version durable state.** Update and test the orchestration checkpoint family and the separate supervise checkpoint family, including explicit old-schema refusal or migration.
 5. **Implement `SshExecutor`.** Add safe argv transfer, bounded staging, lifecycle/status/termination, patch-first collection, and fake-transport failure coverage.
 6. **Reconnect local safety gates.** Import remote patches into isolated coordinator worktrees and prove that existing path, audit, validation, preview, and human merge gates remain authoritative.
 7. **Pilot one assignment.** After host repair, run the opt-in Phase B SSH acceptance case. Do not expand concurrency until uncertain launch, cancellation, and cleanup evidence have been reviewed.
-8. **Add the Phase C selector and hooks.** Consume the reviewed host inventory, then integrate idempotent WS2 power and heartbeat lifecycle boundaries.
+8. **Add the Phase C selector and hooks.** Consume the reviewed host inventory, then integrate idempotent power-lifecycle and heartbeat boundaries.
 9. **Run the full fabric acceptance case.** Prove selected-host execution, patch-first collection, safe stop, and no automatic primary mutation before considering broader rollout.
 
 The dependency order is intentional: Phase A stabilizes the protocol vocabulary; LocalExecutor parity protects current behavior; durable schema changes precede resumable remote effects; `SshExecutor` precedes inventory selection; and inventory-selected power lifecycle is accepted only after patch-first local integration is proven.

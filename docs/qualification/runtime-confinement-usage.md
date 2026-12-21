@@ -92,8 +92,7 @@ sources. Current public website redirects do not replace this local contract.
 
 ## Claude Code: pinned fresh managed stream lane
 
-- Pin: native **2.1.137** at
-  `/nix/store/325qy6bkl1lrwrhz6s1mzzqpdswzvz7g-claude-code-2.1.137/bin/.claude-wrapped`,
+- Pin: native **2.1.137** (`claude-code-2.1.137/bin/.claude-wrapped`),
   SHA256 `404ef447ddea09867ba29f6c5aecccafd3951b6fd6021f118a49295bbae90238`.
   A newer installed Windows executable does not satisfy this pin.
 - Selection: exactly `claude-sonnet-4-6` with explicit effort `low`, `medium`,
@@ -136,7 +135,9 @@ not establish the actual provider bill.
 
 ## Gemini: pinned private bootstrap and wire lane
 
-- Pin: CLI **0.41.2** and Node **22.22.2**, with executable paths/Node digest in
+- Pin: CLI **0.41.2** and Node **22.22.2**, configured via operator-supplied
+  environment pins (`MARS_GEMINI_PINNED_NODE`, `MARS_GEMINI_PINNED_NODE_SHA256`,
+  `MARS_GEMINI_PINNED_BIN`, `MARS_GEMINI_PINNED_VENDOR_ROOT`) validated by
   `GeminiBootstrapDescriptor` and the imported closure/digests in
   [`gemini_managed_bootstrap.mjs`](../../src/runtime_adapter/gemini_managed_bootstrap.mjs).
   Ambient PATH, a different CLI version, arbitrary operator arguments and a

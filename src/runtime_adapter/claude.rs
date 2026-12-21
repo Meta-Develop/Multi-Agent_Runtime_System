@@ -50,7 +50,7 @@ pub(crate) const CLAUDE_NATIVE_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit
 pub(crate) const CLAUDE_READ_ONLY_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 #[cfg(all(test, not(windows)))]
 pub(crate) const CLAUDE_NATIVE_EXECUTABLE: &str =
-    "/nix/store/325qy6bkl1lrwrhz6s1mzzqpdswzvz7g-claude-code-2.1.137/bin/.claude-wrapped";
+    "/nix/store/00000000000000000000000000000000-claude-code-2.1.137/bin/.claude-wrapped";
 #[cfg(all(test, windows))]
 pub(crate) const CLAUDE_NATIVE_EXECUTABLE: &str =
     r"C:\mars-test\claude-code-2.1.137\bin\claude.exe";

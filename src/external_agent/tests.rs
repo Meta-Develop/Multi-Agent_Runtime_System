@@ -20,7 +20,7 @@ pub(super) fn run_grok_preflight_hook() {
 #[test]
 #[ignore = "requires the exact installed Cursor pin and delegated user-systemd containment"]
 fn cursor_managed_actual_pinned_import_is_preconfined_and_parent_acked() -> Result<()> {
-    const DEFAULT_ROOT: &str = "/nix/store/cfyqr2wp1rs4wmjqvm10fckkb3n566z0-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
+    const DEFAULT_ROOT: &str = "/nix/store/00000000000000000000000000000000-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
     const MARKER: &str = "MARS_CURSOR_PINNED_IMPORT_GATE1_PASS";
     let root = PathBuf::from(
         std::env::var_os("MARS_CURSOR_PINNED_ROOT_FOR_TEST")
@@ -255,7 +255,7 @@ fn cursor_managed_bootstrap_argv_roundtrips_utf8_and_escaped_controls() -> Resul
 #[test]
 #[ignore = "requires the exact installed Cursor pin and delegated user-systemd containment"]
 fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check() -> Result<()> {
-    const DEFAULT_ROOT: &str = "/nix/store/cfyqr2wp1rs4wmjqvm10fckkb3n566z0-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
+    const DEFAULT_ROOT: &str = "/nix/store/00000000000000000000000000000000-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
     const MARKER: &str = "MARS_CURSOR_PROVIDERLESS_GATE2_PASS";
     const ASSIGNED: &str = "assigned.txt";
     const EXPECTED: &str = "managed Cursor providerless qualification\n";
@@ -18275,7 +18275,7 @@ mod managed_worker_live_budget {
         let mut prompt = b"original effective prompt".to_vec();
         let original_profile = external_side_effect_profile(
             &spec,
-            Path::new("/nix/store/qwpfszqp550yvlwa6sdjwgh4qw3nhdk9-0.144.4-x86_64-unknown-linux-musl/bin/codex"),
+            Path::new("/nix/store/00000000000000000000000000000000-0.144.4-x86_64-unknown-linux-musl/bin/codex"),
             ExternalProgramTrust::TrustedSystemCodex,
             &controls,
         )?;

@@ -24,7 +24,7 @@ unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 REPO=/absolute/path/to/repository
 REPO=$(realpath -e -- "$REPO")
 DEV=/absolute/path/to/reviewed-current-dev-mars
-PINNED_PATH="$REPO/.agents/scripts/maco"
+PINNED_PATH=/absolute/path/to/previous-pinned-mars
 test -x "$PINNED_PATH"
 test -f "$PINNED_PATH"
 test ! -L "$PINNED_PATH"
