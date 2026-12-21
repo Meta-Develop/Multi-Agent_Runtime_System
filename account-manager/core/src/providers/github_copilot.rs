@@ -86,17 +86,15 @@ fn injected_binary(home: &Path, binary: &str) -> Option<PathBuf> {
 }
 
 fn binary_on_path_for_platform(binary: &str) -> bool {
-    if binary_on_path(binary) {
-        return true;
-    }
-
     #[cfg(target_os = "windows")]
     {
-        binary_on_path(&format!("{binary}.exe"))
+        binary_on_path(binary) || binary_on_path(&format!("{binary}.exe"))
     }
 
     #[cfg(not(target_os = "windows"))]
-    false
+    {
+        binary_on_path(binary)
+    }
 }
 
 impl ProviderAdapter for GithubCopilotAdapter {

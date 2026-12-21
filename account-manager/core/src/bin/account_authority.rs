@@ -184,16 +184,16 @@ mod relay {
         if args.len() != 12 {
             return Err("invalid relay binding arguments".into());
         }
-        for pair in args.chunks_exact(2) {
+        for [flag, value] in args.as_chunks::<2>().0 {
             if !matches!(
-                pair[0].as_str(),
+                flag.as_str(),
                 "--socket-path"
                     | "--expected-uid"
                     | "--expected-helper"
                     | "--helper-elf-sha256"
                     | "--source-manifest-sha256"
                     | "--authority-id"
-            ) || flags.insert(pair[0].as_str(), pair[1].as_str()).is_some()
+            ) || flags.insert(flag.as_str(), value.as_str()).is_some()
             {
                 return Err("invalid relay binding arguments".into());
             }
