@@ -370,6 +370,21 @@ impl SupervisorMessagingSessionFactory {
         Ok(())
     }
 
+    /// Returns how many additional identities can still be registered in this
+    /// session before hitting `limits.max_credentials` or `MAX_AUTHORITY_IDENTITIES`.
+    pub(super) fn remaining_credential_capacity(&self) -> usize {
+        let ceiling = self
+            .limits
+            .max_credentials
+            .min(crate::messaging::MAX_CREDENTIALS_HARD_LIMIT)
+            .min(crate::messaging::MAX_AUTHORITY_IDENTITIES);
+        let used = self
+            .registry
+            .len()
+            .max(self.hierarchy.effective_categories.len());
+        ceiling.saturating_sub(used)
+    }
+
     fn admit_dynamic_o1_assignments(
         &mut self,
         revision: u32,
@@ -745,6 +760,32 @@ pub(super) fn legacy_initialize_supervisor_messaging_session_for_test(
         .context("legacy supervisor messaging pre-launch journal creation failed")?;
     sessions.insert(run_directory, factory);
     Ok(())
+}
+
+/// Returns the remaining messaging credential capacity for `run_directory`,
+/// recovering a persisted session if present. Returns `Ok(None)` when no
+/// messaging session has been initialized for `run_directory`.
+pub(super) fn remaining_messaging_credential_capacity(
+    run_directory: &Path,
+) -> Result<Option<usize>> {
+    {
+        let sessions = run_sessions()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+        if let Some(factory) = sessions.get(run_directory) {
+            return Ok(Some(factory.remaining_credential_capacity()));
+        }
+    }
+    if !authenticated_descriptor_present(run_directory)? {
+        return Ok(None);
+    }
+    recover_supervisor_messaging_session(run_directory)?;
+    let sessions = run_sessions()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+    Ok(sessions
+        .get(run_directory)
+        .map(SupervisorMessagingSessionFactory::remaining_credential_capacity))
 }
 
 /// Durably admits newly synthesized O1 assignments from an O2 [`PlanRevision`]
@@ -1414,6 +1455,42 @@ mod tests {
             )?;
             assert!(symlink_store.open_or_create().is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remaining_credential_capacity_decrements_with_dynamic_o1_admissions() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let initial_hierarchy = hierarchy();
+        let initial_identities = launched_identities();
+        let mut factory = SupervisorMessagingSessionFactory::new(
+            temporary.path(),
+            &initial_hierarchy,
+            &initial_identities,
+        )?;
+        let initial_remaining = factory.remaining_credential_capacity();
+        assert_eq!(
+            initial_remaining,
+            MessagingLimits::default().max_credentials.saturating_sub(
+                initial_hierarchy
+                    .effective_categories
+                    .len()
+                    .max(initial_identities.len())
+            )
+        );
+        drop(factory.open_or_create()?);
+
+        let dynamic: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "o1-replan-r1-1-cap",
+            "phase": "execution",
+            "task": "Check messaging credential capacity",
+            "assigned_paths": ["src/cap.rs"]
+        }))?;
+        factory.admit_dynamic_o1_assignments(1, &[dynamic])?;
+        assert_eq!(
+            factory.remaining_credential_capacity(),
+            initial_remaining - 1
+        );
         Ok(())
     }
 }

@@ -32,12 +32,13 @@ pub use envelope::{
 };
 pub use turn::*;
 
+pub(crate) use store::MAX_AUTHORITY_IDENTITIES;
 use store::{
     absolute_normalized_store_path, MessagingStore, StoreError, StoreEvent, StoreIntegrityKey,
 };
 
 const MAX_CREDENTIAL_SECRET_BYTES: usize = 4_096;
-const MAX_CREDENTIALS_HARD_LIMIT: usize = 4_096;
+pub(crate) const MAX_CREDENTIALS_HARD_LIMIT: usize = 4_096;
 const MAX_IDENTIFIER_BYTES: usize = 256;
 // Substring exclusion remains fail-closed, but one attempted append may spend
 // no more than this many bounded comparison-work units inspecting credentials.
@@ -2564,5 +2565,105 @@ mod tests {
         reopened
             .send_direct(&dyn_cred_reopened, "coordinator", "post-reopen message")
             .expect("dynamic O1 continues messaging after reopen");
+    }
+
+    #[test]
+    fn tampered_and_out_of_order_authority_extended_records_fail_closed_on_disk_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("messaging.jsonl");
+        let limits = MessagingLimits::default();
+        let initial_snapshot = hierarchy();
+        let (initial_registry, _, _, _, _) = credentials();
+
+        let mut broker = MessagingBroker::create(
+            &path,
+            initial_registry.clone(),
+            &initial_snapshot,
+            limits.clone(),
+        )
+        .expect("create broker");
+        let mut added = BTreeMap::new();
+        added.insert(
+            "o1-replan-r1-1-sec".to_string(),
+            RoleCategory::DelegatingCoordinator,
+        );
+        let presented = broker
+            .extend_authority(
+                1,
+                added.clone(),
+                vec![(
+                    "o1-replan-r1-1-sec".to_string(),
+                    "dyn-o1-secret".to_string(),
+                )],
+            )
+            .expect("admit revision 1");
+        broker
+            .send_direct(&presented[0].1, "coordinator", "before tamper")
+            .expect("send message");
+        drop(broker);
+
+        let original_bytes = std::fs::read_to_string(&path).expect("read journal");
+
+        // 1. Mutating an AuthorityExtended identity payload on disk breaks HMAC verification.
+        let tampered_identity =
+            original_bytes.replacen("o1-replan-r1-1-sec", "o1-replan-r1-1-bad", 1);
+        assert_ne!(tampered_identity, original_bytes);
+        std::fs::write(&path, &tampered_identity).expect("write tampered identity journal");
+        assert!(
+            MessagingBroker::inspect_authority_extensions(
+                &path,
+                initial_registry.clone(),
+                &initial_snapshot,
+                limits.clone(),
+            )
+            .is_err(),
+            "tampered AuthorityExtended payload must fail closed on inspect"
+        );
+        let mut runtime_registry = initial_registry.clone();
+        runtime_registry
+            .register("o1-replan-r1-1-sec", "dyn-o1-secret")
+            .expect("register");
+        let mut extended_snapshot = initial_snapshot.clone();
+        extended_snapshot
+            .effective_categories
+            .extend(added.clone().into_iter());
+        assert!(
+            MessagingBroker::open_with_dynamic_extensions(
+                &path,
+                initial_registry.clone(),
+                runtime_registry.clone(),
+                &initial_snapshot,
+                &extended_snapshot,
+                limits.clone(),
+            )
+            .is_err(),
+            "tampered AuthorityExtended payload must fail closed on open"
+        );
+
+        // 2. Mutating the revision field on disk (making it out-of-order) fails closed.
+        let tampered_revision = original_bytes.replacen("\"revision\":1", "\"revision\":2", 1);
+        assert_ne!(tampered_revision, original_bytes);
+        std::fs::write(&path, &tampered_revision).expect("write out-of-order revision journal");
+        assert!(
+            MessagingBroker::inspect_authority_extensions(
+                &path,
+                initial_registry.clone(),
+                &initial_snapshot,
+                limits.clone(),
+            )
+            .is_err(),
+            "out-of-order AuthorityExtended revision must fail closed"
+        );
+
+        // 3. Restoring original bytes allows clean recovery again.
+        std::fs::write(&path, &original_bytes).expect("restore original journal");
+        let recovered = MessagingBroker::inspect_authority_extensions(
+            &path,
+            initial_registry,
+            &initial_snapshot,
+            limits,
+        )
+        .expect("restored journal inspects cleanly");
+        assert_eq!(recovered, vec![(1, added)]);
     }
 }
