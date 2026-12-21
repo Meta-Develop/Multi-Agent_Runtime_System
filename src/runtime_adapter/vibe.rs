@@ -24,6 +24,43 @@ const MAX_MODEL_ID_LEN: usize = 256;
 /// Maximum accepted length of the export `outcome` string.
 const MAX_OUTCOME_BYTES: usize = 64;
 
+/// Tools explicitly permitted during read-only Vibe runs.
+pub(crate) const VIBE_READ_ONLY_TOOLS: [&str; 1] = ["read_file"];
+
+/// Immutable read-only argv template for Vibe (`Researcher`, `Auditor`,
+/// `GateClassifier`, and `ChildOrchestrator`). Passing `--enabled-tools read_file`
+/// disables every other tool (`bash`, `write_file`, `edit`, and subagents) in
+/// Vibe headless mode.
+pub(crate) fn read_only_argument_template() -> Vec<String> {
+    [
+        "--workdir",
+        "{cwd}",
+        "--trust",
+        "--model",
+        "{model}",
+        "--agent",
+        "auto-approve",
+        "--auto-approve",
+        "--enabled-tools",
+        "read_file",
+        "--max-turns",
+        "200",
+        "--max-tokens",
+        "10000000",
+        "--time-limit",
+        "3600",
+        "--output",
+        "streaming",
+        "--output-dir",
+        "{vibe_output_dir}",
+        "--prompt-file",
+        "{prompt}",
+    ]
+    .iter()
+    .map(|argument| (*argument).to_string())
+    .collect()
+}
+
 /// Immutable argv template for a managed Vibe turn.
 ///
 /// Placeholders are substituted by the caller: `{cwd}`, `{model}`,
@@ -431,6 +468,319 @@ pub(crate) fn final_assistant_text(bytes: &[u8]) -> Result<String> {
         );
     }
     Ok(text)
+}
+
+/// Verify that a Vibe NDJSON stream executed strictly within read-only custody
+/// (zero `bash`, `write_file`, `edit`, or unknown/subagent tool calls) and
+/// return its final completed assistant text.
+pub(crate) fn verify_read_only_stream(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_STREAM_BYTES {
+        bail!(
+            "vibe stream exceeds {MAX_STREAM_BYTES} bytes: {} bytes",
+            bytes.len()
+        );
+    }
+    if bytes.is_empty() {
+        bail!("vibe stream is empty");
+    }
+    if !bytes.ends_with(b"\n") {
+        bail!("vibe stream is not newline-terminated; output may be truncated");
+    }
+    let mut line_count = 0usize;
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        line_count += 1;
+        if line_count > MAX_STREAM_LINES {
+            bail!("vibe stream exceeds {MAX_STREAM_LINES} lines");
+        }
+        let value: serde_json::Value = super::claude::parse_unique_json_slice(line)
+            .with_context(|| format!("parse vibe read-only stream line {}", index + 1))?;
+        let Some(object) = value.as_object() else {
+            bail!(
+                "vibe read-only stream line {} is not a JSON object",
+                index + 1
+            );
+        };
+        fn validate_tool_aliases(
+            map: &serde_json::Map<String, serde_json::Value>,
+            keys: &[&str],
+            required: bool,
+            context: &str,
+        ) -> Result<()> {
+            let mut saw_name = false;
+            for key in keys {
+                if let Some(value) = map.get(*key) {
+                    let tool_name = value.as_str().with_context(|| {
+                        format!("vibe read-only {context} refused non-string {key}")
+                    })?;
+                    if !VIBE_READ_ONLY_TOOLS.contains(&tool_name) {
+                        bail!("vibe read-only {context} refused disallowed tool '{tool_name}'");
+                    }
+                    saw_name = true;
+                }
+            }
+            if required && !saw_name {
+                bail!("vibe read-only {context} is missing tool name");
+            }
+            Ok(())
+        }
+        const ALL_TOOL_KEYS: [&str; 3] = ["name", "tool_name", "toolName"];
+
+        validate_tool_aliases(object, &["tool_name", "toolName"], false, "stream")?;
+        let event_type = object.get("type").and_then(serde_json::Value::as_str);
+        if matches!(event_type, Some("tool_call" | "tool_use" | "function_call")) {
+            validate_tool_aliases(object, &ALL_TOOL_KEYS, true, "tool_call")?;
+        }
+        if matches!(event_type, Some("tool_result" | "tool_output")) {
+            validate_tool_aliases(object, &ALL_TOOL_KEYS, false, "tool_result")?;
+        }
+        if event_type == Some("effect") {
+            validate_tool_aliases(object, &ALL_TOOL_KEYS, false, "effect")?;
+            if let Some(kind_value) = object.get("kind") {
+                if kind_value.as_str() != Some("file_read") {
+                    bail!("vibe read-only stream refused disallowed or non-string effect kind");
+                }
+            }
+            let detail = object
+                .get("detail")
+                .and_then(serde_json::Value::as_object)
+                .context("vibe read-only effect event is missing detail object")?;
+            validate_tool_aliases(detail, &ALL_TOOL_KEYS, true, "effect detail")?;
+            let kind = detail
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .context("vibe read-only effect detail is missing kind")?;
+            if kind != "file_read" {
+                bail!("vibe read-only stream refused disallowed effect kind '{kind}'");
+            }
+        }
+        if let Some(content) = object.get("content").and_then(serde_json::Value::as_array) {
+            for block in content {
+                let block_type = block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if matches!(block_type, "tool_use" | "tool_call" | "function_call") {
+                    let block_map = block
+                        .as_object()
+                        .context("vibe read-only content tool block is not an object")?;
+                    validate_tool_aliases(block_map, &ALL_TOOL_KEYS, true, "content tool")?;
+                }
+            }
+        }
+    }
+    final_assistant_text(bytes)
+}
+
+/// Extracts workspace-contained file paths read via Vibe's `read_file` tool
+/// in a verified read-only NDJSON stream, excluding any call whose result
+/// reports an error.
+pub(crate) fn extract_read_only_inspected_paths(
+    bytes: &[u8],
+    cwd: &Path,
+) -> std::collections::BTreeSet<PathBuf> {
+    let mut verified_reads = std::collections::BTreeSet::new();
+    let mut pending_by_id: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut verified_by_id: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    let mut seen_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_result_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut ambiguous_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return verified_reads;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(object)) =
+            super::claude::parse_unique_json_slice(trimmed.as_bytes())
+        else {
+            continue;
+        };
+        fn collect_unique_call_ids(
+            object: &serde_json::Map<String, serde_json::Value>,
+        ) -> Vec<String> {
+            let mut ids = Vec::new();
+            for key in ["id", "call_id", "tool_call_id"] {
+                if let Some(id) = object
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+            ids
+        }
+
+        fn extract_unique_path(
+            container: &serde_json::Map<String, serde_json::Value>,
+            keys: &[&str],
+        ) -> Option<String> {
+            let mut found: Option<&str> = None;
+            for key in keys {
+                if let Some(value) = container.get(*key) {
+                    let s = value.as_str()?;
+                    if let Some(prev) = found {
+                        if prev != s {
+                            return None;
+                        }
+                    } else {
+                        found = Some(s);
+                    }
+                }
+            }
+            found.map(str::to_string)
+        }
+
+        fn extract_unique_container_path(
+            parent: &serde_json::Map<String, serde_json::Value>,
+        ) -> Option<String> {
+            let mut container_paths = Vec::new();
+            for container_key in ["arguments", "input"] {
+                if let Some(map) = parent
+                    .get(container_key)
+                    .and_then(serde_json::Value::as_object)
+                {
+                    if let Some(path) = extract_unique_path(map, &["filePath", "file_path", "path"])
+                    {
+                        container_paths.push(path);
+                    } else if map.contains_key("filePath")
+                        || map.contains_key("file_path")
+                        || map.contains_key("path")
+                    {
+                        return None;
+                    }
+                }
+            }
+            if container_paths.is_empty() {
+                None
+            } else if container_paths
+                .iter()
+                .all(|path| path == &container_paths[0])
+            {
+                Some(container_paths.swap_remove(0))
+            } else {
+                None
+            }
+        }
+
+        let event_type = object.get("type").and_then(serde_json::Value::as_str);
+        if event_type == Some("tool_call") {
+            let ids = collect_unique_call_ids(&object);
+            if ids.is_empty() {
+                continue;
+            }
+            if ids.len() > 1 {
+                for id in ids {
+                    pending_by_id.remove(&id);
+                    verified_by_id.remove(&id);
+                    ambiguous_ids.insert(id);
+                }
+                continue;
+            }
+            let call_id = ids[0].as_str();
+            if !seen_ids.insert(call_id.to_string()) {
+                pending_by_id.remove(call_id);
+                verified_by_id.remove(call_id);
+                ambiguous_ids.insert(call_id.to_string());
+                continue;
+            }
+            let name = object
+                .get("name")
+                .or_else(|| object.get("tool_name"))
+                .or_else(|| object.get("toolName"))
+                .and_then(serde_json::Value::as_str);
+            if name == Some("read_file") {
+                if let Some(path_str) = extract_unique_container_path(&object) {
+                    if let Ok(normalized) =
+                        super::antigravity::verify_contained_source_path(Path::new(&path_str), cwd)
+                    {
+                        pending_by_id.insert(call_id.to_string(), normalized);
+                    }
+                }
+            }
+        } else if matches!(event_type, Some("tool_result" | "tool_output")) {
+            let is_error_ok = match object.get("is_error") {
+                None => true,
+                Some(value) => value.as_bool() == Some(false),
+            };
+            let status_ok = match object.get("status") {
+                None => true,
+                Some(value) => matches!(value.as_str(), Some("completed" | "succeeded" | "ok")),
+            };
+            let name_ok =
+                ["name", "tool_name", "toolName"]
+                    .into_iter()
+                    .all(|key| match object.get(key) {
+                        None => true,
+                        Some(value) => value.as_str() == Some("read_file"),
+                    });
+            let ids = collect_unique_call_ids(&object);
+            if ids.len() > 1 {
+                for id in ids {
+                    pending_by_id.remove(&id);
+                    verified_by_id.remove(&id);
+                    ambiguous_ids.insert(id);
+                }
+                continue;
+            }
+            if let Some(call_id) = ids.first().map(String::as_str) {
+                if !seen_result_ids.insert(call_id.to_string()) {
+                    pending_by_id.remove(call_id);
+                    verified_by_id.remove(call_id);
+                    ambiguous_ids.insert(call_id.to_string());
+                    continue;
+                }
+                if !ambiguous_ids.contains(call_id) {
+                    if let Some(path) = pending_by_id.remove(call_id) {
+                        if is_error_ok && status_ok && name_ok {
+                            verified_by_id.insert(call_id.to_string(), path);
+                        }
+                    }
+                }
+            }
+        } else if event_type == Some("effect") {
+            let status = object
+                .get("state")
+                .and_then(|state| state.get("status"))
+                .and_then(serde_json::Value::as_str);
+            if status == Some("completed") {
+                if let Some(detail) = object.get("detail").and_then(serde_json::Value::as_object) {
+                    let tool_name = detail
+                        .get("toolName")
+                        .or_else(|| detail.get("tool_name"))
+                        .or_else(|| detail.get("name"))
+                        .and_then(serde_json::Value::as_str);
+                    let kind = detail.get("kind").and_then(serde_json::Value::as_str);
+                    if tool_name == Some("read_file") && kind == Some("file_read") {
+                        if let Some(path_str) = extract_unique_container_path(detail) {
+                            if let Ok(normalized) = super::antigravity::verify_contained_source_path(
+                                Path::new(&path_str),
+                                cwd,
+                            ) {
+                                verified_reads.insert(normalized);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    verified_reads.extend(
+        verified_by_id
+            .into_iter()
+            .filter(|(id, _)| !ambiguous_ids.contains(id))
+            .map(|(_, path)| path),
+    );
+    verified_reads
 }
 
 #[cfg(test)]

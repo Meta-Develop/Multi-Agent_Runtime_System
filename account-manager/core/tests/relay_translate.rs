@@ -257,6 +257,8 @@ fn execute_case(
             source_model,
             target_model,
             source_stream,
+            default_reasoning: None,
+            route_reasoning: None,
         },
         &serde_json::to_vec(body)?,
     )?;

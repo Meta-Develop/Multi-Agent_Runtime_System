@@ -963,6 +963,45 @@ second Linux host with `--ssh-trust`. That executor is candidate-only and not
 qualified. See [Supervised SSH qualification](supervised-ssh.md). A native macOS
 coordinator rejects the option.
 
+### Scripted Lima helpers (`scripts/mars-macos-setup.py` and `scripts/mars-macos-run.py`)
+
+For standalone macOS users who want a repeatable Lima Linux setup without running
+every shell step by hand, this repository provides two stdlib-only Python 3.9+
+helpers mirroring the Windows WSL2 scripts (`scripts/mars-wsl-bootstrap.py` and
+`scripts/mars-wsl-run.py`):
+
+- `python3 scripts/mars-macos-setup.py --plan|--check|--apply --vm mars-linux`
+  generates an isolated Lima VM config (`mounts: []`, `ssh.forwardAgent: false`),
+  records ownership in `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`,
+  enables non-root systemd user lingering, installs Linux prerequisites, verifies
+  guest-local persistent filesystems (`ext4`/`xfs`/`btrfs`), builds a
+  source-revision-bound `mars` binary using the committed `rust-toolchain.toml`
+  channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
+- `python3 scripts/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
+  validates guest isolation, resolved mount boundaries and path separation,
+  symmetric two-manager unit clearance, and guest `mars` build identity before
+  launching `mars` inside a delegated `systemd-run --user --scope` unit. Child
+  `mars-process-*.service` containment remains owned by MARS's Linux
+  `process_runner`.
+
+Limitations and release rules for script-created VMs:
+
+- Scripted setup and offline unit tests do **not** constitute live physical-Mac
+  qualification; live Lima qualification remains open until a reviewed end-to-end
+  run completes.
+- When `MARS_MANAGED_EXECUTION=1` or `MARS_REQUIRE_ADMISSION_GATE=1` is set,
+  `mars-macos-setup.py --apply` unconditionally fails closed and
+  `mars-macos-run.py --execute` admits only verified low-load diagnostics.
+- Script-created VMs (`created_by=mars-macos-setup`) are strictly separated from
+  manual qualification runbook VMs (`created_by=mars-macos-interim-qualification-runbook`):
+  neither workflow reuses or modifies the other's VM. Before stopping or deleting
+  a script-created VM, satisfy all four conditions in
+  [Release the runtime](#release-the-runtime) and verify ownership against
+  `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`, `provider=lima`,
+  `name=<vm>`, and live `/etc/machine-id`. After verified release or guest reboot
+  (runtime-root identity loss), create a fresh `(state_root, config, runtime_root)`
+  set rather than reusing an existing config whose declared runtime root changed.
+
 ## What is prepared and what is qualified
 
 State as of 2026-12-14:

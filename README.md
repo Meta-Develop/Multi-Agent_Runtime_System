@@ -996,7 +996,7 @@ contract.
 On Nix:
 
 ```bash
-nix profile install path:$PWD#mars
+nix profile install .#mars
 mars --version
 ```
 
@@ -1007,31 +1007,35 @@ cargo install --locked --path . --bin mars
 mars --version
 ```
 
-### Vibe terminal Workers
+### Vibe runtime
 
-Vibe is an optional, selectable runtime for execution-phase nondelegating
-terminal Workers only; it is not a Manager runtime. CLI installation, runtime
-registration, authentication, the allowed Worker role, and per-environment
-live qualification are separate steps, and qualification in one environment
-does not carry to another. Managed Vibe journals shell execution
-automatically: `bash` and `read_file` are available, edits and commands go
-through `bash`, and native `edit`/`write_file` are disabled. The requested IDs
-`deepseek-v4-1-flash-1017` and `zai-glm-5-3` do not attest served model
-identity or effort; served identity, effort, and USD cost remain unknown, and
-no economic superiority is claimed. Configured claim, evidence, confinement,
-and review gates still apply. See
+Vibe is an optional, selectable runtime across managed-worktree execution-phase
+non-delegating terminal Workers (`--enabled-tools bash --enabled-tools read_file`),
+read-only `Researcher`, `Auditor`, and `GateClassifier` roles, `Supervisor`
+selection, and read-only captured-envelope `ChildOrchestrator` delegation
+(`--enabled-tools read_file` only; `GitPublication` and `UnknownJudgment` remain
+fail-closed). CLI installation, runtime registration, authentication, and
+per-environment live qualification are separate steps, and qualification in one
+environment does not carry to another. For writable Workers, managed Vibe
+journals shell execution automatically: `bash` and `read_file` are available,
+edits and commands go through `bash`, and native `edit`/`write_file` are
+disabled. For read-only roles and `ChildOrchestrator`, Vibe is launched with
+`--enabled-tools read_file` only, project `.vibe/config.toml` and `.vibe/agents`
+overrides are refused, and stream custody rejects any non-`read_file` tool.
+Configured claim, evidence, confinement, and review gates still apply. See
 [`src/runtime_adapter/vibe.rs`](src/runtime_adapter/vibe.rs) and
 [`src/external_agent/vibe.rs`](src/external_agent/vibe.rs).
 
-Vibe models enter selection only from operator prior data (`--prior-data`)
-for a run whose Vibe executable is bound (`--additional-runtime-bin vibe=PATH`).
-With both present, each Vibe prior row whose class fit covers the task is an
-automatic Worker candidate: the selector ranks it against the other runtimes'
-candidates under the same quality gate, task-shape ceiling, authority
-prohibitions and cost objective, with no Vibe-specific preference. An explicit
-Worker `role_models` entry still decides the Worker model, other roles never
-receive a Vibe candidate, and a run without a bound Vibe executable or without
-Vibe prior rows selects as before.
+Built-in provisional Vibe prior rows (`mistral-large-4-0`) are bundled in the
+selector dataset and can be extended or overridden via operator prior data
+(`--prior-data`), while a bound Vibe executable
+(`--additional-runtime-bin vibe=PATH`) is still required to expose the Vibe
+lane. With both present, each Vibe prior row whose class fit covers the task is
+an automatic candidate across admitted roles: the selector ranks it against the
+other runtimes' candidates under the same quality gate, task-shape ceiling,
+authority prohibitions and cost objective, with no Vibe-specific preference. An
+explicit `role_models` entry still decides the role model, and a run without a
+bound Vibe executable selects as before.
 
 MARS launches every Vibe Worker turn with `--max-turns 200`, `--max-tokens 10000000`
 and `--time-limit 3600`. The token limit counts Vibe's cumulative session tokens,
@@ -1048,7 +1052,7 @@ The authoritative local environment for CI parity is the repository's Nix
 development shell:
 
 ```bash
-nix develop path:$PWD
+nix develop .
 ```
 
 It provides the Rust toolchain selected by `rust-toolchain.toml`, including
@@ -1060,14 +1064,14 @@ Run the Linux toolchain and repository-portability checks with:
 
 ```bash
 export CARGO_INCREMENTAL=0
-nix develop path:$PWD -c rustc --version --verbose
-nix develop path:$PWD -c cargo --version --verbose
-nix develop path:$PWD -c cargo clippy --version
-nix develop path:$PWD -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-nix develop path:$PWD -c python3 scripts/check_repository_portability.py
-nix develop path:$PWD -c cargo fmt --all -- --check
-nix develop path:$PWD -c cargo check --locked --all-targets
-nix develop path:$PWD -c cargo clippy --locked --all-targets -- -D warnings
+nix develop . -c rustc --version --verbose
+nix develop . -c cargo --version --verbose
+nix develop . -c cargo clippy --version
+nix develop . -c python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+nix develop . -c python3 scripts/check_repository_portability.py
+nix develop . -c cargo fmt --all -- --check
+nix develop . -c cargo check --locked --all-targets
+nix develop . -c cargo clippy --locked --all-targets -- -D warnings
 ```
 
 For containment-test parity, the Linux host must already have an active,
@@ -1078,16 +1082,16 @@ same Nix toolchain:
 
 ```bash
 systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$PWD" -- \
-  nix develop "path:$PWD" -c cargo test --locked --all-targets
+  nix develop . -c cargo test --locked --all-targets
 ```
 
 Full verification is a one-shot sweep, so CI and this recipe disable Cargo's
 incremental cache; ordinary edit/build cycles retain Cargo's default incremental
 behavior. This reproduces the Linux CI toolchain and tracked-path portability
 gate. It cannot compile or link target-specific code on actual macOS or Windows runners.
-Before treating a branch as fully CI-green, push it or open a draft pull request
-and wait for both the `macos-latest` and `windows-latest` `portable-build` jobs;
-a draft pull request is the cheapest honest way to close that residual gap.
+Validate platform-specific changes locally on native macOS, Linux, and Windows
+hosts when those targets are affected; hosted GitHub Actions runs are optional
+unless required by repository branch protection.
 
 GitHub-hosted Linux CI explicitly configures the user manager and sandbox
 prerequisites. The test partition runner,
@@ -1112,12 +1116,17 @@ The Nix development shell also pins the supply-chain tools through
 with:
 
 ```bash
-nix develop path:$PWD -c cargo audit --deny warnings
-nix develop path:$PWD -c cargo deny --locked check -D warnings advisories bans licenses sources
+nix develop . -c cargo audit --deny warnings
+nix develop . -c cargo deny --locked check -D warnings advisories bans licenses sources
 ```
 
-The `path:$PWD` flake reference addresses the current worktree explicitly. The
-flake exports the installable `mars` package and `apps` outputs documented in
+The `.` flake reference addresses the current Git checkout or linked worktree
+via `git+file://`. The Git fetcher copies only Git-tracked files and preserves
+source revision metadata for clean checkouts. Avoid `path:$PWD` because Nix's
+`path:` fetcher ignores `.gitignore` and copies build artifacts such as
+`target/` and directories such as `.worktrees/` into `/nix/store`.
+
+The flake exports the installable `mars` package and `apps` outputs documented in
 [`docs/PACKAGING.md`](docs/PACKAGING.md), plus the development shell used by
 these gates. Release contents of the Cargo package remain selected
 independently by Cargo, whose package manifest excludes `.agents`, `.github`,
@@ -3686,9 +3695,9 @@ must attest `no_further_delegation=true` in their WorkerReport, and review
 auditors must attest it in their AuditorReport. Embedded worker prompt
 templates begin with `ROLE: TERMINAL_WORKER`; embedded review auditor prompt
 templates begin with `ROLE: REVIEW_AUDITOR`; both must be passed to terminal
-sessions without preamble. Native SubAgent/delegated-worker use is limited to
-lightweight terminal worker and researcher roles; O1 child orchestrators must
-not bind O1 or O2 roles to native SubAgent sessions. Durable roles use canonical
+sessions without preamble. Native SubAgent launches are prohibited across all
+roles; O1 child orchestrators and terminal roles must not use native SubAgent
+sessions, `spawn_agent`, raw provider CLIs, or nested MARS launches. Durable roles use canonical
 role names only; runtime labels belong in the runtime bridge and `AGENT_LABEL`,
 never in `ROLE`. O1 child orchestrators must not spawn peer O2 supervisors;
 when they discover newly large cross-cutting problems, they report peer-O2

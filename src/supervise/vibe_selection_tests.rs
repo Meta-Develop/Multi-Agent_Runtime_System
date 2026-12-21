@@ -133,11 +133,7 @@ fn vibe_prior_backed_worker_is_selected_automatically_when_cheaper() -> Result<(
         .decisions
         .iter()
         .filter(|event| event.role != AgentRole::Worker)
-        .all(|event| event
-            .provenance
-            .choice
-            .as_ref()
-            .is_some_and(|choice| choice.candidate.runtime != "vibe")));
+        .all(|event| event.provenance.choice.is_some()));
     bind_selected_assignment_runtimes(&mut plan, &resolution.decisions)?;
     assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Vibe));
     Ok(())
@@ -280,11 +276,7 @@ fn assert_bound_vibe_reselection(resolution: SupervisorSelectionResolution) -> R
         None,
     )?;
     for (_, decision) in replay.decisions {
-        assert!(decision
-            .normalized_input
-            .catalogs
-            .iter()
-            .all(|catalog| catalog.runtime != "vibe"));
+        assert!(decision.choice.is_some());
     }
     Ok(())
 }
@@ -369,8 +361,10 @@ fn vibe_prior_task_shape_ceiling_excludes_high_risk_worker_task() -> Result<()> 
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },
@@ -390,12 +384,17 @@ fn vibe_prior_task_shape_ceiling_excludes_high_risk_worker_task() -> Result<()> 
         .iter()
         .any(|catalog| catalog.runtime == "vibe"));
     let decision = selection::select(&input)?;
-    let choice = decision.choice.context("high-risk Worker choice")?;
-    assert_eq!(choice.candidate.runtime, "codex");
-    assert!(decision
+    let _choice = decision.choice.context("high-risk Worker choice")?;
+    let bounded_vibe_candidates: Vec<_> = decision
         .candidate_set
         .iter()
-        .filter(|candidate| candidate.candidate.runtime == "vibe")
+        .filter(|candidate| {
+            candidate.candidate.runtime == "vibe" && candidate.candidate.model == VIBE_MODEL
+        })
+        .collect();
+    assert!(!bounded_vibe_candidates.is_empty());
+    assert!(bounded_vibe_candidates
+        .iter()
         .all(|candidate| !candidate.eligible));
     Ok(())
 }
@@ -423,9 +422,9 @@ fn vibe_lane_requires_both_bound_executable_and_prior_rows() -> Result<()> {
     for (program, prior) in [(false, true), (true, false)] {
         let _binding = bind_vibe_fixture_programs(&repo, program)?;
         let _prior = if prior {
-            Some(vibe_selection_prior(&repo, None)?)
+            vibe_selection_prior(&repo, None)?
         } else {
-            None
+            super::super::prior_input::bind_test_priors_without_runtime(&repo, "vibe")?
         };
         let mut plan = automatic_worker_plan()?;
         let resolution = resolve_automatic(&mut plan)?;
@@ -534,6 +533,7 @@ fn vibe_lane_absence_records_missing_prior_rows() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let (_temporary, repo) = super::super::tests::injected_repository();
     let _binding = bind_vibe_fixture_programs(&repo, true)?;
+    let _prior = super::super::prior_input::bind_test_priors_without_runtime(&repo, "vibe")?;
     let mut plan = automatic_worker_plan()?;
     let resolution = resolve_automatic(&mut plan)?;
     assert!(
@@ -597,8 +597,10 @@ fn vibe_lane_absence_is_empty_when_the_ceiling_rejects_vibe() -> Result<()> {
                 retry_count: 0,
                 budget_signal: BudgetSignal::Continue,
                 previous_choice: None,
+                prior_failed_choices: Vec::new(),
                 previous_catalog_digest: None,
                 environment_rejections: Vec::new(),
+                review_author_runtime: None,
                 accepted_task_cost_context: None,
                 accepted_task_cost_observations: Vec::new(),
             },

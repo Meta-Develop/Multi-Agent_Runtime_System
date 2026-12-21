@@ -176,6 +176,37 @@ pub(crate) fn install_captured(binding: Option<Arc<BoundPriorData>>) -> Operator
     install(binding)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn bind_test_priors_without_runtime(
+    repo: &Path,
+    excluded_runtime: &str,
+) -> Result<OperatorPriorDataGuard> {
+    let repo = crate::artifacts::discover_repo_root(repo)?;
+    let mut priors =
+        super::selection_bridge::base_selector_priors_with_terminal_worker_economics()?;
+    priors
+        .models
+        .retain(|prior| prior.runtime != excluded_runtime);
+    priors.revision = format!("{}+without-{excluded_runtime}", priors.revision);
+    let effective = EffectivePriorSnapshot {
+        priors,
+        capability_policy: default_model_capability_policy(),
+    };
+    let raw = serde_json::to_vec(&effective)?;
+    let sha256 = crate::artifacts::state_auth::sha256_hex(&raw);
+    let provenance = selection::OperatorPriorDataProvenance {
+        relative_path: format!("test-without-{excluded_runtime}.json"),
+        raw_sha256: sha256.clone(),
+        effective_sha256: sha256,
+    };
+    Ok(install(Some(Arc::new(BoundPriorData {
+        repo,
+        raw,
+        effective,
+        provenance,
+    }))))
+}
+
 pub(crate) fn current_priors() -> Option<PriorDataset> {
     captured_binding().map(|binding| binding.effective.priors.clone())
 }
@@ -352,6 +383,8 @@ fn bind_from_bytes(
     priors.public_benchmarks = snapshot.public_benchmarks;
     if !priors.public_benchmarks.is_empty() {
         priors.public_benchmarks_evaluated_on = evaluated_on.map(str::to_string);
+    } else {
+        priors.public_benchmarks_evaluated_on = None;
     }
     priors.dataset_id = snapshot.dataset_id;
     priors.revision = snapshot.revision;
