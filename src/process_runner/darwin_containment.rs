@@ -813,9 +813,9 @@ for (my $beat = 1; ; ++$beat) {
                 let _ = self.run.settle();
             }
             // Failure before registration leaves no safe PID to signal. Wait out the alarm.
-            if !self
+            if self
                 .identity
-                .is_some_and(|identity| self.remove_detached(identity).is_ok())
+                .is_none_or(|identity| self.remove_detached(identity).is_err())
             {
                 thread::sleep(ALARM_BOUND);
             }

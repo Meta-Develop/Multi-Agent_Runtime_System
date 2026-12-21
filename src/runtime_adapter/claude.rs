@@ -64,6 +64,7 @@ const DUPLICATE_WIRE_KEY_ERROR: &str = "duplicate Claude native wire JSON object
 const MAX_BROKER_HTTP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BROKER_EXCHANGES: usize = 4_096;
 const MAX_BROKER_SSE_EVENTS: usize = 100_000;
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const CLAUDE_MANAGED_PRIMARY_MODEL: &str = "claude-sonnet-4-6";
 pub(crate) const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
 #[cfg(any(target_os = "linux", test))]

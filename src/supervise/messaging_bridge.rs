@@ -1461,10 +1461,11 @@ mod tests {
     #[test]
     fn remaining_credential_capacity_decrements_with_dynamic_o1_admissions() -> Result<()> {
         let temporary = tempfile::tempdir()?;
+        let canonical = std::fs::canonicalize(temporary.path())?;
         let initial_hierarchy = hierarchy();
         let initial_identities = launched_identities();
         let mut factory = SupervisorMessagingSessionFactory::new(
-            temporary.path(),
+            &canonical,
             &initial_hierarchy,
             &initial_identities,
         )?;

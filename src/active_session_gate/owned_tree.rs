@@ -1,9 +1,9 @@
-#[cfg(target_os = "linux")]
-use super::SYSTEMD_OPERATION_GRACE;
 use super::{
-    ensure_not_cancelled, ensure_setup_budget, process_ownership_error, FixedProcessDeadline,
-    ProcessCancellation, ProcessDeadlines, ProcessRunError, ProcessSpec, POLL_INTERVAL,
+    ensure_not_cancelled, ensure_setup_budget, process_ownership_error, ProcessCancellation,
+    ProcessDeadlines, ProcessRunError, ProcessSpec, POLL_INTERVAL,
 };
+#[cfg(target_os = "linux")]
+use super::{FixedProcessDeadline, SYSTEMD_OPERATION_GRACE};
 #[cfg(target_os = "linux")]
 use crate::active_session_gate::coordinator::{ActiveSessionWorker, WorkerDirective};
 use crate::active_session_gate::{

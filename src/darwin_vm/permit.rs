@@ -220,7 +220,7 @@ impl VerifiedQualificationPermit {
 
 /// Invocation-bound capability proving durable upfront single-use consumption
 /// of one verified qualification permit under the host-wide exclusive permit lock.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ConsumedQualificationPermit {
     verified: VerifiedQualificationPermit,
     record: ConsumedPermitRecordV1,
@@ -653,7 +653,24 @@ impl ConsumedPermitStore {
     /// store at `root` so missing authentication metadata can never be silently
     /// regenerated for an existing consumed-permit store.
     pub fn init(root: impl Into<PathBuf>, store_key: [u8; 32]) -> Result<Self> {
+        Self::init_with_ownership(root, store_key, false)
+    }
+
+    /// Initializes a brand-new store directory with explicit root-ownership enforcement.
+    ///
+    /// Production callers MUST pass `require_root_owned = true` so both parent
+    /// ancestry and the reopened handle enforce root ownership.
+    pub fn init_with_ownership(
+        root: impl Into<PathBuf>,
+        store_key: [u8; 32],
+        require_root_owned: bool,
+    ) -> Result<Self> {
         let root = root.into();
+        #[cfg(not(unix))]
+        ensure!(
+            !require_root_owned,
+            "root-owned host-wide consumed permit store requires Unix (macOS/Linux)"
+        );
         ensure!(
             root.is_absolute(),
             "consumed permit store {} must be an absolute path",
@@ -678,7 +695,7 @@ impl ConsumedPermitStore {
             )
         })?;
         ensure!(
-            verify_directory_ancestry_protected(parent, false)?,
+            verify_directory_ancestry_protected(parent, require_root_owned)?,
             "consumed permit store parent {} failed protected ancestry checks",
             parent.display()
         );
@@ -750,7 +767,7 @@ impl ConsumedPermitStore {
         {
             sync_directory(&root)?;
         }
-        Self::open_existing(root, store_key, false)
+        Self::open_existing(root, store_key, require_root_owned)
     }
 
     fn acquire_exclusive_lock(&self) -> Result<PermitStoreLockGuard> {
@@ -1566,9 +1583,8 @@ pub(crate) mod tests {
             .verify(&keys, &ctx)
             .is_err());
 
-        let temp = tempfile::tempdir().unwrap();
-        crate::darwin_vm::manifest::tests::harden_temp_root(temp.path());
-        let store_path = temp.path().join("permits");
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
+        let store_path = temp_root.join("permits");
         let store = ConsumedPermitStore::init(&store_path, [0x77; 32]).unwrap();
 
         // Expiry is sampled and enforced inside the exclusive lock critical section.
@@ -1651,7 +1667,7 @@ pub(crate) mod tests {
             fs::remove_file(store_path.join(CONSUMED_PERMIT_STORE_BINDING_FILE)).unwrap();
             assert!(ConsumedPermitStore::init(&store_path, [0x77; 32]).is_err());
 
-            let link_store = temp.path().join("link-permits");
+            let link_store = temp_root.join("link-permits");
             symlink(&store_path, &link_store).unwrap();
             assert!(ConsumedPermitStore::init(&link_store, [0x77; 32]).is_err());
         }

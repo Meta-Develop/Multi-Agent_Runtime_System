@@ -325,7 +325,9 @@ pub(super) fn ensure_test_repository_identity(repo: &Path) {
 
 pub(super) fn injected_repository() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("temporary repository root");
-    let path = temp.path().join("repo");
+    let canonical_root =
+        fs::canonicalize(temp.path()).expect("canonical temporary repository root");
+    let path = canonical_root.join("repo");
     Repository::init(&path).expect("initialize injected repository");
     fs::write(path.join("README.md"), "baseline\n").expect("write injected baseline");
     commit_injected_repository(&path, "baseline");
