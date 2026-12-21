@@ -3362,8 +3362,20 @@ fn run_supervise_command(
                 let retention_root_id = args.machine_global_runtime_root_id.with_context(|| {
                     "supervise resume --continue-approved requires --machine-global-runtime-root-id"
                 })?;
+                let resolved_repo = crate::artifacts::discover_repo_root(&args.repo)?;
+                let _rolling_guard = args
+                    .budget
+                    .rolling_quota()
+                    .map(|quota| {
+                        crate::budget_ledger::bind_rolling_budget(
+                            &resolved_repo,
+                            quota,
+                            run_id.as_str(),
+                        )
+                    })
+                    .transpose()?;
                 let paused_runtime = supervise::inspect_supervisor_awaiting_human_runtime(
-                    &args.repo,
+                    &resolved_repo,
                     run_id.clone(),
                 )?;
                 let runtime = match args.runtime {
@@ -3386,7 +3398,7 @@ fn run_supervise_command(
                 });
                 let report = supervise::resume_supervisor_awaiting_human_run(
                     supervise::SupervisorRunOptions {
-                        repo: args.repo,
+                        repo: resolved_repo,
                         plan_file: PathBuf::from("<resumed-awaiting-human-run>"),
                         run_id: run_id.clone(),
                         parent_node: None,
@@ -10487,6 +10499,10 @@ mod cli_integration_tests {
             "--continue-approved",
             "--runtime",
             "codex",
+            "--max-rolling-tokens",
+            "50000",
+            "--rolling-window-seconds",
+            "3600",
             "--machine-global-config",
             "/tmp/mg.json",
             "--machine-global-runtime-root-id",
@@ -10499,6 +10515,7 @@ mod cli_integration_tests {
                     assert_eq!(args.run_id, "run-1");
                     assert!(args.continue_approved);
                     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
+                    assert!(args.budget.rolling_quota().is_some());
                     assert_eq!(
                         args.machine_global_config.as_deref(),
                         Some(Path::new("/tmp/mg.json"))

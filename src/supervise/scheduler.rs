@@ -11069,7 +11069,7 @@ pub(super) fn finalize_paused_run_from_rejections(
 pub(super) fn resume_supervisor_run_with_runner_and_creation(
     repo: &Path,
     run_id: RunId,
-    options: SupervisorRunOptions,
+    mut options: SupervisorRunOptions,
     execution_runtime: SupervisorExecutionRuntime,
     worktree_creation: SupervisorWorktreeCreation<'_>,
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
@@ -11144,12 +11144,36 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             paused_state.runtime.as_str()
         );
     }
+    if execution_runtime != paused_state.execution_runtime {
+        bail!(
+            "resume execution_runtime {:?} does not match paused run execution_runtime {:?}",
+            execution_runtime,
+            paused_state.execution_runtime
+        );
+    }
     validate_worktree_creation_contract(
         execution_runtime,
         worktree_creation,
         options.runtime,
         None,
     )?;
+    // Re-bind the paused run's archived operator prior data and frozen runtime executable
+    // allowlist from its authenticated unfinalized artifacts before running start guards.
+    let _restored_prior_guard =
+        super::prior_input::restore_for_paused_run(&artifact_writer, &repo)?;
+    let _restored_executable_guard = match super::runtime_executables::restore_for_paused_run(
+        &artifact_writer,
+        &repo,
+        &run_id,
+        options.runtime,
+        &options.codex_bin,
+    )? {
+        Some((guard, pinned_primary)) => {
+            options.codex_bin = pinned_primary;
+            guard
+        }
+        None => None,
+    };
     // Re-establish the full run-start guard chain (cancellation scope, repository state,
     // runtime binding, catalog exclusion, writable static repository conditions, executable
     // & prior bindings, live collision check, process registration, and qualification gates)
@@ -11214,6 +11238,9 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &paused_budget_report,
     )
     .context("failed to restore cumulative run budget ledger from paused report")?;
+    if let Some(pricing) = paused_state.operator_pricing.as_ref() {
+        pricing.require_current()?;
+    }
     budget_ledger.operator_pricing = paused_state
         .operator_pricing
         .as_ref()
