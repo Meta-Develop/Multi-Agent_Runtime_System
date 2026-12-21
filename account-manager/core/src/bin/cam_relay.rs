@@ -426,8 +426,13 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                 reachable_ungated_seed_providers(&rules, &target_dialects, &relay_settings);
             if rules.iter().enumerate().any(|(index, rule)| {
                 rule.max_utilization.is_some()
-                    && (is_permanently_shadowed(&rules, index, &reachable_ungated_providers)
-                        || !reachable_ungated_providers.contains(rule.provider_id.as_str()))
+                    && (is_permanently_shadowed(
+                        &rules,
+                        index,
+                        &target_dialects,
+                        &relay_settings,
+                        &reachable_ungated_providers,
+                    ) || !reachable_ungated_providers.contains(rule.provider_id.as_str()))
             }) {
                 return Err(fail(
                     "a route rule sets maxUtilization but is shadowed or its provider lacks a reachable ungated seed route; standalone cam-relay populates quota observations only from forwarded upstream response headers",
@@ -469,7 +474,7 @@ fn reachable_ungated_seed_providers<'a>(
             {
                 continue;
             }
-            if !is_permanently_shadowed(rules, index, &reachable) {
+            if !is_permanently_shadowed(rules, index, target_dialects, relay_settings, &reachable) {
                 reachable.insert(rule.provider_id.as_str());
                 grew = true;
             }
@@ -501,37 +506,91 @@ fn rule_is_statically_unforwardable(
 
 /// True when an earlier rule matches every model matched by `rules[index]` and
 /// can never be bypassed to reach `rules[index]`:
-/// - An earlier ungated rule on the same provider (429 rate-limit throttling
-///   applies to the whole `(provider_id, account_id)` pair), or on a provider
-///   with no reachable forwardable route (which can therefore never be
-///   throttled).
+/// - An earlier ungated rule on a provider that is not in `reachable_providers`
+///   (so that provider can never forward or be 429-throttled, and the fallback
+///   loop can never advance past it).
+/// - An earlier ungated rule on the same provider without an intervening
+///   fallback rule on another reachable provider whose pattern overlaps
+///   `rules[index]` (if an intervening provider can take a slow 429 fallback
+///   round-trip, the shared account's short cooldown can expire before
+///   `rules[index]` is evaluated).
 /// - When `rules[index]` is quota-gated, an earlier quota-gated rule on the
 ///   same provider and normalized target model whose ceiling is greater than
-///   or equal to `rules[index]`'s ceiling (so the earlier rule is eligible
-///   whenever `rules[index]` would be, and any 429 throttle applies to both).
+///   or equal to `rules[index]`'s ceiling, again without an intervening
+///   overlapping fallback rule on another reachable provider.
 fn is_permanently_shadowed(
     rules: &[coding_agent_manager_lib::model::RouteRule],
     index: usize,
+    target_dialects: &HashMap<&str, WireFormat>,
+    relay_settings: &RelaySettings,
     reachable_providers: &HashSet<&str>,
 ) -> bool {
     let candidate = &rules[index];
-    rules[..index].iter().any(|earlier| {
-        if !pattern_covers(&earlier.match_model, &candidate.match_model) {
-            return false;
-        }
-        match (earlier.max_utilization, candidate.max_utilization) {
-            (None, _) => {
-                earlier.provider_id == candidate.provider_id
-                    || !reachable_providers.contains(earlier.provider_id.as_str())
+    rules[..index]
+        .iter()
+        .enumerate()
+        .any(|(earlier_idx, earlier)| {
+            if !pattern_covers(&earlier.match_model, &candidate.match_model) {
+                return false;
             }
-            (Some(earlier_ceiling), Some(candidate_ceiling)) => {
-                earlier.provider_id == candidate.provider_id
-                    && earlier.target_model.trim() == candidate.target_model.trim()
-                    && earlier_ceiling >= candidate_ceiling
+            match (earlier.max_utilization, candidate.max_utilization) {
+                (None, _) => {
+                    if !reachable_providers.contains(earlier.provider_id.as_str()) {
+                        true
+                    } else {
+                        earlier.provider_id == candidate.provider_id
+                            && !has_intervening_other_provider_fallback(
+                                rules,
+                                earlier_idx,
+                                index,
+                                target_dialects,
+                                relay_settings,
+                                reachable_providers,
+                            )
+                    }
+                }
+                (Some(earlier_ceiling), Some(candidate_ceiling)) => {
+                    earlier.provider_id == candidate.provider_id
+                        && earlier.target_model.trim() == candidate.target_model.trim()
+                        && earlier_ceiling >= candidate_ceiling
+                        && !has_intervening_other_provider_fallback(
+                            rules,
+                            earlier_idx,
+                            index,
+                            target_dialects,
+                            relay_settings,
+                            reachable_providers,
+                        )
+                }
+                (Some(_), None) => false,
             }
-            (Some(_), None) => false,
-        }
+        })
+}
+
+/// True when a forwardable rule on a different reachable provider lies strictly
+/// between `earlier_idx` and `candidate_idx` and overlaps `candidate`'s model
+/// pattern, meaning a 429 fallback can wait on that intervening upstream long
+/// enough for `candidate`'s provider cooldown to expire before `candidate_idx`
+/// is evaluated.
+fn has_intervening_other_provider_fallback(
+    rules: &[coding_agent_manager_lib::model::RouteRule],
+    earlier_idx: usize,
+    candidate_idx: usize,
+    target_dialects: &HashMap<&str, WireFormat>,
+    relay_settings: &RelaySettings,
+    reachable_providers: &HashSet<&str>,
+) -> bool {
+    let candidate = &rules[candidate_idx];
+    rules[(earlier_idx + 1)..candidate_idx].iter().any(|mid| {
+        mid.provider_id != candidate.provider_id
+            && patterns_overlap(&mid.match_model, &candidate.match_model)
+            && !rule_is_statically_unforwardable(mid, target_dialects, relay_settings)
+            && reachable_providers.contains(mid.provider_id.as_str())
     })
+}
+
+fn patterns_overlap(a: &str, b: &str) -> bool {
+    pattern_covers(a, b) || pattern_covers(b, a)
 }
 
 fn pattern_covers(earlier: &str, later: &str) -> bool {

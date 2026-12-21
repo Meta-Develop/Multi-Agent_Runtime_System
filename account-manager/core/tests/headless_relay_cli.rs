@@ -1230,6 +1230,53 @@ fn check_config_accepts_valid_routed_and_fixed_configuration() {
     assert!(routed_ipv6.status.success(), "{routed_ipv6:?}");
     assert_clean(&routed_ipv6, &sandbox);
 
+    // RFC 6761 §6.3 qualified localhost names (`localhost.`, `<sub...>.localhost`)
+    // are accepted for loopback HTTP targets.
+    for qualified in ["http://localhost.:9/", "http://api.localhost:9/"] {
+        let qualified_envs = routed_envs(qualified);
+        let qualified_ok = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                rules.to_str().expect("utf8"),
+                "--relay-settings",
+                settings.to_str().expect("utf8"),
+            ],
+            &as_refs(&qualified_envs),
+        );
+        assert!(
+            qualified_ok.status.success(),
+            "expected `{qualified}` accepted: {qualified_ok:?}"
+        );
+        assert_clean(&qualified_ok, &sandbox);
+    }
+
+    // Reserved protocol headers such as `content-type` must be refused as
+    // custom upstream auth headers during `--check-config`.
+    for reserved in ["content-type", "anthropic-version", "accept"] {
+        let mut bad_header_envs = routed_envs("http://127.0.0.1:9/");
+        bad_header_envs.push((
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_HEADER".into(),
+            reserved.into(),
+        ));
+        let bad_header = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                rules.to_str().expect("utf8"),
+                "--relay-settings",
+                settings.to_str().expect("utf8"),
+            ],
+            &as_refs(&bad_header_envs),
+        );
+        assert_failure(
+            &bad_header,
+            1,
+            "cam-relay: i/o error: upstream credential header name is not allowed\n",
+        );
+        assert_clean(&bad_header, &sandbox);
+    }
+
     let bad_ipv6 = sandbox.run(
         &["--check-config", "--mode", "fixed"],
         &[
@@ -1509,6 +1556,66 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
     );
     assert!(allowed_distinct.status.success(), "{allowed_distinct:?}");
     assert_clean(&allowed_distinct, &sandbox);
+
+    // An intervening fallback rule on another reachable provider whose pattern
+    // overlaps the later rule allows provider A's short 429 cooldown to expire
+    // while provider B handles its attempt, making the later gated rule
+    // reachable. A non-overlapping intervening rule on B does not unblock it.
+    let mut two_provider_envs = envs.clone();
+    two_provider_envs.extend([
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_DIALECT".to_owned(),
+            "openai-chat-completions".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_ACCOUNT_ID".to_owned(),
+            "acct-2".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ]);
+    let intervening_fallback = sandbox.file(
+        "intervening-fallback-unblocks.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"claude-code","targetModel":"claude-model"},{"matchModel":"work-fast","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.5},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let allowed_intervening = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            intervening_fallback.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&two_provider_envs),
+    );
+    assert!(
+        allowed_intervening.status.success(),
+        "{allowed_intervening:?}"
+    );
+    assert_clean(&allowed_intervening, &sandbox);
+
+    let non_overlapping_intervening = sandbox.file(
+        "non-overlapping-intervening-still-shadowed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"other-*","providerId":"claude-code","targetModel":"claude-model"},{"matchModel":"work-fast","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.5},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
+    );
+    let refused_non_overlapping = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            non_overlapping_intervening.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&two_provider_envs),
+    );
+    assert_failure(&refused_non_overlapping, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_non_overlapping, &sandbox);
 }
 
 #[test]

@@ -194,10 +194,11 @@ Validation therefore rejects any `maxUtilization` rule that is statically
 unforwardable (for example, an `openai-images-generations` route with a
 per-route or default reasoning budget), is permanently shadowed by an earlier
 rule (an earlier ungated rule, or an earlier same-provider, same-target-model
-`maxUtilization` rule with a higher or equal ceiling), or belongs to a provider
-with no reachable, forwardable ungated route from cold start; for upstreams that
-emit only model-scoped headers, include a reachable ungated route for that
-target model as well. The process
+`maxUtilization` rule with a higher or equal ceiling, without an intervening
+fallback on another reachable provider), or belongs to a provider with no
+reachable, forwardable ungated route from cold start; for upstreams that emit
+only model-scoped headers, include a reachable ungated route for that target
+model as well. The process
 stops gracefully on `SIGINT` and `SIGTERM` (and `Ctrl+C` / `Ctrl+Break` on
 Windows).
 In a container, copy only the non-secret `route-rules.json` and
