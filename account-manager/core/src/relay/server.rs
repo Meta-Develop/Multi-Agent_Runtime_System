@@ -16,7 +16,7 @@ use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_TYPE, EXPECT, HOST, RETRY_AFTER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
+    CONTENT_TYPE, EXPECT, HOST, RETRY_AFTER, TRANSFER_ENCODING, VIA, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use axum::routing::any;
@@ -52,6 +52,7 @@ use crate::storage::Secret;
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STREAM_EVENT_BYTES: usize = 1024 * 1024;
+const MAX_RELAY_HOPS: usize = 16;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 const PREFIXES: [&str; 6] = [
@@ -199,6 +200,13 @@ impl RelayTarget {
         Ok(self)
     }
 
+    /// True when this upstream endpoint targets the relay's own listener
+    /// `(listener_ip, listener_port)` directly (including RFC 6761 §6.3
+    /// localhost names and wildcard/unspecified bind addresses).
+    pub fn targets_listener(&self, listener_ip: IpAddr, listener_port: u16) -> bool {
+        endpoint_targets_listener(&self.base_url, listener_ip, listener_port)
+    }
+
     /// Read the optional legacy singleton upstream from
     /// `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` process environment variables.
     ///
@@ -278,6 +286,10 @@ impl RoutedRelayTarget {
 
     pub fn dialect(&self) -> WireFormat {
         self.target.dialect
+    }
+
+    pub fn targets_listener(&self, listener_ip: IpAddr, listener_port: u16) -> bool {
+        self.target.targets_listener(listener_ip, listener_port)
     }
 }
 
@@ -489,6 +501,61 @@ fn is_localhost_name(host: &str) -> bool {
             .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+fn endpoint_targets_listener(
+    endpoint: &reqwest::Url,
+    listener_ip: IpAddr,
+    listener_port: u16,
+) -> bool {
+    let Some(target_port) = endpoint.port_or_known_default() else {
+        return false;
+    };
+    if target_port != listener_port {
+        return false;
+    }
+    let Some(host) = endpoint.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let listener_ip = canonical_ip(listener_ip);
+    if is_localhost_name(bare) {
+        return listener_ip.is_unspecified()
+            || listener_ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            || listener_ip == IpAddr::V6(Ipv6Addr::LOCALHOST);
+    }
+    let Ok(target_ip) = bare.parse::<IpAddr>() else {
+        return false;
+    };
+    let target_ip = canonical_ip(target_ip);
+    if listener_ip.is_unspecified() {
+        return match listener_ip {
+            IpAddr::V4(_) => {
+                matches!(target_ip, IpAddr::V4(v4) if v4.is_loopback() || v4.is_unspecified())
+            }
+            IpAddr::V6(_) => target_ip.is_loopback() || target_ip.is_unspecified(),
+        };
+    }
+    if target_ip.is_unspecified() {
+        return match target_ip {
+            IpAddr::V4(_) => matches!(listener_ip, IpAddr::V4(v4) if v4.is_loopback()),
+            IpAddr::V6(_) => listener_ip.is_loopback(),
+        };
+    }
+    target_ip == listener_ip
+}
+
 fn parse_dialect(value: &str) -> Result<WireFormat> {
     match value {
         "openai-chat-completions" => Ok(WireFormat::OpenAiChatCompletions),
@@ -680,6 +747,7 @@ struct ServerState {
     client: reqwest::Client,
     direct_client: reqwest::Client,
     relay_auth_token: Option<Secret>,
+    via_token: String,
 }
 
 impl ServerState {
@@ -776,6 +844,8 @@ impl RelayServer {
         let bind_address = validate_listener_config(&config)?;
         let listener = TcpListener::bind((bind_address, config.port)).await?;
         let local_address = listener.local_addr()?;
+        reject_self_targeting_mode(&mode, local_address.ip(), local_address.port())?;
+        let via_token = generate_via_token()?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -792,6 +862,7 @@ impl RelayServer {
             client,
             direct_client,
             relay_auth_token: config.auth_token.map(String::into_bytes).map(Secret::new),
+            via_token,
         });
         let app = Router::new()
             .fallback(any(handle_request))
@@ -989,6 +1060,9 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
     if !request_is_authorized(&state, request.headers()) {
         return unauthorized();
     }
+    if has_forwarding_loop(request.headers(), &state.via_token) {
+        return json_error(StatusCode::LOOP_DETECTED, "relay forwarding loop detected");
+    }
     if request.method() != Method::POST {
         let mut response = json_error(StatusCode::METHOD_NOT_ALLOWED, "relay accepts POST only");
         response
@@ -1066,6 +1140,7 @@ async fn handle_fixed_request(
         state.relay_auth_token.is_some(),
         inbound.dialect,
         target,
+        &state.via_token,
     ) {
         Ok(headers) => headers,
         Err(_) => {
@@ -1173,7 +1248,7 @@ async fn handle_routed_request(
             Ok(endpoint) => endpoint,
             Err(error) => return translation_error(error),
         };
-        let headers = match routed_outbound_headers(&parts.headers, target) {
+        let headers = match routed_outbound_headers(&parts.headers, target, &state.via_token) {
             Ok(headers) => headers,
             Err(_) => {
                 return json_error(
@@ -1390,6 +1465,7 @@ fn outbound_headers(
     relay_auth_used: bool,
     inbound_dialect: WireFormat,
     target: &RelayTarget,
+    via_token: &str,
 ) -> Result<HeaderMap> {
     let connection_scoped = connection_scoped_headers(inbound);
     let mut outbound = HeaderMap::new();
@@ -1398,6 +1474,7 @@ fn outbound_headers(
             || connection_scoped.contains(name)
             || name == HOST
             || name == CONTENT_LENGTH
+            || name == VIA
             || (relay_auth_used && name == AUTHORIZATION)
             || ((target.auth.is_some() || inbound_dialect != target.dialect)
                 && is_vendor_auth_header(name))
@@ -1417,10 +1494,18 @@ fn outbound_headers(
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
+    outbound.insert(
+        VIA,
+        outbound_via_header(inbound, &connection_scoped, via_token, true)?,
+    );
     Ok(outbound)
 }
 
-fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<HeaderMap> {
+fn routed_outbound_headers(
+    inbound: &HeaderMap,
+    target: &RelayTarget,
+    via_token: &str,
+) -> Result<HeaderMap> {
     let connection_scoped = connection_scoped_headers(inbound);
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
@@ -1436,10 +1521,110 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
+    outbound.insert(
+        VIA,
+        outbound_via_header(inbound, &connection_scoped, via_token, false)?,
+    );
     if let Some(auth) = &target.auth {
         apply_upstream_auth(&mut outbound, auth)?;
     }
     Ok(outbound)
+}
+
+fn reject_self_targeting_mode(
+    mode: &RelayRequestMode,
+    listener_ip: IpAddr,
+    listener_port: u16,
+) -> Result<()> {
+    let self_targeted = match mode {
+        RelayRequestMode::Fixed(Some(target)) => {
+            target.targets_listener(listener_ip, listener_port)
+        }
+        RelayRequestMode::Fixed(None) => false,
+        RelayRequestMode::Routed(routed) => routed
+            .targets
+            .values()
+            .any(|target| target.targets_listener(listener_ip, listener_port)),
+    };
+    if self_targeted {
+        return Err(relay_error(
+            "relay upstream endpoint cannot target the relay listener itself",
+        ));
+    }
+    Ok(())
+}
+
+fn generate_via_token() -> Result<String> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|_| relay_error("relay loop-guard token could not be initialized"))?;
+    let mut token = String::from("1.1 cam-relay-");
+    for byte in nonce {
+        use std::fmt::Write;
+        let _ = write!(&mut token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+fn is_relay_via_entry(entry: &str) -> bool {
+    let Some(hex) = entry.strip_prefix("1.1 cam-relay-") else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn has_forwarding_loop(headers: &HeaderMap, own_via_token: &str) -> bool {
+    let mut relay_hops = 0usize;
+    for value in headers.get_all(VIA) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed == own_via_token {
+                return true;
+            }
+            if is_relay_via_entry(trimmed) {
+                relay_hops = relay_hops.saturating_add(1);
+                if relay_hops >= MAX_RELAY_HOPS {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn outbound_via_header(
+    inbound: &HeaderMap,
+    connection_scoped: &HashSet<HeaderName>,
+    own_via_token: &str,
+    preserve_non_relay_entries: bool,
+) -> Result<HeaderValue> {
+    let via_is_connection_scoped = connection_scoped.contains(&VIA);
+    let mut entries: Vec<String> = Vec::new();
+    for value in inbound.get_all(VIA) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_relay_via_entry(trimmed)
+                || (preserve_non_relay_entries && !via_is_connection_scoped)
+            {
+                entries.push(trimmed.to_owned());
+            }
+        }
+    }
+    entries.push(own_via_token.to_owned());
+    HeaderValue::from_str(&entries.join(", "))
+        .map_err(|_| relay_error("relay Via header could not be constructed"))
 }
 
 /// Parse every header field name nominated in one or more `Connection` header
@@ -1492,6 +1677,7 @@ fn is_reserved_protocol_header(name: &HeaderName) -> bool {
         || name == ACCEPT
         || name == ACCEPT_ENCODING
         || name == EXPECT
+        || name == VIA
         || name == "anthropic-version"
 }
 
@@ -1544,7 +1730,9 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
         || name == TRANSFER_ENCODING
         || name == "keep-alive"
         || name == "proxy-authenticate"
+        || name == "proxy-authentication-info"
         || name == "proxy-authorization"
+        || name == "proxy-connection"
         || name == "te"
         || name == "trailer"
         || name == "upgrade"
@@ -1559,7 +1747,12 @@ fn validate_upstream_auth(auth: &RelayUpstreamAuth) -> Result<()> {
             HeaderValue::from_bytes(&value)
                 .map_err(|_| relay_error("upstream credential contains invalid header bytes"))?;
         }
-        RelayUpstreamAuth::Header { value, .. } => {
+        RelayUpstreamAuth::Header { name, value } => {
+            if is_reserved_protocol_header(name) {
+                return Err(relay_error(
+                    "upstream credential header name is not allowed",
+                ));
+            }
             HeaderValue::from_bytes(value.expose())
                 .map_err(|_| relay_error("upstream credential contains invalid header bytes"))?;
         }
@@ -1859,13 +2052,16 @@ fn response_headers(upstream: &HeaderMap) -> HeaderMap {
 
 fn upstream_error(status: StatusCode, upstream_headers: &HeaderMap) -> Response<Body> {
     let mut response = json_error(status, "relay upstream returned an error");
-    let mut retry_values = upstream_headers.get_all(RETRY_AFTER).iter();
-    if let (Some(retry_after), None) = (retry_values.next(), retry_values.next()) {
-        let value = retry_after.as_bytes();
-        if !value.is_empty() && value.len() <= 20 && value.iter().all(u8::is_ascii_digit) {
-            response
-                .headers_mut()
-                .insert(RETRY_AFTER, retry_after.clone());
+    let connection_scoped = connection_scoped_headers(upstream_headers);
+    if !connection_scoped.contains(&RETRY_AFTER) {
+        let mut retry_values = upstream_headers.get_all(RETRY_AFTER).iter();
+        if let (Some(retry_after), None) = (retry_values.next(), retry_values.next()) {
+            let value = retry_after.as_bytes();
+            if !value.is_empty() && value.len() <= 20 && value.iter().all(u8::is_ascii_digit) {
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, retry_after.clone());
+            }
         }
     }
     response
@@ -2730,13 +2926,29 @@ mod tests {
             "accept",
             "accept-encoding",
             "expect",
+            "via",
             "anthropic-version",
             "connection",
+            "proxy-connection",
+            "proxy-authentication-info",
             "transfer-encoding",
         ] {
             assert!(
                 RelayUpstreamAuth::header(forbidden, Secret::new(b"FAKE-token".to_vec())).is_err(),
                 "must reject reserved header `{forbidden}`"
+            );
+            let target =
+                RelayTarget::new("http://127.0.0.1:8080/", WireFormat::OpenAiChatCompletions)
+                    .expect("target");
+            assert!(
+                target
+                    .with_auth(RelayUpstreamAuth::Header {
+                        name: HeaderName::from_bytes(forbidden.to_ascii_lowercase().as_bytes())
+                            .expect("header name"),
+                        value: Secret::new(b"FAKE-token".to_vec()),
+                    })
+                    .is_err(),
+                "with_auth must reject directly constructed reserved header `{forbidden}`"
             );
         }
         for allowed in [
@@ -2754,6 +2966,7 @@ mod tests {
 
     #[test]
     fn connection_scoped_headers_are_stripped_before_relay_defaults() {
+        let via = "1.1 cam-relay-0123456789abcdef0123456789abcdef";
         let mut inbound = HeaderMap::new();
         inbound.insert(
             CONNECTION,
@@ -2763,6 +2976,14 @@ mod tests {
         inbound.insert(
             HeaderName::from_static("anthropic-version"),
             HeaderValue::from_static("2024-01-01"),
+        );
+        inbound.insert(
+            HeaderName::from_static("proxy-connection"),
+            HeaderValue::from_static("keep-alive"),
+        );
+        inbound.insert(
+            HeaderName::from_static("proxy-authentication-info"),
+            HeaderValue::from_static("rspauth=abc"),
         );
         let anthropic_target =
             RelayTarget::new("http://127.0.0.1:8080/", WireFormat::AnthropicMessages)
@@ -2776,7 +2997,7 @@ mod tests {
                 )
                 .expect("with auth");
 
-        let out = routed_outbound_headers(&inbound, &anthropic_target).expect("routed headers");
+        let out = routed_outbound_headers(&inbound, &anthropic_target, via).expect("routed");
         assert!(
             out.get(ACCEPT).is_none(),
             "connection-scoped Accept must be stripped: {out:?}"
@@ -2790,22 +3011,277 @@ mod tests {
             out.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
             Some("application/json")
         );
+        assert_eq!(out.get(VIA).and_then(|v| v.to_str().ok()), Some(via));
+
+        let fixed_out = outbound_headers(
+            &inbound,
+            false,
+            WireFormat::AnthropicMessages,
+            &anthropic_target,
+            via,
+        )
+        .expect("fixed headers");
+        assert!(fixed_out.get("proxy-connection").is_none());
+        assert!(fixed_out.get("proxy-authentication-info").is_none());
+        assert!(fixed_out.get(ACCEPT).is_none());
 
         let mut upstream_resp = HeaderMap::new();
-        upstream_resp.insert(CONNECTION, HeaderValue::from_static("x-hop-only"));
+        upstream_resp.insert(
+            CONNECTION,
+            HeaderValue::from_static("x-hop-only, retry-after"),
+        );
         upstream_resp.insert(
             HeaderName::from_static("x-hop-only"),
             HeaderValue::from_static("drop-me"),
         );
+        upstream_resp.insert(
+            HeaderName::from_static("proxy-connection"),
+            HeaderValue::from_static("keep-alive"),
+        );
+        upstream_resp.insert(
+            HeaderName::from_static("proxy-authentication-info"),
+            HeaderValue::from_static("rspauth=abc"),
+        );
+        upstream_resp.insert(RETRY_AFTER, HeaderValue::from_static("45"));
         upstream_resp.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let forwarded_resp = response_headers(&upstream_resp);
         assert!(forwarded_resp.get("x-hop-only").is_none());
+        assert!(forwarded_resp.get("proxy-connection").is_none());
+        assert!(forwarded_resp.get("proxy-authentication-info").is_none());
+        assert!(forwarded_resp.get(RETRY_AFTER).is_none());
         assert_eq!(
             forwarded_resp
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
             Some("application/json")
         );
+
+        let err_resp = upstream_error(StatusCode::TOO_MANY_REQUESTS, &upstream_resp);
+        assert!(
+            err_resp.headers().get(RETRY_AFTER).is_none(),
+            "connection-scoped Retry-After must not be copied onto upstream error responses"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_targeting_upstream_and_forwarding_loops_are_refused() {
+        let listener_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for self_url in [
+            "http://127.0.0.1:8787/",
+            "http://localhost:8787/",
+            "http://api.localhost:8787/",
+            "http://localhost.:8787/",
+            "https://127.0.0.1:8787/",
+        ] {
+            let target =
+                RelayTarget::new(self_url, WireFormat::OpenAiChatCompletions).expect("target");
+            assert!(
+                target.targets_listener(listener_ip, 8787),
+                "expected `{self_url}` to be flagged as self-targeting"
+            );
+            assert!(
+                !target.targets_listener(listener_ip, 8788),
+                "different port must not be flagged as self-targeting"
+            );
+        }
+        let wildcard_target =
+            RelayTarget::new("http://127.0.0.1:8787/", WireFormat::OpenAiChatCompletions)
+                .expect("target");
+        assert!(wildcard_target.targets_listener(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787));
+        assert!(wildcard_target.targets_listener(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8787));
+
+        let relay_port_cell: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+        let proxy_port_cell = Arc::clone(&relay_port_cell);
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_inner = Arc::clone(&proxy_hits);
+        let proxy_app = Router::new().fallback(any(move |request: HttpRequest<Body>| {
+            let relay_port_cell = Arc::clone(&proxy_port_cell);
+            let proxy_hits = Arc::clone(&proxy_hits_inner);
+            async move {
+                proxy_hits.fetch_add(1, Ordering::SeqCst);
+                let relay_port = relay_port_cell.lock().await.expect("relay port");
+                let (parts, body) = request.into_parts();
+                let bytes = to_bytes(body, MAX_REQUEST_BYTES).await.expect("body");
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("proxy client");
+                let mut builder = client
+                    .post(format!("http://127.0.0.1:{relay_port}{}", parts.uri.path()))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(bytes);
+                for value in parts.headers.get_all(VIA) {
+                    builder = builder.header(VIA, value.clone());
+                }
+                let upstream = builder.send().await.expect("forward back to relay");
+                let status = upstream.status();
+                let body = upstream.bytes().await.expect("resp body");
+                Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .expect("resp")
+            }
+        }));
+        let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let proxy_addr = proxy_listener.local_addr().expect("addr");
+        let (proxy_shutdown, proxy_shutdown_rx) = oneshot::channel();
+        let proxy_task = tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app)
+                .with_graceful_shutdown(async move {
+                    let _ = proxy_shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let target = RelayTarget::new(
+            &format!("http://{proxy_addr}/"),
+            WireFormat::OpenAiChatCompletions,
+        )
+        .expect("proxy target");
+        let server = RelayServer::start(
+            RelayConfig {
+                bind_address: "127.0.0.1".to_owned(),
+                port: 0,
+                auth_token: None,
+            },
+            Some(target),
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start relay");
+        *relay_port_cell.lock().await = Some(server.status().port);
+
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                server.status().port
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(response.status(), StatusCode::LOOP_DETECTED);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "forwarding loop must stop on the very first cycle"
+        );
+
+        server.stop().await.expect("stop relay");
+        let _ = proxy_shutdown.send(());
+        proxy_task.await.expect("join proxy");
+    }
+
+    #[tokio::test]
+    async fn live_fixed_and_routed_errors_strip_connection_scoped_retry_after() {
+        let app = Router::new().fallback(any(|| async {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONNECTION, "Retry-After")
+                .header(RETRY_AFTER, "45")
+                .body(Body::from(r#"{"error":"rate limited"}"#))
+                .expect("429 resp")
+        }));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let fixed_target = RelayTarget::new(
+            &format!("http://{addr}/"),
+            WireFormat::OpenAiChatCompletions,
+        )
+        .expect("target");
+        let fixed_server = RelayServer::start(
+            RelayConfig {
+                bind_address: "127.0.0.1".to_owned(),
+                port: 0,
+                auth_token: None,
+            },
+            Some(fixed_target),
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start fixed");
+        let fixed_resp = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                fixed_server.status().port
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("fixed req");
+        assert_eq!(fixed_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(fixed_resp.headers().get(RETRY_AFTER).is_none());
+        fixed_server.stop().await.expect("stop fixed");
+
+        let routed_target = RoutedRelayTarget::new(
+            "codex-cli",
+            "acct-1",
+            RelayTarget::new(
+                &format!("http://{addr}/"),
+                WireFormat::OpenAiChatCompletions,
+            )
+            .expect("target"),
+        )
+        .expect("routed target");
+        let cache = Arc::new(ObservedQuotaCache::new());
+        let routed_server = RelayServer::start_routed_with_settings(
+            RelayConfig {
+                bind_address: "127.0.0.1".to_owned(),
+                port: 0,
+                auth_token: None,
+            },
+            vec![RouteRule {
+                match_model: "gpt-*".to_owned(),
+                provider_id: "codex-cli".to_owned(),
+                target_model: "gpt-5".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            }],
+            RelaySettings::default(),
+            vec![routed_target],
+            Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+            cache,
+            Arc::new(CoreTranslator),
+        )
+        .await
+        .expect("start routed");
+        let routed_resp = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                routed_server.status().port
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(r#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("routed req");
+        assert_eq!(routed_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(routed_resp.headers().get(RETRY_AFTER).is_none());
+        routed_server.stop().await.expect("stop routed");
+
+        let _ = shutdown.send(());
+        upstream_task.await.expect("join upstream");
     }
 
     #[tokio::test]
@@ -2916,6 +3392,9 @@ mod tests {
             HeaderValue::from_static("FAKE-custom-secret"),
         );
 
+        let via = "1.1 cam-relay-0123456789abcdef0123456789abcdef";
+        inbound.insert(VIA, HeaderValue::from_static("1.1 fake-inbound-proxy"));
+
         let openai_target =
             RelayTarget::new("http://127.0.0.1:8080/", WireFormat::OpenAiChatCompletions)
                 .expect("openai target")
@@ -2927,7 +3406,8 @@ mod tests {
                     .expect("header auth"),
                 )
                 .expect("with auth");
-        let openai_out = routed_outbound_headers(&inbound, &openai_target).expect("openai headers");
+        let openai_out =
+            routed_outbound_headers(&inbound, &openai_target, via).expect("openai headers");
         assert_eq!(
             openai_out.get(ACCEPT).and_then(|v| v.to_str().ok()),
             Some("text/event-stream")
@@ -2940,7 +3420,8 @@ mod tests {
             openai_out.get("api-key").and_then(|v| v.to_str().ok()),
             Some("FAKE-target-azure-key")
         );
-        assert_eq!(openai_out.len(), 3, "unexpected headers: {openai_out:?}");
+        assert_eq!(openai_out.get(VIA).and_then(|v| v.to_str().ok()), Some(via));
+        assert_eq!(openai_out.len(), 4, "unexpected headers: {openai_out:?}");
 
         let anthropic_target =
             RelayTarget::new("http://127.0.0.1:8080/", WireFormat::AnthropicMessages)
@@ -2954,7 +3435,7 @@ mod tests {
                 )
                 .expect("with auth");
         let anthropic_out =
-            routed_outbound_headers(&inbound, &anthropic_target).expect("anthropic headers");
+            routed_outbound_headers(&inbound, &anthropic_target, via).expect("anthropic headers");
         assert_eq!(
             anthropic_out
                 .get("anthropic-version")
@@ -2965,15 +3446,20 @@ mod tests {
             anthropic_out.get("x-api-key").and_then(|v| v.to_str().ok()),
             Some("FAKE-target-anthropic-key")
         );
+        assert_eq!(
+            anthropic_out.get(VIA).and_then(|v| v.to_str().ok()),
+            Some(via)
+        );
         assert!(anthropic_out.get("api-key").is_none());
         assert_eq!(
             anthropic_out.len(),
-            4,
+            5,
             "unexpected headers: {anthropic_out:?}"
         );
 
         let default_version_out =
-            routed_outbound_headers(&HeaderMap::new(), &anthropic_target).expect("default version");
+            routed_outbound_headers(&HeaderMap::new(), &anthropic_target, via)
+                .expect("default version");
         assert_eq!(
             default_version_out
                 .get("anthropic-version")

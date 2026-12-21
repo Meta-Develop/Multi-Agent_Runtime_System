@@ -382,9 +382,23 @@ enum Plan {
 }
 
 fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
+    let bind_address: IpAddr = settings
+        .config
+        .bind_address
+        .parse()
+        .map_err(|_| fail("the bind address must be an IP address"))?;
     match settings.mode {
         Mode::Fixed => match RelayTarget::from_environment().map_err(|e| fail(e.to_string()))? {
-            Some(target) => Ok(Plan::Fixed(Box::new(target))),
+            Some(target) => {
+                if settings.config.port != 0
+                    && target.targets_listener(bind_address, settings.config.port)
+                {
+                    return Err(fail(
+                        "relay upstream endpoint cannot target the relay listener itself",
+                    ));
+                }
+                Ok(Plan::Fixed(Box::new(target)))
+            }
             None => Err(fail(
                 "fixed mode requires CODING_AGENT_MANAGER_RELAY_UPSTREAM_URL",
             )),
@@ -402,6 +416,15 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
             .map_err(|e| fail(e.to_string()))?;
             let targets =
                 routed_targets_from_environment(&rules).map_err(|e| fail(e.to_string()))?;
+            if settings.config.port != 0
+                && targets
+                    .iter()
+                    .any(|target| target.targets_listener(bind_address, settings.config.port))
+            {
+                return Err(fail(
+                    "relay upstream endpoint cannot target the relay listener itself",
+                ));
+            }
             let target_dialects: HashMap<&str, WireFormat> = targets
                 .iter()
                 .map(|target| (target.provider_id(), target.dialect()))
@@ -422,16 +445,22 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                     "a route rule sets maxUtilization on an openai-images-generations target with an effective reasoning budget; image generation rejects reasoning budgets before forwarding",
                 ));
             }
-            let reachable_ungated_providers =
-                reachable_ungated_seed_providers(&rules, &target_dialects, &relay_settings);
+            let witness_char = fresh_witness_char(&rules);
+            let reachable_ungated_providers = reachable_ungated_seed_providers(
+                &rules,
+                &target_dialects,
+                &relay_settings,
+                witness_char,
+            );
             if rules.iter().enumerate().any(|(index, rule)| {
                 rule.max_utilization.is_some()
-                    && (is_permanently_shadowed(
+                    && (!rule_is_reachable(
                         &rules,
                         index,
                         &target_dialects,
                         &relay_settings,
                         &reachable_ungated_providers,
+                        witness_char,
                     ) || !reachable_ungated_providers.contains(rule.provider_id.as_str()))
             }) {
                 return Err(fail(
@@ -454,15 +483,16 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
 ///
 /// Computes the least fixed point outward from `∅`: a provider becomes
 /// reachable (and therefore capable of receiving a 429 throttle that allows
-/// fallthrough past its ungated rules to later providers) only once it has a
-/// forwardable ungated rule that is not shadowed by the same provider or by an
-/// earlier ungated rule whose provider is not yet reachable. This rejects
-/// circular cross-provider shadowing where neither provider can send the first
+/// fallthrough past its rules to later providers) only once it has a
+/// forwardable ungated rule that at least one inbound witness model can reach
+/// under the current reachable-provider set. This rejects circular
+/// cross-provider shadowing deadlocks where neither provider can send the first
 /// upstream request at cold start.
 fn reachable_ungated_seed_providers<'a>(
     rules: &'a [coding_agent_manager_lib::model::RouteRule],
     target_dialects: &HashMap<&'a str, WireFormat>,
     relay_settings: &RelaySettings,
+    witness_char: char,
 ) -> HashSet<&'a str> {
     let mut reachable: HashSet<&'a str> = HashSet::new();
     loop {
@@ -474,7 +504,14 @@ fn reachable_ungated_seed_providers<'a>(
             {
                 continue;
             }
-            if !is_permanently_shadowed(rules, index, target_dialects, relay_settings, &reachable) {
+            if rule_is_reachable(
+                rules,
+                index,
+                target_dialects,
+                relay_settings,
+                &reachable,
+                witness_char,
+            ) {
                 reachable.insert(rule.provider_id.as_str());
                 grew = true;
             }
@@ -504,102 +541,138 @@ fn rule_is_statically_unforwardable(
         && (rule.reasoning_budget.is_some() || relay_settings.default_reasoning_budget.is_some())
 }
 
-/// True when an earlier rule matches every model matched by `rules[index]` and
-/// can never be bypassed to reach `rules[index]`:
-/// - An earlier ungated rule on a provider that is not in `reachable_providers`
-///   (so that provider can never forward or be 429-throttled, and the fallback
-///   loop can never advance past it).
-/// - An earlier ungated rule on the same provider without an intervening
-///   fallback rule on another reachable provider whose pattern overlaps
-///   `rules[index]` (if an intervening provider can take a slow 429 fallback
-///   round-trip, the shared account's short cooldown can expire before
-///   `rules[index]` is evaluated).
-/// - When `rules[index]` is quota-gated, an earlier quota-gated rule on the
-///   same provider and normalized target model whose ceiling is greater than
-///   or equal to `rules[index]`'s ceiling, again without an intervening
-///   overlapping fallback rule on another reachable provider.
-fn is_permanently_shadowed(
+/// True when at least one inbound model matching `rules[index]` can flow
+/// through the full prefix `rules[..index]` and reach `rules[index]` under
+/// `reachable_providers`.
+fn rule_is_reachable(
     rules: &[coding_agent_manager_lib::model::RouteRule],
     index: usize,
     target_dialects: &HashMap<&str, WireFormat>,
     relay_settings: &RelaySettings,
     reachable_providers: &HashSet<&str>,
+    witness_char: char,
 ) -> bool {
-    let candidate = &rules[index];
-    rules[..index]
-        .iter()
-        .enumerate()
-        .any(|(earlier_idx, earlier)| {
-            if !pattern_covers(&earlier.match_model, &candidate.match_model) {
-                return false;
-            }
-            match (earlier.max_utilization, candidate.max_utilization) {
-                (None, _) => {
-                    if !reachable_providers.contains(earlier.provider_id.as_str()) {
-                        true
-                    } else {
-                        earlier.provider_id == candidate.provider_id
-                            && !has_intervening_other_provider_fallback(
-                                rules,
-                                earlier_idx,
-                                index,
-                                target_dialects,
-                                relay_settings,
-                                reachable_providers,
-                            )
-                    }
-                }
-                (Some(earlier_ceiling), Some(candidate_ceiling)) => {
-                    earlier.provider_id == candidate.provider_id
-                        && earlier.target_model.trim() == candidate.target_model.trim()
-                        && earlier_ceiling >= candidate_ceiling
-                        && !has_intervening_other_provider_fallback(
-                            rules,
-                            earlier_idx,
-                            index,
-                            target_dialects,
-                            relay_settings,
-                            reachable_providers,
-                        )
-                }
-                (Some(_), None) => false,
-            }
+    witness_models(rules, index, witness_char)
+        .into_iter()
+        .any(|model| {
+            witness_reaches_rule(
+                rules,
+                index,
+                &model,
+                target_dialects,
+                relay_settings,
+                reachable_providers,
+            )
         })
 }
 
-/// True when a forwardable rule on a different reachable provider lies strictly
-/// between `earlier_idx` and `candidate_idx` and overlaps `candidate`'s model
-/// pattern, meaning a 429 fallback can wait on that intervening upstream long
-/// enough for `candidate`'s provider cooldown to expire before `candidate_idx`
-/// is evaluated.
-fn has_intervening_other_provider_fallback(
+/// Simulate one concrete witness model `model` matching `rules[index]` in order
+/// through `rules[..index]`:
+/// - An earlier matching ungated rule on a provider outside
+///   `reachable_providers` can never forward or be 429-throttled, so execution
+///   always stops there.
+/// - An earlier matching rule on the same provider that is eligible whenever
+///   `rules[index]` would be (either ungated, or a gated rule on the same
+///   normalized target model with ceiling `>= rules[index]`'s ceiling) can only
+///   be bypassed while that provider is 429-throttled.
+/// - A subsequent matching forwardable rule on a different reachable provider
+///   can take an upstream round-trip long enough for that short cooldown to
+///   expire before later rules on the original provider are evaluated, unless a
+///   still-later matching blocker on the original provider intercepts `model`
+///   again before `rules[index]`.
+fn witness_reaches_rule(
     rules: &[coding_agent_manager_lib::model::RouteRule],
-    earlier_idx: usize,
-    candidate_idx: usize,
+    index: usize,
+    model: &str,
     target_dialects: &HashMap<&str, WireFormat>,
     relay_settings: &RelaySettings,
     reachable_providers: &HashSet<&str>,
 ) -> bool {
-    let candidate = &rules[candidate_idx];
-    rules[(earlier_idx + 1)..candidate_idx].iter().any(|mid| {
-        mid.provider_id != candidate.provider_id
-            && patterns_overlap(&mid.match_model, &candidate.match_model)
-            && !rule_is_statically_unforwardable(mid, target_dialects, relay_settings)
-            && reachable_providers.contains(mid.provider_id.as_str())
-    })
-}
-
-fn patterns_overlap(a: &str, b: &str) -> bool {
-    pattern_covers(a, b) || pattern_covers(b, a)
-}
-
-fn pattern_covers(earlier: &str, later: &str) -> bool {
-    match (earlier.strip_suffix('*'), later.strip_suffix('*')) {
-        (Some(earlier_prefix), Some(later_prefix)) => later_prefix.starts_with(earlier_prefix),
-        (Some(earlier_prefix), None) => later.starts_with(earlier_prefix),
-        (None, Some(_)) => false,
-        (None, None) => earlier == later,
+    let candidate = &rules[index];
+    let mut blocked_same_provider = false;
+    for earlier in &rules[..index] {
+        if !model_matches(&earlier.match_model, model) {
+            continue;
+        }
+        if earlier.max_utilization.is_none()
+            && !reachable_providers.contains(earlier.provider_id.as_str())
+        {
+            return false;
+        }
+        if earlier.provider_id == candidate.provider_id {
+            let forces_throttle = match (earlier.max_utilization, candidate.max_utilization) {
+                (None, _) => true,
+                (Some(earlier_ceiling), Some(candidate_ceiling)) => {
+                    earlier.target_model.trim() == candidate.target_model.trim()
+                        && earlier_ceiling >= candidate_ceiling
+                }
+                (Some(_), None) => false,
+            };
+            if forces_throttle {
+                blocked_same_provider = true;
+            }
+        } else if reachable_providers.contains(earlier.provider_id.as_str())
+            && !rule_is_statically_unforwardable(earlier, target_dialects, relay_settings)
+        {
+            blocked_same_provider = false;
+        }
     }
+    !blocked_same_provider
+}
+
+/// Pick a non-whitespace Unicode scalar that does not appear in any rule's
+/// `match_model`, so appending it to a prefix `p` produces a witness matching
+/// `p*` without matching any exact pattern or strictly longer prefix in `rules`.
+fn fresh_witness_char(rules: &[coding_agent_manager_lib::model::RouteRule]) -> char {
+    (0x21u32..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|ch| !ch.is_whitespace())
+        .find(|candidate| {
+            !rules
+                .iter()
+                .any(|rule| rule.match_model.contains(*candidate))
+        })
+        .unwrap_or('\u{10FFFF}')
+}
+
+/// Enumerate one representative witness model per pattern-equivalence class
+/// contained in `rules[index].match_model`. Every inbound model matching
+/// `rules[index]` matches the exact same subset of `rules[..=index]` as at
+/// least one returned witness.
+fn witness_models(
+    rules: &[coding_agent_manager_lib::model::RouteRule],
+    index: usize,
+    witness_char: char,
+) -> Vec<String> {
+    let pattern = &rules[index].match_model;
+    let Some(prefix) = pattern.strip_suffix('*') else {
+        return vec![pattern.clone()];
+    };
+    let mut witnesses = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |model: String| {
+        if seen.insert(model.clone()) {
+            witnesses.push(model);
+        }
+    };
+    push(format!("{prefix}{witness_char}"));
+    for rule in &rules[..index] {
+        if let Some(other_prefix) = rule.match_model.strip_suffix('*') {
+            if other_prefix.starts_with(prefix) {
+                push(format!("{other_prefix}{witness_char}"));
+            }
+        } else if rule.match_model.starts_with(prefix) {
+            push(rule.match_model.clone());
+        }
+    }
+    witnesses
+}
+
+fn model_matches(pattern: &str, inbound_model: &str) -> bool {
+    pattern.strip_suffix('*').map_or_else(
+        || pattern == inbound_model,
+        |prefix| inbound_model.starts_with(prefix),
+    )
 }
 
 fn default_data_file(name: &str) -> Result<PathBuf, CliError> {
