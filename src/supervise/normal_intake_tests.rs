@@ -81,6 +81,40 @@ fn select(
     )
 }
 
+fn qualified_codex_judgment_fixture() -> AccountObserveResult {
+    let mut obs = qualified_account_fixture("codex-cli", FRONTIER_PROFILE_MODEL, "low");
+    obs.models
+        .as_mut()
+        .unwrap()
+        .content
+        .as_mut()
+        .unwrap()
+        .models[0]
+        .supported_efforts = Some(vec!["low".into(), "high".into(), "xhigh".into()]);
+    obs
+}
+
+fn bind_judgment_secondary_for_grok_test(
+    device: &DeviceFixture,
+    run_name: &str,
+) -> Result<crate::supervise::runtime_executables::RuntimeExecutableGuard> {
+    let agy = device.root.path().join("usr/bin/agy");
+    if !agy.exists() {
+        fs::copy(&device.codex, &agy)?;
+    }
+    let canonical_root = fs::canonicalize(device.root.path())?;
+    let canonical_grok = fs::canonicalize(&device.grok)?;
+    let canonical_agy = fs::canonicalize(&agy)?;
+    let run_id = RunId::new(run_name)?;
+    crate::supervise::runtime_executables::bind_allowlist_for_test(
+        &canonical_root,
+        &run_id,
+        SupervisorRuntime::Grok,
+        &canonical_grok,
+        &[(SupervisorRuntime::Antigravity, canonical_agy)],
+    )
+}
+
 #[test]
 fn normal_intake_missing_grok_scores_qualified_codex_only() -> Result<()> {
     let device = DeviceFixture::new()?;
@@ -90,12 +124,15 @@ fn normal_intake_missing_grok_scores_qualified_codex_only() -> Result<()> {
         |runtime| device.qualify(runtime),
         |runtime| {
             observed.push(runtime);
-            let (provider, model) = if runtime == SupervisorRuntime::Codex {
-                ("codex-cli", FRONTIER_PROFILE_MODEL)
+            if runtime == SupervisorRuntime::Codex {
+                Ok(Some(qualified_codex_judgment_fixture()))
             } else {
-                ("grok-cli", "grok-4.7-build-fast")
-            };
-            Ok(Some(qualified_account_fixture(provider, model, "low")))
+                Ok(Some(qualified_account_fixture(
+                    "grok-cli",
+                    "grok-4.7-build-fast",
+                    "low",
+                )))
+            }
         },
     )?;
     assert_eq!(observed, [SupervisorRuntime::Codex]);
@@ -147,6 +184,14 @@ fn normal_intake_supported_alternate_grok_remains_a_scored_candidate() -> Result
         },
     )?;
     assert!(reasons.contains("no_selected_account"));
+    // Without a judgment-capable secondary, leaf-only `grok-4.7-build-fast`
+    // fails assessed whole-plan judgment feasibility.
+    assert!(select(&accounts)?.0.is_none());
+    // With a qualified judgment-capable Antigravity secondary bound, Grok
+    // remains a scored CAM primary candidate without admitting Antigravity
+    // into CAM primary selection.
+    let _agy_guard =
+        bind_judgment_secondary_for_grok_test(&device, "grok-alternate-scored-candidate")?;
     let (selected, decision) = select(&accounts)?;
     let selected = selected.context("qualified alternate Grok")?;
     assert_eq!(selected.candidate().runtime, "grok");
@@ -165,6 +210,7 @@ fn normal_intake_supported_alternate_grok_remains_a_scored_candidate() -> Result
         .models[0]
         .access = ModelAccessOutcome::Unavailable;
     assert!(select(&denied)?.0.is_none());
+    drop(_agy_guard);
     Ok(())
 }
 
@@ -253,11 +299,7 @@ fn normal_intake_cursor_checks_bound_node_before_account_scoring() -> Result<()>
                     SupervisorRuntime::Codex,
                     "unsafe Cursor must not observe accounts or enter scoring"
                 );
-                Ok(Some(qualified_account_fixture(
-                    "codex-cli",
-                    FRONTIER_PROFILE_MODEL,
-                    "low",
-                )))
+                Ok(Some(qualified_codex_judgment_fixture()))
             },
         )?;
         let reasons: Value = serde_json::from_str(&reasons)?;
@@ -425,6 +467,8 @@ fn normal_intake_safe_custom_codex_is_refused_before_account_scoring() -> Result
         .as_str()
         .unwrap()
         .contains(custom.to_str().unwrap()));
+    let _agy_guard =
+        bind_judgment_secondary_for_grok_test(&device, "grok-custom-codex-refused")?;
     let (selected, decision) = select(&accounts)?;
     assert_eq!(
         selected
@@ -437,6 +481,7 @@ fn normal_intake_safe_custom_codex_is_refused_before_account_scoring() -> Result
         .candidate_set
         .iter()
         .all(|entry| entry.candidate.runtime == "grok"));
+    drop(_agy_guard);
     assert!(!custom.with_extension("executed").exists());
     // The explicit trusted identity still passes the independent production gate.
     assert_eq!(
@@ -509,6 +554,8 @@ fn normal_intake_codex_override_cannot_displace_qualified_alternative() -> Resul
             .as_str()
             .unwrap()
             .contains(&program.display().to_string()));
+        let _agy_guard =
+            bind_judgment_secondary_for_grok_test(&device, "grok-codex-override-refused")?;
         let (selected, decision) = select(&accounts)?;
         assert_eq!(
             selected
@@ -521,6 +568,7 @@ fn normal_intake_codex_override_cannot_displace_qualified_alternative() -> Resul
             .candidate_set
             .iter()
             .all(|entry| entry.candidate.runtime == "grok"));
+        drop(_agy_guard);
     }
     assert!(!writable.with_extension("executed").exists());
     Ok(())
