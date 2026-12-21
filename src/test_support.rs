@@ -76,3 +76,53 @@ fn short_socket_bind_path(path: &Path) -> io::Result<(Option<TempDir>, PathBuf)>
     let bind_path = parent_alias.join(file_name);
     Ok((Some(short_bind_root), bind_path))
 }
+
+#[cfg(target_os = "macos")]
+mod macos_canonical_tmpdir {
+    use std::{env, ffi::CString, fs, os::unix::ffi::OsStrExt};
+
+    extern "C" fn canonicalize_default_tempfile_dir() {
+        let raw = env::temp_dir();
+        if let Ok(canonical) = fs::canonicalize(&raw) {
+            if canonical != raw {
+                if let Ok(c_canonical) = CString::new(canonical.as_os_str().as_bytes()) {
+                    // SAFETY: `__DATA,__mod_init_func` runs once during Mach-O image
+                    // load before `main()` while the process is strictly single-threaded,
+                    // so updating `TMPDIR` in `environ` cannot race with any other thread.
+                    unsafe {
+                        libc::setenv(c"TMPDIR".as_ptr(), c_canonical.as_ptr(), 1);
+                    }
+                }
+                let _ = tempfile::env::override_temp_dir(&canonical);
+            }
+        }
+    }
+
+    // `__DATA,__mod_init_func` holds function pointers invoked by dyld once
+    // during Mach-O image load before `main()` while the process is
+    // single-threaded. Canonicalizing `TMPDIR` and overriding `tempfile`'s
+    // default directory ensures both `std::env::temp_dir()` (including child
+    // processes) and `tempfile::tempdir()` resolve to `/private/...` rather
+    // than symlinked `/var/folders/...` or `/tmp/...` paths that trip strict
+    // `O_NOFOLLOW` symlink-ancestor checks in tests.
+    #[used]
+    #[link_section = "__DATA,__mod_init_func"]
+    static INIT_CANONICAL_TEMPFILE_DIR: extern "C" fn() = canonicalize_default_tempfile_dir;
+
+    #[test]
+    fn default_tempdir_has_canonical_physical_path_on_macos() {
+        let env_tmp = env::temp_dir();
+        let canonical_env = fs::canonicalize(&env_tmp).expect("canonical std::env::temp_dir");
+        assert_eq!(
+            env_tmp, canonical_env,
+            "macOS test harness must canonicalize std::env::temp_dir() before tests run"
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let canonical = fs::canonicalize(temp.path()).expect("canonical tempdir");
+        assert_eq!(
+            temp.path(),
+            canonical.as_path(),
+            "macOS test harness must canonicalize default tempfile directory before tests run"
+        );
+    }
+}

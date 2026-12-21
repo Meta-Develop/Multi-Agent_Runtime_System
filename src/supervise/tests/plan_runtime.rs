@@ -62,9 +62,9 @@ fn deepseek_plan_shapes_allow_qualification_worker_but_refuse_authority_and_dele
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn planning_entry_points_reject_unavailable_bounded_inventory() {
-    let (_temp, repo) = injected_repository();
+    let (temp, repo) = injected_repository();
     let spec = "- Update README.md.\n";
-    let task_file = repo.parent().expect("canonical parent").join("task.md");
+    let task_file = temp.path().join("task.md");
     fs::write(&task_file, spec).expect("write portable task fixture");
     let goal_error = supervisor_plan_document_from_goal_spec(&repo, "Update readme", spec)
         .expect_err("goal planning must reject unavailable bounded inventory");
@@ -623,8 +623,7 @@ fn quota_config_fixture(extra: &str) -> String {
 #[test]
 fn operator_quota_config_binding_is_repository_local_strict_and_scoped() {
     let temp = tempfile::tempdir().expect("temp repo");
-    let canonical = fs::canonicalize(temp.path()).expect("canonical temp repo");
-    let repo = canonical.join("repo");
+    let repo = temp.path().join("repo");
     fs::create_dir(&repo).expect("create repo");
     Repository::init(&repo).expect("initialize repo");
     fs::create_dir(repo.join("config")).expect("create config directory");
@@ -675,8 +674,7 @@ fn operator_quota_config_binding_refuses_symlinked_input() {
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().expect("temp repo");
-    let canonical = fs::canonicalize(temp.path()).expect("canonical temp repo");
-    let repo = canonical.join("repo");
+    let repo = temp.path().join("repo");
     fs::create_dir(&repo).expect("create repo");
     Repository::init(&repo).expect("initialize repo");
     fs::write(repo.join("quota-target.json"), quota_config_fixture(""))
@@ -1992,21 +1990,20 @@ fn assignment_executor_rejects_unknown_kinds_and_invalid_ssh_targets() {
 #[test]
 fn ssh_executor_cannot_be_erased_by_plan_only_loaders() {
     let temp = tempfile::tempdir().unwrap();
-    let repo_dir = fs::canonicalize(temp.path()).unwrap();
-    Repository::init(&repo_dir).unwrap();
-    let plan_file = repo_dir.join("plan.json");
+    Repository::init(temp.path()).unwrap();
+    let plan_file = temp.path().join("plan.json");
     let mut document: Value = serde_json::from_slice(&bounded_loader_plan_json()).unwrap();
     document["assignments"][0]["executor"] = ssh_executor_selection_json();
     fs::write(&plan_file, document.to_string()).unwrap();
     for result in [
         load_supervisor_plan_file(&plan_file),
-        load_supervisor_plan_file_in_repo(&plan_file, &repo_dir),
-        supervisor_plan_from_task_file(&repo_dir, &plan_file),
+        load_supervisor_plan_file_in_repo(&plan_file, temp.path()),
+        supervisor_plan_from_task_file(temp.path(), &plan_file),
     ] {
         let error = result.expect_err("plan-only API must not discard SSH selection");
         assert!(format!("{error:#}").contains("without Local fallback"));
     }
-    let normalized = supervisor_plan_document_from_task_file(&repo_dir, &plan_file)
+    let normalized = supervisor_plan_document_from_task_file(temp.path(), &plan_file)
         .expect("document API preserves selection without granting launch authority");
     assert_eq!(
         normalized["assignments"][0]["executor"],
