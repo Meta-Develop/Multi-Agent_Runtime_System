@@ -1584,6 +1584,18 @@ mod tests {
         let dynamic_r1_coord = binding.dynamic_credential_for(1, "coordinator")?;
         let dynamic_r1_o1 = binding.dynamic_credential_for(1, "dyn-o1")?;
         let dynamic_r2_o1 = binding.dynamic_credential_for(2, "dyn-o1")?;
+        // Verify domain separation directly against the legacy initial-credential domain
+        // over the exact same `(digest, revision, agent_id)` payload.
+        let digest = sha256_hex(&binding.frozen_descriptor_bytes);
+        let payload = serde_json::to_vec(&(digest, 1u32, "dyn-o1"))?;
+        let legacy_domain_tag = binding
+            .authenticator
+            .sign(CREDENTIAL_DERIVATION_DOMAIN, &payload)?;
+        assert_ne!(
+            dynamic_r1_o1,
+            legacy_domain_tag.as_str(),
+            "dynamic credential derivation must use a distinct domain from initial credentials"
+        );
         assert_ne!(initial_coord, dynamic_r1_coord);
         assert_ne!(dynamic_r1_o1, dynamic_r2_o1);
         assert!(binding.dynamic_credential_for(0, "dyn-o1").is_err());
@@ -1707,8 +1719,9 @@ mod tests {
         let report = with_test_repository_state_selection(selection.clone(), || {
             crate::state_migration::migrate_repository_state(&repo_path, true)
         })?;
-        assert!(
-            report.migrated,
+        assert_eq!(
+            report.status,
+            crate::state_migration::StateMigrationStatus::Applied,
             "expected migration to complete: {report:?}"
         );
 

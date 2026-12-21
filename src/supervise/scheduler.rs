@@ -10039,7 +10039,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     &plan,
                     options.runtime,
                 );
-                let remaining_messaging_capacity =
+                let remaining_messaging_capacity = if allow_new_expansion {
                     match super::messaging_bridge::remaining_messaging_credential_capacity(&run_dir)
                     {
                         Ok(capacity) => capacity,
@@ -10047,7 +10047,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                             scheduler_result = wave_result.and(Err(err));
                             break;
                         }
-                    };
+                    }
+                } else {
+                    None
+                };
                 let wave_eval = match evaluate_live_o2_dynamic_replan_wave(
                     &completed_wave_indices,
                     &mut plan,
