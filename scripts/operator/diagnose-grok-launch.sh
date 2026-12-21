@@ -28,9 +28,10 @@ cam = Path.home() / '.local/share/coding-agent-manager/accounts/grok-cli/example
 if not (cam / 'auth.json').is_file() or (cam / 'auth.json').is_symlink():
     raise SystemExit('Expected a regular, non-symlink CAM example-account auth.json (not read)')
 runtime_root = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
-summary_path = Path(os.environ.get('R38_SUMMARY', str(Path.home() /
-    'runs/example-run/repo/.maco/o2/runs/'
-    'example-run/logs/readme-worker.summary.json')))
+summary_env = os.environ.get('R38_SUMMARY')
+if not summary_env:
+    raise SystemExit('Set R38_SUMMARY to the recorded worker summary JSON path')
+summary_path = Path(summary_env)
 recorded = json.loads(summary_path.read_text())['command']
 assert recorded[1] == '--no-auto-update'
 assert recorded[recorded.index('--output-format') + 1] == 'streaming-json'
