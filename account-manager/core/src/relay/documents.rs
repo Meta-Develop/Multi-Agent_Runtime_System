@@ -470,6 +470,21 @@ fn is_windows_verbatim_path(path: &Path) -> bool {
     raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\")
 }
 
+/// Native Win32 file APIs do not collapse `.` or `..` in verbatim (`\\?\` /
+/// `\\.\`) paths. Reject such segments rather than rewriting them.
+fn verbatim_path_contains_relative_segments(path: &Path) -> bool {
+    if !is_windows_verbatim_path(path) {
+        return false;
+    }
+    let raw = path.as_os_str().to_string_lossy();
+    let rest = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(&raw);
+    rest.split(['\\', '/'])
+        .any(|segment| segment == "." || segment == "..")
+}
+
 /// Apply Win32 non-verbatim relative-component evaluation (`GetFullPathNameW`
 /// semantics) to an already-rooted path: `.` and `..` are collapsed lexically
 /// before filesystem lookup unless the path uses a verbatim (`\\?\` or `\\.\`)
@@ -549,6 +564,9 @@ fn resolve_document_path_with(
     } else {
         path.to_path_buf()
     };
+    if verbatim_path_contains_relative_segments(&absolute) {
+        return Err(read_error(provider, "the file could not be read"));
+    }
     let initial = if lexical_parent_collapse {
         normalize_lexical_parent_components(&absolute)
     } else {
@@ -605,6 +623,9 @@ fn resolve_document_path_with(
                     Err(_) => return Err(read_error(provider, "the file could not be read")),
                 };
                 if let Some(target) = read_link_target(&current, &metadata, provider)? {
+                    if verbatim_path_contains_relative_segments(&target) {
+                        return Err(read_error(provider, "the file could not be read"));
+                    }
                     hops += 1;
                     if hops > MAX_SYMLINK_HOPS {
                         return Err(read_error(provider, "the file could not be read"));
@@ -1631,5 +1652,38 @@ mod tests {
         assert!(require_route_rules(&through_file).is_err());
         #[cfg(windows)]
         let _ = through_file;
+
+        // Windows verbatim paths (`\\?\...`) must reject `.` and `..` segments
+        // rather than rewriting them.
+        assert!(verbatim_path_contains_relative_segments(Path::new(
+            r"\\?\C:\dir\.\route-rules.json"
+        )));
+        assert!(verbatim_path_contains_relative_segments(Path::new(
+            r"\\?\C:\dir\sub\..\route-rules.json"
+        )));
+        assert!(!verbatim_path_contains_relative_segments(Path::new(
+            r"\\?\C:\dir\route-rules.json"
+        )));
+
+        #[cfg(windows)]
+        {
+            let canonical_dir = fs::canonicalize(dir.path()).expect("canon dir");
+            let sub = dir.path().join("sub");
+            fs::create_dir_all(&sub).expect("mkdir sub");
+            let verbatim_dot = PathBuf::from(format!(
+                r"{}\.\{}",
+                canonical_dir.display(),
+                ROUTE_RULES_FILE
+            ));
+            let verbatim_dotdot = PathBuf::from(format!(
+                r"{}\sub\..\{}",
+                canonical_dir.display(),
+                ROUTE_RULES_FILE
+            ));
+            assert!(require_route_rules(&verbatim_dot).is_err());
+            assert!(require_route_rules(&verbatim_dotdot).is_err());
+            let trailing_backslash = PathBuf::from(format!(r"{}\", rules.display()));
+            assert!(require_route_rules(&trailing_backslash).is_err());
+        }
     }
 }

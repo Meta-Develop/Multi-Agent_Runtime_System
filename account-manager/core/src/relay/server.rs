@@ -659,7 +659,20 @@ struct ServerState {
     mode: RelayRequestMode,
     translator: Arc<dyn RelayTranslator>,
     client: reqwest::Client,
+    direct_client: reqwest::Client,
     relay_auth_token: Option<Secret>,
+}
+
+impl ServerState {
+    /// Never route loopback or plaintext HTTP upstream traffic through an
+    /// inherited proxy, so credentials and payloads stay on loopback.
+    fn upstream_client(&self, endpoint: &reqwest::Url) -> &reqwest::Client {
+        if endpoint.scheme() == "http" || endpoint_host_is_loopback(endpoint) {
+            &self.direct_client
+        } else {
+            &self.client
+        }
+    }
 }
 
 /// One independently owned listener. Tests use this directly with an
@@ -748,10 +761,16 @@ impl RelayServer {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| relay_error("relay upstream client could not be initialized"))?;
+        let direct_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|_| relay_error("relay direct upstream client could not be initialized"))?;
         let state = Arc::new(ServerState {
             mode,
             translator,
             client,
+            direct_client,
             relay_auth_token: config.auth_token.map(String::into_bytes).map(Secret::new),
         });
         let app = Router::new()
@@ -1019,7 +1038,7 @@ async fn handle_fixed_request(
         Err(error) => return translation_error(error),
     };
     let mut outbound = state
-        .client
+        .upstream_client(&endpoint)
         .request(parts.method, endpoint)
         .body(translated.body);
     let headers = match outbound_headers(
@@ -1144,7 +1163,7 @@ async fn handle_routed_request(
             }
         };
         let upstream = match state
-            .client
+            .upstream_client(&endpoint)
             .request(parts.method.clone(), endpoint)
             .headers(headers)
             .body(translated.body)
