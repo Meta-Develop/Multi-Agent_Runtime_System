@@ -15,8 +15,8 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER,
-    TRANSFER_ENCODING, WWW_AUTHENTICATE,
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_TYPE, EXPECT, HOST, RETRY_AFTER, TRANSFER_ENCODING, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use axum::routing::any;
@@ -143,7 +143,7 @@ impl RelayUpstreamAuth {
     pub fn header(name: &str, secret: Secret) -> Result<Self> {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| relay_error("upstream credential header name is invalid"))?;
-        if is_hop_by_hop(&name) || name == HOST || name == CONTENT_LENGTH {
+        if is_reserved_protocol_header(&name) {
             return Err(relay_error(
                 "upstream credential header name is not allowed",
             ));
@@ -468,10 +468,25 @@ fn endpoint_host_is_loopback(endpoint: &reqwest::Url) -> bool {
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host);
-    bare.eq_ignore_ascii_case("localhost")
+    is_localhost_name(bare)
         || bare
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+/// True for RFC 6761 §6.3 localhost names: `localhost`, `localhost.`,
+/// `<subdomain>.localhost`, and `<subdomain>.localhost.` (case-insensitive,
+/// rejecting empty labels such as `.localhost`, `a..localhost`, or
+/// `localhost..`).
+fn is_localhost_name(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.split('.').any(str::is_empty) {
+        return false;
+    }
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
 }
 
 fn parse_dialect(value: &str) -> Result<WireFormat> {
@@ -1376,9 +1391,11 @@ fn outbound_headers(
     inbound_dialect: WireFormat,
     target: &RelayTarget,
 ) -> Result<HeaderMap> {
+    let connection_scoped = connection_scoped_headers(inbound);
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
         if is_hop_by_hop(name)
+            || connection_scoped.contains(name)
             || name == HOST
             || name == CONTENT_LENGTH
             || (relay_auth_used && name == AUTHORIZATION)
@@ -1404,9 +1421,12 @@ fn outbound_headers(
 }
 
 fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<HeaderMap> {
+    let connection_scoped = connection_scoped_headers(inbound);
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
-        if is_permitted_routed_inbound_header(name, target.dialect) {
+        if !connection_scoped.contains(name)
+            && is_permitted_routed_inbound_header(name, target.dialect)
+        {
             outbound.append(name.clone(), value.clone());
         }
     }
@@ -1422,6 +1442,33 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<
     Ok(outbound)
 }
 
+/// Parse every header field name nominated in one or more `Connection` header
+/// values (RFC 9110 §7.6.1) so relays remove connection-scoped fields before
+/// forwarding a message.
+fn connection_scoped_headers(headers: &HeaderMap) -> HashSet<HeaderName> {
+    let mut scoped = HashSet::new();
+    for value in headers.get_all(CONNECTION) {
+        for token in value.as_bytes().split(|byte| *byte == b',') {
+            let start = token
+                .iter()
+                .position(|byte| !matches!(byte, b' ' | b'\t'))
+                .unwrap_or(token.len());
+            let end = token
+                .iter()
+                .rposition(|byte| !matches!(byte, b' ' | b'\t'))
+                .map_or(start, |index| index + 1);
+            let trimmed = &token[start..end];
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(trimmed) {
+                scoped.insert(name);
+            }
+        }
+    }
+    scoped
+}
+
 /// Strict allowlist of non-credential inbound headers forwarded in routed mode.
 ///
 /// Routed mode never forwards arbitrary inbound headers because upstream
@@ -1432,6 +1479,20 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<
 fn is_permitted_routed_inbound_header(name: &HeaderName, target_dialect: WireFormat) -> bool {
     name == ACCEPT
         || (target_dialect == WireFormat::AnthropicMessages && name == "anthropic-version")
+}
+
+/// Protocol and framing headers that must never be overwritten by a configured
+/// `RelayUpstreamAuth::Header` credential.
+fn is_reserved_protocol_header(name: &HeaderName) -> bool {
+    is_hop_by_hop(name)
+        || name == HOST
+        || name == CONTENT_LENGTH
+        || name == CONTENT_TYPE
+        || name == CONTENT_ENCODING
+        || name == ACCEPT
+        || name == ACCEPT_ENCODING
+        || name == EXPECT
+        || name == "anthropic-version"
 }
 
 struct LoopbackOnlyResolver;
@@ -1453,10 +1514,11 @@ fn resolve_loopback_host(
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host);
-    if bare.eq_ignore_ascii_case("localhost") {
-        // RFC 6761 §6.3: resolve `localhost` directly to loopback without
-        // querying system DNS or `/etc/hosts`, so plaintext HTTP or loopback
-        // upstreams can never be redirected off-host.
+    if is_localhost_name(bare) {
+        // RFC 6761 §6.3: resolve `localhost` and `.localhost` names directly
+        // to loopback without querying system DNS or `/etc/hosts`, so
+        // plaintext HTTP or loopback upstreams can never be redirected
+        // off-host.
         return Ok(vec![
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
@@ -1785,9 +1847,10 @@ fn take_sse_event(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
 }
 
 fn response_headers(upstream: &HeaderMap) -> HeaderMap {
+    let connection_scoped = connection_scoped_headers(upstream);
     let mut headers = HeaderMap::new();
     for (name, value) in upstream {
-        if !is_hop_by_hop(name) && name != CONTENT_LENGTH {
+        if !is_hop_by_hop(name) && !connection_scoped.contains(name) && name != CONTENT_LENGTH {
             headers.append(name.clone(), value.clone());
         }
     }
@@ -2596,14 +2659,34 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
         ];
-        assert_eq!(
-            resolve_loopback_host("localhost").expect("localhost"),
-            expected_localhost
-        );
-        assert_eq!(
-            resolve_loopback_host("LOCALHOST").expect("uppercase localhost"),
-            expected_localhost
-        );
+        for accepted in [
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "LOCALHOST.",
+            "api.localhost",
+            "a.b.localhost.",
+        ] {
+            assert_eq!(
+                resolve_loopback_host(accepted).expect(accepted),
+                expected_localhost
+            );
+            let http_url = reqwest::Url::parse(&format!("http://{accepted}:8080/")).expect("http");
+            let https_url =
+                reqwest::Url::parse(&format!("https://{accepted}:8443/")).expect("https");
+            assert!(
+                endpoint_host_is_loopback(&http_url),
+                "expected loopback for `{http_url}`"
+            );
+            assert!(
+                endpoint_host_is_loopback(&https_url),
+                "expected loopback for `{https_url}`"
+            );
+            assert!(
+                RelayTarget::new(http_url.as_str(), WireFormat::OpenAiChatCompletions).is_ok(),
+                "expected HTTP localhost allowed for `{http_url}`"
+            );
+        }
         assert_eq!(
             resolve_loopback_host("127.0.0.1").expect("v4 loopback"),
             vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
@@ -2614,8 +2697,11 @@ mod tests {
         );
         for rejected in [
             "example.com",
-            "localhost.",
-            "sub.localhost",
+            "localhost..",
+            ".localhost",
+            "a..localhost",
+            "notlocalhost",
+            "localhost.example.com",
             "203.0.113.5",
             "0.0.0.0",
             "2001:db8::1",
@@ -2624,7 +2710,102 @@ mod tests {
                 resolve_loopback_host(rejected).is_err(),
                 "must refuse non-loopback host `{rejected}`"
             );
+            if let Ok(url) = reqwest::Url::parse(&format!("https://{rejected}:8443/")) {
+                assert!(
+                    !endpoint_host_is_loopback(&url),
+                    "must not classify `{url}` as loopback"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn upstream_auth_header_rejects_reserved_protocol_headers() {
+        for forbidden in [
+            "content-type",
+            "Content-Type",
+            "content-encoding",
+            "content-length",
+            "host",
+            "accept",
+            "accept-encoding",
+            "expect",
+            "anthropic-version",
+            "connection",
+            "transfer-encoding",
+        ] {
+            assert!(
+                RelayUpstreamAuth::header(forbidden, Secret::new(b"FAKE-token".to_vec())).is_err(),
+                "must reject reserved header `{forbidden}`"
+            );
+        }
+        for allowed in [
+            "api-key",
+            "x-api-key",
+            "x-goog-api-key",
+            "ocp-apim-subscription-key",
+        ] {
+            assert!(
+                RelayUpstreamAuth::header(allowed, Secret::new(b"FAKE-token".to_vec())).is_ok(),
+                "must allow credential header `{allowed}`"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_scoped_headers_are_stripped_before_relay_defaults() {
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            CONNECTION,
+            HeaderValue::from_static("Accept, Anthropic-Version"),
+        );
+        inbound.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        inbound.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2024-01-01"),
+        );
+        let anthropic_target =
+            RelayTarget::new("http://127.0.0.1:8080/", WireFormat::AnthropicMessages)
+                .expect("anthropic target")
+                .with_auth(
+                    RelayUpstreamAuth::header(
+                        "x-api-key",
+                        Secret::new(b"FAKE-target-anthropic-key".to_vec()),
+                    )
+                    .expect("header auth"),
+                )
+                .expect("with auth");
+
+        let out = routed_outbound_headers(&inbound, &anthropic_target).expect("routed headers");
+        assert!(
+            out.get(ACCEPT).is_none(),
+            "connection-scoped Accept must be stripped: {out:?}"
+        );
+        assert_eq!(
+            out.get("anthropic-version").and_then(|v| v.to_str().ok()),
+            Some(ANTHROPIC_VERSION),
+            "connection-scoped anthropic-version must be replaced by relay default"
+        );
+        assert_eq!(
+            out.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        let mut upstream_resp = HeaderMap::new();
+        upstream_resp.insert(CONNECTION, HeaderValue::from_static("x-hop-only"));
+        upstream_resp.insert(
+            HeaderName::from_static("x-hop-only"),
+            HeaderValue::from_static("drop-me"),
+        );
+        upstream_resp.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let forwarded_resp = response_headers(&upstream_resp);
+        assert!(forwarded_resp.get("x-hop-only").is_none());
+        assert_eq!(
+            forwarded_resp
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
     }
 
     #[tokio::test]
