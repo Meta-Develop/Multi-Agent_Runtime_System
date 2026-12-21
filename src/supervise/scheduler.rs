@@ -2103,25 +2103,13 @@ where
     I: Iterator<Item = usize> + Clone,
 {
     for candidate in pending.iter().copied() {
-        if assignment_admission_state(candidate, assignment_schedule, indexed_outcomes)?
-            != AssignmentAdmissionState::Ready
+        if assignment_admission_state_with_revisions(
+            candidate,
+            assignment_schedule,
+            indexed_outcomes,
+            plan_revisions,
+        )? != AssignmentAdmissionState::Ready
         {
-            continue;
-        }
-        let candidate_id = plan.assignments[candidate].id.as_str();
-        let revision_prereqs_met = plan_revisions
-            .iter()
-            .flat_map(|rev| rev.added_dependency_edges.iter())
-            .filter(|(dep, _)| dep == candidate_id)
-            .all(|(_, prereq_id)| {
-                plan.assignments
-                    .iter()
-                    .position(|a| a.id == *prereq_id)
-                    .and_then(|idx| indexed_outcomes.get(idx))
-                    .and_then(|slot| slot.as_ref())
-                    .is_some_and(assignment_outcome_succeeded)
-            });
-        if !revision_prereqs_met {
             continue;
         }
         if active_indices.clone().all(|active_index| {
@@ -2224,6 +2212,7 @@ fn suppress_failed_schedule_descendants(
         &mut progress.indexed_outcomes,
         context.plan,
         context.assignment_schedule,
+        &progress.plan_revisions,
         context.budget_ledger,
         |assignment, parent_assignment_id| {
             record_shared_orchestration_event(
@@ -2247,12 +2236,19 @@ fn suppress_failed_descendants_and_retire_dispatch_owners(
     outcomes: &mut [Option<AssignmentExecutionOutcome>],
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
+    plan_revisions: &[super::dynamic_replan::PlanRevision],
     ledger: &RunBudgetLedger,
     record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
     let pending_before_suppress = pending.clone();
-    let mut result =
-        suppress_failed_descendants(pending, outcomes, plan, schedule, record_suppression);
+    let mut result = suppress_failed_descendants_with_revisions(
+        pending,
+        outcomes,
+        plan,
+        schedule,
+        plan_revisions,
+        record_suppression,
+    );
     for &suppressed_index in pending_before_suppress.difference(pending) {
         let retirement =
             ledger.retire_planned_dispatch_owner(&plan.assignments[suppressed_index].id);
@@ -4385,6 +4381,12 @@ fn build_supervisor_final_report(
         } else if field_guide_mutation_failed {
             "field-guide mutation or strict journal provenance did not complete; planned evidence may require manual reconciliation"
                 .to_string()
+        } else if !unresolved_escalations.is_empty() {
+            format!(
+                "run-scoped closure blocked by {} unresolved escalation proposal(s) ({})",
+                unresolved_escalations.len(),
+                unresolved_escalations.join(", ")
+            )
         } else {
             "one or more child or worker reports failed, were rejected, or were missing".to_string()
         },
@@ -4416,6 +4418,9 @@ fn build_supervisor_final_report(
             BREAKER_RECOVERY_GUIDANCE.to_string()
         } else if field_guide_mutation_failed {
             "inspect strict field-guide planned/committed journal evidence and authenticated state before any manual retry"
+                .to_string()
+        } else if !unresolved_escalations.is_empty() {
+            "inspect unresolved escalation_records and resolve, reject, or replan every pending or awaiting-human proposal before closing the run"
                 .to_string()
         } else {
             "inspect run reports and rerun failed child scopes after correcting the issue"
@@ -16295,6 +16300,147 @@ mod run_scoped_replan_scheduler_tests {
             collected.escalation_ledger.unresolved_proposal_ids(),
             vec!["esc-from-attempt-1"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_plan_revision_prerequisite_suppresses_dependents_transitively_without_deadlock(
+    ) -> Result<()> {
+        let mut plan: SupervisorPlan = serde_json::from_value(serde_json::json!({
+            "task": "Run-scoped revision suppression test",
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "task": "Initial domain",
+                    "assigned_paths": ["src/auth/token.rs"]
+                }
+            ]
+        }))?;
+        let mut schedule = vec![AssignmentScheduleEntry {
+            assignment_id: "o1-initial".to_string(),
+            parent_assignment_id: None,
+            depth: 1,
+            flattened_index: 0,
+        }];
+        let mut progress = SchedulerProgress::new(1, 2);
+        let mut pending: BTreeSet<usize> = [0].into_iter().collect();
+
+        let mut controller = DynamicO1ExpansionController::new(
+            DynamicO1ExpansionPolicy {
+                max_replan_rounds: 3,
+                autonomous_within_budget: true,
+            },
+            4,
+            2,
+            &plan.assignments,
+        )?;
+        let mut ledger = RunEscalationLedger::new();
+        ledger.submit(EscalationProposal {
+            proposal_id: "esc-1".to_string(),
+            origin_assignment_id: "o1-initial".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::NewDomainNeeded,
+            summary: "Add security department".to_string(),
+            evidence: vec!["src/auth/token.rs".to_string()],
+            suggested_paths: vec![PathBuf::from("src/auth")],
+            blocking: true,
+        })?;
+        let admission1 = controller.admit_o1_expansion(
+            AgentRole::Supervisor,
+            vec!["esc-1".to_string()],
+            vec![minimal_assignment("o1-security", &["src/auth"])],
+            "Add overlapping security O1".to_string(),
+            &mut ledger,
+            true,
+            None,
+        )?;
+        apply_admitted_o1_plan_revision(
+            &mut plan,
+            &mut schedule,
+            &mut progress,
+            &mut pending,
+            admission1,
+        )?;
+        ledger.submit(EscalationProposal {
+            proposal_id: "esc-2".to_string(),
+            origin_assignment_id: "o1-security".to_string(),
+            origin_role: AgentRole::Worker,
+            kind: EscalationProposalKind::ScopeExpansion,
+            summary: "Add follow-up audit department".to_string(),
+            evidence: vec!["src/auth/audit.rs".to_string()],
+            suggested_paths: vec![PathBuf::from("src/auth/audit.rs")],
+            blocking: true,
+        })?;
+        let admission2 = controller.admit_o1_expansion(
+            AgentRole::Supervisor,
+            vec!["esc-2".to_string()],
+            vec![minimal_assignment("o1-audit", &["src/auth/audit.rs"])],
+            "Add transitive overlapping O1".to_string(),
+            &mut ledger,
+            true,
+            None,
+        )?;
+        apply_admitted_o1_plan_revision(
+            &mut plan,
+            &mut schedule,
+            &mut progress,
+            &mut pending,
+            admission2,
+        )?;
+
+        // Fail `o1-initial` and remove it from pending.
+        pending.remove(&0);
+        let mut failed_initial = succeeded_outcome("o1-initial");
+        failed_initial.assignment_failed = true;
+        progress.indexed_outcomes[0] = Some(failed_initial);
+
+        let mut suppressed_pairs = Vec::new();
+        suppress_failed_descendants_with_revisions(
+            &mut pending,
+            &mut progress.indexed_outcomes,
+            &plan,
+            &schedule,
+            &progress.plan_revisions,
+            |assignment, prereq| {
+                suppressed_pairs.push((assignment.id.clone(), prereq.to_string()));
+                Ok(())
+            },
+        )?;
+        assert!(
+            pending.is_empty(),
+            "all revision-blocked dependents must be suppressed rather than left pending to deadlock"
+        );
+        assert_eq!(
+            suppressed_pairs,
+            vec![
+                ("o1-security".to_string(), "o1-initial".to_string()),
+                ("o1-audit".to_string(), "o1-security".to_string()),
+            ]
+        );
+        assert!(progress.indexed_outcomes[1]
+            .as_ref()
+            .is_some_and(|o| o.assignment_failed));
+        assert!(progress.indexed_outcomes[2]
+            .as_ref()
+            .is_some_and(|o| o.assignment_failed));
+
+        // Dangling revision prerequisite must fail closed with an error.
+        let dangling_revisions = vec![crate::supervise::dynamic_replan::PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-1".to_string()],
+            added_o1_assignment_ids: vec!["o1-security".to_string()],
+            added_dependency_edges: vec![("o1-security".to_string(), "o1-missing".to_string())],
+            rationale: "dangling edge".to_string(),
+        }];
+        let err = assignment_admission_state_with_revisions(
+            1,
+            &schedule,
+            &progress.indexed_outcomes,
+            &dangling_revisions,
+        )
+        .expect_err("missing plan-revision prerequisite must fail closed");
+        assert!(format!("{err:#}").contains("missing plan-revision prerequisite"));
         Ok(())
     }
 }
