@@ -620,6 +620,53 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
     assert!(ws_allowed.status.success(), "{ws_allowed:?}");
     assert_clean(&ws_allowed, &sandbox);
 
+    // When `<cwd>/.gemini/settings.json` is itself a symlink pointing outside
+    // `.gemini/`, both the symlink path and its external target are refused,
+    // while unrelated documents in `<cwd>` still succeed.
+    #[cfg(unix)]
+    {
+        let symlink_ws = sandbox.home.path().join("workspace-symlinked-gemini");
+        let symlink_ws_gemini = symlink_ws.join(".gemini");
+        std::fs::create_dir_all(&symlink_ws_gemini).expect("mkdir");
+        let external_settings = sandbox.file(
+            "external-workspace-gemini-settings.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let ws_settings_link = symlink_ws_gemini.join("settings.json");
+        std::os::unix::fs::symlink(&external_settings, &ws_settings_link).expect("symlink");
+        let sibling_rules = symlink_ws.join("sibling-rules.json");
+        std::fs::write(&sibling_rules, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+
+        for (label, target) in [
+            ("ws-gemini-symlink-path", &ws_settings_link),
+            ("ws-gemini-symlink-target", &external_settings),
+        ] {
+            let mut cmd = sandbox.command(&[
+                "--check-config",
+                "--route-rules",
+                target.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ]);
+            cmd.current_dir(&symlink_ws);
+            let output = cmd.output().expect("run cam-relay");
+            assert_failure_for(&output, 1, FORBIDDEN_DOC_ERR, label);
+            assert_clean(&output, &sandbox);
+        }
+
+        let mut cmd_sibling = sandbox.command(&[
+            "--check-config",
+            "--route-rules",
+            sibling_rules.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ]);
+        cmd_sibling.current_dir(&symlink_ws);
+        let sibling = cmd_sibling.output().expect("run cam-relay");
+        assert!(sibling.status.success(), "{sibling:?}");
+        assert_clean(&sibling, &sandbox);
+    }
+
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
     // directories cleanly inside the sandbox.
     #[cfg(unix)]

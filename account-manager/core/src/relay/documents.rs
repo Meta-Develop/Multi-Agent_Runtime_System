@@ -457,6 +457,13 @@ fn is_forbidden_document_path(canonical: &Path) -> bool {
     matches_any_forbidden_root(canonical, roots)
 }
 
+fn push_dir_and_files(roots: &mut Vec<PathBuf>, dir: PathBuf, files: &[&str]) {
+    for file in files {
+        roots.push(dir.join(file));
+    }
+    roots.push(dir);
+}
+
 fn forbidden_document_roots_with(
     data_dir: Option<&Path>,
     home_dir: Option<&Path>,
@@ -464,6 +471,18 @@ fn forbidden_document_roots_with(
     cwd: Option<&Path>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
+    const CODEX_FILES: &[&str] = &["auth.json", "config.toml"];
+    const CLAUDE_FILES: &[&str] = &[".credentials.json", "settings.json"];
+    const GROK_FILES: &[&str] = &["auth.json", "config.toml"];
+    const GEMINI_FILES: &[&str] = &[
+        "settings.json",
+        "oauth_creds.json",
+        "google_accounts.json",
+        "projects.json",
+    ];
+    const CURSOR_FILES: &[&str] = &["auth.json", "cli-config.json"];
+    const COPILOT_FILES: &[&str] = &["config.json", "settings.json", "providers.json"];
+
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(data_dir) = data_dir {
         roots.push(data_dir.join("accounts"));
@@ -473,31 +492,36 @@ fn forbidden_document_roots_with(
         roots.push(data_dir.join("claude-code"));
     }
     if let Some(home) = home_dir {
-        for name in [
-            ".codex",
-            ".claude",
-            ".claude.json",
-            ".grok",
-            ".gemini",
-            ".cursor",
-            ".copilot",
-        ] {
-            roots.push(home.join(name));
-        }
-        roots.push(home.join(".config").join("cursor"));
+        push_dir_and_files(&mut roots, home.join(".codex"), CODEX_FILES);
+        push_dir_and_files(&mut roots, home.join(".claude"), CLAUDE_FILES);
+        roots.push(home.join(".claude.json"));
+        push_dir_and_files(&mut roots, home.join(".grok"), GROK_FILES);
+        push_dir_and_files(&mut roots, home.join(".gemini"), GEMINI_FILES);
+        push_dir_and_files(&mut roots, home.join(".cursor"), CURSOR_FILES);
+        push_dir_and_files(&mut roots, home.join(".copilot"), COPILOT_FILES);
+        push_dir_and_files(
+            &mut roots,
+            home.join(".config").join("cursor"),
+            CURSOR_FILES,
+        );
     }
     if let Some(config) = config_dir {
-        roots.push(config.join("cursor"));
+        push_dir_and_files(&mut roots, config.join("cursor"), CURSOR_FILES);
     }
-    for env_name in [
-        "CLAUDE_CONFIG_DIR",
-        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-        "GROK_HOME",
-        "GROK_AUTH_PATH",
-        "CURSOR_CONFIG_DIR",
-        "COPILOT_HOME",
-        "COPILOT_PROVIDERS_CONFIG",
+    for (env_name, files) in [
+        ("CLAUDE_CONFIG_DIR", CLAUDE_FILES),
+        ("CLAUDE_SECURESTORAGE_CONFIG_DIR", CLAUDE_FILES),
+        ("GROK_HOME", GROK_FILES),
+        ("CURSOR_CONFIG_DIR", CURSOR_FILES),
+        ("COPILOT_HOME", COPILOT_FILES),
     ] {
+        if let Some(value) = env_lookup(env_name) {
+            if !value.is_empty() {
+                push_dir_and_files(&mut roots, PathBuf::from(value), files);
+            }
+        }
+    }
+    for env_name in ["GROK_AUTH_PATH", "COPILOT_PROVIDERS_CONFIG"] {
         if let Some(value) = env_lookup(env_name) {
             if !value.is_empty() {
                 roots.push(PathBuf::from(value));
@@ -513,25 +537,33 @@ fn forbidden_document_roots_with(
             roots.push(base_cwd.join("auth.json"));
             roots.push(base_cwd.join("config.toml"));
         } else {
-            roots.push(PathBuf::from(value));
+            push_dir_and_files(&mut roots, PathBuf::from(value), CODEX_FILES);
         }
     }
     if let Some(value) = env_lookup("XDG_CONFIG_HOME") {
         if !value.is_empty() {
-            roots.push(PathBuf::from(value).join("cursor"));
+            push_dir_and_files(
+                &mut roots,
+                PathBuf::from(value).join("cursor"),
+                CURSOR_FILES,
+            );
         }
     }
     // `GEMINI_CLI_HOME` relocates the parent home of `.gemini/`, not `.gemini/` itself.
     if let Some(value) = env_lookup("GEMINI_CLI_HOME") {
         if !value.is_empty() {
-            roots.push(PathBuf::from(value).join(".gemini"));
+            push_dir_and_files(
+                &mut roots,
+                PathBuf::from(value).join(".gemini"),
+                GEMINI_FILES,
+            );
         }
     }
-    // Protect Gemini CLI workspace settings (`<cwd>/.gemini/settings.json`)
-    // alongside user and system settings without blocking unrelated documents
-    // in `cwd`.
+    // Protect Gemini CLI workspace settings (`<cwd>/.gemini/settings.json`),
+    // including when `settings.json` is itself a symlink pointing outside
+    // `.gemini/`, without blocking unrelated documents in `cwd`.
     if let Some(cwd) = cwd {
-        roots.push(cwd.join(".gemini"));
+        push_dir_and_files(&mut roots, cwd.join(".gemini"), &["settings.json"]);
     }
     // Reuse Gemini CLI's canonical system-settings resolution so platform
     // defaults, explicit overrides, and derived sibling `system-defaults.json`
@@ -830,6 +862,44 @@ mod tests {
             &fs::canonicalize(&cwd_rules).expect("canonicalize"),
             default_roots,
         ));
+
+        #[cfg(unix)]
+        {
+            let symlinked_ws = dir.path().join("symlinked-ws");
+            let symlinked_ws_gemini = symlinked_ws.join(".gemini");
+            fs::create_dir_all(&symlinked_ws_gemini).expect("mkdir");
+            let external_target = write(
+                dir.path(),
+                "external-gemini-settings.json",
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let ws_sibling = write(
+                &symlinked_ws,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let ws_settings_link = symlinked_ws_gemini.join("settings.json");
+            std::os::unix::fs::symlink(&external_target, &ws_settings_link).expect("symlink");
+            let ws_roots = forbidden_document_roots_with(
+                Some(&data_dir),
+                Some(&home_dir),
+                Some(&config_dir),
+                Some(&symlinked_ws),
+                |_| None,
+            );
+            assert!(matches_any_forbidden_root(
+                &fs::canonicalize(&ws_settings_link).expect("canonicalize"),
+                ws_roots.clone(),
+            ));
+            assert!(matches_any_forbidden_root(
+                &fs::canonicalize(&external_target).expect("canonicalize"),
+                ws_roots.clone(),
+            ));
+            assert!(!matches_any_forbidden_root(
+                &fs::canonicalize(&ws_sibling).expect("canonicalize"),
+                ws_roots,
+            ));
+        }
         let empty_codex_roots = forbidden_document_roots_with(
             Some(&data_dir),
             Some(&home_dir),
