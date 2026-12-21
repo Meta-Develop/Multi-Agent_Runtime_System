@@ -903,6 +903,62 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
         );
         assert_failure_for(&refused, 1, FORBIDDEN_DOC_ERR, "win-junction-dotdot");
         assert_clean(&refused, &sandbox);
+
+        // Traverse directly through the NTFS junction into `protected-claude\sub`
+        // (without `..`) so the junction expansion branch is exercised end-to-end.
+        let sub_rules = protected_sub.join("rules.json");
+        std::fs::write(&sub_rules, r#"{"schemaVersion":1,"rules":[]}"#).expect("write sub");
+        let through_junction = junction_to_protected.join("rules.json");
+        let junction_refused = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                through_junction.to_str().expect("utf8"),
+                "--relay-settings",
+                settings_arg,
+            ],
+            &[(
+                "CLAUDE_CONFIG_DIR",
+                protected_claude.to_str().expect("utf8"),
+            )],
+        );
+        assert_failure_for(
+            &junction_refused,
+            1,
+            FORBIDDEN_DOC_ERR,
+            "win-junction-direct",
+        );
+        assert_clean(&junction_refused, &sandbox);
+    }
+
+    // Trailing slash on a regular file (and `<file>/..` on POSIX) must fail
+    // rather than silently opening the regular file.
+    #[cfg(unix)]
+    {
+        let trailing_slash = format!("{}/", cwd_rules.to_str().expect("utf8"));
+        let through_file = cwd_rules.join("..").join("cwd-rules.json");
+        for (label, arg) in [
+            ("trailing-slash-file", trailing_slash.as_str()),
+            ("dotdot-through-file", through_file.to_str().expect("utf8")),
+        ] {
+            let output = sandbox.run(
+                &[
+                    "--check-config",
+                    "--route-rules",
+                    arg,
+                    "--relay-settings",
+                    settings_arg,
+                ],
+                &[],
+            );
+            assert_failure_for(
+                &output,
+                1,
+                "cam-relay: configuration for `router` could not be read: the file could not be read\n",
+                label,
+            );
+            assert_clean(&output, &sandbox);
+        }
     }
 
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data

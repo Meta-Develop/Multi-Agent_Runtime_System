@@ -429,6 +429,21 @@ enum OwnedComponent {
     RootDir,
     ParentDir,
     Normal(OsString),
+    RequireDir,
+}
+
+fn has_trailing_dir_indicator(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes == b"." {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if bytes.ends_with(b"\\") || bytes.ends_with(b"\\.") {
+            return true;
+        }
+    }
+    false
 }
 
 fn owned_components(path: &Path) -> Vec<OwnedComponent> {
@@ -444,6 +459,9 @@ fn owned_components(path: &Path) -> Vec<OwnedComponent> {
             Component::Normal(part) => out.push(OwnedComponent::Normal(part.into())),
         }
     }
+    if has_trailing_dir_indicator(path) {
+        out.push(OwnedComponent::RequireDir);
+    }
     out
 }
 
@@ -453,52 +471,70 @@ fn is_windows_verbatim_path(path: &Path) -> bool {
 }
 
 /// Apply Win32 non-verbatim relative-component evaluation (`GetFullPathNameW`
-/// semantics): `.` and `..` are collapsed lexically before filesystem lookup
-/// unless the path uses a verbatim (`\\?\` or `\\.\`) prefix.
+/// semantics) to an already-rooted path: `.` and `..` are collapsed lexically
+/// before filesystem lookup unless the path uses a verbatim (`\\?\` or `\\.\`)
+/// prefix. Drive-relative paths are resolved natively by `std::path::absolute`
+/// before reaching this helper on Windows; unrooted `..` segments are preserved.
 fn normalize_lexical_parent_components(path: &Path) -> Vec<OwnedComponent> {
     if is_windows_verbatim_path(path) {
         return owned_components(path);
     }
+    let trailing_dir = has_trailing_dir_indicator(path);
     let mut out: Vec<OwnedComponent> = Vec::new();
     for component in owned_components(path) {
         match component {
+            OwnedComponent::RequireDir => {}
             OwnedComponent::ParentDir => {
                 if matches!(out.last(), Some(OwnedComponent::Normal(_))) {
                     out.pop();
-                } else if !matches!(
-                    out.last(),
-                    Some(OwnedComponent::RootDir | OwnedComponent::Prefix(_))
-                ) {
+                } else if !matches!(out.last(), Some(OwnedComponent::RootDir)) {
                     out.push(OwnedComponent::ParentDir);
                 }
             }
             other => out.push(other),
         }
     }
+    if trailing_dir {
+        out.push(OwnedComponent::RequireDir);
+    }
     out
 }
 
 fn resolve_document_path(path: &Path, provider: &str) -> Result<Option<PathBuf>> {
-    let cwd = std::env::current_dir().ok();
     let resolved_roots = resolve_forbidden_roots(forbidden_document_roots());
-    resolve_document_path_with(
-        path,
-        cwd.as_deref(),
-        &resolved_roots,
-        cfg!(windows),
-        provider,
-    )
+    #[cfg(windows)]
+    {
+        // Use native Win32 `GetFullPathNameW` (`std::path::absolute`) so
+        // drive-relative paths (`C:..\rules.json`), rooted paths, and ordinary
+        // non-verbatim `..` segments match the OS loader exactly.
+        let trailing_dir = has_trailing_dir_indicator(path);
+        let mut absolute = std::path::absolute(path)
+            .map_err(|_| read_error(provider, "the file could not be read"))?;
+        if trailing_dir && !has_trailing_dir_indicator(&absolute) {
+            let mut raw = absolute.into_os_string();
+            raw.push("\\");
+            absolute = PathBuf::from(raw);
+        }
+        resolve_document_path_with(&absolute, None, &resolved_roots, true, provider)
+    }
+    #[cfg(not(windows))]
+    {
+        let cwd = std::env::current_dir().ok();
+        resolve_document_path_with(path, cwd.as_deref(), &resolved_roots, false, provider)
+    }
 }
 
 /// Resolve `path` one component and one symlink hop at a time, checking every
 /// traversed directory, every intermediate symlink expansion hop, and the final
-/// canonical target against `resolved_roots`.
+/// canonical target against `resolved_roots`, while preserving OS directory
+/// requirements on trailing separators and `..` segments.
 ///
 /// The exact same resolved path is used for opening and post-open verification,
 /// so validation and file opening never diverge. When `lexical_parent_collapse`
 /// is true (Windows), ordinary non-verbatim `..` segments are normalized
 /// lexically before lookup to match Win32 path normalization; when false
-/// (POSIX), symlinks are expanded before stepping to `..`.
+/// (POSIX), symlinks are expanded before stepping to `..` and non-directory
+/// intermediate segments fail with a read error.
 fn resolve_document_path_with(
     path: &Path,
     cwd: Option<&Path>,
@@ -526,11 +562,32 @@ fn resolve_document_path_with(
         match component {
             OwnedComponent::Prefix(prefix) => current.push(prefix),
             OwnedComponent::RootDir => current.push(Component::RootDir.as_os_str()),
+            OwnedComponent::RequireDir => {
+                if current.as_os_str().is_empty() {
+                    return Err(read_error(provider, "the path is not a regular file"));
+                }
+                let metadata = match fs::metadata(&current) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(_) => return Err(read_error(provider, "the file could not be read")),
+                };
+                if !metadata.is_dir() {
+                    return Err(read_error(provider, "the file could not be read"));
+                }
+            }
             OwnedComponent::ParentDir => {
                 if path_matches_resolved_roots(&current, resolved_roots) {
                     return Err(forbidden_path_error(provider));
                 }
                 if !current.as_os_str().is_empty() {
+                    let metadata = match fs::metadata(&current) {
+                        Ok(metadata) => metadata,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                        Err(_) => return Err(read_error(provider, "the file could not be read")),
+                    };
+                    if !metadata.is_dir() {
+                        return Err(read_error(provider, "the file could not be read"));
+                    }
                     current.pop();
                 }
                 if path_matches_resolved_roots(&current, resolved_roots) {
@@ -578,6 +635,9 @@ fn resolve_document_path_with(
                         queue.push_front(item);
                     }
                     continue;
+                }
+                if !queue.is_empty() && !metadata.is_dir() {
+                    return Err(read_error(provider, "the file could not be read"));
                 }
                 if let Ok(canonical_step) = fs::canonicalize(&current) {
                     current = canonical_step;
@@ -1426,6 +1486,23 @@ mod tests {
                 "router"
             )
             .is_err());
+
+            // Traverse directly through the NTFS directory junction without `..`
+            // so `read_link_target` expands the junction into `protected-vendor\sub`.
+            let _protected_sub_rules = write(
+                &protected_sub,
+                ROUTE_RULES_FILE,
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let through_junction = junction_to_protected.join(ROUTE_RULES_FILE);
+            assert!(resolve_document_path_with(
+                &through_junction,
+                Some(dir.path()),
+                &win_roots,
+                true,
+                "router"
+            )
+            .is_err());
         }
         let empty_codex_roots = forbidden_document_roots_with(
             Some(&data_dir),
@@ -1535,5 +1612,24 @@ mod tests {
             error,
             "configuration for `router` could not be read: the file could not be read"
         );
+    }
+
+    #[test]
+    fn trailing_separator_and_non_directory_parent_traversal_are_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rules = write(
+            dir.path(),
+            ROUTE_RULES_FILE,
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        let trailing_slash = PathBuf::from(format!("{}/", rules.display()));
+        let trailing_dot = rules.join(".");
+        let through_file = rules.join("..").join(ROUTE_RULES_FILE);
+        assert!(require_route_rules(&trailing_slash).is_err());
+        assert!(require_route_rules(&trailing_dot).is_err());
+        #[cfg(not(windows))]
+        assert!(require_route_rules(&through_file).is_err());
+        #[cfg(windows)]
+        let _ = through_file;
     }
 }
