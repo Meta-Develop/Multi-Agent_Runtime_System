@@ -15390,12 +15390,25 @@ mod decomposition_tests {
                 "secondary Codex still requires its authenticated catalog"
             );
             for role in [AgentRole::Worker, AgentRole::Auditor] {
+                let authorized = budget_policy
+                    .initial_selector_decisions
+                    .iter()
+                    .find(|decision| decision.role == role)
+                    .and_then(|decision| decision.provenance.choice.as_ref())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "missing authorized Codex choice for role '{}'",
+                            role.as_str()
+                        )
+                    })?;
+                assert_eq!(authorized.candidate.runtime, "codex");
+                assert_eq!(authorized.candidate.model, "gpt-6.1-sol");
                 budget_policy.set_selector_binding_for_test(
                     role,
                     SupervisorRuntime::Codex,
                     RoleModelSelection {
-                        model: Some("gpt-6.1-sol".into()),
-                        reasoning_effort: Some("xhigh".into()),
+                        model: Some(authorized.candidate.model.clone()),
+                        reasoning_effort: Some(authorized.candidate.effort.as_str().to_string()),
                         unavailable_model_fallback: UnavailableModelFallback::FailClosed,
                     },
                 );
