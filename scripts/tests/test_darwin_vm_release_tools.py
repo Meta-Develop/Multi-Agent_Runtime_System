@@ -33,14 +33,20 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
         self.assertIn("lazy_itable_init=0", text)
         self.assertIn("lazy_journal_init=0", text)
         self.assertIn('-U "$rootfs_uuid"', text)
+        self.assertIn("debugfs -w -f", text)
+        self.assertIn("osd2.linux2.l_i_uid_high 0", text)
+        self.assertIn("osd2.linux2.l_i_gid_high 0", text)
 
     @unittest.skipIf(os.name != "posix", "POSIX descriptor checks require Unix")
-    @unittest.skipIf(shutil.which("mkfs.ext4") is None, "mkfs.ext4 not available on host")
+    @unittest.skipIf(
+        shutil.which("mkfs.ext4") is None or shutil.which("debugfs") is None,
+        "mkfs.ext4 or debugfs not available on host",
+    )
     def test_mkfs_ext4_with_pinned_flags_is_byte_identical_across_runs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            fs_uuid = "11111111-2222-5333-8444-555555555555"
-            seed_uuid = "66666666-7777-5888-8999-aaaaaaaaaaaa"
+            fs_uuid = "11111111-2222-8333-8444-555555555555"
+            seed_uuid = "66666666-7777-8888-8999-aaaaaaaaaaaa"
             digests = []
             for idx in range(2):
                 stage = root / f"stage-{idx}"
@@ -76,6 +82,41 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
                         str(img),
                     ],
                     env=env,
+                    check=True,
+                )
+                # Simulate a different high-UID builder (e.g., Nix auto-allocate-uids) on run 1.
+                if idx == 1:
+                    subprocess.run(
+                        [
+                            "debugfs",
+                            "-w",
+                            "-R",
+                            "set_inode_field /etc/hello.txt uid 900000001",
+                            str(img),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        check=True,
+                    )
+                cmds = root / f"norm-{idx}.debugfs"
+                cmds.write_text(
+                    "\n".join(
+                        f'set_inode_field "{p}" {field} 0'
+                        for p in ("/", "/lost+found", "/etc", "/etc/hello.txt")
+                        for field in (
+                            "uid",
+                            "gid",
+                            "osd2.linux2.l_i_uid_high",
+                            "osd2.linux2.l_i_gid_high",
+                        )
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["debugfs", "-w", "-f", str(cmds), str(img)],
+                    env=env,
+                    capture_output=True,
                     check=True,
                 )
                 digests.append(_sha256_bytes(img.read_bytes()))
@@ -212,6 +253,17 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
             self.assertIn("owner-only", bad_mode.stderr)
             os.chmod(key_file, 0o600)
 
+            # Planted hashlib.py in CWD + PYTHONPATH + PYTHON_BIN override must all be ignored (-I).
+            poison_cwd = base / "poison-cwd"
+            poison_cwd.mkdir(mode=0o755)
+            (poison_cwd / "hashlib.py").write_text(
+                'raise RuntimeError("poison hashlib imported!")\n',
+                encoding="utf-8",
+            )
+            poison_env = os.environ.copy()
+            poison_env["PYTHONPATH"] = str(poison_cwd)
+            poison_env["PYTHON_BIN"] = "/nonexistent/evil-python"
+
             # Sign and atomically publish current-generation selector.
             ok = subprocess.run(
                 [
@@ -229,6 +281,8 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
                     "--emit-trust-root",
                     str(trust_out),
                 ],
+                cwd=str(poison_cwd),
+                env=poison_env,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -296,6 +350,42 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
             )
             self.assertNotEqual(tampered.returncode, 0)
             self.assertIn("mismatch", tampered.stderr)
+
+            # Unknown keys and explicit null optional fields are rejected before signing so
+            # Python canonical bytes never diverge from Rust struct re-serialization.
+            for label, mutator in [
+                ("unknown_key", lambda m: m.__setitem__("unexpected_field", 1)),
+                ("explicit_null", lambda m: m["helper"].__setitem__("team_id", None)),
+            ]:
+                bad_base = base / f"bad-{label}"
+                bad_base.mkdir(mode=0o755)
+                b_root, b_sha, b_key = self._create_generation_fixture(bad_base)
+                u_path = b_root / "generations" / b_sha / "darwin-vm-manifest.unsigned.json"
+                doc = json.loads(u_path.read_text(encoding="utf-8"))
+                mutator(doc)
+                new_bytes = _canonical(doc)
+                new_sha = _sha256_bytes(new_bytes)
+                new_gen = b_root / "generations" / new_sha
+                (b_root / "generations" / b_sha).rename(new_gen)
+                (new_gen / "darwin-vm-manifest.unsigned.json").write_bytes(new_bytes + b"\n")
+                (new_gen / "manifest.sha256").write_text(f"{new_sha}\n", encoding="utf-8")
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(SIGN_SCRIPT),
+                        "--install-root",
+                        str(b_root),
+                        "--generation",
+                        new_sha,
+                        "--key-id",
+                        "manifest-test-v1",
+                        "--signing-key-file",
+                        str(b_key),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, label)
 
 
 if __name__ == "__main__":

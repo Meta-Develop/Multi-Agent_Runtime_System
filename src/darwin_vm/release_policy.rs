@@ -2,6 +2,7 @@
 //! floor (`plan-v6.md` §1 & §8 5v-e).
 
 use crate::build_identity::{ExecutableBuildIdentity, SourceState};
+use crate::darwin_vm::manifest::read_relative_bounded_under_root;
 use crate::darwin_vm::permit::{QualificationOutcome, VerifiedQualificationReceipt};
 use crate::darwin_vm::{
     canonical_json_bytes, validate_cdhash_hex, validate_git_revision_hex, validate_non_empty_token,
@@ -13,6 +14,14 @@ use crate::darwin_vm::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Persisted high-water signed revocation watermark filename preventing rollback
+/// if a transient `revocation.json` is removed or replaced with an older signed file.
+pub const DARWIN_VM_REVOCATION_FLOOR_STATE_FILE: &str = "revocation-floor.json";
+const MAX_REVOCATION_STATE_BYTES: u64 = 64 * 1024;
 
 /// Offline-signed detached production policy binding one exact qualified tuple.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +227,192 @@ impl SignedPolicyRevocationV1 {
             current_floor
         );
         Ok(effective)
+    }
+}
+
+/// Protected local high-water store for verified [`SignedPolicyRevocationV1`]
+/// watermarks, preventing policy rollback even if a transient `revocation.json`
+/// is deleted or replaced with an older validly signed revocation.
+#[derive(Clone, Debug)]
+pub struct MonotonicRevocationFloorStore {
+    state_dir: PathBuf,
+    require_root_owned: bool,
+}
+
+impl MonotonicRevocationFloorStore {
+    pub fn new(state_dir: impl Into<PathBuf>, require_root_owned: bool) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            require_root_owned,
+        }
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Reads and cryptographically verifies the persisted high-water revocation
+    /// watermark (if present), returning `max(compiled_floor, persisted_floor)`.
+    /// Fails closed on tampering, symlink redirection, wrong key, or unreadable file.
+    pub fn load_floor(
+        &self,
+        trusted_keys: &[TrustedEd25519Key],
+        compiled_floor: u64,
+    ) -> Result<u64> {
+        let Some(bytes) = read_relative_bounded_under_root(
+            &self.state_dir,
+            &[DARWIN_VM_REVOCATION_FLOOR_STATE_FILE],
+            MAX_REVOCATION_STATE_BYTES,
+            self.require_root_owned,
+        )?
+        else {
+            return Ok(compiled_floor);
+        };
+        let signed: SignedPolicyRevocationV1 = serde_json::from_slice(&bytes)
+            .context("parse persisted revocation-floor.json watermark")?;
+        signed.verify_floor(trusted_keys, compiled_floor)
+    }
+
+    /// Verifies `candidate` against `trusted_keys`, refuses any rollback below
+    /// the persisted/compiled floor, and atomically persists the raised
+    /// [`SignedPolicyRevocationV1`] watermark when it exceeds the current floor.
+    pub fn advance_with_revocation(
+        &self,
+        candidate: &SignedPolicyRevocationV1,
+        trusted_keys: &[TrustedEd25519Key],
+        compiled_floor: u64,
+    ) -> Result<u64> {
+        let current = self.load_floor(trusted_keys, compiled_floor)?;
+        let candidate_floor = candidate.verify_floor(trusted_keys, 0)?;
+        ensure!(
+            candidate_floor >= current,
+            "refusing revocation floor rollback from {} to {}",
+            current,
+            candidate_floor
+        );
+        if candidate_floor > current {
+            let encoded = canonical_json_bytes(candidate)?;
+            self.write_watermark_atomic(&encoded)?;
+        }
+        Ok(candidate_floor)
+    }
+
+    #[cfg(unix)]
+    fn write_watermark_atomic(&self, encoded: &[u8]) -> Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let ancestry_ok = crate::darwin_vm::manifest::verify_directory_ancestry_protected(
+            &self.state_dir,
+            self.require_root_owned,
+        )?;
+        ensure!(
+            ancestry_ok,
+            "revocation floor store {} failed protected ancestry/ownership checks",
+            self.state_dir.display()
+        );
+        let dir_c = CString::new(self.state_dir.as_os_str().as_bytes())
+            .context("NUL in revocation floor state_dir")?;
+        // SAFETY: `dir_c` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC pins a real dir.
+        let dir_raw = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_raw < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "open revocation floor store dir {}",
+                    self.state_dir.display()
+                )
+            });
+        }
+        // SAFETY: `dir_raw` is a newly opened valid directory fd.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+        let tmp_name = format!(
+            ".revocation-floor.tmp-{}-{}",
+            std::process::id(),
+            crate::artifacts::state_auth::sha256_hex(encoded)
+                .get(..12)
+                .unwrap_or("0")
+        );
+        let tmp_c = CString::new(tmp_name.as_str()).context("NUL in temp watermark name")?;
+        let target_c =
+            CString::new(DARWIN_VM_REVOCATION_FLOOR_STATE_FILE).context("NUL in watermark name")?;
+        // SAFETY: `dir_fd` is valid; O_CREAT|O_EXCL|O_NOFOLLOW prevents clobbering or symlink follows.
+        let tmp_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644 as libc::c_uint,
+            )
+        };
+        if tmp_raw < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("create temporary revocation-floor watermark");
+        }
+        // SAFETY: `tmp_raw` is a newly opened valid file descriptor.
+        let mut tmp_file = unsafe { fs::File::from_raw_fd(tmp_raw) };
+        let write_res = (|| -> Result<()> {
+            tmp_file
+                .write_all(encoded)
+                .context("write revocation-floor watermark")?;
+            tmp_file
+                .sync_all()
+                .context("fsync revocation-floor watermark")?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(err) = write_res {
+            // SAFETY: best-effort cleanup of the temp file we just created.
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err);
+        }
+        // SAFETY: atomic rename within the verified retained directory fd.
+        if unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(err).context("rename revocation-floor watermark atomically");
+        }
+        // SAFETY: `dir_fd` is a valid directory fd.
+        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("fsync revocation-floor store directory");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn write_watermark_atomic(&self, encoded: &[u8]) -> Result<()> {
+        ensure!(
+            !self.require_root_owned,
+            "root-owned revocation floor store requires Unix/macOS"
+        );
+        let target = self.state_dir.join(DARWIN_VM_REVOCATION_FLOOR_STATE_FILE);
+        let tmp = self
+            .state_dir
+            .join(format!(".revocation-floor.tmp-{}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .context("create temporary revocation-floor watermark")?;
+        file.write_all(encoded)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target).context("rename revocation-floor watermark")?;
+        Ok(())
     }
 }
 
@@ -839,5 +1034,49 @@ pub(crate) mod tests {
                 ..
             }
         ));
+
+        // Durable MonotonicRevocationFloorStore persists high-water mark and blocks rollback.
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
+        let store_dir = temp_root.join("floor-store");
+        fs::create_dir(&store_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let store = MonotonicRevocationFloorStore::new(&store_dir, false);
+        assert_eq!(store.load_floor(&keys, 1).unwrap(), 1);
+        assert_eq!(
+            store
+                .advance_with_revocation(&signed_rev, &keys, 1)
+                .unwrap(),
+            3
+        );
+        assert_eq!(store.load_floor(&keys, 1).unwrap(), 3);
+
+        // Older validly signed revocation with lower floor (2 < 3) is refused.
+        let older_rev = PolicyRevocationV1 {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            generation_floor: 2,
+            issued_at_unix_secs: 1_765_050_000,
+            reason: "older lower floor".to_owned(),
+        };
+        let older_bytes = older_rev.canonical_bytes().unwrap();
+        let signed_older = SignedPolicyRevocationV1 {
+            revocation: older_rev,
+            signature: prod_key.sign_domain(DOMAIN_POLICY_REVOCATION_V1, &older_bytes),
+        };
+        assert!(store
+            .advance_with_revocation(&signed_older, &keys, 1)
+            .is_err());
+        assert_eq!(store.load_floor(&keys, 1).unwrap(), 3);
+
+        // Tampering with persisted revocation-floor.json fails closed.
+        fs::write(
+            store_dir.join(DARWIN_VM_REVOCATION_FLOOR_STATE_FILE),
+            b"{\"tampered\":true}",
+        )
+        .unwrap();
+        assert!(store.load_floor(&keys, 1).is_err());
     }
 }
