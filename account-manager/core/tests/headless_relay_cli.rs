@@ -1,20 +1,7 @@
 //! Black-box tests for the standalone `cam-relay` binary (M7 FR-10).
 
-use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use axum::body::Bytes;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::post;
-use axum::Router;
-use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
 
 const RELAY_TOKEN: &str = "FAKE-relay-token-0123456789";
 const UPSTREAM_TOKEN: &str = "FAKE-upstream-token-9876543210";
@@ -143,10 +130,85 @@ fn rejects_invalid_environment_values() {
         ("CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK", "yes"),
         ("CODING_AGENT_MANAGER_RELAY_PORT", "99999"),
         ("CODING_AGENT_MANAGER_RELAY_BIND", "nope"),
-        ("CODING_AGENT_MANAGER_RELAY_MODE", "implicit"),
     ] {
         let output = sandbox.run(&["--check-config"], &[(name, value)]);
         assert!(!output.status.success(), "{name}={value} must fail");
+    }
+}
+
+#[test]
+fn env_var_cannot_implicitly_enable_fixed_mode() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(
+        &["--check-config"],
+        &[
+            ("CODING_AGENT_MANAGER_RELAY_MODE", "fixed"),
+            (
+                "CODING_AGENT_MANAGER_RELAY_UPSTREAM_URL",
+                "http://127.0.0.1:9/",
+            ),
+            (
+                "CODING_AGENT_MANAGER_RELAY_UPSTREAM_DIALECT",
+                "openai-chat-completions",
+            ),
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mode=routed"));
+    assert_clean(&output, &sandbox);
+}
+
+#[test]
+fn custom_auth_token_env_errors_never_echo_identifier_shaped_argument() {
+    let sandbox = Sandbox::new();
+    let sentinel = "FAKE_SECRET_314159";
+    for envs in [&[][..], &[(sentinel, "")][..]] {
+        let output = sandbox.run(&["--check-config", "--auth-token-env", sentinel], envs);
+        assert!(!output.status.success());
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !combined.contains(sentinel),
+            "custom auth-token-env argument leaked: {combined}"
+        );
+    }
+}
+
+#[test]
+fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
+    let sandbox = Sandbox::new();
+    let vendor_dir = sandbox.home.path().join("vendor-codex");
+    std::fs::create_dir_all(&vendor_dir).expect("mkdir");
+    let target = vendor_dir.join("rules.json");
+    std::fs::write(&target, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+    let output = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            target.to_str().expect("utf8"),
+        ],
+        &[("CODEX_HOME", vendor_dir.to_str().expect("utf8"))],
+    );
+    assert!(!output.status.success());
+    assert_clean(&output, &sandbox);
+
+    #[cfg(unix)]
+    {
+        let link = sandbox.home.path().join("linked-rules.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let output = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                link.to_str().expect("utf8"),
+            ],
+            &[("CODEX_HOME", vendor_dir.to_str().expect("utf8"))],
+        );
+        assert!(!output.status.success());
+        assert_clean(&output, &sandbox);
     }
 }
 
@@ -381,264 +443,295 @@ fn non_loopback_requires_explicit_opt_in_and_token() {
     assert!(output.status.success(), "{output:?}");
     assert_clean(&output, &sandbox);
 
-    // A token that cannot be a header value is rejected without echoing it.
-    let output = sandbox.run(
-        &["--check-config"],
-        &[("CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN", "FAKE-bad\ntoken")],
-    );
-    assert!(!output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("FAKE-bad"));
+    // Invalid RFC 6750 bearer tokens (spaces, newlines) are rejected without echoing them.
+    for bad_token in ["FAKE-bad\ntoken", "synthetic demo"] {
+        let output = sandbox.run(
+            &[
+                "--check-config",
+                "--bind",
+                "0.0.0.0",
+                "--allow-non-loopback",
+            ],
+            &[("CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN", bad_token)],
+        );
+        assert!(!output.status.success(), "{bad_token:?} must fail");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!combined.contains("FAKE-bad") && !combined.contains("synthetic demo"));
+    }
 }
 
-struct Relay {
-    child: Child,
-    port: u16,
-    stderr: mpsc::Receiver<String>,
-}
+#[cfg(unix)]
+mod live_tests {
+    use super::*;
 
-impl Relay {
-    fn start(sandbox: &Sandbox, args: &[&str], envs: &[(&str, &str)]) -> Self {
-        let mut command = sandbox.command(args);
-        command.envs(envs.iter().copied());
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().expect("spawn cam-relay");
-        let stderr = child.stderr.take().expect("stderr pipe");
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
+    use std::io::{BufRead, BufReader};
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::process::{Child, ExitStatus};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+
+    struct Relay {
+        child: Child,
+        port: u16,
+        stderr: mpsc::Receiver<String>,
+    }
+
+    impl Relay {
+        fn start(sandbox: &Sandbox, args: &[&str], envs: &[(&str, &str)]) -> Self {
+            let mut command = sandbox.command(args);
+            command.envs(envs.iter().copied());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn().expect("spawn cam-relay");
+            let stderr = child.stderr.take().expect("stderr pipe");
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut port = None;
+            while port.is_none() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let line = receiver
+                    .recv_timeout(remaining)
+                    .expect("relay announced its listener");
+                if let Some(rest) = line.strip_prefix("cam-relay: listening on ") {
+                    let address = rest.split_whitespace().next().expect("address");
+                    let address: SocketAddr = address.parse().expect("socket address");
+                    port = Some(address.port());
                 }
             }
-        });
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut port = None;
-        while port.is_none() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let line = receiver
-                .recv_timeout(remaining)
-                .expect("relay announced its listener");
-            if let Some(rest) = line.strip_prefix("cam-relay: listening on ") {
-                let address = rest.split_whitespace().next().expect("address");
-                let address: SocketAddr = address.parse().expect("socket address");
-                port = Some(address.port());
+            Self {
+                child,
+                port: port.expect("port"),
+                stderr: receiver,
             }
         }
-        Self {
-            child,
-            port: port.expect("port"),
-            stderr: receiver,
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/v1/chat/completions", self.port)
+        }
+
+        fn terminate(&mut self, signal: &str) -> (ExitStatus, String) {
+            let status = Command::new("kill")
+                .arg(format!("-{signal}"))
+                .arg(self.child.id().to_string())
+                .status()
+                .expect("kill");
+            assert!(status.success());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let exit = loop {
+                if let Some(exit) = self.child.try_wait().expect("wait") {
+                    break exit;
+                }
+                assert!(Instant::now() < deadline, "relay did not exit");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let mut log = String::new();
+            while let Ok(line) = self.stderr.recv_timeout(Duration::from_millis(200)) {
+                log.push_str(&line);
+                log.push('\n');
+            }
+            (exit, log)
         }
     }
 
-    fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/v1/chat/completions", self.port)
-    }
-
-    #[cfg(unix)]
-    fn terminate(&mut self, signal: &str) -> (ExitStatus, String) {
-        let status = Command::new("kill")
-            .arg(format!("-{signal}"))
-            .arg(self.child.id().to_string())
-            .status()
-            .expect("kill");
-        assert!(status.success());
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let exit = loop {
-            if let Some(exit) = self.child.try_wait().expect("wait") {
-                break exit;
-            }
-            assert!(Instant::now() < deadline, "relay did not exit");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let mut log = String::new();
-        while let Ok(line) = self.stderr.recv_timeout(Duration::from_millis(200)) {
-            log.push_str(&line);
-            log.push('\n');
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        (exit, log)
     }
-}
 
-impl Drop for Relay {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+    type Seen = Arc<Mutex<Vec<(Value, Option<String>)>>>;
 
-type Seen = Arc<Mutex<Vec<(Value, Option<String>)>>>;
-
-async fn mock_upstream() -> (SocketAddr, Seen) {
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let state = Arc::clone(&seen);
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(move |headers: HeaderMap, body: Bytes| {
-            let state = Arc::clone(&state);
-            async move {
-                let parsed: Value = serde_json::from_slice(&body).expect("upstream json");
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                state.lock().expect("lock").push((parsed, auth));
-                let mut out = HeaderMap::new();
-                out.insert("content-type", HeaderValue::from_static("application/json"));
-                let body = serde_json::to_vec(&json!({
-                    "id": "chatcmpl-1",
-                    "object": "chat.completion",
-                    "model": "upstream-model",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
-                }))
-                .expect("json");
-                (StatusCode::OK, out, body).into_response()
-            }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("addr");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (address, seen)
-}
-
-async fn start_in_background(
-    sandbox: Sandbox,
-    args: Vec<String>,
-    envs: Vec<(String, String)>,
-) -> (Relay, Sandbox) {
-    tokio::task::spawn_blocking(move || {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let relay = Relay::start(&sandbox, &args, &as_refs(&envs));
-        (relay, sandbox)
-    })
-    .await
-    .expect("start relay")
-}
-
-fn write_documents(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
-    (
-        sandbox.file("rules.json", RULES),
-        sandbox.file("settings.json", SETTINGS),
-    )
-}
-
-fn path_str(path: &Path) -> &str {
-    path.to_str().expect("utf8 path")
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn live_routed_relay_applies_fr9_budget_and_exits_cleanly_on_sigterm() {
-    let (upstream, seen) = mock_upstream().await;
-    let sandbox = Sandbox::new();
-    let (rules, settings) = write_documents(&sandbox);
-    let envs = routed_envs(&format!("http://{upstream}/"));
-    let rules_arg = path_str(&rules).to_owned();
-    let settings_arg = path_str(&settings).to_owned();
-    let mut relay = start_in_background(
-        sandbox,
-        vec![
-            "--port".into(),
-            "0".into(),
-            "--route-rules".into(),
-            rules_arg,
-            "--relay-settings".into(),
-            settings_arg,
-        ],
-        envs,
-    )
-    .await;
-    let relay_ref = &mut relay.0;
-
-    let client = reqwest::Client::new();
-    let response = client
-        .post(relay_ref.url())
-        .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: Value = response.json().await.expect("json");
-    assert_eq!(body["choices"][0]["message"]["content"], "ok");
-    {
-        let seen = seen.lock().expect("lock");
-        assert_eq!(seen.len(), 1);
-        // Per-route `high` beats the user default `low`; the rule's target model is applied.
-        assert_eq!(seen[0].0["reasoning_effort"], "high");
-        assert_eq!(seen[0].0["model"], "upstream-model");
-        assert_eq!(
-            seen[0].1.as_deref(),
-            Some(&*format!("Bearer {UPSTREAM_TOKEN}"))
+    async fn mock_upstream() -> (SocketAddr, Seen) {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let state = Arc::clone(&state);
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).expect("upstream json");
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    state.lock().expect("lock").push((parsed, auth));
+                    let mut out = HeaderMap::new();
+                    out.insert("content-type", HeaderValue::from_static("application/json"));
+                    let body = serde_json::to_vec(&json!({
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "model": "upstream-model",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                    }))
+                    .expect("json");
+                    (StatusCode::OK, out, body).into_response()
+                }
+            }),
         );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (address, seen)
     }
 
-    let (status, log) = relay_ref.terminate("TERM");
-    assert!(status.success(), "{status:?}\n{log}");
-    assert!(log.contains("shutting down"));
-    assert!(!log.contains(UPSTREAM_TOKEN) && !log.contains(RELAY_TOKEN));
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn live_relay_enforces_bearer_auth_and_exits_cleanly_on_sigint() {
-    let (upstream, seen) = mock_upstream().await;
-    let sandbox = Sandbox::new();
-    let (rules, settings) = write_documents(&sandbox);
-    let envs = routed_envs(&format!("http://{upstream}/"));
-    let mut all: Vec<(String, String)> = envs;
-    all.push((
-        "CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN".into(),
-        RELAY_TOKEN.into(),
-    ));
-    let rules_arg = path_str(&rules).to_owned();
-    let settings_arg = path_str(&settings).to_owned();
-    let mut relay = start_in_background(
-        sandbox,
-        vec![
-            "--port".into(),
-            "0".into(),
-            "--route-rules".into(),
-            rules_arg,
-            "--relay-settings".into(),
-            settings_arg,
-        ],
-        all,
-    )
-    .await;
-    let relay_ref = &mut relay.0;
-
-    let client = reqwest::Client::new();
-    let payload = json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]});
-    let denied = client
-        .post(relay_ref.url())
-        .json(&payload)
-        .send()
+    async fn start_in_background(
+        sandbox: Sandbox,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+    ) -> (Relay, Sandbox) {
+        tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let relay = Relay::start(&sandbox, &args, &as_refs(&envs));
+            (relay, sandbox)
+        })
         .await
-        .expect("unauthenticated");
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-    let wrong = client
-        .post(relay_ref.url())
-        .bearer_auth("FAKE-wrong-token")
-        .json(&payload)
-        .send()
-        .await
-        .expect("wrong token");
-    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
-    assert!(seen.lock().expect("lock").is_empty());
-    let allowed = client
-        .post(relay_ref.url())
-        .bearer_auth(RELAY_TOKEN)
-        .json(&payload)
-        .send()
-        .await
-        .expect("authenticated");
-    assert_eq!(allowed.status(), StatusCode::OK);
-    assert_eq!(seen.lock().expect("lock").len(), 1);
+        .expect("start relay")
+    }
 
-    let (status, log) = relay_ref.terminate("INT");
-    assert!(status.success(), "{status:?}\n{log}");
-    assert!(!log.contains(RELAY_TOKEN) && !log.contains(UPSTREAM_TOKEN));
+    fn write_documents(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+        (
+            sandbox.file("rules.json", RULES),
+            sandbox.file("settings.json", SETTINGS),
+        )
+    }
+
+    fn path_str(path: &Path) -> &str {
+        path.to_str().expect("utf8 path")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_routed_relay_applies_fr9_budget_and_exits_cleanly_on_sigterm() {
+        let (upstream, seen) = mock_upstream().await;
+        let sandbox = Sandbox::new();
+        let (rules, settings) = write_documents(&sandbox);
+        let envs = routed_envs(&format!("http://{upstream}/"));
+        let rules_arg = path_str(&rules).to_owned();
+        let settings_arg = path_str(&settings).to_owned();
+        let mut relay = start_in_background(
+            sandbox,
+            vec![
+                "--port".into(),
+                "0".into(),
+                "--route-rules".into(),
+                rules_arg,
+                "--relay-settings".into(),
+                settings_arg,
+            ],
+            envs,
+        )
+        .await;
+        let relay_ref = &mut relay.0;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(relay_ref.url())
+            .json(&json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.expect("json");
+        assert_eq!(body["choices"][0]["message"]["content"], "ok");
+        {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len(), 1);
+            // Per-route `high` beats the user default `low`; the rule's target model is applied.
+            assert_eq!(seen[0].0["reasoning_effort"], "high");
+            assert_eq!(seen[0].0["model"], "upstream-model");
+            assert_eq!(
+                seen[0].1.as_deref(),
+                Some(&*format!("Bearer {UPSTREAM_TOKEN}"))
+            );
+        }
+
+        let (status, log) = relay_ref.terminate("TERM");
+        assert!(status.success(), "{status:?}\n{log}");
+        assert!(log.contains("shutting down"));
+        assert!(!log.contains(UPSTREAM_TOKEN) && !log.contains(RELAY_TOKEN));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_relay_enforces_bearer_auth_and_exits_cleanly_on_sigint() {
+        let (upstream, seen) = mock_upstream().await;
+        let sandbox = Sandbox::new();
+        let (rules, settings) = write_documents(&sandbox);
+        let envs = routed_envs(&format!("http://{upstream}/"));
+        let mut all: Vec<(String, String)> = envs;
+        all.push((
+            "CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN".into(),
+            RELAY_TOKEN.into(),
+        ));
+        let rules_arg = path_str(&rules).to_owned();
+        let settings_arg = path_str(&settings).to_owned();
+        let mut relay = start_in_background(
+            sandbox,
+            vec![
+                "--port".into(),
+                "0".into(),
+                "--route-rules".into(),
+                rules_arg,
+                "--relay-settings".into(),
+                settings_arg,
+            ],
+            all,
+        )
+        .await;
+        let relay_ref = &mut relay.0;
+
+        let client = reqwest::Client::new();
+        let payload =
+            json!({"model": "work-fast", "messages": [{"role": "user", "content": "hi"}]});
+        let denied = client
+            .post(relay_ref.url())
+            .json(&payload)
+            .send()
+            .await
+            .expect("unauthenticated");
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let wrong = client
+            .post(relay_ref.url())
+            .bearer_auth("FAKE-wrong-token")
+            .json(&payload)
+            .send()
+            .await
+            .expect("wrong token");
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(seen.lock().expect("lock").is_empty());
+        let allowed = client
+            .post(relay_ref.url())
+            .bearer_auth(RELAY_TOKEN)
+            .json(&payload)
+            .send()
+            .await
+            .expect("authenticated");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+
+        let (status, log) = relay_ref.terminate("INT");
+        assert!(status.success(), "{status:?}\n{log}");
+        assert!(!log.contains(RELAY_TOKEN) && !log.contains(UPSTREAM_TOKEN));
+    }
 }

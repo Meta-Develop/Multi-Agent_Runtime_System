@@ -1812,7 +1812,23 @@ fn json_error(status: StatusCode, message: &str) -> Response<Body> {
     response
 }
 
+pub(super) fn validate_bearer_token(token: &str) -> Result<()> {
+    // RFC 6750 §2.1 `b64token = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="`
+    let body = token.trim_end_matches('=');
+    if body.is_empty()
+        || !body.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+    {
+        return Err(relay_error(
+            "relay auth token must be a valid RFC 6750 bearer token",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn bearer_header_value(token: &str) -> Result<HeaderValue> {
+    validate_bearer_token(token)?;
     let mut value = Zeroizing::new(Vec::with_capacity(7 + token.len()));
     value.extend_from_slice(b"Bearer ");
     value.extend_from_slice(token.as_bytes());

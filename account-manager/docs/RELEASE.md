@@ -61,9 +61,11 @@ Preview workflow artifacts do not satisfy these release gates.
 ### Headless relay container
 
 `account-manager/Dockerfile` builds the `cam-relay` binary (`cargo build --locked
---release --bin cam-relay`) into a non-root `debian:bookworm-slim` image with
-`ca-certificates`. It must be built from the repository root, because the core
-crate uses the workspace `Cargo.lock`:
+--release --bin cam-relay`, with `build-essential`, `cmake`, `libdbus-1-dev`,
+and `pkg-config` in the `rust:1.94.1-slim-bookworm` builder) into a non-root
+`debian:bookworm-slim` image with `ca-certificates` and `libdbus-1-3`. It must
+be built from the repository root, because the core crate uses the workspace
+`Cargo.lock`:
 
 ```sh
 docker build -f account-manager/Dockerfile -t cam-relay .

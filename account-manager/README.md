@@ -160,25 +160,34 @@ fallback between the two. Command-line flags take precedence over variables.
 | `--port <u16>`            | `PORT`                                          | `8787`        |
 | `--allow-non-loopback`    | `ALLOW_NON_LOOPBACK` (`1`/`true`)               | off           |
 | `--auth-token-env <VAR>`  | `AUTH_TOKEN` is the default variable name       | `AUTH_TOKEN`  |
-| `--mode routed\|fixed`    | `MODE`                                          | `routed`      |
+| `--mode routed\|fixed`    | CLI flag only                                   | `routed`      |
 | `--route-rules <path>`    | `ROUTE_RULES`                                   | data dir file |
 | `--relay-settings <path>` | `SETTINGS`                                      | data dir file |
 | `--check-config`          |                                                 | validate only |
 
-A non-loopback bind requires both `--allow-non-loopback` and a non-empty bearer
-token in the named environment variable; either alone is refused. The token is
-never accepted as an argument. A missing default rules or settings file means
-no rules or default settings, while an explicitly named file that is missing or
-invalid is an error. `--check-config` validates everything without opening a
-socket and prints a secret-free summary. The process stops gracefully on
-`SIGINT` and `SIGTERM`. In a container, mount the rules and settings read-only
-and bind `0.0.0.0` only together with the token:
+A non-loopback bind requires both `--allow-non-loopback` and a non-empty RFC
+6750 bearer token in the named environment variable; either alone is refused.
+The token is never accepted as an argument. A missing default rules or settings
+file means no rules or default settings, while an explicitly named file that is
+missing, invalid, or points into a managed vendor home is an error.
+`--check-config` validates everything without opening a socket and prints a
+secret-free summary. The process stops gracefully on `SIGINT` and `SIGTERM`. In
+a container, mount the rules and settings read-only, supply one
+`CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` group for every provider named in
+`route-rules.json`, and bind `0.0.0.0` only together with `--allow-non-loopback`
+and an auth token:
 
 ```sh
-docker run --rm -p 127.0.0.1:8787:8787 -e CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN \
-  -v "$PWD/relay-config:/config:ro" cam-relay \
-  --bind 0.0.0.0 --allow-non-loopback \
-  --route-rules /config/route-rules.json
+docker run --rm -p 127.0.0.1:8787:8787 \
+  -e CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN \
+  -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_URL \
+  -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_DIALECT \
+  -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_ACCOUNT_ID \
+  -e CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_TOKEN \
+  -v "$PWD/relay-config:/config:ro" \
+  cam-relay --bind 0.0.0.0 --allow-non-loopback \
+    --route-rules /config/route-rules.json \
+    --relay-settings /config/relay-settings.json
 ```
 
 The container image is not published yet; see

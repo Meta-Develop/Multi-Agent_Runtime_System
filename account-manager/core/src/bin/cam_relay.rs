@@ -27,7 +27,6 @@ use coding_agent_manager_lib::relay::{
 const ENV_BIND: &str = "CODING_AGENT_MANAGER_RELAY_BIND";
 const ENV_PORT: &str = "CODING_AGENT_MANAGER_RELAY_PORT";
 const ENV_ALLOW_NON_LOOPBACK: &str = "CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK";
-const ENV_MODE: &str = "CODING_AGENT_MANAGER_RELAY_MODE";
 const ENV_ROUTE_RULES: &str = "CODING_AGENT_MANAGER_RELAY_ROUTE_RULES";
 const ENV_SETTINGS: &str = "CODING_AGENT_MANAGER_RELAY_SETTINGS";
 const DEFAULT_AUTH_TOKEN_ENV: &str = "CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN";
@@ -43,13 +42,14 @@ OPTIONS:
     --port <u16>                Listen port (env CODING_AGENT_MANAGER_RELAY_PORT, default 8787)
     --allow-non-loopback        Explicit opt-in for a non-loopback bind
                                 (env CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK=1|true).
-                                Also requires a non-empty auth token.
+                                Also requires a non-empty RFC 6750 bearer auth token.
     --auth-token-env <VAR>      Name of the environment variable holding the relay bearer token
                                 (default CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN). The token is
                                 never accepted on the command line.
-    --mode <routed|fixed>       Request mode (env CODING_AGENT_MANAGER_RELAY_MODE, default routed).
-                                fixed uses only CODING_AGENT_MANAGER_RELAY_UPSTREAM_*; routed
-                                uses only route rules and CODING_AGENT_MANAGER_RELAY_TARGET_*.
+    --mode <routed|fixed>       Request mode (CLI flag only, default routed).
+                                --mode fixed uses only CODING_AGENT_MANAGER_RELAY_UPSTREAM_*;
+                                routed uses only route rules and
+                                CODING_AGENT_MANAGER_RELAY_TARGET_*.
                                 There is never an implicit fallback between them.
     --route-rules <path>        route-rules.json (env CODING_AGENT_MANAGER_RELAY_ROUTE_RULES).
                                 Default: the data-directory file; a missing default means no
@@ -282,14 +282,10 @@ fn prepare(args: Vec<OsString>) -> Result<Outcome, CliError> {
     };
     config.validate().map_err(|error| fail(error.to_string()))?;
 
-    let mode = match flags.mode {
-        Some(value) => value,
-        None => env_value(ENV_MODE)?.unwrap_or_else(|| "routed".to_owned()),
-    };
-    let mode = match mode.as_str() {
-        "routed" => Mode::Routed,
-        "fixed" => Mode::Fixed,
-        _ => return Err(fail("the mode must be `routed` or `fixed`")),
+    let mode = match flags.mode.as_deref() {
+        None | Some("routed") => Mode::Routed,
+        Some("fixed") => Mode::Fixed,
+        Some(_) => return Err(fail("the mode must be `routed` or `fixed`")),
     };
 
     let explicit_rules = match flags.route_rules {
@@ -319,6 +315,7 @@ fn prepare(args: Vec<OsString>) -> Result<Outcome, CliError> {
 
 /// Resolve the relay's own bearer token from the named environment variable.
 /// The default variable may be unset; an explicitly named one must exist.
+/// Error messages stay static so a mistyped secret can never be echoed.
 fn read_auth_token(custom_name: Option<String>) -> Result<Option<String>, CliError> {
     let explicit = custom_name.is_some();
     let name = custom_name.unwrap_or_else(|| DEFAULT_AUTH_TOKEN_ENV.to_owned());
@@ -326,17 +323,17 @@ fn read_auth_token(custom_name: Option<String>) -> Result<Option<String>, CliErr
         return Err(usage("--auth-token-env must be a valid variable name"));
     }
     match std::env::var(&name) {
-        Ok(token) if token.trim().is_empty() => Err(fail(format!(
-            "the auth token variable {name} is set but empty"
-        ))),
+        Ok(token) if token.trim().is_empty() => Err(fail(
+            "the configured auth token environment variable is set but empty",
+        )),
         Ok(token) => Ok(Some(token)),
-        Err(std::env::VarError::NotPresent) if explicit => {
-            Err(fail(format!("the auth token variable {name} is not set")))
-        }
+        Err(std::env::VarError::NotPresent) if explicit => Err(fail(
+            "the configured auth token environment variable is not set",
+        )),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(fail(format!(
-            "the auth token variable {name} is not valid UTF-8"
-        ))),
+        Err(std::env::VarError::NotUnicode(_)) => Err(fail(
+            "the configured auth token environment variable is not valid UTF-8",
+        )),
     }
 }
 
@@ -437,6 +434,10 @@ fn run(settings: Settings) -> ExitCode {
 }
 
 async fn serve(settings: Settings, plan: Plan, auth: &str, summary: String) -> ExitCode {
+    let mut shutdown = match ShutdownSignals::register() {
+        Ok(signals) => signals,
+        Err(code) => return code,
+    };
     let started = match plan {
         Plan::Fixed(target) => {
             RelayServer::start(settings.config, Some(*target), Arc::new(CoreTranslator)).await
@@ -477,7 +478,7 @@ async fn serve(settings: Settings, plan: Plan, auth: &str, summary: String) -> E
         settings.mode.label(),
         status.prefixes.join(","),
     );
-    wait_for_shutdown().await;
+    shutdown.wait().await;
     eprintln!("cam-relay: shutting down");
     match server.stop().await {
         Ok(_) => ExitCode::SUCCESS,
@@ -489,22 +490,47 @@ async fn serve(settings: Settings, plan: Plan, auth: &str, summary: String) -> E
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown() {
-    use tokio::signal::unix::{signal, SignalKind};
-    match signal(SignalKind::terminate()) {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-            }
-        }
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
+struct ShutdownSignals {
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn register() -> Result<Self, ExitCode> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let terminate = signal(SignalKind::terminate()).map_err(|_| {
+            eprintln!("cam-relay: could not register SIGTERM handler");
+            ExitCode::from(1)
+        })?;
+        let interrupt = signal(SignalKind::interrupt()).map_err(|_| {
+            eprintln!("cam-relay: could not register SIGINT handler");
+            ExitCode::from(1)
+        })?;
+        Ok(Self {
+            terminate,
+            interrupt,
+        })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn register() -> Result<Self, ExitCode> {
+        Ok(Self)
+    }
+
+    async fn wait(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

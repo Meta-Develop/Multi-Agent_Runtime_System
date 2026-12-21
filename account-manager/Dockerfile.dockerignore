@@ -1,12 +1,13 @@
 # Allow-list for `docker build -f account-manager/Dockerfile .` run from the
-# repository root: nothing is sent except what the builder stage copies.
+# repository root: only exact build inputs for `cam-relay` enter the context.
 *
 !Cargo.toml
 !Cargo.lock
 !build.rs
-!src
-!benches
-!account-manager/core
-**/target
-**/.env
-**/.env.*
+!src/lib.rs
+!src/main.rs
+!src/bin/mars.rs
+!benches/coordination.rs
+!account-manager/core/Cargo.toml
+!account-manager/core/LICENSE
+!account-manager/core/src/**/*.rs
