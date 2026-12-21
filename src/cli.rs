@@ -2943,6 +2943,11 @@ fn run_supervise_command(
             } else {
                 None
             };
+            let additional_runtime_bins = args
+                .additional_runtime_bin
+                .iter()
+                .map(|binding| (binding.runtime, binding.executable.clone()))
+                .collect::<Vec<_>>();
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
@@ -2979,6 +2984,8 @@ fn run_supervise_command(
                                 .resolve(crate::process_runner::HostProcessCapacity::measured()),
                             objective_profile: args.objective_profile.as_deref(),
                             codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
+                            explicit_additional_runtime_bins: (!additional_runtime_bins.is_empty())
+                                .then_some(additional_runtime_bins.as_slice()),
                         },
                     )?;
                     let decision_sha256 =
@@ -3120,11 +3127,6 @@ fn run_supervise_command(
                     correction_correlation_id: resolved_run_id.as_str().to_string(),
                 }),
             };
-            let additional_runtime_bins = args
-                .additional_runtime_bin
-                .iter()
-                .map(|binding| (binding.runtime, binding.executable.clone()))
-                .collect::<Vec<_>>();
             let _runtime_executable_guard = if resume_existing {
                 let resume_primary_bin = resolve_resume_primary_runtime_bin(
                     &options.repo,
@@ -4227,6 +4229,9 @@ fn resolve_resume_primary_runtime_bin(
 ///   selected the primary, an explicit adapter `--runtime-bin` override was
 ///   supplied, or secondary runtimes were discovered.
 #[cfg(any(target_os = "linux", test))]
+type DiscoveredRuntimeBindingPlan = (PathBuf, Vec<(supervise::SupervisorRuntime, PathBuf)>);
+
+#[cfg(any(target_os = "linux", test))]
 fn plan_discovered_runtime_executable_binding(
     primary_runtime: supervise::SupervisorRuntime,
     qualified_primary: Option<PathBuf>,
@@ -4234,7 +4239,7 @@ fn plan_discovered_runtime_executable_binding(
     normal_intake_selected: bool,
     explicit_adapter_runtime_bin: bool,
     quota_allowed_runtimes: Option<&std::collections::BTreeSet<String>>,
-) -> Result<Option<(PathBuf, Vec<(supervise::SupervisorRuntime, PathBuf)>)>> {
+) -> Result<Option<DiscoveredRuntimeBindingPlan>> {
     if let Some(allowed) = quota_allowed_runtimes {
         discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
     }
@@ -4659,6 +4664,29 @@ fn resolve_secondary_runtime_executable(
         }
         SupervisorRuntime::Fake => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_installed_non_cam_secondary_runtimes(
+    repo: &Path,
+    run_id: &str,
+) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    use supervise::SupervisorRuntime;
+    const NON_CAM_CANDIDATES: &[SupervisorRuntime] = &[
+        SupervisorRuntime::Antigravity,
+        SupervisorRuntime::Vibe,
+        SupervisorRuntime::DeepSeek,
+    ];
+    let mut discovered = Vec::new();
+    for &runtime in NON_CAM_CANDIDATES {
+        if !has_local_auth_for_runtime(run_id, runtime) {
+            continue;
+        }
+        if let Some(resolved) = resolve_secondary_runtime_executable(repo, runtime) {
+            discovered.push((runtime, resolved));
+        }
+    }
+    discovered
 }
 
 #[cfg(target_os = "linux")]

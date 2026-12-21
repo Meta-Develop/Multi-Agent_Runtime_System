@@ -7246,6 +7246,9 @@ pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) objective_profile: Option<&'a str>,
     /// Effective Codex CLI binding: --runtime-bin takes precedence over --codex-bin.
     pub(crate) codex_bin: &'a Path,
+    /// Explicit `--additional-runtime-bin` allowlist when supplied by the CLI.
+    /// `None` enables Linux non-CAM secondary auto-discovery during whole-plan intake.
+    pub(crate) explicit_additional_runtime_bins: Option<&'a [(SupervisorRuntime, PathBuf)]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -7366,6 +7369,41 @@ pub(crate) fn select_normal_intake(
         )?;
         assessment.validate_for_task(frozen, &plan.task)?;
         let quota_context = live_quota_context_for_run(repo)?;
+        let quota_consumption = quota_context
+            .as_ref()
+            .map(|context| -> Result<crate::optimizer::quota_pools::ConsumptionLedger> {
+                let workspace = crate::budget_ledger::WorkspaceBudgetLedger::open_or_create(repo)
+                    .context(
+                        "failed to open authenticated workspace budget ledger for quota-aware normal intake",
+                    )?;
+                workspace
+                    .quota_consumption_ledger(&context.config, crate::budget_ledger::unix_now()?)
+                    .context("failed to project authenticated quota consumption for normal intake")
+            })
+            .transpose()?;
+        let (secondary_executables, explicit_secondary_allowlist) = if let Some(explicit) =
+            config.explicit_additional_runtime_bins
+        {
+            (explicit.to_vec(), true)
+        } else if super::runtime_executables::captured_binding().is_some() {
+            (
+                super::selection_bridge::bound_non_cam_secondary_executables(),
+                false,
+            )
+        } else {
+            let mut discovered =
+                crate::cli::discover_installed_non_cam_secondary_runtimes(repo, run_id.as_str());
+            if let Some(context) = quota_context.as_ref() {
+                let allowed: std::collections::BTreeSet<&str> = context
+                    .config
+                    .pools
+                    .iter()
+                    .map(|pool| pool.runtime.as_str())
+                    .collect();
+                discovered.retain(|(runtime, _)| allowed.contains(runtime.as_str()));
+            }
+            (discovered, false)
+        };
         let admission = SupervisorAdmissionPolicyInput::resolve_with_quota(
             repo,
             config.max_concurrent_children,
@@ -7381,7 +7419,7 @@ pub(crate) fn select_normal_intake(
         )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
-            super::selection_bridge::select_normal_account_intake_with_assessment(
+            super::selection_bridge::select_normal_account_intake_with_assessment_and_context(
                 plan,
                 frozen,
                 &observations,
@@ -7389,6 +7427,10 @@ pub(crate) fn select_normal_intake(
                 &objective,
                 Some(&history),
                 Some(assessment),
+                quota_context.as_ref(),
+                quota_consumption.as_ref(),
+                &secondary_executables,
+                explicit_secondary_allowlist,
             ).with_context(|| format!("normal intake selection refused before dispatch; runtime_reasons={runtime_reasons}"))?;
         let selected = selected.with_context(|| {
             format!(
