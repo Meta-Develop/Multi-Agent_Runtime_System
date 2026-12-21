@@ -38,6 +38,7 @@ pub(super) fn adopt_prepared_continuation_policy(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
     context: &AssignmentExecutionContext<'budget, '_>,
@@ -47,6 +48,38 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
     source_attempt: usize,
     prepared: Box<PreparedChildAttempt<'budget>>,
     budget_policy: &mut AssignmentBudgetPolicy,
+    max_attempts: usize,
+    schema_path: &Path,
+    worker_schema_path: &Path,
+    auditor_schema_path: &Path,
+) -> Result<CollectedChildAttempt<'budget>> {
+    let mut settled_continuation = None;
+    dispatch_and_collect_managed_parent_attempt_with_settled_identity(
+        context,
+        outcome,
+        preflight,
+        journal_parent_id,
+        source_attempt,
+        prepared,
+        budget_policy,
+        &mut settled_continuation,
+        max_attempts,
+        schema_path,
+        worker_schema_path,
+        auditor_schema_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_and_collect_managed_parent_attempt_with_settled_identity<'budget>(
+    context: &AssignmentExecutionContext<'budget, '_>,
+    outcome: &mut AssignmentExecutionOutcome,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    journal_parent_id: &str,
+    source_attempt: usize,
+    prepared: Box<PreparedChildAttempt<'budget>>,
+    budget_policy: &mut AssignmentBudgetPolicy,
+    settled_continuation: &mut Option<super::SettledContinuationAttemptIdentity<'budget>>,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -134,6 +167,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
             bound,
             &turn,
             budget_policy,
+            settled_continuation,
             max_attempts,
             schema_path,
             worker_schema_path,
@@ -153,6 +187,7 @@ pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
         bound,
         &turn,
         budget_policy,
+        settled_continuation,
         max_attempts,
         schema_path,
         worker_schema_path,
@@ -225,6 +260,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
     bound: BoundParentTurnYield<'inbox, 'parent>,
     turn: &WorkerInboxTurn<'_>,
     budget_policy: &mut AssignmentBudgetPolicy,
+    settled_continuation: &mut Option<super::SettledContinuationAttemptIdentity<'budget>>,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -240,6 +276,7 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
     )?;
     let release_state = std::sync::atomic::AtomicU8::new(0);
     let mut continuation_policy = None;
+    let mut settled_continuation_local = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let continuation = ParentContinuationLaunch::from_bound_completed_workers(
             context,
@@ -296,6 +333,18 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             std::mem::forget(captured);
             bail!("serial final parent capture has unknown quiescence");
         }
+        if captured.budget_reservation.state == super::DispatchBudgetReservationState::Settled {
+            settled_continuation_local = Some(super::SettledContinuationAttemptIdentity {
+                attempt: captured.attempt,
+                model_provenance: captured.model_provenance.clone(),
+                requested_effort: captured.command.reasoning_effort.clone(),
+                settlement: (
+                    captured.budget_reservation.ledger,
+                    captured.budget_reservation.reservation.id,
+                ),
+                external_run: captured.external_run.clone(),
+            });
+        }
         if let Some(error) = captured.post_return_error.take() {
             return Err(error);
         }
@@ -319,6 +368,9 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
         }
     };
     adopt_prepared_continuation_policy(budget_policy, continuation_policy);
+    if let Some(settled) = settled_continuation_local {
+        *settled_continuation = Some(settled);
+    }
     if release_state.load(std::sync::atomic::Ordering::Acquire) == 2 {
         outcome.nested_quiescence_unknown = true;
     }
@@ -343,6 +395,7 @@ fn collect_isolated_parent_cycle<'budget>(
     bound: BoundParentTurnYield<'_, '_>,
     turn: &WorkerInboxTurn<'_>,
     budget_policy: &mut AssignmentBudgetPolicy,
+    settled_continuation: &mut Option<super::SettledContinuationAttemptIdentity<'budget>>,
     max_attempts: usize,
     schema_path: &Path,
     worker_schema_path: &Path,
@@ -365,6 +418,7 @@ fn collect_isolated_parent_cycle<'budget>(
     let mut verified_final_capture = false;
     let mut final_panicked = false;
     let mut continuation_policy = None;
+    let mut settled_continuation_local = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         completed.materialize_review_candidate(context, preflight, source_attempt, turn)?;
         let continuation = ParentContinuationLaunch::from_bound_isolated_workers(
@@ -452,6 +506,16 @@ fn collect_isolated_parent_cycle<'budget>(
             std::mem::forget(captured);
             bail!("isolated final capture lost its actual settled return disposition");
         }
+        settled_continuation_local = Some(super::SettledContinuationAttemptIdentity {
+            attempt: captured.attempt,
+            model_provenance: captured.model_provenance.clone(),
+            requested_effort: captured.command.reasoning_effort.clone(),
+            settlement: (
+                captured.budget_reservation.ledger,
+                captured.budget_reservation.reservation.id,
+            ),
+            external_run: captured.external_run.clone(),
+        });
         let run = &captured.external_run;
         let weekly_exhausted = run.observed_weekly_allowance_exhaustion().is_some();
         #[cfg(all(test, target_os = "linux"))]
@@ -530,6 +594,9 @@ fn collect_isolated_parent_cycle<'budget>(
         ))
     });
     adopt_prepared_continuation_policy(budget_policy, continuation_policy);
+    if let Some(settled) = settled_continuation_local {
+        *settled_continuation = Some(settled);
+    }
     if result
         .as_ref()
         .is_ok_and(|collected| !super::report_failed(&collected.attempt_report))
