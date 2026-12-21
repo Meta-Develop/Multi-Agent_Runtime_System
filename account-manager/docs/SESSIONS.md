@@ -229,7 +229,7 @@ with a native-issued route handle and this request allowlist:
 Operator evidence v1 service, schema and documentation were read using `git show`
 at immutable producer commit `e1110ca4b3c59f5027d0bb85bafa38b4746bed06` in the local
 parent repository. This includes `docs/WORKBENCH_OPERATOR_V1.md`,
-`schemas/workbench-operator-v1.schema.json`, `src/supervise/operator_evidence.rs`, and
+`docs/workbench-operator-v1.schema.json`, `src/supervise/operator_evidence.rs`, and
 `scripts/workbench/workbench-session.py`, `scripts/tests/test_workbench_session.py`,
 `test_workbench_actions.py`, `test_workbench_questions.py`,
 `test_workbench_issues.py`, and `docs/WORKBENCH_SESSIONS.md`. Unknown capability
