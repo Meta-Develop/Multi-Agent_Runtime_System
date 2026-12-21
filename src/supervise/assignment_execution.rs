@@ -2137,6 +2137,7 @@ fn execute_isolated_worker_capture(
             parent_attempt,
             prepared,
             Some(release_state),
+            None,
         );
         if capture_result.is_err() && release_state.load(Ordering::Acquire) == 2 {
             child.cancellation.cancel();
@@ -4358,7 +4359,28 @@ struct SettledContinuationAttemptIdentity<'budget> {
         &'budget RunBudgetLedger,
         crate::supervise_budget::BudgetReservationId,
     ),
-    external_run: ExternalAgentRun,
+    external_run: Option<ExternalAgentRun>,
+}
+
+fn record_settled_continuation_identity<'budget>(
+    slot: &mut Option<&mut Option<SettledContinuationAttemptIdentity<'budget>>>,
+    attempt: usize,
+    model_provenance: &CompletedLaunchModelProvenance,
+    requested_effort: &Option<String>,
+    budget_reservation: &DispatchBudgetReservation<'budget>,
+    external_run: Option<&ExternalAgentRun>,
+) {
+    if budget_reservation.state == DispatchBudgetReservationState::Settled {
+        if let Some(target) = slot.as_deref_mut() {
+            *target = Some(SettledContinuationAttemptIdentity {
+                attempt,
+                model_provenance: model_provenance.clone(),
+                requested_effort: requested_effort.clone(),
+                settlement: (budget_reservation.ledger, budget_reservation.reservation.id),
+                external_run: external_run.cloned(),
+            });
+        }
+    }
 }
 
 fn resolve_failed_attempt_outcome_identity<'budget>(
@@ -4387,7 +4409,7 @@ fn resolve_failed_attempt_outcome_identity<'budget>(
                 settled.settlement,
                 active_budget_policy,
             ),
-            Some(settled.external_run),
+            settled.external_run,
         ),
         None => {
             let account_observe = active_budget_policy
@@ -4486,7 +4508,7 @@ pub(super) fn verify_failed_continuation_account_observe_for_test(
             model_provenance: grok_provenance,
             requested_effort: Some("low".to_string()),
             settlement: (&ledger, grok_res.id),
-            external_run: grok_run,
+            external_run: Some(grok_run),
         }),
         active_budget_policy,
     );
@@ -5009,6 +5031,7 @@ fn dispatch_and_capture_child_attempt<'a>(
         attempt,
         prepared,
         None,
+        None,
     )?;
     if let Some(error) = captured.post_return_error.take() {
         return Err(error);
@@ -5027,6 +5050,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     attempt: usize,
     prepared: Box<PreparedChildAttempt<'a>>,
     release_state: Option<&std::sync::atomic::AtomicU8>,
+    mut settled_continuation: Option<&mut Option<SettledContinuationAttemptIdentity<'a>>>,
 ) -> Result<Box<CapturedChildAttempt<'a>>> {
     let AssignmentExecutionContext {
         assignment_metadata,
@@ -5292,6 +5316,14 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     outcome.usage_incomplete = true;
                     cancellation.cancel();
                     let settlement = budget_reservation.settle_invoked_without_usage();
+                    record_settled_continuation_identity(
+                        &mut settled_continuation,
+                        attempt,
+                        &model_provenance,
+                        &command.reasoning_effort,
+                        &budget_reservation,
+                        None,
+                    );
                     let detail = match failure {
                         Ok(Err(error)) => format!("{error:#}"),
                         Err(_) => "SSH coordinator panicked".into(),
@@ -5360,6 +5392,14 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                             );
                         if missing.is_ok() {
                             budget_reservation.state = DispatchBudgetReservationState::Settled;
+                            record_settled_continuation_identity(
+                                &mut settled_continuation,
+                                attempt,
+                                &model_provenance,
+                                &command.reasoning_effort,
+                                &budget_reservation,
+                                None,
+                            );
                         }
                         std::mem::forget((
                             incoming_output_root,
@@ -5415,6 +5455,14 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                             );
                         if missing.is_ok() {
                             budget_reservation.state = DispatchBudgetReservationState::Settled;
+                            record_settled_continuation_identity(
+                                &mut settled_continuation,
+                                attempt,
+                                &model_provenance,
+                                &command.reasoning_effort,
+                                &budget_reservation,
+                                None,
+                            );
                         }
                         std::mem::forget((
                             incoming_output_root,
@@ -5459,6 +5507,17 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         external_run_result.as_ref().ok(),
         &command,
         &context.cancellation,
+    );
+    // Export the settled continuation's reporting identity immediately after
+    // budget settlement so subsequent containment/quiescence quarantine exits
+    // preserve quarantine while reporting the actual settled continuation.
+    record_settled_continuation_identity(
+        &mut settled_continuation,
+        attempt,
+        &model_provenance,
+        &command.reasoning_effort,
+        &budget_reservation,
+        external_run_result.as_ref().ok(),
     );
     let budget_binding_persistence =
         persist_live_budget_binding(artifacts, &budget_reservation, true);
@@ -23756,7 +23815,7 @@ done
                     model_provenance: grok_provenance.clone(),
                     requested_effort: Some(continuation_choice.effort.as_str().to_string()),
                     settlement: (&ledger, grok_attempt2_reservation.id),
-                    external_run: grok_external_run.clone(),
+                    external_run: Some(grok_external_run.clone()),
                 }),
                 &pre_policy,
             );
@@ -23825,7 +23884,7 @@ done
             super::resolve_failed_attempt_outcome_identity(
                 1,
                 true,
-                codex_provenance,
+                codex_provenance.clone(),
                 Some(choice_a.effort.as_str().to_string()),
                 (&ledger, codex_attempt1_reservation.id),
                 None,
@@ -23845,6 +23904,107 @@ done
             codex_attempt1_reservation.id
         );
         assert!(predispatch_err_run.is_none());
+
+        // Containment/quiescence quarantine after budget settlement must export
+        // the settled cross-runtime continuation identity (both with an
+        // unquiescent returned run and on Missing settlement after runner panic),
+        // while an unsettled pre-dispatch reservation leaves the slot empty.
+        let BudgetAdmission::Admitted {
+            reservation: quarantine_res,
+            ..
+        } = ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::ChildOrchestrator,
+            tokens: 100,
+            cost_usd: None,
+        })?
+        else {
+            bail!("quarantine continuation reservation refused");
+        };
+        let quarantine_res_id = quarantine_res.id;
+        let mut quarantine_budget = super::DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation: quarantine_res,
+            pricing: None,
+            pricing_model: None,
+            state: super::DispatchBudgetReservationState::Reserved(SupervisorRuntime::Grok),
+        };
+        let mut quarantined_slot = None;
+        let mut slot_ref = Some(&mut quarantined_slot);
+        let grok_effort = Some(continuation_choice.effort.as_str().to_string());
+        super::record_settled_continuation_identity(
+            &mut slot_ref,
+            2,
+            &grok_provenance,
+            &grok_effort,
+            &quarantine_budget,
+            None,
+        );
+        assert!(
+            slot_ref.as_deref().is_some_and(Option::is_none),
+            "unsettled continuation reservation must not populate settled identity"
+        );
+        ledger.reconcile_for_runtime_if_configured(
+            quarantine_res_id,
+            crate::supervise_budget::UsageMeasurement::Missing,
+            Some("grok"),
+        )?;
+        quarantine_budget.state = super::DispatchBudgetReservationState::Settled;
+        let mut unquiescent_grok_run = grok_external_run.clone();
+        unquiescent_grok_run.process_tree = None;
+        assert!(!unquiescent_grok_run.scratch_quiescence_verified());
+        super::record_settled_continuation_identity(
+            &mut slot_ref,
+            2,
+            &grok_provenance,
+            &grok_effort,
+            &quarantine_budget,
+            Some(&unquiescent_grok_run),
+        );
+        let (quarantined_id, quarantined_run) = super::resolve_failed_attempt_outcome_identity(
+            1,
+            true,
+            codex_provenance.clone(),
+            Some(choice_a.effort.as_str().to_string()),
+            (&ledger, codex_attempt1_reservation.id),
+            quarantined_slot,
+            &pre_policy,
+        );
+        assert_eq!(quarantined_id.outcome_attempt, 2);
+        assert_eq!(
+            quarantined_id.model_provenance.launch_runtime,
+            SupervisorRuntime::Grok
+        );
+        assert_eq!(quarantined_id.settlement.1, quarantine_res_id);
+        assert!(quarantined_run
+            .as_ref()
+            .is_some_and(|run| !run.scratch_quiescence_verified()));
+
+        let mut panic_slot = None;
+        let mut panic_slot_ref = Some(&mut panic_slot);
+        super::record_settled_continuation_identity(
+            &mut panic_slot_ref,
+            2,
+            &grok_provenance,
+            &grok_effort,
+            &quarantine_budget,
+            None,
+        );
+        let (panic_id, panic_run) = super::resolve_failed_attempt_outcome_identity(
+            1,
+            true,
+            codex_provenance,
+            Some(choice_a.effort.as_str().to_string()),
+            (&ledger, codex_attempt1_reservation.id),
+            panic_slot,
+            &pre_policy,
+        );
+        assert_eq!(panic_id.outcome_attempt, 2);
+        assert_eq!(
+            panic_id.model_provenance.launch_runtime,
+            SupervisorRuntime::Grok
+        );
+        assert_eq!(panic_id.settlement.1, quarantine_res_id);
+        assert!(panic_run.is_none());
 
         // Subsequent corrective cycle (attempt 3) on adopted active_budget_policy chains from B.
         let corrective_events = pre_policy.reselect(

@@ -18623,18 +18623,19 @@ pub(super) mod tests {
             let exec_dir = tempfile::tempdir()?;
             let canonical_exec_dir = std::fs::canonicalize(exec_dir.path())?;
             let codex_bin = canonical_exec_dir.join("codex-case6b");
+            let claude_bin = canonical_exec_dir.join("claude-case6c");
             let agy_bin = canonical_exec_dir.join("agy-case6b");
-            for path in [&codex_bin, &agy_bin] {
+            for path in [&codex_bin, &claude_bin, &agy_bin] {
                 std::fs::write(path, b"#!/bin/sh\nexit 0\n")?;
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
             }
             let case6b_run = RunId::new("intake-case6b-agy-secondary")?;
-            let _agy_binding = super::super::runtime_executables::bind_allowlist_for_test(
+            let agy_binding = super::super::runtime_executables::bind_allowlist_for_test(
                 &repo,
                 &case6b_run,
                 SupervisorRuntime::Codex,
                 &codex_bin,
-                &[(SupervisorRuntime::Antigravity, agy_bin)],
+                &[(SupervisorRuntime::Antigravity, agy_bin.clone())],
             )?;
             let (selected_with_agy, agy_decision) = select_normal_account_intake_with_assessment(
                 &worker_plan,
@@ -18666,15 +18667,37 @@ pub(super) mod tests {
                     .all(|catalog| catalog.runtime != "antigravity"),
                 "primary selection must remain CAM-backed even when Antigravity participates in whole-plan feasibility"
             );
+            drop(agy_binding);
 
             // Case 6c (P2-1 local-auth Auditor execution after CAM-backed intake):
-            // carry the Case 6b CAM Claude Code primary + bound Antigravity
+            // bind a real Claude Code primary + Antigravity secondary allowlist,
+            // then carry the Case 6b CAM Claude Code primary + bound Antigravity
             // secondary (without operator quota config) through actual
             // supervisor preflight and `select_authored_review_lens` for
-            // `ReviewLensAccount::LocalAuth`. Antigravity must receive an
-            // independent `supervisor-admission-sha256:` pool (never inheriting
-            // Claude's `account-observe-sha256:` prefix) so local-auth review
-            // succeeds while Claude's CAM pool retains its guard provenance.
+            // `ReviewLensAccount::LocalAuth`. Claude Code must remain bound and
+            // eligible for Worker while Antigravity receives an independent
+            // `supervisor-admission-sha256:` pool (never inheriting Claude's
+            // `account-observe-sha256:` prefix) so local-auth review succeeds.
+            let case6c_run = RunId::new("intake-case6c-claude-primary-agy-secondary")?;
+            let _case6c_binding = super::super::runtime_executables::bind_allowlist_for_test(
+                &repo,
+                &case6c_run,
+                SupervisorRuntime::ClaudeCode,
+                &claude_bin,
+                &[(SupervisorRuntime::Antigravity, agy_bin.clone())],
+            )?;
+            assert_eq!(
+                super::super::runtime_executables::bound_catalog_program(
+                    SupervisorRuntime::ClaudeCode
+                ),
+                Some(claude_bin)
+            );
+            assert_eq!(
+                super::super::runtime_executables::bound_catalog_program(
+                    SupervisorRuntime::Antigravity
+                ),
+                Some(agy_bin)
+            );
             let _case6c_policy = bind_routing_policy(Some(frozen.clone()))?;
             let mut case6c_plan = worker_plan.clone();
             let claude_only_obs = [observations_both_high[1].clone()];
@@ -18695,8 +18718,32 @@ pub(super) mod tests {
                 "{:?}",
                 case6c_resolution.selection_preflight_failure
             );
+            let worker_event = case6c_resolution
+                .decisions
+                .iter()
+                .find(|event| event.role == AgentRole::Worker)
+                .context("Case 6c assessed Worker event")?;
+            assert!(
+                !worker_event
+                    .provenance
+                    .normalized_input
+                    .constraints
+                    .forbidden_runtimes
+                    .contains("claude-code"),
+                "bound Claude Code primary must remain eligible in Case 6c Worker selection"
+            );
+            assert_eq!(
+                worker_event
+                    .provenance
+                    .choice
+                    .as_ref()
+                    .context("Case 6c Worker choice")?
+                    .candidate
+                    .runtime,
+                "claude-code"
+            );
             let auditor_event = case6c_resolution
-                .events
+                .decisions
                 .iter()
                 .find(|event| event.role == AgentRole::Auditor)
                 .context("Case 6c assessed Auditor event")?;
@@ -18752,7 +18799,7 @@ pub(super) mod tests {
                 &RuntimeModelCatalog::OperatorDeclared,
                 &auditor_event.provenance,
                 ReviewLensAccount::LocalAuth {
-                    run_id: case6b_run.as_str(),
+                    run_id: case6c_run.as_str(),
                 },
                 SupervisorQuotaSelectionInput::default(),
             )?;

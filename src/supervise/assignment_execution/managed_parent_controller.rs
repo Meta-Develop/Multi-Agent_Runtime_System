@@ -326,24 +326,13 @@ fn prepare_serial_parent_continuation<'budget, 'inbox, 'parent>(
             next_attempt,
             final_prepared,
             Some(&release_state),
+            Some(&mut settled_continuation_local),
         )?;
         if !captured.external_run.scratch_quiescence_verified()
             || release_state.load(std::sync::atomic::Ordering::Acquire) != 1
         {
             std::mem::forget(captured);
             bail!("serial final parent capture has unknown quiescence");
-        }
-        if captured.budget_reservation.state == super::DispatchBudgetReservationState::Settled {
-            settled_continuation_local = Some(super::SettledContinuationAttemptIdentity {
-                attempt: captured.attempt,
-                model_provenance: captured.model_provenance.clone(),
-                requested_effort: captured.command.reasoning_effort.clone(),
-                settlement: (
-                    captured.budget_reservation.ledger,
-                    captured.budget_reservation.reservation.id,
-                ),
-                external_run: captured.external_run.clone(),
-            });
         }
         if let Some(error) = captured.post_return_error.take() {
             return Err(error);
@@ -488,6 +477,7 @@ fn collect_isolated_parent_cycle<'budget>(
             next_attempt,
             prepared,
             Some(&release_state),
+            Some(&mut settled_continuation_local),
         )
         .map_err(|error| {
             if release_state.load(std::sync::atomic::Ordering::Acquire) == 0
@@ -506,16 +496,6 @@ fn collect_isolated_parent_cycle<'budget>(
             std::mem::forget(captured);
             bail!("isolated final capture lost its actual settled return disposition");
         }
-        settled_continuation_local = Some(super::SettledContinuationAttemptIdentity {
-            attempt: captured.attempt,
-            model_provenance: captured.model_provenance.clone(),
-            requested_effort: captured.command.reasoning_effort.clone(),
-            settlement: (
-                captured.budget_reservation.ledger,
-                captured.budget_reservation.reservation.id,
-            ),
-            external_run: captured.external_run.clone(),
-        });
         let run = &captured.external_run;
         let weekly_exhausted = run.observed_weekly_allowance_exhaustion().is_some();
         #[cfg(all(test, target_os = "linux"))]
