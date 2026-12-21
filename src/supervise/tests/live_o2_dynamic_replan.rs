@@ -633,14 +633,33 @@ fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly
     assert!(!receipt2.already_recorded);
     assert!(receipt2.remaining_awaiting_human_ids.is_empty());
 
-    // Plain runnerless resume explains runner-backed continuation is required for ApproveReplan.
+    // Plain runnerless resume explains runner-backed continuation is required for ApproveReplan
+    // and names the concrete `--continue-approved` CLI path.
     let runnerless = crate::supervise::resume_supervisor_run(&repo_path, run_id.clone())?;
     assert!(!runnerless.success);
-    assert!(runnerless
-        .diagnostic
-        .as_deref()
-        .unwrap_or_default()
-        .contains("runner-backed"));
+    let runnerless_diag = runnerless.diagnostic.as_deref().unwrap_or_default();
+    assert!(runnerless_diag.contains("runner-backed"));
+    assert!(
+        runnerless_diag.contains("--continue-approved"),
+        "diagnostic must name CLI continuation command: {runnerless_diag}"
+    );
+
+    // Mismatched runtime on resume must fail closed before any dispatch.
+    let mut wrong_runtime_options = options.clone();
+    wrong_runtime_options.runtime = SupervisorRuntime::Fake;
+    assert!(
+        crate::supervise::scheduler::resume_supervisor_run_with_runner_and_creation(
+            &repo_path,
+            run_id.clone(),
+            wrong_runtime_options,
+            SupervisorExecutionRuntime::NonpublishableSimulation,
+            SupervisorWorktreeCreation::TestOnly,
+            Ok(runtime_model_catalog.clone()),
+            &runner,
+        )
+        .is_err(),
+        "resume must refuse mismatched options.runtime"
+    );
 
     // Phase 4: Same-run continuation dispatches ONLY the approved dynamic O1 and finalizes cleanly.
     let final_report = crate::supervise::scheduler::resume_supervisor_run_with_runner_and_creation(
@@ -655,6 +674,21 @@ fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly
     assert!(
         final_report.success,
         "resumed run must succeed: {final_report:#?}"
+    );
+    assert!(
+        !final_report.publishable && !final_report.accepted,
+        "NonpublishableSimulation resumed run must never be promoted to publishable"
+    );
+    assert_eq!(
+        final_report
+            .run_budget
+            .as_ref()
+            .and_then(|b| b.pricing_contract.as_ref()),
+        paused_report
+            .run_budget
+            .as_ref()
+            .and_then(|b| b.pricing_contract.as_ref()),
+        "resumed run must preserve operator pricing contract provenance across waves"
     );
     assert_eq!(final_report.run_id, run_id);
     assert_eq!(
@@ -801,6 +835,10 @@ fn e2e_awaiting_human_pure_rejection_finalizes_same_run_via_resume() -> Result<(
     assert_eq!(resumed.lifecycle, SupervisorRunLifecycle::Finalized);
     let final_report = resumed.final_report.expect("final report");
     assert!(final_report.success);
+    assert!(
+        !final_report.publishable && !final_report.accepted,
+        "NonpublishableSimulation reject-only finalized run must never be promoted to publishable"
+    );
     assert_eq!(final_report.escalation_records.len(), 1);
     assert!(matches!(
         final_report.escalation_records[0].state,

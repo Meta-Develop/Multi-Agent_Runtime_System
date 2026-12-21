@@ -641,6 +641,7 @@ pub(super) struct RunBudgetLedger {
     limits: RunBudgetLimits,
     max_duration_seconds: Option<u64>,
     sources: Option<RunBudgetSources>,
+    prior_elapsed_seconds: u64,
     started_at: Instant,
     session_id: String,
     inner: Arc<Mutex<LedgerState>>,
@@ -1186,6 +1187,7 @@ impl RunBudgetLedger {
             limits,
             max_duration_seconds,
             sources,
+            prior_elapsed_seconds: 0,
             started_at: Instant::now(),
             session_id: random_identifier()
                 .map_err(|error| BudgetError::SessionIdentityUnavailable(format!("{error:#}")))?,
@@ -1200,7 +1202,8 @@ impl RunBudgetLedger {
     /// Hydrates a [`RunBudgetLedger`] from an authenticated paused
     /// [`RunBudgetReport`] (for example when resuming a Run paused in
     /// `AwaitingHuman`), preserving all prior settled charges, live dispatch
-    /// bindings, consumed totals, and strict cumulative ceilings across waves.
+    /// bindings, consumed totals, elapsed wall-clock seconds, and strict
+    /// cumulative ceilings across waves (never loosening any paused bound).
     pub(super) fn from_paused_report(
         plan_limits: RunBudgetLimits,
         cli_limits: RunBudgetLimits,
@@ -1208,15 +1211,75 @@ impl RunBudgetLedger {
         cli_max_duration_seconds: Option<u64>,
         paused_report: &RunBudgetReport,
     ) -> Result<Self> {
-        if paused_report.active_reservations != 0 || paused_report.reserved.tokens != 0 {
+        if paused_report.active_reservations != 0
+            || paused_report.reserved.tokens != 0
+            || paused_report
+                .reserved
+                .cost_usd
+                .is_some_and(|cost| cost != 0.0)
+        {
             return Err(BudgetError::InconsistentState);
         }
-        let ledger = Self::new_composed(
-            plan_limits,
-            cli_limits,
+        let baseline_limits = plan_limits.strictest(paused_report.limits)?;
+        let baseline_duration = match (
             plan_max_duration_seconds,
+            paused_report.max_duration_seconds,
+        ) {
+            (Some(plan), Some(paused)) => Some(plan.min(paused)),
+            (plan, paused) => plan.or(paused),
+        };
+        let mut ledger = Self::new_composed(
+            baseline_limits,
+            cli_limits,
+            baseline_duration,
             cli_max_duration_seconds,
         )?;
+        // Enforce strictest-wins monotonicity against the paused report's bounds.
+        if ledger.limits.strictest(paused_report.limits)? != ledger.limits {
+            return Err(BudgetError::InconsistentState);
+        }
+        if let Some(paused_dur) = paused_report.max_duration_seconds {
+            if ledger
+                .max_duration_seconds
+                .is_none_or(|effective| effective > paused_dur)
+            {
+                return Err(BudgetError::InconsistentState);
+            }
+        }
+        if cli_limits.has_any_ceiling() || cli_max_duration_seconds.is_some() {
+            let plan_source = paused_report
+                .sources
+                .as_ref()
+                .map(|src| src.plan.clone())
+                .unwrap_or(RunBudgetSource {
+                    limits: baseline_limits,
+                    max_duration_seconds: baseline_duration,
+                });
+            let merged_cli_limits = match paused_report.sources.as_ref() {
+                Some(src) => src.cli.limits.strictest(cli_limits)?,
+                None => cli_limits,
+            };
+            let merged_cli_duration = match (
+                paused_report
+                    .sources
+                    .as_ref()
+                    .and_then(|src| src.cli.max_duration_seconds),
+                cli_max_duration_seconds,
+            ) {
+                (Some(prev), Some(next)) => Some(prev.min(next)),
+                (prev, next) => prev.or(next),
+            };
+            ledger.sources = Some(RunBudgetSources {
+                plan: plan_source,
+                cli: RunBudgetSource {
+                    limits: merged_cli_limits,
+                    max_duration_seconds: merged_cli_duration,
+                },
+            });
+        } else if paused_report.sources.is_some() {
+            ledger.sources = paused_report.sources.clone();
+        }
+        ledger.prior_elapsed_seconds = paused_report.elapsed_seconds;
         {
             let mut state = ledger.lock_state()?;
             let mut max_id = 0u64;
@@ -2315,7 +2378,8 @@ impl RunBudgetLedger {
             self.max_duration_seconds,
             self.sources.clone(),
             state,
-            self.started_at.elapsed(),
+            Duration::from_secs(self.prior_elapsed_seconds)
+                .saturating_add(self.started_at.elapsed()),
         )?;
         report.pricing_contract = self.operator_pricing.as_ref().map(|view| view.provenance());
         Ok(report)
@@ -7761,5 +7825,80 @@ mod tests {
             .expect("latched report")
             .reasons
             .contains(&BudgetReason::MissingProviderUsage));
+    }
+
+    #[test]
+    fn from_paused_report_preserves_elapsed_duration_tightens_ceilings_and_rejects_nonzero_reserved_cost(
+    ) {
+        let initial = RunBudgetLedger::new_composed(
+            RunBudgetLimits {
+                hard_tokens: Some(1_000),
+                hard_cost_usd: Some(2.0),
+                ..Default::default()
+            },
+            RunBudgetLimits {
+                hard_tokens: Some(800),
+                ..Default::default()
+            },
+            Some(120),
+            Some(60),
+        )
+        .expect("initial composed ledger");
+        let mut paused = initial.report().expect("paused report");
+        paused.elapsed_seconds = 45;
+
+        // Nonzero reserved cost must be rejected fail-closed.
+        let mut bad_reserved = paused.clone();
+        bad_reserved.reserved.cost_usd = Some(0.10);
+        assert!(matches!(
+            RunBudgetLedger::from_paused_report(
+                RunBudgetLimits::default(),
+                RunBudgetLimits::default(),
+                None,
+                None,
+                &bad_reserved,
+            ),
+            Err(BudgetError::InconsistentState)
+        ));
+
+        // Resuming without repeating prior CLI caps still enforces paused effective caps & elapsed_seconds.
+        let restored = RunBudgetLedger::from_paused_report(
+            RunBudgetLimits {
+                hard_tokens: Some(1_000),
+                hard_cost_usd: Some(2.0),
+                ..Default::default()
+            },
+            RunBudgetLimits::default(),
+            Some(120),
+            None,
+            &paused,
+        )
+        .expect("restored ledger");
+        let restored_report = restored.report().expect("restored report");
+        assert_eq!(restored_report.limits.hard_tokens, Some(800));
+        assert_eq!(restored_report.max_duration_seconds, Some(60));
+        assert!(restored_report.elapsed_seconds >= 45);
+        assert!(restored_report.remaining.max_duration_seconds.unwrap() <= 15);
+        assert_eq!(restored_report.sources, paused.sources);
+
+        // Passing a tighter CLI duration cap on resume tightens further without loosening prior bounds.
+        let tightened = RunBudgetLedger::from_paused_report(
+            RunBudgetLimits {
+                hard_tokens: Some(1_000),
+                ..Default::default()
+            },
+            RunBudgetLimits {
+                hard_tokens: Some(900),
+                ..Default::default()
+            },
+            Some(120),
+            Some(40),
+            &paused,
+        )
+        .expect("tightened ledger");
+        let tightened_report = tightened.report().expect("tightened report");
+        assert_eq!(tightened_report.limits.hard_tokens, Some(800));
+        assert_eq!(tightened_report.max_duration_seconds, Some(40));
+        assert!(!tightened_report.new_dispatch_allowed);
     }
 }

@@ -2190,12 +2190,20 @@ struct DynamicBudgetHeadroom {
     per_o1_estimated_cost_usd: Option<f64>,
 }
 
-fn resolve_role_model_for_budget_projection<'a>(
+/// Computes the worst-case conservative per-duty USD estimate for `role`,
+/// using the explicit non-`"automatic"` model configured in `plan.role_models`
+/// when present, or the maximum conservative cost across every matching
+/// selector decision for `role` (failing closed if no selector decision exists
+/// or if any chosen model lacks trustworthy pricing).
+fn conservative_role_cost_usd(
     role: AgentRole,
-    plan: &'a SupervisorPlan,
-    selector_decisions: &'a [SupervisorSelectionEvent],
-    initial_selector_decisions: &'a [SupervisorSelectionEvent],
-) -> Option<&'a str> {
+    tokens: usize,
+    plan: &SupervisorPlan,
+    runtime: SupervisorRuntime,
+    budget_ledger: &RunBudgetLedger,
+    selector_decisions: &[SupervisorSelectionEvent],
+    initial_selector_decisions: &[SupervisorSelectionEvent],
+) -> Option<f64> {
     if let Some(explicit) = plan
         .role_models
         .get(&role)
@@ -2203,21 +2211,31 @@ fn resolve_role_model_for_budget_projection<'a>(
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
     {
-        return Some(explicit);
+        return conservative_model_cost_usd(tokens, explicit, plan, runtime, budget_ledger);
     }
-    selector_decisions
+    let mut matched = false;
+    let mut max_cost = 0.0_f64;
+    for event in selector_decisions
         .iter()
-        .rev()
-        .chain(initial_selector_decisions.iter().rev())
+        .chain(initial_selector_decisions.iter())
         .filter(|event| event.role == role)
-        .find_map(|event| {
-            event
-                .provenance
-                .choice
-                .as_ref()
-                .map(|choice| choice.candidate.model.trim())
-                .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
-        })
+    {
+        let Some(model) = event
+            .provenance
+            .choice
+            .as_ref()
+            .map(|choice| choice.candidate.model.trim())
+            .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("automatic"))
+        else {
+            continue;
+        };
+        let cost = conservative_model_cost_usd(tokens, model, plan, runtime, budget_ledger)?;
+        matched = true;
+        if cost > max_cost {
+            max_cost = cost;
+        }
+    }
+    matched.then_some(max_cost)
 }
 
 impl DynamicBudgetHeadroom {
@@ -2246,39 +2264,43 @@ impl DynamicBudgetHeadroom {
             });
         let per_o1_estimated_cost_usd = (|| -> Option<f64> {
             let o1_tokens = budget_config.reservation_tokens(AgentRole::ChildOrchestrator)?;
-            let o1_model = resolve_role_model_for_budget_projection(
+            let mut total = conservative_role_cost_usd(
                 AgentRole::ChildOrchestrator,
+                o1_tokens,
                 plan,
+                runtime,
+                budget_ledger,
                 selector_decisions,
                 initial_selector_decisions,
             )?;
-            let mut total =
-                conservative_model_cost_usd(o1_tokens, o1_model, plan, runtime, budget_ledger)?;
             if !plan.review_lenses.is_empty() {
                 let auditor_tokens = budget_config.reservation_tokens(AgentRole::Auditor)?;
-                let default_auditor_model = resolve_role_model_for_budget_projection(
+                let default_auditor_cost = conservative_role_cost_usd(
                     AgentRole::Auditor,
+                    auditor_tokens,
                     plan,
+                    runtime,
+                    budget_ledger,
                     selector_decisions,
                     initial_selector_decisions,
                 );
                 for lens in &plan.review_lenses {
                     match &lens.backend {
                         ReviewLensBackendConfig::Model { model, .. } => {
-                            let resolved_model = if !model.trim().is_empty()
+                            let lens_cost = if !model.trim().is_empty()
                                 && !model.trim().eq_ignore_ascii_case("automatic")
                             {
-                                model.as_str()
+                                conservative_model_cost_usd(
+                                    auditor_tokens,
+                                    model.as_str(),
+                                    plan,
+                                    runtime,
+                                    budget_ledger,
+                                )?
                             } else {
-                                default_auditor_model?
+                                default_auditor_cost?
                             };
-                            total += conservative_model_cost_usd(
-                                auditor_tokens,
-                                resolved_model,
-                                plan,
-                                runtime,
-                                budget_ledger,
-                            )?;
+                            total += lens_cost;
                         }
                         ReviewLensBackendConfig::Precomputed { .. } => {}
                     }
@@ -5845,70 +5867,13 @@ fn prepare_supervisor_run(
             && plan_metadata.execution_target.is_none()
             && plan_metadata.evidence_only_reaudit.is_none(),
     )?;
-    match worktree_creation {
-        SupervisorWorktreeCreation::Bound(_)
-        | SupervisorWorktreeCreation::BoundSourceHead(_, _)
-            if execution_runtime != SupervisorExecutionRuntime::Verified =>
-        {
-            bail!("verified worktree creation capability requires the verified supervisor runtime")
-        }
-        SupervisorWorktreeCreation::ExistingOnly
-            if execution_runtime != SupervisorExecutionRuntime::Verified =>
-        {
-            bail!("existing-only worktree execution requires the verified supervisor runtime")
-        }
-        SupervisorWorktreeCreation::PrimaryWorktree
-            if execution_runtime != SupervisorExecutionRuntime::Verified =>
-        {
-            bail!("primary-worktree execution requires the verified supervisor runtime")
-        }
-        SupervisorWorktreeCreation::NonpublishableSimulation
-            if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation =>
-        {
-            bail!(
-                "nonpublishable-simulation worktree creation requires the simulation supervisor runtime"
-            )
-        }
-        #[cfg(test)]
-        SupervisorWorktreeCreation::TestOnly
-            if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation =>
-        {
-            bail!("test-only worktree creation requires the simulation supervisor runtime")
-        }
-        #[cfg(test)]
-        SupervisorWorktreeCreation::VerifiedTestOnly
-            if execution_runtime != SupervisorExecutionRuntime::Verified =>
-        {
-            bail!("verified test-only worktree creation requires the verified supervisor runtime")
-        }
-        _ => {}
-    }
-    if execution_runtime == SupervisorExecutionRuntime::NonpublishableSimulation
-        && !worktree_creation.is_nonpublishable_simulation()
-    {
-        bail!("simulation supervisor runtime requires nonpublishable-simulation worktree creation");
-    }
-    match (worktree_creation, plan_metadata.execution_target.as_ref()) {
-        (
-            SupervisorWorktreeCreation::PrimaryWorktree,
-            Some(SupervisorExecutionTarget::PrimaryWorktree { .. }),
-        ) => {}
-        (SupervisorWorktreeCreation::PrimaryWorktree, None) => {
-            bail!("primary-worktree execution requires its validated plan declaration")
-        }
-        (_, Some(SupervisorExecutionTarget::PrimaryWorktree { .. })) => {
-            bail!("primary-worktree plan declaration cannot use managed-child execution")
-        }
-        (_, None) => {}
-    }
-    let runtime = options.runtime;
-    if matches!(
+    validate_worktree_creation_contract(
+        execution_runtime,
         worktree_creation,
-        SupervisorWorktreeCreation::NonpublishableSimulation
-    ) && runtime != SupervisorRuntime::Fake
-    {
-        bail!("nonpublishable-simulation worktree creation requires the Fake supervisor runtime");
-    }
+        options.runtime,
+        plan_metadata.execution_target.as_ref(),
+    )?;
+    let runtime = options.runtime;
     let repo = discover_repo_root(&options.repo)?;
     super::prior_input::require_binding_repo(&repo)?;
     super::runtime_executables::require_binding_repo_run(&repo, &options.run_id)?;
@@ -9697,15 +9662,93 @@ pub(super) fn seal_successful_preflight_decisions(
     Ok(())
 }
 
-pub(super) fn run_supervisor_plan_with_runner_and_creation(
-    loaded: LoadedSupervisorPlan,
-    options: SupervisorRunOptions,
-    max_concurrent_children: usize,
+fn validate_worktree_creation_contract(
     execution_runtime: SupervisorExecutionRuntime,
     worktree_creation: SupervisorWorktreeCreation<'_>,
-    runtime_model_catalog: RuntimeModelCatalogAcquisition,
-    external_runner: &CancellableExternalRunner<'_>,
-) -> Result<SupervisorFinalReport> {
+    runtime: SupervisorRuntime,
+    execution_target: Option<&SupervisorExecutionTarget>,
+) -> Result<()> {
+    match worktree_creation {
+        SupervisorWorktreeCreation::Bound(_)
+        | SupervisorWorktreeCreation::BoundSourceHead(_, _)
+            if execution_runtime != SupervisorExecutionRuntime::Verified =>
+        {
+            bail!("verified worktree creation capability requires the verified supervisor runtime")
+        }
+        SupervisorWorktreeCreation::ExistingOnly
+            if execution_runtime != SupervisorExecutionRuntime::Verified =>
+        {
+            bail!("existing-only worktree execution requires the verified supervisor runtime")
+        }
+        SupervisorWorktreeCreation::PrimaryWorktree
+            if execution_runtime != SupervisorExecutionRuntime::Verified =>
+        {
+            bail!("primary-worktree execution requires the verified supervisor runtime")
+        }
+        SupervisorWorktreeCreation::NonpublishableSimulation
+            if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation =>
+        {
+            bail!(
+                "nonpublishable-simulation worktree creation requires the simulation supervisor runtime"
+            )
+        }
+        #[cfg(test)]
+        SupervisorWorktreeCreation::TestOnly
+            if execution_runtime != SupervisorExecutionRuntime::NonpublishableSimulation =>
+        {
+            bail!("test-only worktree creation requires the simulation supervisor runtime")
+        }
+        #[cfg(test)]
+        SupervisorWorktreeCreation::VerifiedTestOnly
+            if execution_runtime != SupervisorExecutionRuntime::Verified =>
+        {
+            bail!("verified test-only worktree creation requires the verified supervisor runtime")
+        }
+        _ => {}
+    }
+    if execution_runtime == SupervisorExecutionRuntime::NonpublishableSimulation
+        && !worktree_creation.is_nonpublishable_simulation()
+    {
+        bail!("simulation supervisor runtime requires nonpublishable-simulation worktree creation");
+    }
+    match (worktree_creation, execution_target) {
+        (
+            SupervisorWorktreeCreation::PrimaryWorktree,
+            Some(SupervisorExecutionTarget::PrimaryWorktree { .. }),
+        ) => {}
+        (SupervisorWorktreeCreation::PrimaryWorktree, None) => {
+            bail!("primary-worktree execution requires its validated plan declaration")
+        }
+        (_, Some(SupervisorExecutionTarget::PrimaryWorktree { .. })) => {
+            bail!("primary-worktree plan declaration cannot use managed-child execution")
+        }
+        (_, None) => {}
+    }
+    if matches!(
+        worktree_creation,
+        SupervisorWorktreeCreation::NonpublishableSimulation
+    ) && runtime != SupervisorRuntime::Fake
+    {
+        bail!("nonpublishable-simulation worktree creation requires the Fake supervisor runtime");
+    }
+    Ok(())
+}
+
+struct SupervisorRunStartGuards {
+    cancellation: ProcessCancellation,
+    _process_scope: crate::active_session_gate::coordinator::WorkerCoordinatorBinding,
+    supervisor_worktree_root: Option<SafeRoot>,
+    invocation_runtime: Option<SafeRoot>,
+    #[cfg(target_os = "linux")]
+    _catalog_guard: crate::codex_catalog::RunCatalogGuard,
+}
+
+fn establish_supervisor_run_start_guards(
+    options: &SupervisorRunOptions,
+    execution_runtime: SupervisorExecutionRuntime,
+    writable: bool,
+    has_execution_target: bool,
+) -> Result<SupervisorRunStartGuards> {
     let cancellation = current_worker_cancellation()
         .map_or_else(ProcessCancellation::new, |caller| caller.child_scope());
     let _process_scope = bind_worker_coordinator(current_worker_coordinator(), &cancellation);
@@ -9715,11 +9758,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     // subprocesses recover that authority instead of inventing another domain.
     let selection = crate::repository_state::control_selection(repository.commondir())?;
     let supervisor_worktree_root = supervisor_worktree_root(&repository, selection.as_ref())?;
-    let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
-    super::plan_api::refuse_external_primary_target(
-        selection.as_ref(),
-        loaded.plan_metadata.execution_target.is_some(),
-    )?;
+    super::plan_api::refuse_external_primary_target(selection.as_ref(), has_execution_target)?;
     crate::repository_state::inspect_supervisor_plan_selection(
         &repository,
         selection.as_ref(),
@@ -9763,10 +9802,43 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     };
     // Launch still rechecks these conditions on the child workspace.
     // The evaluator opens without searching, so discover the worktree root the same way preparation does.
-    if super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan) {
+    if writable {
         let repo = discover_repo_root(&options.repo)?;
         super::plan_validation::refuse_writable_static_repository_conditions(&repo)?;
     }
+    Ok(SupervisorRunStartGuards {
+        cancellation,
+        _process_scope,
+        supervisor_worktree_root,
+        invocation_runtime,
+        #[cfg(target_os = "linux")]
+        _catalog_guard,
+    })
+}
+
+pub(super) fn run_supervisor_plan_with_runner_and_creation(
+    loaded: LoadedSupervisorPlan,
+    options: SupervisorRunOptions,
+    max_concurrent_children: usize,
+    execution_runtime: SupervisorExecutionRuntime,
+    worktree_creation: SupervisorWorktreeCreation<'_>,
+    runtime_model_catalog: RuntimeModelCatalogAcquisition,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorFinalReport> {
+    let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
+    let SupervisorRunStartGuards {
+        cancellation,
+        _process_scope,
+        supervisor_worktree_root,
+        invocation_runtime,
+        #[cfg(target_os = "linux")]
+        _catalog_guard,
+    } = establish_supervisor_run_start_guards(
+        &options,
+        execution_runtime,
+        writable,
+        loaded.plan_metadata.execution_target.is_some(),
+    )?;
     let PreparedSupervisorRun {
         mut plan,
         mut requested_plan,
@@ -10473,6 +10545,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             collected.command_records.clone(),
             collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
+            collected.findings.clone(),
+            collected.gate_denials.clone(),
+            collected.gate_correction_outcomes.clone(),
+            collected.pre_action_review_metrics.clone(),
             budget_degradations.clone(),
             assignment_effort_bindings.clone(),
             admission_policy_input.clone(),
@@ -10580,6 +10656,10 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paused_command_records,
             paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
+            paused_prior_findings,
+            paused_prior_gate_denials,
+            paused_prior_gate_correction_outcomes,
+            paused_prior_pre_action_review_metrics,
             paused_budget_degradations,
             paused_assignment_effort_bindings,
             paused_admission_policy_input,
@@ -10595,10 +10675,17 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 super::escalation::awaiting_human_proposal_ids(&final_report.escalation_records);
             final_report.run_lifecycle = SupervisorRunLifecycle::Resumable;
             final_report.next_safe_action = format!(
-                "record authenticated human decisions for awaiting-human escalation(s) [{}] with `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` and then resume the same run",
+                "record authenticated human decisions for awaiting-human escalation(s) [{}] with `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` and then continue with `mars supervise resume {} --continue-approved --machine-global-config <PATH> --machine-global-runtime-root-id <ID>` (or `mars supervise resume {}` if all decisions are rejections)",
                 awaiting_ids.join(", "),
                 final_report.run_id.as_str(),
+                final_report.run_id.as_str(),
+                final_report.run_id.as_str(),
             );
+            let effective_max_duration_seconds = final_report
+                .run_budget
+                .as_ref()
+                .and_then(|budget| budget.max_duration_seconds)
+                .or(plan_metadata.run_budget_max_duration_seconds);
             let paused_state = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
@@ -10610,16 +10697,24 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     .unwrap_or_default(),
                 run_budget_config: plan_metadata.run_budget.clone(),
                 run_budget_max_duration_seconds: plan_metadata.run_budget_max_duration_seconds,
+                effective_max_duration_seconds,
+                operator_pricing: plan_metadata.operator_pricing.clone(),
                 assignment_schedule: assignment_schedule.clone(),
                 runtime,
+                execution_runtime,
                 max_concurrent_children,
                 admission_policy_input: paused_admission_policy_input,
                 resolved_routing_policy: plan_metadata.resolved_routing_policy.clone(),
+                plan_coverage_gaps: plan_metadata.coverage_gaps.clone(),
                 paused_report: final_report.clone(),
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
                 selection_decisions: paused_selection_decisions,
+                prior_findings: paused_prior_findings,
+                prior_gate_denials: paused_prior_gate_denials,
+                prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
+                prior_pre_action_review_metrics: paused_prior_pre_action_review_metrics,
                 budget_degradations: paused_budget_degradations,
                 assignment_effort_bindings: paused_assignment_effort_bindings,
                 created_worktree_incarnations: created_worktree_incarnations.clone(),
@@ -10736,23 +10831,59 @@ pub(super) struct PausedAwaitingHumanRunState {
     pub(super) dynamic_o1_expansion: super::dynamic_replan::DynamicO1ExpansionPolicy,
     pub(super) run_budget_config: SupervisorBudgetConfig,
     pub(super) run_budget_max_duration_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effective_max_duration_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) operator_pricing: Option<super::operator_pricing::FrozenOperatorPricing>,
     pub(super) assignment_schedule: Vec<AssignmentScheduleEntry>,
     pub(super) runtime: SupervisorRuntime,
+    pub(super) execution_runtime: SupervisorExecutionRuntime,
     pub(super) max_concurrent_children: usize,
     pub(super) admission_policy_input: SupervisorAdmissionPolicyInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) resolved_routing_policy:
         Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) plan_coverage_gaps: Vec<SupervisorCoverageGap>,
     pub(super) paused_report: SupervisorFinalReport,
     pub(super) usage_samples: Vec<RoleUsageSample>,
     pub(super) candidate_inspections: BTreeMap<String, SupervisorCandidateInspection>,
     pub(super) command_records: Vec<CommandRunRecord>,
     pub(super) selection_decisions: Vec<SupervisorSelectionEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) prior_findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) prior_gate_denials: Vec<GateDenial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) prior_gate_correction_outcomes: Vec<GateCorrectionOutcomeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) prior_pre_action_review_metrics: Vec<ReviewMetricSnapshot>,
     pub(super) budget_degradations: Vec<BudgetDegradationRecord>,
     pub(super) assignment_effort_bindings: Vec<AssignmentEffortBinding>,
     pub(super) created_worktree_incarnations:
         Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
     pub(super) preclaim_parked_assignment_ids: BTreeSet<String>,
+}
+
+pub(super) fn inspect_paused_awaiting_human_runtime(
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<SupervisorRuntime> {
+    let snapshot = super::checkpoint::read_supervisor_checkpoint(repo, run_id)?;
+    let pause = snapshot.awaiting_human_pause.as_ref().with_context(|| {
+        format!(
+            "run '{}' is not currently paused in AwaitingHuman",
+            run_id.as_str()
+        )
+    })?;
+    let artifact_writer = ArtifactRunWriter::reopen_unfinalized(repo, &pause.artifact)?;
+    let paused_state = load_verified_paused_awaiting_human_state(
+        &artifact_writer,
+        run_id,
+        pause,
+        snapshot.plan_revisions.len(),
+    )?;
+    Ok(paused_state.runtime)
 }
 
 fn load_verified_paused_awaiting_human_state(
@@ -10863,20 +10994,18 @@ pub(super) fn finalize_paused_run_from_rejections(
 
     let mut report = paused_state.paused_report;
     report.escalation_records = ledger.records();
-    report.findings.retain(|finding| {
-        !finding
-            .message
-            .starts_with("run-scoped closure invariant failed: unresolved escalation proposal(s)")
-    });
-    let publishable = report.runtime != SupervisorRuntime::Fake
-        && report.release_errors.is_empty()
+    report.findings = paused_state.prior_findings;
+    let publishable = terminal_publishable(
+        true,
+        paused_state.runtime,
+        paused_state.execution_runtime,
+        &paused_state.plan,
+        &report.orchestrator_reports,
+        &paused_state.candidate_inspections,
+    ) && report.release_errors.is_empty()
         && report.semantic_release_errors.is_empty()
         && report.environment_failures.is_empty()
-        && report.breaker_trip.is_none()
-        && report
-            .orchestrator_reports
-            .iter()
-            .all(|r| !report_failed(r));
+        && report.breaker_trip.is_none();
     report.success = true;
     report.publishable = publishable;
     report.accepted = publishable;
@@ -10946,7 +11075,22 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
+    if options.run_id != run_id {
+        bail!(
+            "resume options run_id '{}' does not match target run '{}'",
+            options.run_id.as_str(),
+            run_id.as_str()
+        );
+    }
     let repo = discover_repo_root(repo)?;
+    let options_repo = discover_repo_root(&options.repo)?;
+    if options_repo != repo {
+        bail!(
+            "resume options repository '{}' does not match target repository '{}'",
+            options_repo.display(),
+            repo.display()
+        );
+    }
     let (mut checkpoint_writer, snapshot) = open_supervisor_checkpoint_for_resume(&repo, &run_id)?;
     let pause = snapshot.awaiting_human_pause.clone().with_context(|| {
         format!(
@@ -10967,9 +11111,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             missing.join(", ")
         );
     }
-    let manager = WorktreeManager::new(&repo);
-    let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
-    snapshot.verify_completed_worktrees(&manager)?;
 
     let has_any_approve = awaiting_ids.iter().any(|id| {
         matches!(
@@ -10978,6 +11119,9 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         )
     });
     if !has_any_approve {
+        let manager = WorktreeManager::new(&repo);
+        let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
+        snapshot.verify_completed_worktrees(&manager)?;
         return finalize_paused_run_from_rejections(
             &repo,
             &run_id,
@@ -10993,6 +11137,50 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         &pause,
         snapshot.plan_revisions.len(),
     )?;
+    if options.runtime != paused_state.runtime {
+        bail!(
+            "resume options runtime '{}' does not match paused run runtime '{}'",
+            options.runtime.as_str(),
+            paused_state.runtime.as_str()
+        );
+    }
+    validate_worktree_creation_contract(
+        execution_runtime,
+        worktree_creation,
+        options.runtime,
+        None,
+    )?;
+    // Re-establish the full run-start guard chain (cancellation scope, repository state,
+    // runtime binding, catalog exclusion, writable static repository conditions, executable
+    // & prior bindings, live collision check, process registration, and qualification gates)
+    // before admitting or dispatching any dynamic O1 wave.
+    let SupervisorRunStartGuards {
+        cancellation,
+        _process_scope,
+        supervisor_worktree_root,
+        invocation_runtime,
+        #[cfg(target_os = "linux")]
+        _catalog_guard,
+    } = establish_supervisor_run_start_guards(&options, execution_runtime, true, false)?;
+    if let Some(invocation_root) = invocation_runtime {
+        artifact_writer.bind_supervisor_invocation_runtime(invocation_root)?;
+    }
+    let manager = WorktreeManager::new(&repo).with_supervisor_root(supervisor_worktree_root);
+    let _primary_cleanliness = snapshot.verify_primary_binding(&repo, &manager)?;
+    snapshot.verify_completed_worktrees(&manager)?;
+    super::prior_input::require_binding_repo(&repo)?;
+    super::runtime_executables::require_binding_repo_run(&repo, &run_id)?;
+    let _collision = crate::run_ops::refuse_live_run_collision(
+        &repo,
+        RunArtifactFamily::Supervise,
+        &run_id,
+        options.allow_live_run_collision,
+    )?;
+    let _process_registration =
+        crate::run_ops::register_current_supervisor_process(&repo, "supervise", &run_id)
+            .ok()
+            .flatten();
+
     let _routing_policy_guard = crate::selection::routing_policy::bind_routing_policy(
         paused_state.resolved_routing_policy.clone(),
     )?;
@@ -11016,14 +11204,25 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         .run_budget
         .clone()
         .unwrap_or_else(|| snapshot.run_budget.clone());
-    let budget_ledger = RunBudgetLedger::from_paused_report(
+    let mut budget_ledger = RunBudgetLedger::from_paused_report(
         budget_config.limits,
         options.budget_overrides,
-        paused_state.run_budget_max_duration_seconds,
+        paused_state
+            .effective_max_duration_seconds
+            .or(paused_state.run_budget_max_duration_seconds),
         options.budget_max_duration_seconds,
         &paused_budget_report,
     )
     .context("failed to restore cumulative run budget ledger from paused report")?;
+    budget_ledger.operator_pricing = paused_state
+        .operator_pricing
+        .as_ref()
+        .map(|pricing| pricing.bind(run_id.as_str()))
+        .transpose()?;
+    let restored_pricing_provenance = budget_ledger.report()?.pricing_contract;
+    if restored_pricing_provenance != paused_budget_report.pricing_contract {
+        bail!("restored operator pricing contract provenance does not match paused run report");
+    }
     let mut live_escalation_ledger =
         super::escalation::RunEscalationLedger::from_records(pause.escalation_records.clone())?;
     let completed_set: BTreeSet<String> = snapshot.completed_assignments.iter().cloned().collect();
@@ -11040,6 +11239,9 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     let mut plan_metadata = SupervisorPlanMetadata {
         run_budget: budget_config.clone(),
         run_budget_max_duration_seconds: paused_state.run_budget_max_duration_seconds,
+        operator_pricing: paused_state.operator_pricing.clone(),
+        resolved_routing_policy: paused_state.resolved_routing_policy.clone(),
+        coverage_gaps: paused_state.plan_coverage_gaps.clone(),
         assignment_schedule: assignment_schedule.clone(),
         dynamic_o1_expansion: Some(paused_state.dynamic_o1_expansion.clone()),
         ..SupervisorPlanMetadata::default()
@@ -11102,6 +11304,27 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             }
         }
     }
+
+    // Validate the post-expansion plan against executable bindings & qualification gates.
+    let mut candidate_plan = plan.clone();
+    candidate_plan
+        .assignments
+        .extend(approved_assignments.clone());
+    super::runtime_executables::validate_plan(&candidate_plan, &options)?;
+    super::grok_acp_qualification::archive_and_admit(
+        &mut artifact_writer,
+        &repo,
+        &options,
+        &candidate_plan,
+        &budget_config,
+    )?;
+    super::deepseek_qualification::archive_and_admit(
+        &mut artifact_writer,
+        &repo,
+        &options,
+        &candidate_plan,
+        &budget_config,
+    )?;
 
     // Verify messaging capacity & cumulative budget headroom before admitting human-approved wave.
     let required_messaging_identities = approved_assignments
@@ -11251,13 +11474,24 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         .command_records
         .extend(paused_state.command_records.clone());
     collected
+        .findings
+        .extend(paused_state.prior_findings.clone());
+    collected
+        .gate_denials
+        .extend(paused_state.prior_gate_denials.clone());
+    collected
+        .gate_correction_outcomes
+        .extend(paused_state.prior_gate_correction_outcomes.clone());
+    collected
+        .pre_action_review_metrics
+        .extend(paused_state.prior_pre_action_review_metrics.clone());
+    collected
         .created_worktree_incarnations
         .extend(paused_state.created_worktree_incarnations.clone());
     collected.plan_revisions = snapshot.plan_revisions.clone();
 
     let consultant = SupervisorConsultantPlan::default();
     let assignment_metadata = AssignmentMetadata::new();
-    let cancellation = ProcessCancellation::new();
     let mut dynamic_escalation_failed = false;
 
     let scheduler_result = {
@@ -11530,6 +11764,26 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         autonomy_kpis: autonomy_kpis.clone(),
         recovery_guidance: BREAKER_RECOVERY_GUIDANCE.to_string(),
     });
+    let field_guide_mutation_failed = match append_accepted_field_guide_drafts(
+        &plan,
+        &collected.orchestrator_reports,
+        &run_id,
+        Some(&field_guide_store),
+        &mut orchestration_journal,
+        &mut artifact_writer,
+    ) {
+        Ok(_) => false,
+        Err(error) => {
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "accepted field-guide suggestions were not fully persisted: {error:#}; do not retry blindly when planned mutation evidence exists"
+                ),
+                paths: Vec::new(),
+            });
+            true
+        }
+    };
     let environment_failures =
         aggregate_environment_failures(&collected.command_records, &collected.orchestrator_reports);
     let failed = run_result.is_err()
@@ -11541,6 +11795,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         || collected.external_containment_failed
         || final_primary_integrity_failed
         || breaker_tripped
+        || field_guide_mutation_failed
         || !environment_failures.is_empty()
         || collected.orchestrator_reports.iter().any(report_failed);
     let success = !failed;
@@ -11553,6 +11808,10 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             collected.command_records.clone(),
             collected.selection_decisions.clone(),
             collected.preclaim_parked_assignment_ids.clone(),
+            collected.findings.clone(),
+            collected.gate_denials.clone(),
+            collected.gate_correction_outcomes.clone(),
+            collected.pre_action_review_metrics.clone(),
             budget_degradations.clone(),
             assignment_effort_bindings.clone(),
         )
@@ -11631,7 +11890,7 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
         budget_prevented_dispatch,
         budget_accounting_failed,
         breaker_tripped,
-        field_guide_mutation_failed: false,
+        field_guide_mutation_failed,
     });
     if let Some(profile) = final_report.role_economics_profile.as_mut() {
         profile.resolved_objective_profile = paused_state
@@ -11647,6 +11906,10 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             paused_command_records,
             paused_selection_decisions,
             paused_preclaim_parked_assignment_ids,
+            paused_prior_findings,
+            paused_prior_gate_denials,
+            paused_prior_gate_correction_outcomes,
+            paused_prior_pre_action_review_metrics,
             paused_budget_degradations,
             paused_assignment_effort_bindings,
         )) = pause_again_inputs
@@ -11661,10 +11924,17 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 super::escalation::awaiting_human_proposal_ids(&final_report.escalation_records);
             final_report.run_lifecycle = SupervisorRunLifecycle::Resumable;
             final_report.next_safe_action = format!(
-                "record authenticated human decisions for awaiting-human escalation(s) [{}] with `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` and then resume the same run",
+                "record authenticated human decisions for awaiting-human escalation(s) [{}] with `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` and then continue with `mars supervise resume {} --continue-approved --machine-global-config <PATH> --machine-global-runtime-root-id <ID>` (or `mars supervise resume {}` if all decisions are rejections)",
                 awaiting.join(", "),
                 final_report.run_id.as_str(),
+                final_report.run_id.as_str(),
+                final_report.run_id.as_str(),
             );
+            let effective_max_duration_seconds = final_report
+                .run_budget
+                .as_ref()
+                .and_then(|budget| budget.max_duration_seconds)
+                .or(paused_state.effective_max_duration_seconds);
             let next_paused = PausedAwaitingHumanRunState {
                 schema_version: PAUSED_AWAITING_HUMAN_STATE_VERSION,
                 run_id: final_report.run_id.as_str().to_string(),
@@ -11673,16 +11943,24 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 dynamic_o1_expansion: paused_state.dynamic_o1_expansion,
                 run_budget_config: budget_config,
                 run_budget_max_duration_seconds: paused_state.run_budget_max_duration_seconds,
+                effective_max_duration_seconds,
+                operator_pricing: paused_state.operator_pricing,
                 assignment_schedule,
                 runtime,
+                execution_runtime,
                 max_concurrent_children,
                 admission_policy_input: paused_state.admission_policy_input,
                 resolved_routing_policy: paused_state.resolved_routing_policy,
+                plan_coverage_gaps: paused_state.plan_coverage_gaps,
                 paused_report: final_report.clone(),
                 usage_samples: paused_usage_samples,
                 candidate_inspections: paused_candidate_inspections,
                 command_records: paused_command_records,
                 selection_decisions: paused_selection_decisions,
+                prior_findings: paused_prior_findings,
+                prior_gate_denials: paused_prior_gate_denials,
+                prior_gate_correction_outcomes: paused_prior_gate_correction_outcomes,
+                prior_pre_action_review_metrics: paused_prior_pre_action_review_metrics,
                 budget_degradations: paused_budget_degradations,
                 assignment_effort_bindings: paused_assignment_effort_bindings,
                 created_worktree_incarnations,
@@ -19503,6 +19781,34 @@ mod run_scoped_replan_scheduler_tests {
             assert!((sel_est - 0.30).abs() < 1e-9, "got {sel_est}");
             assert!(selector_headroom.allows_wave(1));
             assert!(!selector_headroom.allows_wave(2));
+
+            // When multiple selector decisions exist for a role, projection uses worst-case max cost.
+            auto_plan.model_pricing.insert(
+                "fake-o1-expensive".to_string(),
+                ModelPricing {
+                    input_usd_per_million_tokens: 30.0,
+                    output_usd_per_million_tokens: 45.0,
+                },
+            );
+            let mixed_sel = vec![
+                make_sel(AgentRole::ChildOrchestrator, "fake-o1-expensive"),
+                make_sel(AgentRole::ChildOrchestrator, "fake-o1"),
+                make_sel(AgentRole::Auditor, "fake-auditor"),
+            ];
+            let worst_case_headroom = DynamicBudgetHeadroom::from_ledger_and_config(
+                &ledger_budget,
+                &budget_config,
+                &auto_plan,
+                SupervisorRuntime::Fake,
+                &mixed_sel,
+                &[],
+            );
+            // 10_000 * $45/1M ($0.45) + 10_000 * $10/1M ($0.10) = $0.55 > $0.50 cap!
+            let worst_est = worst_case_headroom
+                .per_o1_estimated_cost_usd
+                .expect("worst-case selector cost estimate");
+            assert!((worst_est - 0.55).abs() < 1e-9, "got {worst_est}");
+            assert!(!worst_case_headroom.allows_wave(1));
 
             // End-to-end wave evaluation refuses a 2-O1 wave into AwaitingHuman under $0.50 cap.
             let mut requested_plan = plan.clone();
