@@ -301,21 +301,29 @@ fn prepare(args: Vec<OsString>) -> Result<Outcome, CliError> {
         Some(_) => return Err(fail("the mode must be `routed` or `fixed`")),
     };
 
-    let explicit_rules = match flags.route_rules {
-        Some(value) => Some(value),
-        None => env_value(ENV_ROUTE_RULES)?,
-    }
-    .map(PathBuf::from);
-    let explicit_settings = match flags.relay_settings {
-        Some(value) => Some(value),
-        None => env_value(ENV_SETTINGS)?,
-    }
-    .map(PathBuf::from);
-    if mode == Mode::Fixed && (explicit_rules.is_some() || explicit_settings.is_some()) {
-        return Err(fail(
-            "route rules and relay settings apply only to routed mode",
-        ));
-    }
+    let (explicit_rules, explicit_settings) = match mode {
+        Mode::Fixed => {
+            if flags.route_rules.is_some() || flags.relay_settings.is_some() {
+                return Err(fail(
+                    "route rules and relay settings apply only to routed mode",
+                ));
+            }
+            (None, None)
+        }
+        Mode::Routed => {
+            let explicit_rules = match flags.route_rules {
+                Some(value) => Some(value),
+                None => env_value(ENV_ROUTE_RULES)?,
+            }
+            .map(PathBuf::from);
+            let explicit_settings = match flags.relay_settings {
+                Some(value) => Some(value),
+                None => env_value(ENV_SETTINGS)?,
+            }
+            .map(PathBuf::from);
+            (explicit_rules, explicit_settings)
+        }
+    };
 
     Ok(Outcome::Run(Settings {
         config,

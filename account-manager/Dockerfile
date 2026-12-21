@@ -16,8 +16,9 @@
 # CODING_AGENT_MANAGER_RELAY_TARGET_* group per provider referenced by
 # route-rules.json. Publish only to host loopback (`-p 127.0.0.1:8787:8787`,
 # requiring Docker Engine >= 28.0.0 to rely on loopback isolation from adjacent
-# hosts) or a trusted private network behind TLS termination (RFC 6750 §5.2),
-# for example:
+# hosts) or a trusted private network behind TLS termination (RFC 6750 §5.2);
+# containers on the same Docker bridge can still reach the plain-HTTP listener
+# directly, so attach only trusted peers to that bridge, for example:
 #
 #   docker run --rm -p 127.0.0.1:8787:8787 \
 #     -e CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN \
