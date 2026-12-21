@@ -41,7 +41,7 @@ pub enum HostActivityState {
 /// Aggregate result of every required signal for an activity class.
 ///
 /// `Clear` requires complete, fresh affirmative evidence. A missing process in a single
-/// snapshot does not establish freedom from gameplay, VR, or owner-protected activity.
+/// snapshot does not establish freedom from owner-protected activity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityProbeStatus {
@@ -75,7 +75,7 @@ pub struct PeerCapacitySnapshot {
     pub qualified_role_categories: Option<Vec<RoleCategory>>,
     pub sampled_at_unix_secs: Option<u64>,
     pub activity_state: HostActivityState,
-    /// Must cover all relevant gameplay, VR, and owner-designated protected sessions.
+    /// Must cover all relevant owner-designated protected sessions.
     pub protected_activity: ActivityProbeStatus,
     pub other_work: ActivityProbeStatus,
 }
