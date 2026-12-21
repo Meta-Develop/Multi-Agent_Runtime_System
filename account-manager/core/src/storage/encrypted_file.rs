@@ -65,7 +65,7 @@ use crate::error::{Error, Result};
 const SCHEMA_VERSION: u32 = 1;
 
 /// File name under the platform application data directory.
-const FILE_NAME: &str = "credentials.enc.json";
+pub(crate) const FILE_NAME: &str = "credentials.enc.json";
 
 /// OWASP Password Storage Cheat Sheet (interactive Argon2id): 19 MiB, 2
 /// iterations, 1 lane. Recorded in the file so they can be raised later.
