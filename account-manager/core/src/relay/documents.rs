@@ -5,17 +5,20 @@
 //! reject unknown fields and unsupported versions, repeat rule validation, and
 //! never put file content or filesystem paths into an error.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::backup;
 use crate::error::{Error, Result};
 use crate::model::{RelaySettings, RouteRule};
 use crate::paths;
 use crate::providers;
 use crate::router::{self, RouteError, RouteRuleField};
+use crate::storage::encrypted_file::{self, EncryptedFileStore};
 
 /// File name of the route-rule document inside the application data directory.
 pub const ROUTE_RULES_FILE: &str = "route-rules.json";
@@ -203,16 +206,35 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 }
 
 fn is_forbidden_document_path(canonical: &Path) -> bool {
+    let data_dir = paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf());
+    let home_dir = directories::BaseDirs::new().map(|base| base.home_dir().to_path_buf());
+    let mut roots =
+        forbidden_document_roots_with(data_dir.as_deref(), home_dir.as_deref(), |name| {
+            std::env::var_os(name)
+        });
+    if let Some(backups) = backup::default_root() {
+        roots.push(backups);
+    }
+    if let Ok(encrypted_store) = EncryptedFileStore::default_path() {
+        roots.push(encrypted_store);
+    }
+    matches_any_forbidden_root(canonical, roots)
+}
+
+fn forbidden_document_roots_with(
+    data_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(dirs) = paths::project_dirs() {
-        let data_dir = dirs.data_dir();
+    if let Some(data_dir) = data_dir {
         roots.push(data_dir.join("accounts"));
         roots.push(data_dir.join("backups"));
-        roots.push(data_dir.join("credentials.enc"));
+        roots.push(data_dir.join(encrypted_file::FILE_NAME));
         roots.push(paths::stored_accounts_path(data_dir));
+        roots.push(data_dir.join("claude-code"));
     }
-    if let Some(base) = directories::BaseDirs::new() {
-        let home = base.home_dir();
+    if let Some(home) = home_dir {
         for name in [
             ".codex",
             ".claude",
@@ -220,22 +242,38 @@ fn is_forbidden_document_path(canonical: &Path) -> bool {
             ".grok",
             ".gemini",
             ".cursor",
+            ".copilot",
         ] {
             roots.push(home.join(name));
         }
+        roots.push(home.join(".config").join("cursor"));
     }
     for env_name in [
         "CODEX_HOME",
-        "GROK_HOME",
-        "GEMINI_CLI_HOME",
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "GROK_HOME",
+        "GROK_AUTH_PATH",
+        "CURSOR_CONFIG_DIR",
+        "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
     ] {
-        if let Some(value) = std::env::var_os(env_name) {
+        if let Some(value) = env_lookup(env_name) {
             if !value.is_empty() {
                 roots.push(PathBuf::from(value));
             }
         }
     }
+    // `GEMINI_CLI_HOME` relocates the parent home of `.gemini/`, not `.gemini/` itself.
+    if let Some(value) = env_lookup("GEMINI_CLI_HOME") {
+        if !value.is_empty() {
+            roots.push(PathBuf::from(value).join(".gemini"));
+        }
+    }
+    roots
+}
+
+fn matches_any_forbidden_root(canonical: &Path, roots: Vec<PathBuf>) -> bool {
     roots.into_iter().any(|root| {
         let resolved = fs::canonicalize(&root).unwrap_or(root);
         canonical.starts_with(&resolved)
@@ -325,5 +363,99 @@ mod tests {
             require_relay_settings(&ok).expect("valid"),
             RelaySettings::default()
         );
+    }
+
+    #[test]
+    fn forbidden_document_roots_cover_canonical_storage_and_provider_paths() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data_dir = dir.path().join("app-data");
+        let home_dir = dir.path().join("home");
+        let cursor_override = dir.path().join("custom-cursor");
+        let grok_auth_override = dir.path().join("standalone-grok-auth.json");
+        let codex_override = dir.path().join("custom-codex");
+        let gemini_home_override = dir.path().join("custom-gemini-home");
+        let gemini_system_override = dir.path().join("gemini-system-settings.json");
+
+        for subdir in [
+            data_dir.join("accounts/codex-cli/acct-1"),
+            data_dir.join("backups/2026"),
+            data_dir.join("claude-code"),
+            home_dir.join(".codex"),
+            home_dir.join(".claude"),
+            home_dir.join(".grok"),
+            home_dir.join(".gemini"),
+            home_dir.join(".cursor"),
+            home_dir.join(".config/cursor"),
+            home_dir.join(".copilot"),
+            cursor_override.clone(),
+            codex_override.clone(),
+            gemini_home_override.join(".gemini"),
+        ] {
+            fs::create_dir_all(&subdir).expect("mkdir");
+        }
+
+        let protected_files = [
+            data_dir.join(encrypted_file::FILE_NAME),
+            data_dir.join("accounts/codex-cli/acct-1/auth.json"),
+            data_dir.join("backups/2026/snap.json"),
+            paths::stored_accounts_path(&data_dir),
+            data_dir.join("claude-code/switch-journal.json"),
+            home_dir.join(".codex/auth.json"),
+            home_dir.join(".claude/.credentials.json"),
+            home_dir.join(".claude.json"),
+            home_dir.join(".grok/auth.json"),
+            home_dir.join(".gemini/settings.json"),
+            home_dir.join(".cursor/auth.json"),
+            home_dir.join(".config/cursor/cli-config.json"),
+            home_dir.join(".copilot/config.json"),
+            cursor_override.join("cli-config.json"),
+            grok_auth_override.clone(),
+            codex_override.join("auth.json"),
+            gemini_home_override.join(".gemini/settings.json"),
+            gemini_system_override.clone(),
+        ];
+        for file in &protected_files {
+            fs::write(file, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        }
+
+        let allowed_files = [
+            data_dir.join(ROUTE_RULES_FILE),
+            data_dir.join(RELAY_SETTINGS_FILE),
+            gemini_home_override.join(ROUTE_RULES_FILE),
+        ];
+        for file in &allowed_files {
+            fs::write(file, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
+        }
+
+        let lookup = |name: &str| match name {
+            "CODEX_HOME" => Some(codex_override.as_os_str().to_os_string()),
+            "CURSOR_CONFIG_DIR" => Some(cursor_override.as_os_str().to_os_string()),
+            "GROK_AUTH_PATH" => Some(grok_auth_override.as_os_str().to_os_string()),
+            "GEMINI_CLI_HOME" => Some(gemini_home_override.as_os_str().to_os_string()),
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH" => {
+                Some(gemini_system_override.as_os_str().to_os_string())
+            }
+            _ => None,
+        };
+
+        for file in &protected_files {
+            let canonical = fs::canonicalize(file).expect("canonicalize");
+            let roots = forbidden_document_roots_with(Some(&data_dir), Some(&home_dir), lookup);
+            assert!(
+                matches_any_forbidden_root(&canonical, roots),
+                "expected protected path to be refused: {}",
+                file.display()
+            );
+        }
+
+        for file in &allowed_files {
+            let canonical = fs::canonicalize(file).expect("canonicalize");
+            let roots = forbidden_document_roots_with(Some(&data_dir), Some(&home_dir), lookup);
+            assert!(
+                !matches_any_forbidden_root(&canonical, roots),
+                "expected relay document path to be allowed: {}",
+                file.display()
+            );
+        }
     }
 }

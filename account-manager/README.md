@@ -167,15 +167,19 @@ fallback between the two. Command-line flags take precedence over variables.
 
 A non-loopback bind requires both `--allow-non-loopback` and a non-empty RFC
 6750 bearer token in the named environment variable; either alone is refused.
-The token is never accepted as an argument. A missing default rules or settings
-file means no rules or default settings, while an explicitly named file that is
-missing, invalid, or points into a managed vendor home is an error.
-`--check-config` validates everything without opening a socket and prints a
-secret-free summary. The process stops gracefully on `SIGINT` and `SIGTERM`. In
-a container, mount the rules and settings read-only, supply one
-`CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` group for every provider named in
-`route-rules.json`, and bind `0.0.0.0` only together with `--allow-non-loopback`
-and an auth token:
+The token is never accepted as an argument. Because `cam-relay` serves plain
+HTTP without built-in TLS, terminate TLS in front of any non-loopback or remote
+deployment (for example with a reverse proxy or ingress) and keep the plain-HTTP
+backend on loopback or a trusted private interface so bearer tokens are
+protected in transit (RFC 6750 §5.2). A missing default rules or settings file
+means no rules or default settings, while an explicitly named file that is
+missing, invalid, or points into a managed vendor home or credential store is an
+error. `--check-config` validates everything without opening a socket and prints
+a secret-free summary. The process stops gracefully on `SIGINT` and `SIGTERM`
+(and `Ctrl+C` / `Ctrl+Break` on Windows). In a container, mount the rules and
+settings read-only, supply one `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` group
+for every provider named in `route-rules.json`, and bind `0.0.0.0` only together
+with `--allow-non-loopback` and an auth token:
 
 ```sh
 docker run --rm -p 127.0.0.1:8787:8787 \

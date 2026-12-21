@@ -9,11 +9,13 @@
 #
 # The image contains no credentials, tokens, `.env` files, route rules or user
 # configuration. Supply those at run time (environment variables and a mounted,
-# read-only configuration directory). The relay listens on loopback by default,
-# which is unreachable from outside a container, so a published port needs
-# `--bind 0.0.0.0 --allow-non-loopback`, a non-empty RFC 6750 bearer token in
-# CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN, and one CODING_AGENT_MANAGER_RELAY_TARGET_*
-# group per provider referenced by route-rules.json, for example:
+# read-only configuration directory). The relay serves plain HTTP on loopback by
+# default, which is unreachable from outside a container, so a published port
+# needs `--bind 0.0.0.0 --allow-non-loopback`, a non-empty RFC 6750 bearer token
+# in CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN, and one
+# CODING_AGENT_MANAGER_RELAY_TARGET_* group per provider referenced by
+# route-rules.json. Publish only to host loopback (`-p 127.0.0.1:8787:8787`) or
+# a trusted private network behind TLS termination (RFC 6750 §5.2), for example:
 #
 #   docker run --rm -p 127.0.0.1:8787:8787 \
 #     -e CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN \

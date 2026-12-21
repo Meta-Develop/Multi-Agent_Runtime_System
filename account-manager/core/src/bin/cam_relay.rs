@@ -43,6 +43,8 @@ OPTIONS:
     --allow-non-loopback        Explicit opt-in for a non-loopback bind
                                 (env CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK=1|true).
                                 Also requires a non-empty RFC 6750 bearer auth token.
+                                The listener serves plain HTTP: terminate TLS in front of it
+                                and keep the backend on a trusted interface or network.
     --auth-token-env <VAR>      Name of the environment variable holding the relay bearer token
                                 (default CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN). The token is
                                 never accepted on the command line.
@@ -521,16 +523,30 @@ impl ShutdownSignals {
     }
 }
 
-#[cfg(not(unix))]
-struct ShutdownSignals;
+#[cfg(windows)]
+struct ShutdownSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+}
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl ShutdownSignals {
     fn register() -> Result<Self, ExitCode> {
-        Ok(Self)
+        let ctrl_c = tokio::signal::windows::ctrl_c().map_err(|_| {
+            eprintln!("cam-relay: could not register Ctrl+C handler");
+            ExitCode::from(1)
+        })?;
+        let ctrl_break = tokio::signal::windows::ctrl_break().map_err(|_| {
+            eprintln!("cam-relay: could not register Ctrl+Break handler");
+            ExitCode::from(1)
+        })?;
+        Ok(Self { ctrl_c, ctrl_break })
     }
 
     async fn wait(&mut self) {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = self.ctrl_c.recv() => {}
+            _ = self.ctrl_break.recv() => {}
+        }
     }
 }
