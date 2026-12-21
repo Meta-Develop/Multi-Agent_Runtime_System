@@ -20,7 +20,10 @@
       "event_name": "response.in_progress",
       "data": {
         "type": "response.in_progress",
-        "response": { "id": "FAKE-stream-responses-incomplete", "status": "in_progress" }
+        "response": {
+          "id": "FAKE-stream-responses-incomplete",
+          "status": "in_progress"
+        }
       }
     },
     {
@@ -39,7 +42,11 @@
           "id": "FAKE-stream-responses-incomplete",
           "status": "incomplete",
           "incomplete_details": { "reason": "max_output_tokens" },
-          "usage": { "input_tokens": 4, "output_tokens": 16, "total_tokens": 20 }
+          "usage": {
+            "input_tokens": 4,
+            "output_tokens": 16,
+            "total_tokens": 20
+          }
         }
       }
     }
