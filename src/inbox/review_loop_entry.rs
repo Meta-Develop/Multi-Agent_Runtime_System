@@ -389,6 +389,7 @@ pub fn select_critical_independent_auditor_with_cli_version(
             retry_count: 0,
             budget_signal: BudgetSignal::Continue,
             previous_choice: None,
+            prior_failed_choices: Vec::new(),
             previous_catalog_digest: None,
             environment_rejections: Vec::new(),
             review_author_runtime: None,

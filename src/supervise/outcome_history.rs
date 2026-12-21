@@ -239,8 +239,7 @@ pub(super) fn record_child_attempt_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_child_attempt_outcome_with_account_observe(
-    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+pub(super) fn build_child_attempt_outcome_evidence(
     run_id: &RunId,
     assignment_id: &str,
     attempt: usize,
@@ -252,7 +251,6 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     requested_effort: Option<&str>,
     verified_execution: bool,
     retried: bool,
-    execution_runtime: SupervisorExecutionRuntime,
     external_run: Option<&ExternalAgentRun>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
     parent_phase_continuation: Option<AttemptParentPhaseContinuation>,
@@ -305,7 +303,7 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
     let environment_cost_microunits = account_observe.and_then(|(kind, microunits)| {
         environment_cost_microunits_from_account_observe(kind, microunits)
     });
-    let mut evidence = AttemptOutcomeEvidence {
+    Ok(AttemptOutcomeEvidence {
         pricing,
         version: ATTEMPT_EVIDENCE_VERSION,
         run_id: run_id.as_str().to_string(),
@@ -338,7 +336,48 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
             ..AttemptAttributableCosts::default()
         },
         parent_phase_continuation,
-    };
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_child_attempt_outcome_with_account_observe(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    run_id: &RunId,
+    assignment_id: &str,
+    attempt: usize,
+    role: AgentRole,
+    events: &[SupervisorSelectionEvent],
+    initial_events: &[SupervisorSelectionEvent],
+    requested_runtime: &str,
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    verified_execution: bool,
+    retried: bool,
+    execution_runtime: SupervisorExecutionRuntime,
+    external_run: Option<&ExternalAgentRun>,
+    dated_plan_pricing: &BTreeMap<String, ModelPricing>,
+    parent_phase_continuation: Option<AttemptParentPhaseContinuation>,
+    account_observe: Option<(AccountObserveOutcomeKind, Option<u64>)>,
+    settlement: Option<(&RunBudgetLedger, BudgetReservationId)>,
+) -> Result<AttemptOutcomeEvidence> {
+    let mut evidence = build_child_attempt_outcome_evidence(
+        run_id,
+        assignment_id,
+        attempt,
+        role,
+        events,
+        initial_events,
+        requested_runtime,
+        requested_model,
+        requested_effort,
+        verified_execution,
+        retried,
+        external_run,
+        dated_plan_pricing,
+        parent_phase_continuation,
+        account_observe,
+        settlement,
+    )?;
     write_attempt_evidence(artifacts, &evidence)?;
     if worker_attempt_proven_no_environment_native_spend(
         execution_runtime,
@@ -491,7 +530,7 @@ pub(super) fn parent_attempt_observation(
     role: AgentRole,
     requested_runtime: &str,
     requested_model: Option<&str>,
-    requested_effort: Option<&str>,
+    _requested_effort: Option<&str>,
     frozen_catalogs: Option<&[RuntimeCatalog]>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> (Option<CandidateKey>, Option<u64>) {
@@ -533,8 +572,6 @@ pub(super) fn parent_attempt_observation(
             external_run,
             role,
             requested_model,
-            requested_effort,
-            frozen_catalogs,
             dated_plan_pricing,
         ),
         (None, None) => (None, None),
@@ -545,8 +582,6 @@ fn observe_antigravity_parent_attempt(
     external_run: &ExternalAgentRun,
     role: AgentRole,
     requested_model: Option<&str>,
-    requested_effort: Option<&str>,
-    frozen_catalogs: Option<&[RuntimeCatalog]>,
     dated_plan_pricing: &BTreeMap<String, ModelPricing>,
 ) -> (Option<CandidateKey>, Option<u64>) {
     if external_run.exit_code != Some(0)
@@ -582,28 +617,9 @@ fn observe_antigravity_parent_attempt(
     if canonical_init_cwd != canonical_run_cwd {
         return (None, None);
     }
-    let effort = requested_effort.and_then(reasoning_effort_from_observed_label);
-    let observed_candidate = effort.and_then(|effort| {
-        frozen_catalogs.and_then(|catalogs| {
-            catalogs
-                .iter()
-                .filter(|catalog| catalog.runtime == "antigravity")
-                .find_map(|catalog| {
-                    catalog
-                        .models
-                        .iter()
-                        .find(|listed| {
-                            listed.model == parsed.model
-                                && listed.supported_efforts.contains(&effort)
-                        })
-                        .map(|_| CandidateKey {
-                            runtime: "antigravity".to_string(),
-                            model: parsed.model.clone(),
-                            effort,
-                        })
-                })
-        })
-    });
+    // Neither immutable Antigravity template renders reasoning effort, and
+    // `init.model` does not attest backend served-model provenance, so do not
+    // synthesize an observed calibration candidate from requested inputs.
     let execution_cost_microunits = parsed.usage.and_then(|usage| {
         let pricing = dated_plan_pricing.get(&parsed.model).copied()?;
         if !pricing.is_valid() {
@@ -611,7 +627,7 @@ fn observe_antigravity_parent_attempt(
         }
         dated_plan_token_cost_microunits(pricing, usage.input_tokens, usage.output_tokens)
     });
-    (observed_candidate, execution_cost_microunits)
+    (None, execution_cost_microunits)
 }
 
 fn complete_codex_session(evidence: &CodexParentEvidence) -> Option<(&str, ReasoningEffort)> {
@@ -1577,6 +1593,12 @@ fn project_numeric_row(row: &AttemptOutcomeEvidence) -> Option<OutcomeRecord> {
     if observed != &binding.requested_candidate {
         return None;
     }
+    // Neither immutable Antigravity template renders reasoning effort and
+    // `init.model` lacks backend served-model provenance, so exclude legacy
+    // version-1 Antigravity observations synthesized from requested inputs.
+    if observed.runtime == "antigravity" || row.requested_runtime == "antigravity" {
+        return None;
+    }
     let requested_effort = match binding.requested_candidate.effort {
         crate::selection::ReasoningEffort::None => "none",
         crate::selection::ReasoningEffort::Minimal => "minimal",
@@ -2130,6 +2152,102 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_parent_attempt_omits_observed_candidate_without_rendered_effort_or_served_model(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let stream_bytes = [
+            json!({
+                "event": "init",
+                "conversation_id": "conv-obs-1",
+                "init": {
+                    "model": "gemini-4-carbon-medium",
+                    "cwd": temp.path().display().to_string(),
+                    "tools": ["replace_file_content"]
+                }
+            })
+            .to_string(),
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-obs-1",
+                    "status": "SUCCESS",
+                    "response": "{\"status\":\"succeeded\"}",
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "output_tokens": 10_000,
+                        "total_tokens": 60_000
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+        .into_bytes();
+        let mut stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+            &crate::process_runner::CapturedBytes::from_bytes_for_test(stream_bytes),
+        );
+        stdout.target_launch_attempted = true;
+        let run = ExternalAgentRun {
+            command: vec!["/usr/local/bin/agy".to_string()],
+            cwd: temp.path().to_path_buf(),
+            timeout_seconds: 30,
+            exit_code: Some(0),
+            duration_ms: 100,
+            timed_out: false,
+            process_tree: None,
+            side_effects: None,
+            publishable: true,
+            program_trust: crate::external_agent::ExternalProgramTrust::ExplicitCustom,
+            codex_permissions: None,
+            stdout,
+            stderr: crate::external_agent::CapturedOutput::default(),
+            error: None,
+            output_last_message: Some(b"{\"status\":\"succeeded\"}".to_vec()),
+            grok_stream_usage_evidence: None,
+            grok_acp_parent_evidence: None,
+            cursor_managed_parent_evidence: None,
+            codex_parent_evidence: None,
+        };
+        let mut pricing = BTreeMap::new();
+        pricing.insert(
+            "gemini-4-carbon-medium".to_string(),
+            ModelPricing {
+                input_usd_per_million_tokens: 0.75,
+                output_usd_per_million_tokens: 3.0,
+            },
+        );
+        let (observed_candidate, cost) = observe_antigravity_parent_attempt(
+            &run,
+            AgentRole::Worker,
+            Some("gemini-4-carbon-medium"),
+            &pricing,
+        );
+        assert!(observed_candidate.is_none());
+        assert_eq!(cost, Some(6_750));
+
+        // Legacy version-1 Antigravity rows that still carry an observed_candidate
+        // synthesized from requested effort and init.model must be excluded from
+        // numeric calibration projection.
+        let mut legacy_row = fixture();
+        let legacy_candidate = CandidateKey {
+            runtime: "antigravity".to_string(),
+            model: "gemini-4-carbon-medium".to_string(),
+            effort: ReasoningEffort::Medium,
+        };
+        legacy_row.requested_runtime = "antigravity".to_string();
+        legacy_row.requested_model = Some("gemini-4-carbon-medium".to_string());
+        legacy_row.requested_effort = Some("medium".to_string());
+        legacy_row.observed_candidate = Some(legacy_candidate.clone());
+        legacy_row
+            .selection
+            .as_mut()
+            .expect("selection")
+            .requested_candidate = legacy_candidate;
+        assert!(project_numeric_row(&legacy_row).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn assignment_shape_identity_is_optional_and_preserved_without_inference() -> Result<()> {
         let legacy = fixture();
         let wire = serde_json::to_value(&legacy)?;
@@ -2160,6 +2278,7 @@ mod tests {
         let provenance = crate::selection::select(&input)?;
         let event = SupervisorSelectionEvent {
             assignment_id: Some("assignment-1".into()),
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -2275,6 +2394,7 @@ mod tests {
         let initial_event = SupervisorSelectionEvent {
             assignment_id: (mode == AuthenticatedFixtureMode::AssignmentDegrade)
                 .then(|| "assignment-1".to_string()),
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: match mode {
@@ -3481,6 +3601,7 @@ mod tests {
         }
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,
@@ -3502,6 +3623,7 @@ mod tests {
         }
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role: AgentRole::Worker,
             primary_cause: SupervisorSelectionEventCause::Initial,

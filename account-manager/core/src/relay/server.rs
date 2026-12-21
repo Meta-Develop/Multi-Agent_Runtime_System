@@ -37,11 +37,16 @@ use super::{
     TranslationContext, WireFormat,
 };
 use crate::error::{Error, Result};
-use crate::model::{
-    ProviderQuotaList, QuotaListError, QuotaListErrorKind, QuotaListOutcome, RelayStatus, RouteRule,
-};
+use crate::model::{ProviderQuotaList, QuotaListOutcome, RelaySettings, RelayStatus, RouteRule};
 use crate::providers;
-use crate::router::{validate_rules, RouteAccount, RouteError, RouteSelection, RouterState};
+use crate::quota_cache::{
+    classify_rate_limit_headers, global_observed_quota_cache, parse_rate_limit_reset_deadline,
+    parse_retry_after_deadline, ObservedQuotaCache, ParsedRateLimitHeaders,
+};
+use crate::router::{
+    reasoning_budget_is_valid, validate_rules, RouteAccount, RouteError, RouteSelection,
+    RouterState,
+};
 use crate::storage::Secret;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
@@ -257,6 +262,14 @@ impl RoutedRelayTarget {
             target: Arc::new(target),
         })
     }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
 }
 
 /// Supplies one secret-free M4 quota snapshot for a routed request.
@@ -266,47 +279,117 @@ impl RoutedRelayTarget {
 /// request and the router validates every numeric snapshot before using it.
 pub trait RelayQuotaSource: Send + Sync + 'static {
     fn snapshot(&self) -> Vec<ProviderQuotaList>;
-}
 
-/// Production quota source backed by the compiled provider registry.
-pub struct AdapterQuotaSource;
+    /// Incarnation-scoped snapshot for the exact `(provider_id, account_id, incarnation)`
+    /// bindings currently routed by the relay. Defaults to [`Self::snapshot`] for
+    /// custom/test quota sources.
+    fn snapshot_for_incarnations(
+        &self,
+        bound_accounts: &[(String, String, Option<String>)],
+    ) -> Vec<ProviderQuotaList> {
+        let _ = bound_accounts;
+        self.snapshot()
+    }
 
-impl RelayQuotaSource for AdapterQuotaSource {
-    fn snapshot(&self) -> Vec<ProviderQuotaList> {
-        providers::registry()
-            .into_iter()
-            .map(|adapter| quota_listing(adapter.id(), adapter.quota()))
-            .collect()
+    /// Backing [`ObservedQuotaCache`] shared by this quota source, if any.
+    ///
+    /// Returning `Some(cache)` guarantees that routed relay constructors record
+    /// live upstream response headers into the exact same cache read during
+    /// quota-aware route selection.
+    fn observed_quota_cache(&self) -> Option<Arc<ObservedQuotaCache>> {
+        None
     }
 }
 
-fn quota_listing(
-    provider_id: &str,
-    result: Result<Vec<crate::model::QuotaSnapshot>>,
-) -> ProviderQuotaList {
-    match result {
-        Ok(snapshots) => ProviderQuotaList {
-            provider_id: provider_id.to_owned(),
-            plan_label: None,
-            outcome: if snapshots.is_empty() {
-                QuotaListOutcome::NoSignal
-            } else {
-                QuotaListOutcome::Available
-            },
-            snapshots,
-        },
-        Err(_) => ProviderQuotaList {
-            provider_id: provider_id.to_owned(),
-            plan_label: None,
-            snapshots: Vec::new(),
-            outcome: QuotaListOutcome::Failed {
-                error: QuotaListError {
-                    kind: QuotaListErrorKind::Other,
-                    path: None,
-                    message: "provider quota collection failed".to_owned(),
-                },
-            },
-        },
+/// Production quota source backed strictly by an injected in-memory disposable
+/// [`ObservedQuotaCache`] (populated by account-scoped refreshes and live HTTP
+/// response headers). Never spawns blocking subprocesses on the async HTTP path.
+pub struct AdapterQuotaSource {
+    cache: Arc<ObservedQuotaCache>,
+}
+
+impl Default for AdapterQuotaSource {
+    fn default() -> Self {
+        Self::new(global_observed_quota_cache())
+    }
+}
+
+impl AdapterQuotaSource {
+    /// Construct a production quota source reading from the exact shared
+    /// `cache` that receives relay response-header observations.
+    pub fn new(cache: Arc<ObservedQuotaCache>) -> Self {
+        Self { cache }
+    }
+}
+
+impl RelayQuotaSource for AdapterQuotaSource {
+    fn snapshot(&self) -> Vec<ProviderQuotaList> {
+        let now = OffsetDateTime::now_utc();
+        providers::registry()
+            .into_iter()
+            .map(|adapter| {
+                let provider_id = adapter.id();
+                // Without incarnation bindings, only expose unbound observations (`None`).
+                let snapshots =
+                    self.cache
+                        .snapshots_for_provider_incarnations_at(provider_id, &[], now);
+                ProviderQuotaList {
+                    provider_id: provider_id.to_owned(),
+                    plan_label: None,
+                    plan_account_id: None,
+                    plan_account_incarnation: None,
+                    outcome: if snapshots.is_empty() {
+                        QuotaListOutcome::NoSignal
+                    } else {
+                        QuotaListOutcome::Available
+                    },
+                    snapshots,
+                }
+            })
+            .collect()
+    }
+
+    fn snapshot_for_incarnations(
+        &self,
+        bound_accounts: &[(String, String, Option<String>)],
+    ) -> Vec<ProviderQuotaList> {
+        let now = OffsetDateTime::now_utc();
+        let mut by_provider: HashMap<&str, Vec<crate::model::QuotaSnapshot>> = HashMap::new();
+        for (provider_id, account_id, incarnation) in bound_accounts {
+            let snapshots = self.cache.snapshots_for_account_incarnation_at(
+                provider_id,
+                account_id,
+                incarnation.as_deref(),
+                now,
+            );
+            by_provider
+                .entry(provider_id.as_str())
+                .or_default()
+                .extend(snapshots);
+        }
+        providers::registry()
+            .into_iter()
+            .map(|adapter| {
+                let provider_id = adapter.id();
+                let snapshots = by_provider.remove(provider_id).unwrap_or_default();
+                ProviderQuotaList {
+                    provider_id: provider_id.to_owned(),
+                    plan_label: None,
+                    plan_account_id: None,
+                    plan_account_incarnation: None,
+                    outcome: if snapshots.is_empty() {
+                        QuotaListOutcome::NoSignal
+                    } else {
+                        QuotaListOutcome::Available
+                    },
+                    snapshots,
+                }
+            })
+            .collect()
+    }
+
+    fn observed_quota_cache(&self) -> Option<Arc<ObservedQuotaCache>> {
+        Some(Arc::clone(&self.cache))
     }
 }
 
@@ -460,19 +543,37 @@ enum RelayRequestMode {
 
 struct RoutedServerState {
     rules: Vec<RouteRule>,
+    settings: RelaySettings,
     accounts: Vec<RouteAccount>,
     targets: HashMap<(String, String), Arc<RelayTarget>>,
     quota_source: Arc<dyn RelayQuotaSource>,
+    observed_quotas: Arc<ObservedQuotaCache>,
     router: Mutex<RouterState>,
 }
 
 impl RoutedServerState {
     fn new(
         rules: Vec<RouteRule>,
+        settings: RelaySettings,
         targets: Vec<RoutedRelayTarget>,
         quota_source: Arc<dyn RelayQuotaSource>,
+        observed_quotas: Arc<ObservedQuotaCache>,
     ) -> Result<Self> {
         validate_rules(&rules).map_err(route_configuration_error)?;
+        if settings
+            .default_reasoning_budget
+            .as_ref()
+            .is_some_and(|budget| !reasoning_budget_is_valid(budget))
+        {
+            return Err(relay_error("relay default reasoning budget is invalid"));
+        }
+        if let Some(source_cache) = quota_source.observed_quota_cache() {
+            if !Arc::ptr_eq(&source_cache, &observed_quotas) {
+                return Err(relay_error(
+                    "routed relay quota source and response-header recorder must share one observed quota cache",
+                ));
+            }
+        }
 
         let mut providers = HashSet::new();
         let mut accounts = Vec::with_capacity(targets.len());
@@ -505,17 +606,32 @@ impl RoutedServerState {
 
         Ok(Self {
             rules,
+            settings,
             accounts,
             targets: target_map,
             quota_source,
+            observed_quotas,
             router: Mutex::new(RouterState::default()),
         })
     }
 
-    fn target(&self, selection: &RouteSelection) -> Option<Arc<RelayTarget>> {
+    fn target(&self, selection: &RouteSelection) -> Option<&RelayTarget> {
         self.targets
             .get(&(selection.provider_id.clone(), selection.account_id.clone()))
-            .cloned()
+            .map(Arc::as_ref)
+    }
+
+    fn bound_accounts_with_incarnations(&self) -> Vec<(String, String, Option<String>)> {
+        self.accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.provider_id.clone(),
+                    account.account_id.clone(),
+                    None,
+                )
+            })
+            .collect()
     }
 }
 
@@ -568,7 +684,34 @@ impl RelayServer {
         quota_source: Arc<dyn RelayQuotaSource>,
         translator: Arc<dyn RelayTranslator>,
     ) -> Result<Self> {
-        let routed = RoutedServerState::new(rules, targets, quota_source)?;
+        let observed_quotas = quota_source
+            .observed_quota_cache()
+            .unwrap_or_else(|| Arc::new(ObservedQuotaCache::new()));
+        Self::start_routed_with_settings(
+            config,
+            rules,
+            RelaySettings::default(),
+            targets,
+            quota_source,
+            observed_quotas,
+            translator,
+        )
+        .await
+    }
+
+    /// Start a rule-driven listener with explicit FR-9 relay defaults and a
+    /// shared observed-quota cache for explicit runtime targets.
+    pub async fn start_routed_with_settings(
+        config: RelayConfig,
+        rules: Vec<RouteRule>,
+        settings: RelaySettings,
+        targets: Vec<RoutedRelayTarget>,
+        quota_source: Arc<dyn RelayQuotaSource>,
+        observed_quotas: Arc<ObservedQuotaCache>,
+        translator: Arc<dyn RelayTranslator>,
+    ) -> Result<Self> {
+        let routed =
+            RoutedServerState::new(rules, settings, targets, quota_source, observed_quotas)?;
         Self::start_with_mode(
             config,
             RelayRequestMode::Routed(routed),
@@ -693,12 +836,21 @@ pub async fn start_relay() -> Result<RelayStatus> {
     Ok(status)
 }
 
-/// Start the desktop-core relay in explicit rule-driven mode.
-///
-/// Targets are loaded only from provider-namespaced process environment
-/// configuration. The legacy singleton target variables are intentionally not
-/// consulted, so they can never become an implicit fallback.
+/// Start the desktop-core relay in explicit rule-driven mode using default relay settings.
 pub async fn start_routed_relay(rules: Vec<RouteRule>) -> Result<RelayStatus> {
+    start_routed_relay_with_settings(rules, RelaySettings::default()).await
+}
+
+/// Start the desktop-core relay in explicit rule-driven mode with FR-9 user defaults.
+///
+/// Targets and any upstream authentication come strictly from explicit runtime
+/// environment groups (`CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*`); the relay
+/// never reads `CredentialStore` or managed vendor account homes (`SECURITY_MODEL.md`,
+/// `ARCHITECTURE.md`) and fails closed when a rule's provider has no configured target.
+pub async fn start_routed_relay_with_settings(
+    rules: Vec<RouteRule>,
+    settings: RelaySettings,
+) -> Result<RelayStatus> {
     let mut relay = relay_instance().lock().await;
     if let Some(server) = relay.as_ref() {
         if !server.task.is_finished() {
@@ -712,11 +864,14 @@ pub async fn start_routed_relay(rules: Vec<RouteRule>) -> Result<RelayStatus> {
     }
 
     let targets = routed_targets_from_environment(&rules)?;
-    let server = RelayServer::start_routed(
+    let cache = global_observed_quota_cache();
+    let server = RelayServer::start_routed_with_settings(
         RelayConfig::default(),
         rules,
+        settings,
         targets,
-        Arc::new(AdapterQuotaSource),
+        Arc::new(AdapterQuotaSource::new(Arc::clone(&cache))),
+        cache,
         Arc::new(CoreTranslator),
     )
     .await?;
@@ -833,6 +988,8 @@ async fn handle_fixed_request(
             source_model: inbound.source_model.as_deref(),
             target_model: target.target_model.as_deref(),
             source_stream: inbound.source_stream,
+            default_reasoning: None,
+            route_reasoning: None,
         },
         &body,
     ) {
@@ -851,12 +1008,20 @@ async fn handle_fixed_request(
         .client
         .request(parts.method, endpoint)
         .body(translated.body);
-    let headers = outbound_headers(
+    let headers = match outbound_headers(
         &parts.headers,
         state.relay_auth_token.is_some(),
         inbound.dialect,
         target,
-    );
+    ) {
+        Ok(headers) => headers,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "relay upstream credential header is invalid",
+            );
+        }
+    };
     outbound = outbound.headers(headers);
     let upstream = match outbound.send().await {
         Ok(response) => response,
@@ -885,7 +1050,10 @@ async fn handle_routed_request(
         Ok(model) => model,
         Err(error) => return translation_error(error),
     };
-    let quotas = routed.quota_source.snapshot();
+    let bound_incarnations = routed.bound_accounts_with_incarnations();
+    let quotas = routed
+        .quota_source
+        .snapshot_for_incarnations(&bound_incarnations);
     let mut start_index = 0;
     let mut last_rate_limit = None;
 
@@ -914,6 +1082,20 @@ async fn handle_routed_request(
                 "selected routing target is unavailable",
             );
         };
+        let incarnation: Option<&str> = None;
+        if let Some(throttle_until) = routed.observed_quotas.throttle_until_for_incarnation_at(
+            &selection.provider_id,
+            &selection.account_id,
+            incarnation,
+            now,
+        ) {
+            {
+                let mut router = routed.router.lock().await;
+                router.record_rate_limit(&selection, throttle_until);
+            }
+            start_index = selection.rule_index.saturating_add(1);
+            continue;
+        }
 
         let translated = match state.translator.request(
             inbound.dialect,
@@ -922,6 +1104,8 @@ async fn handle_routed_request(
                 source_model: inbound.source_model.as_deref(),
                 target_model: Some(&selection.target_model),
                 source_stream: inbound.source_stream,
+                default_reasoning: routed.settings.default_reasoning_budget.as_ref(),
+                route_reasoning: selection.reasoning_budget.as_ref(),
             },
             &body,
         ) {
@@ -929,14 +1113,22 @@ async fn handle_routed_request(
             Err(error) => return translation_error(error),
         };
         let endpoint = match upstream_endpoint(
-            &target,
+            target,
             translated.target_model.as_deref(),
             translated.stream,
         ) {
             Ok(endpoint) => endpoint,
             Err(error) => return translation_error(error),
         };
-        let headers = routed_outbound_headers(&parts.headers, target.as_ref());
+        let headers = match routed_outbound_headers(&parts.headers, target) {
+            Ok(headers) => headers,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "relay upstream credential header is invalid",
+                );
+            }
+        };
         let upstream = match state
             .client
             .request(parts.method.clone(), endpoint)
@@ -949,12 +1141,55 @@ async fn handle_routed_request(
             Err(_) => return json_error(StatusCode::BAD_GATEWAY, "relay upstream request failed"),
         };
 
+        let observed_at = OffsetDateTime::now_utc();
+        let header_snapshots = match classify_rate_limit_headers(
+            upstream.headers(),
+            &selection.account_id,
+            Some(&selection.target_model),
+            upstream.status(),
+            observed_at,
+        ) {
+            ParsedRateLimitHeaders::Observed(snapshots) => {
+                if !snapshots.is_empty() {
+                    routed.observed_quotas.record_all_for_incarnation(
+                        &selection.provider_id,
+                        incarnation,
+                        snapshots.clone(),
+                    );
+                }
+                snapshots
+            }
+            ParsedRateLimitHeaders::Malformed => {
+                // Invalidate previously cached low-utilization snapshots without
+                // clearing any active HTTP 429 cooldown deadline (ARCHITECTURE.md).
+                routed.observed_quotas.invalidate_snapshots_only(
+                    &selection.provider_id,
+                    &selection.account_id,
+                    incarnation,
+                );
+                Vec::new()
+            }
+            ParsedRateLimitHeaders::Absent => Vec::new(),
+        };
+
         if upstream.status() != StatusCode::TOO_MANY_REQUESTS {
             return upstream_response(state, inbound.dialect, target.dialect, upstream).await;
         }
 
-        let observed_at = OffsetDateTime::now_utc();
-        let deadline = rate_limit_deadline(upstream.headers(), &selection, observed_at);
+        let deadline = rate_limit_deadline(
+            upstream.headers(),
+            &header_snapshots,
+            &selection,
+            observed_at,
+        );
+        routed
+            .observed_quotas
+            .record_throttle_until_for_incarnation(
+                &selection.provider_id,
+                &selection.account_id,
+                incarnation,
+                deadline,
+            );
         let response = upstream_error(upstream.status(), upstream.headers());
         {
             let mut router = routed.router.lock().await;
@@ -1102,7 +1337,7 @@ fn outbound_headers(
     relay_auth_used: bool,
     inbound_dialect: WireFormat,
     target: &RelayTarget,
-) -> HeaderMap {
+) -> Result<HeaderMap> {
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
         if is_hop_by_hop(name)
@@ -1117,7 +1352,7 @@ fn outbound_headers(
         outbound.append(name.clone(), value.clone());
     }
     if let Some(auth) = &target.auth {
-        apply_upstream_auth(&mut outbound, auth);
+        apply_upstream_auth(&mut outbound, auth)?;
     }
     outbound
         .entry(CONTENT_TYPE)
@@ -1127,10 +1362,10 @@ fn outbound_headers(
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
-    outbound
+    Ok(outbound)
 }
 
-fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> HeaderMap {
+fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> Result<HeaderMap> {
     let mut outbound = HeaderMap::new();
     for (name, value) in inbound {
         if is_hop_by_hop(name)
@@ -1143,7 +1378,7 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> HeaderM
         outbound.append(name.clone(), value.clone());
     }
     if let Some(auth) = &target.auth {
-        apply_upstream_auth(&mut outbound, auth);
+        apply_upstream_auth(&mut outbound, auth)?;
     }
     outbound
         .entry(CONTENT_TYPE)
@@ -1153,7 +1388,7 @@ fn routed_outbound_headers(inbound: &HeaderMap, target: &RelayTarget) -> HeaderM
             .entry(HeaderName::from_static("anthropic-version"))
             .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
     }
-    outbound
+    Ok(outbound)
 }
 
 fn is_routed_account_selector(name: &HeaderName) -> bool {
@@ -1201,22 +1436,23 @@ fn validate_upstream_auth(auth: &RelayUpstreamAuth) -> Result<()> {
     Ok(())
 }
 
-fn apply_upstream_auth(headers: &mut HeaderMap, auth: &RelayUpstreamAuth) {
+fn apply_upstream_auth(headers: &mut HeaderMap, auth: &RelayUpstreamAuth) -> Result<()> {
     match auth {
         RelayUpstreamAuth::Bearer(secret) => {
             let mut value = Zeroizing::new(Vec::with_capacity(7 + secret.expose().len()));
             value.extend_from_slice(b"Bearer ");
             value.extend_from_slice(secret.expose());
             let value = HeaderValue::from_bytes(&value)
-                .expect("RelayTarget validates upstream credential header values");
+                .map_err(|_| relay_error("upstream credential contains invalid header bytes"))?;
             headers.insert(AUTHORIZATION, value);
         }
         RelayUpstreamAuth::Header { name, value } => {
             let value = HeaderValue::from_bytes(value.expose())
-                .expect("RelayTarget validates upstream credential header values");
+                .map_err(|_| relay_error("upstream credential contains invalid header bytes"))?;
             headers.insert(name.clone(), value);
         }
     }
+    Ok(())
 }
 
 async fn upstream_response(
@@ -1491,38 +1727,49 @@ fn response_headers(upstream: &HeaderMap) -> HeaderMap {
 
 fn upstream_error(status: StatusCode, upstream_headers: &HeaderMap) -> Response<Body> {
     let mut response = json_error(status, "relay upstream returned an error");
-    if let Some(retry_after) = upstream_headers.get("retry-after").filter(|value| {
-        let value = value.as_bytes();
-        !value.is_empty() && value.len() <= 20 && value.iter().all(u8::is_ascii_digit)
-    }) {
-        response
-            .headers_mut()
-            .insert("retry-after", retry_after.clone());
+    let mut retry_values = upstream_headers.get_all(RETRY_AFTER).iter();
+    if let (Some(retry_after), None) = (retry_values.next(), retry_values.next()) {
+        let value = retry_after.as_bytes();
+        if !value.is_empty() && value.len() <= 20 && value.iter().all(u8::is_ascii_digit) {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, retry_after.clone());
+        }
     }
     response
 }
 
 fn rate_limit_deadline(
     headers: &HeaderMap,
+    observed_snapshots: &[crate::model::QuotaSnapshot],
     selection: &RouteSelection,
     observed_at: OffsetDateTime,
 ) -> OffsetDateTime {
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<i64>().ok())
-        .and_then(|seconds| observed_at.checked_add(TimeDuration::seconds(seconds)));
-    let quota_reset = selection
+    let retry_after =
+        parse_retry_after_deadline(headers, StatusCode::TOO_MANY_REQUESTS, observed_at);
+    let prior_quota_reset = selection
         .quota_resets_at
         .filter(|reset| *reset > observed_at);
+    let response_header_reset = observed_snapshots
+        .iter()
+        .filter_map(|snapshot| snapshot.resets_at.as_deref())
+        .filter_map(|raw| {
+            OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .filter(|reset| *reset > observed_at)
+        .max();
+    let reset_only_header = parse_rate_limit_reset_deadline(headers, observed_at);
 
-    match (retry_after, quota_reset) {
-        (Some(retry_after), Some(quota_reset)) => retry_after.max(quota_reset),
-        (Some(retry_after), None) => retry_after,
-        (None, Some(quota_reset)) => quota_reset,
-        (None, None) => observed_at + ROUTE_FALLBACK_THROTTLE,
-    }
+    [
+        retry_after,
+        prior_quota_reset,
+        response_header_reset,
+        reset_only_header,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(observed_at + ROUTE_FALLBACK_THROTTLE)
 }
 
 fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response<Body> {
@@ -1546,7 +1793,7 @@ fn translation_error(error: Error) -> Response<Body> {
 
 fn json_error(status: StatusCode, message: &str) -> Response<Body> {
     let body = serde_json::to_vec(&json!({ "error": { "message": message } }))
-        .expect("static relay error envelope serializes");
+        .unwrap_or_else(|_| br#"{"error":{"message":"internal relay error"}}"#.to_vec());
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     response
@@ -1730,18 +1977,19 @@ mod tests {
             account_id: "account-FAKE".to_owned(),
             target_model: "model-FAKE".to_owned(),
             quota_resets_at: Some(observed_at + TimeDuration::seconds(90)),
+            reasoning_budget: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("30"));
         assert_eq!(
-            rate_limit_deadline(&headers, &selection, observed_at),
+            rate_limit_deadline(&headers, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(90),
             "later M4 reset must win"
         );
 
         headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
         assert_eq!(
-            rate_limit_deadline(&headers, &selection, observed_at),
+            rate_limit_deadline(&headers, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(120),
             "later Retry-After must win"
         );
@@ -1749,7 +1997,7 @@ mod tests {
         selection.quota_resets_at = None;
         headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
         assert_eq!(
-            rate_limit_deadline(&headers, &selection, observed_at),
+            rate_limit_deadline(&headers, &[], &selection, observed_at),
             observed_at + TimeDuration::seconds(60),
             "unknown reset must use the documented conservative fallback"
         );
@@ -2167,5 +2415,76 @@ mod tests {
             port: 0,
             auth_token: None,
         }
+    }
+
+    #[test]
+    fn rate_limit_deadline_uses_observed_response_header_reset_when_retry_after_absent() {
+        let observed_at = OffsetDateTime::parse(
+            "2026-12-20T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("ts");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("100"),
+        );
+        headers.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("0"),
+        );
+        headers.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("300s"),
+        );
+        let observed_snapshots = crate::quota_cache::parse_rate_limit_headers(
+            &headers,
+            "acct-a",
+            Some("gpt-5"),
+            StatusCode::TOO_MANY_REQUESTS,
+            observed_at,
+        );
+        let selection = RouteSelection {
+            rule_index: 0,
+            provider_id: "codex-cli".to_owned(),
+            account_id: "acct-a".to_owned(),
+            target_model: "gpt-5".to_owned(),
+            quota_resets_at: None,
+            reasoning_budget: None,
+        };
+        let deadline = rate_limit_deadline(&headers, &observed_snapshots, &selection, observed_at);
+        assert_eq!(deadline, observed_at + TimeDuration::seconds(300));
+
+        // Reset-only 429 (no limit/remaining and no Retry-After) must still honor the 5-minute reset.
+        let mut reset_only = HeaderMap::new();
+        reset_only.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("300s"),
+        );
+        let reset_only_deadline = rate_limit_deadline(&reset_only, &[], &selection, observed_at);
+        assert_eq!(
+            reset_only_deadline,
+            observed_at + TimeDuration::seconds(300)
+        );
+
+        // Duplicate Retry-After headers (e.g. 86400 and 10) must be ignored rather than
+        // taking the first value, falling back to the 60s default cooldown.
+        let mut dup_retry = HeaderMap::new();
+        dup_retry.append(RETRY_AFTER, HeaderValue::from_static("86400"));
+        dup_retry.append(RETRY_AFTER, HeaderValue::from_static("10"));
+        let dup_deadline = rate_limit_deadline(&dup_retry, &[], &selection, observed_at);
+        assert_eq!(dup_deadline, observed_at + ROUTE_FALLBACK_THROTTLE);
+        assert!(upstream_error(StatusCode::TOO_MANY_REQUESTS, &dup_retry)
+            .headers()
+            .get(RETRY_AFTER)
+            .is_none());
+
+        // Long valid numeric Retry-After (> 7 days) must be preserved, not shortened to 60s.
+        let mut long_retry = HeaderMap::new();
+        long_retry.insert(RETRY_AFTER, HeaderValue::from_static("691200"));
+        assert_eq!(
+            rate_limit_deadline(&long_retry, &[], &selection, observed_at),
+            observed_at + TimeDuration::seconds(691_200)
+        );
     }
 }

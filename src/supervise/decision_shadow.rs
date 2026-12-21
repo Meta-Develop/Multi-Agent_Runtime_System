@@ -161,6 +161,7 @@ mod tests {
     ) -> SupervisorSelectionEvent {
         SupervisorSelectionEvent {
             assignment_id: None,
+            parent_assignment_id: None,
             attempt: 0,
             role,
             primary_cause: cause,

@@ -185,6 +185,7 @@ fn descriptor_advertises_oauth_add_switch_and_delete() {
             ProviderCapability::AddAccount,
             ProviderCapability::SwitchAccount,
             ProviderCapability::DeleteAccount,
+            ProviderCapability::LaunchTool,
         ]
     );
     assert_eq!(

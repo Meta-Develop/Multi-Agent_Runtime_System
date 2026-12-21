@@ -26,9 +26,6 @@ be usable until both its metadata and external material are complete.
 The provider research supporting these paths uses `[verified-source]` for facts
 observed in first-party source at an immutable revision with exact citations.
 That marker does not prove that a locally installed binary matches the source.
-It also does not change [ADR 0007](0007-reading-other-implementations.md): source
-from a third-party implementation remains a hypothesis about the managed tool,
-not vendor evidence.
 
 ## Decision
 

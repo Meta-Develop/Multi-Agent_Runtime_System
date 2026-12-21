@@ -462,6 +462,20 @@ impl RuntimeId {
 
     /// Runtimes that support verified read-only `source_inputs` Researcher launches
     /// under MARS outer confinement (with Codex additionally verifying its inner sandbox).
+    /// Whether this runtime supports read-only `Researcher` execution under
+    /// strict Linux read-only containment (`assignment_execution.rs`).
+    pub const fn supports_researcher_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Codex
+                | Self::GeminiCli
+                | Self::DeepSeek
+                | Self::Antigravity
+                | Self::ClaudeCode
+                | Self::Vibe
+        )
+    }
+
     pub const fn supports_researcher_source_inputs(self) -> bool {
         matches!(
             self,
@@ -940,10 +954,7 @@ impl RuntimeAdapterConfig {
                 "Antigravity writable launch contract refused: workspace must be an absolute path"
             );
         }
-        Ok(RuntimeCapabilities {
-            side_effect_confinement: SideEffectConfinement::Verified,
-            ..RuntimeCapabilities::ANTIGRAVITY
-        })
+        Ok(RuntimeCapabilities::ANTIGRAVITY_MANAGED)
     }
 
     fn replace_operator_argument_template(&mut self, adapter: AdapterId, args: &str) {
@@ -1059,6 +1070,7 @@ impl RuntimeAdapterConfig {
         Ok(RuntimeCapabilities {
             writable_workspace: WorkspaceWritability::Unsupported,
             side_effect_confinement: SideEffectConfinement::Verified,
+            session_resume: SessionResume::Unsupported,
             ..RuntimeCapabilities::ANTIGRAVITY
         })
     }
@@ -1097,10 +1109,7 @@ impl RuntimeAdapterConfig {
         if !context.cwd.is_absolute() {
             bail!("Vibe launch contract refused: workspace must be an absolute path");
         }
-        Ok(RuntimeCapabilities {
-            side_effect_confinement: SideEffectConfinement::Verified,
-            ..RuntimeCapabilities::VIBE
-        })
+        Ok(RuntimeCapabilities::VIBE_MANAGED)
     }
 
     pub const fn grok_interaction_protocol(&self) -> GrokInteractionProtocol {
@@ -3392,6 +3401,19 @@ mod tests {
         let prompt = workspace.path().join("prompt.txt");
         std::fs::write(&prompt, "check status")?;
         let output = workspace.path().join("out.txt");
+        let read_only_caps = loaded.antigravity_read_only_launch_contract(&launch_context(
+            &prompt,
+            Some("gemini-4-carbon-medium"),
+            None,
+            workspace.path(),
+            &output,
+        ))?;
+        assert_eq!(
+            read_only_caps.writable_workspace,
+            WorkspaceWritability::Unsupported
+        );
+        assert_eq!(read_only_caps.session_resume, SessionResume::Unsupported);
+
         let writable_caps = writable.antigravity_writable_launch_contract(&launch_context(
             &prompt,
             Some("gemini-4-carbon-medium"),
@@ -3401,6 +3423,7 @@ mod tests {
         ))?;
         assert!(writable_caps.admits_worktree_writable());
         assert!(!writable_caps.admits_writable_release());
+        assert_eq!(writable_caps.session_resume, SessionResume::Unsupported);
         assert!(loaded
             .antigravity_writable_launch_contract(&launch_context(
                 &prompt,

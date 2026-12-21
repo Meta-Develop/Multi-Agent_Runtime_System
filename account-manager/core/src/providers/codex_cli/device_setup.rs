@@ -38,7 +38,7 @@ fn validate_directory(path: &Path, label: &str) -> Result<()> {
 // ADR 0008: validate only the document shape; do not decode tokens, compose
 // auth, or change the vendor file's mode. Opening no-follow and nonblocking
 // also refuses symlink/FIFO substitutions between inspection and open.
-fn validate_vendor_auth(home: &Path) -> Result<()> {
+fn validate_vendor_auth(adapter: &CodexCliAdapter, home: &Path) -> Result<()> {
     const MAX_AUTH_BYTES: u64 = 1024 * 1024;
     let path = home.join("auth.json");
     let metadata = fs::symlink_metadata(&path)?;
@@ -64,10 +64,13 @@ fn validate_vendor_auth(home: &Path) -> Result<()> {
     if bytes.len() as u64 > MAX_AUTH_BYTES {
         return Err(config_write("vendor auth is too large"));
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| config_write("vendor auth is not valid JSON"))?;
-    if !value.is_object() {
-        return Err(config_write("vendor auth is not a JSON object"));
+    let auth_kind = adapter
+        .validate_codex_auth_document(&bytes, "vendor auth")
+        .map_err(|_| config_write("vendor auth does not contain usable OAuth credentials"))?;
+    if auth_kind != AuthKind::OAuth {
+        return Err(config_write(
+            "vendor auth does not contain usable OAuth credentials",
+        ));
     }
     Ok(())
 }
@@ -235,12 +238,15 @@ fn execute_in_repo(
             };
             registry.complete_pending_oauth_vendor_home_and_select(
                 &binding,
-                |pending, _previous| {
-                    // Selection changes metadata only. Existing selected users
-                    // retain their incarnation lease and never need live-home writes.
+                |pending, previous| {
+                    if let Some(previous) = previous {
+                        if previous.id != pending.id {
+                            crate::providers::launch_spec_for(adapter, previous)?;
+                        }
+                    }
                     let home = adapter.managed_oauth_home(pending)?;
                     validate_managed_directories(&data_dir, &home, false)?;
-                    validate_vendor_auth(&home)
+                    validate_vendor_auth(adapter, &home)
                 },
             )?;
             Ok(catalog_report(
@@ -319,7 +325,7 @@ fn refresh_managed_catalog(
         })?;
     let home = adapter.managed_oauth_home(&account)?;
     validate_managed_directories(data_dir, &home, false)?;
-    validate_vendor_auth(&home)?;
+    validate_vendor_auth(adapter, &home)?;
     refresh_catalog_with_backup(&home, strict_trusted_codex)
 }
 

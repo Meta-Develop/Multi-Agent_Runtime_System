@@ -418,6 +418,7 @@ impl CursorAdapter {
                     is_incomplete: !binding_matches
                         || account.state != StoredAccountState::Complete,
                     expires_at: None,
+                    account_incarnation: Some(account.account_incarnation),
                 }
             })
             .collect::<Vec<_>>();
@@ -779,6 +780,7 @@ impl ProviderAdapter for CursorAdapter {
                     is_stored: false,
                     is_incomplete: false,
                     expires_at: None,
+                    account_incarnation: None,
                 }),
                 CursorStatus::LoggedOut => {}
                 CursorStatus::Unknown => {

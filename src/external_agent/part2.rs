@@ -10058,7 +10058,8 @@ mod selected_codex_auth_tests {
             return Ok(());
         }
         const CHILD_MARKER: &str = "MARS_SYNTHETIC_CODEX_AUTH_CHILD";
-        const SELECTED: &[u8] = b"FAKE-selected-managed-auth";
+        const SELECTED: &[u8] =
+            br#"{"tokens":{"access_token":"FAKE-selected-managed-auth","account_id":"acct-work"}}"#;
         const AMBIENT: &[u8] = b"FAKE-conflicting-codex-auth";
         const HOME_AUTH: &[u8] = b"FAKE-conflicting-home-auth";
         if env::var_os(CHILD_MARKER).is_none() {
@@ -10170,11 +10171,16 @@ mod selected_codex_auth_tests {
             }
         }
         let account = registry.complete(CODEX_CLI_PROVIDER_ID, "work")?;
+        let managed_home = coding_agent_manager_lib::providers::managed_account_dir(
+            dirs.data_dir(),
+            CODEX_CLI_PROVIDER_ID,
+            "work",
+        );
+        write_synthetic_auth(&managed_home, SELECTED)?;
         let adapter = coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter::default()
             .with_data_dir(dirs.data_dir());
         let declaration = coding_agent_manager_lib::providers::launch_spec_for(&adapter, &account)?;
-        let managed_home = PathBuf::from(&declaration.plain_environment()[0].1);
-        write_synthetic_auth(&managed_home, SELECTED)?;
+        assert_eq!(PathBuf::from(&declaration.plain_environment()[0].1), managed_home);
         let auth = ValidatedCodexAuth::load_for_command(&spec)?.context("managed auth capture")?;
         assert_eq!(auth.path, managed_home.join("auth.json"));
         assert_eq!(auth.bytes, SELECTED);

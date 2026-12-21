@@ -470,17 +470,20 @@ impl DispatchBudgetReservation<'_> {
                 .map(str::to_owned),
             // Native headless usage does not attest the provider's actual model.
             SupervisorRuntime::Grok => None,
+            SupervisorRuntime::Cursor => run
+                .cursor_managed_parent_evidence
+                .as_ref()
+                .filter(|evidence| evidence.peer_verified)
+                .and_then(|evidence| evidence.actual_provider_model.clone()),
             SupervisorRuntime::ClaudeCode => run.authenticated_claude_model().map(str::to_owned),
             SupervisorRuntime::DeepSeek => crate::runtime_adapter::deepseek::served_model(
                 run.stdout_bytes(),
                 command.model.as_deref(),
             ),
-            // Vibe's held export attests token counters only. The served model
-            // stays unknown; the requested model is never promoted to served.
-            SupervisorRuntime::Vibe => None,
-            // Antigravity stream-json attests token counters; keep served model
-            // bound only when usage was validated on the matching stream.
-            SupervisorRuntime::Antigravity => usage.and(command.model.clone()),
+            // Vibe's held export and Antigravity's stream-json attest token
+            // counters only; neither proves backend served-model provenance, so
+            // the served model stays unknown and requested model is never promoted.
+            SupervisorRuntime::Vibe | SupervisorRuntime::Antigravity => None,
             _ => command.model.clone(),
         };
         let pricing = match launch_runtime {
@@ -507,12 +510,19 @@ impl DispatchBudgetReservation<'_> {
             SupervisorRuntime::Grok => run
                 .authenticated_grok_usage(command)
                 .is_some_and(|(_, complete)| complete),
+            SupervisorRuntime::Cursor => {
+                cursor_managed_usage(run).is_some_and(|(_, complete)| complete)
+                    && external_process_completed(run, launch_runtime)
+            }
             SupervisorRuntime::ClaudeCode => run.authenticated_claude_usage_complete(),
             // Complete Vibe accounting is the parent-held export capture, not a
             // re-parse of stdout or of a mutable export after staging cleanup.
             SupervisorRuntime::Vibe => run
                 .vibe_usage(command)
                 .is_some_and(|(_, complete)| complete),
+            SupervisorRuntime::Antigravity => {
+                run.antigravity_usage(command).is_some() && !run.stdout.raw_capture_truncated()
+            }
             SupervisorRuntime::DeepSeek => {
                 (command.workspace_access != WorkspaceAccess::ReadWrite
                     || run.deepseek_writable_qualification_usage(command).is_ok())

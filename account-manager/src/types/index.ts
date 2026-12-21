@@ -61,6 +61,8 @@ export interface Account {
    */
   isIncomplete: boolean
   expiresAt: string | null
+  /** Non-secret authority incarnation token used to fence destructive confirmations. */
+  accountIncarnation?: string | null
 }
 
 /** Durable lifecycle of application-owned, non-secret account metadata. */
@@ -108,7 +110,20 @@ export interface LaunchOperationStatus {
 
 export type LaunchedProcess = LocalLaunchedProcess | LaunchOperationStatus
 
-/** One user-authored routing rule, evaluated in list order (FR-7). */
+/** Categorical reasoning effort accepted by OpenAI and Gemini upstreams (FR-9). */
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high'
+
+/** Mutually exclusive reasoning policy (FR-9): categorical effort or explicit token budget. */
+export type ReasoningBudgetConfig =
+  | { kind: 'effort'; effort: ReasoningEffort }
+  | { kind: 'budget-tokens'; budgetTokens: number }
+
+/** Persisted user defaults for the local relay (FR-9). */
+export interface RelaySettings {
+  defaultReasoningBudget?: ReasoningBudgetConfig | null
+}
+
+/** One user-authored routing rule, evaluated in list order (FR-7, FR-9). */
 export interface RouteRule {
   /** Exact model name or one case-sensitive trailing-* prefix. */
   matchModel: string
@@ -118,6 +133,8 @@ export interface RouteRule {
   targetModel: string
   /** Optional inclusive maximum consumed fraction, in 0..1. */
   maxUtilization: number | null
+  /** Optional per-route reasoning override (FR-9). */
+  reasoningBudget?: ReasoningBudgetConfig | null
 }
 
 export interface QuotaSnapshot {
@@ -130,6 +147,8 @@ export interface QuotaSnapshot {
   resetsAt: string | null
   capturedAt: string
   source: 'local-file' | 'api' | 'header'
+  /** Authority incarnation of the account that produced this snapshot, when known. */
+  accountIncarnation?: string | null
 }
 
 export type QuotaListOutcome =
@@ -151,6 +170,10 @@ export interface QuotaListError {
 export interface ProviderQuotaList {
   providerId: ProviderId
   planLabel: string | null
+  /** Explicit owner account ID of `planLabel`, when established. */
+  planAccountId?: string | null
+  /** Authority incarnation of `planAccountId`, when `planLabel` belongs to a registered account. */
+  planAccountIncarnation?: string | null
   snapshots: QuotaSnapshot[]
   outcome: QuotaListOutcome
 }

@@ -160,6 +160,7 @@ fn local_observation_account() -> Account {
         is_stored: false,
         is_incomplete: false,
         expires_at: None,
+        account_incarnation: None,
     }
 }
 
@@ -789,6 +790,127 @@ fn selection_set_compares_incarnation_and_does_not_activate() {
     assert_eq!(selected["result"]["selected"], true);
     assert_eq!(selected["result"]["accountId"], "work");
     assert!(!activated.load(Ordering::SeqCst));
+
+    // Replacing an unselected target under the same ID leaves selectionRevision unchanged,
+    // so selection.set MUST atomically compare incarnation and refuse the predecessor token.
+    let old_inc = seed_complete(&ctx.registry, "secondary");
+    let rev_before = ctx
+        .registry
+        .selection_revision("gemini-cli")
+        .expect("rev before");
+    ctx.registry
+        .begin_delete("gemini-cli", "secondary")
+        .expect("begin delete unselected");
+    ctx.registry
+        .finish_delete("gemini-cli", "secondary")
+        .expect("finish delete unselected");
+    let new_inc = seed_complete(&ctx.registry, "secondary");
+    assert_ne!(old_inc, new_inc);
+    assert_eq!(
+        ctx.registry
+            .selection_revision("gemini-cli")
+            .expect("rev after"),
+        rev_before,
+        "replacing an unselected target must not change selectionRevision"
+    );
+
+    let replaced = dispatch_json(
+        &ctx,
+        &serde_json::json!({
+            "protocolVersion": 1,
+            "requestId": "replaced-unselected",
+            "operation": "selection.set",
+            "providerId": "gemini-cli",
+            "accountId": "secondary",
+            "accountIncarnation": old_inc,
+            "selectionRevision": rev_before
+        })
+        .to_string(),
+    );
+    assert_eq!(replaced["error"]["code"], "stale-account");
+    let current = ctx
+        .registry
+        .selected("gemini-cli")
+        .expect("selected")
+        .expect("still work");
+    assert_eq!(current.id, "work");
+}
+
+#[test]
+fn remote_selection_set_rejects_codex_account_with_missing_or_incompatible_auth_json() {
+    use coding_agent_manager_lib::providers::codex_cli::CodexCliAdapter;
+
+    let (dir, registry) = isolated_registry();
+    let data = dir.path().join("data");
+    let work = registry
+        .begin_add(
+            "codex-cli",
+            "work",
+            "Work",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )
+        .expect("begin");
+    registry
+        .complete_add("codex-cli", "work")
+        .expect("complete");
+    let adapter =
+        Arc::new(CodexCliAdapter::with_home(dir.path().join("home")).with_data_dir(&data));
+    let ctx = AuthorityContext::new(registry)
+        .without_registry_fallback()
+        .with_adapter(adapter);
+
+    let req = serde_json::json!({
+        "protocolVersion": 1,
+        "requestId": "codex-select",
+        "operation": "selection.set",
+        "providerId": "codex-cli",
+        "accountId": "work",
+        "accountIncarnation": work.account_incarnation,
+        "selectionRevision": 0
+    })
+    .to_string();
+
+    // Missing managed auth.json must be refused before selection.
+    let missing = dispatch_json(&ctx, &req);
+    assert!(
+        missing.get("error").is_some(),
+        "missing auth.json must fail: {missing}"
+    );
+    assert!(ctx
+        .registry
+        .selected("codex-cli")
+        .expect("selected")
+        .is_none());
+
+    // Incompatible API-key auth.json in an OAuth slot must also be refused.
+    let slot_dir = data.join("accounts/codex-cli/work");
+    std::fs::create_dir_all(&slot_dir).expect("mkdir");
+    std::fs::write(
+        slot_dir.join("auth.json"),
+        br#"{"OPENAI_API_KEY":"FAKE-api-key-not-oauth"}"#,
+    )
+    .expect("write api key");
+    let incompatible = dispatch_json(&ctx, &req);
+    assert!(
+        incompatible.get("error").is_some(),
+        "incompatible auth.json must fail: {incompatible}"
+    );
+    assert!(ctx
+        .registry
+        .selected("codex-cli")
+        .expect("selected")
+        .is_none());
+
+    // Valid OAuth auth.json passes provider validation and commits selection.
+    std::fs::write(
+        slot_dir.join("auth.json"),
+        br#"{"tokens":{"access_token":"FAKE-oauth-token","account_id":"acct-work"}}"#,
+    )
+    .expect("write oauth");
+    let ok = dispatch_json(&ctx, &req);
+    assert_eq!(ok["result"]["selected"], true);
+    assert_eq!(ok["result"]["accountId"], "work");
 }
 
 #[test]
