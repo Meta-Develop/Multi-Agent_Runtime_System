@@ -146,6 +146,23 @@ fn field_category(field: RouteRuleField) -> &'static str {
 /// credential store, or standard vendor home directory, and must be a regular
 /// file opened nonblocking on Unix so a FIFO can never stall the loader.
 fn read_document(path: &Path, provider: &str) -> Result<Option<Vec<u8>>> {
+    // Also reject a requested path whose parent resolves inside a protected
+    // directory, even when the final component is a symlink pointing outside.
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canonical_parent) = fs::canonicalize(parent_dir) {
+            if is_forbidden_document_path(&canonical_parent.join(file_name)) {
+                return Err(read_error(
+                    provider,
+                    "relay documents may not resolve into managed vendor or credential paths",
+                ));
+            }
+        }
+    }
     let canonical = match fs::canonicalize(path) {
         Ok(canonical) => canonical,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -471,17 +488,30 @@ fn forbidden_document_roots_with(
     cwd: Option<&Path>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
-    const CODEX_FILES: &[&str] = &["auth.json", "config.toml"];
-    const CLAUDE_FILES: &[&str] = &[".credentials.json", "settings.json"];
-    const GROK_FILES: &[&str] = &["auth.json", "config.toml"];
+    const CODEX_FILES: &[&str] = &["auth.json", "config.toml", "models_cache.json"];
+    const CLAUDE_FILES: &[&str] = &[".credentials.json", "settings.json", ".claude.json"];
+    const GROK_FILES: &[&str] = &[
+        "auth.json",
+        "auth.json.lock",
+        "config.toml",
+        "models_cache.json",
+        "active_sessions.json",
+        "active_sessions.lock",
+        "grok.db",
+    ];
     const GEMINI_FILES: &[&str] = &[
         "settings.json",
         "oauth_creds.json",
         "google_accounts.json",
         "projects.json",
     ];
-    const CURSOR_FILES: &[&str] = &["auth.json", "cli-config.json"];
-    const COPILOT_FILES: &[&str] = &["config.json", "settings.json", "providers.json"];
+    const CURSOR_FILES: &[&str] = &["auth.json", "cli-config.json", "argv.json", "ai-tracking"];
+    const COPILOT_FILES: &[&str] = &[
+        "config.json",
+        "settings.json",
+        "providers.json",
+        "permissions-config.json",
+    ];
 
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(data_dir) = data_dir {
@@ -534,8 +564,9 @@ fn forbidden_document_roots_with(
     // files without blocking unrelated relay documents in `cwd`.
     if let Some(value) = env_lookup("CODEX_HOME") {
         if value.is_empty() {
-            roots.push(base_cwd.join("auth.json"));
-            roots.push(base_cwd.join("config.toml"));
+            for file in CODEX_FILES {
+                roots.push(base_cwd.join(file));
+            }
         } else {
             push_dir_and_files(&mut roots, PathBuf::from(value), CODEX_FILES);
         }
@@ -898,6 +929,53 @@ mod tests {
             assert!(!matches_any_forbidden_root(
                 &fs::canonicalize(&ws_sibling).expect("canonicalize"),
                 ws_roots,
+            ));
+
+            // Relocated Claude `.claude.json` and Grok `models_cache.json`
+            // symlinks pointing outside their vendor directories must refuse
+            // both the symlink path and the external target.
+            let claude_override = dir.path().join("custom-claude");
+            let grok_override = dir.path().join("custom-grok");
+            fs::create_dir_all(&claude_override).expect("mkdir claude");
+            fs::create_dir_all(&grok_override).expect("mkdir grok");
+            let ext_claude = write(
+                dir.path(),
+                "external-claude.json",
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let ext_grok = write(
+                dir.path(),
+                "external-grok-models.json",
+                r#"{"schemaVersion":1,"rules":[]}"#,
+            );
+            let claude_link = claude_override.join(".claude.json");
+            let grok_link = grok_override.join("models_cache.json");
+            std::os::unix::fs::symlink(&ext_claude, &claude_link).expect("symlink claude");
+            std::os::unix::fs::symlink(&ext_grok, &grok_link).expect("symlink grok");
+            let vendor_leaf_roots = forbidden_document_roots_with(
+                Some(&data_dir),
+                Some(&home_dir),
+                Some(&config_dir),
+                Some(dir.path()),
+                |name| match name {
+                    "CLAUDE_CONFIG_DIR" => Some(claude_override.as_os_str().to_os_string()),
+                    "GROK_HOME" => Some(grok_override.as_os_str().to_os_string()),
+                    _ => None,
+                },
+            );
+            for protected in [&claude_link, &ext_claude, &grok_link, &ext_grok] {
+                assert!(
+                    matches_any_forbidden_root(
+                        &fs::canonicalize(protected).expect("canonicalize"),
+                        vendor_leaf_roots.clone(),
+                    ),
+                    "expected symlinked vendor leaf or external target to be refused: {}",
+                    protected.display()
+                );
+            }
+            assert!(!matches_any_forbidden_root(
+                &fs::canonicalize(&cwd_rules).expect("canonicalize"),
+                vendor_leaf_roots,
             ));
         }
         let empty_codex_roots = forbidden_document_roots_with(

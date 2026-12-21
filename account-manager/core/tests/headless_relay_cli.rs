@@ -665,6 +665,49 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
         let sibling = cmd_sibling.output().expect("run cam-relay");
         assert!(sibling.status.success(), "{sibling:?}");
         assert_clean(&sibling, &sandbox);
+
+        // Relocated Claude `.claude.json` and Grok `models_cache.json`
+        // symlinks pointing outside their vendor directories must refuse both
+        // the symlink path and the external target directly.
+        let claude_dir = sandbox.home.path().join("vendor-claude");
+        let grok_dir = sandbox.home.path().join("vendor-grok");
+        std::fs::create_dir_all(&claude_dir).expect("mkdir claude");
+        std::fs::create_dir_all(&grok_dir).expect("mkdir grok");
+        let ext_claude = sandbox.file("ext-claude.json", r#"{"schemaVersion":1,"rules":[]}"#);
+        let ext_grok = sandbox.file("ext-grok-cache.json", r#"{"schemaVersion":1,"rules":[]}"#);
+        let claude_link = claude_dir.join(".claude.json");
+        let grok_link = grok_dir.join("models_cache.json");
+        std::os::unix::fs::symlink(&ext_claude, &claude_link).expect("symlink claude");
+        std::os::unix::fs::symlink(&ext_grok, &grok_link).expect("symlink grok");
+        for (env_name, env_dir, target, label) in [
+            (
+                "CLAUDE_CONFIG_DIR",
+                &claude_dir,
+                &claude_link,
+                "claude-leaf-link",
+            ),
+            (
+                "CLAUDE_CONFIG_DIR",
+                &claude_dir,
+                &ext_claude,
+                "claude-leaf-target",
+            ),
+            ("GROK_HOME", &grok_dir, &grok_link, "grok-cache-link"),
+            ("GROK_HOME", &grok_dir, &ext_grok, "grok-cache-target"),
+        ] {
+            let output = sandbox.run(
+                &[
+                    "--check-config",
+                    "--route-rules",
+                    target.to_str().expect("utf8"),
+                    "--relay-settings",
+                    settings_arg,
+                ],
+                &[(env_name, env_dir.to_str().expect("utf8"))],
+            );
+            assert_failure_for(&output, 1, FORBIDDEN_DOC_ERR, label);
+            assert_clean(&output, &sandbox);
+        }
     }
 
     // On Unix, `HOME` and `XDG_DATA_HOME` redirect default vendor and app-data
