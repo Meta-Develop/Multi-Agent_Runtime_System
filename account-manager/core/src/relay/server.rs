@@ -2478,8 +2478,10 @@ where
                     }
                     continue;
                 }
-                if state.upstream_dialect == WireFormat::GeminiGenerateContent
-                    && !state.terminal_seen
+                if matches!(
+                    state.upstream_dialect,
+                    WireFormat::GeminiGenerateContent | WireFormat::OpenAiResponses
+                ) && !state.terminal_seen
                 {
                     state.terminal_seen = true;
                     let terminal = ParsedSseEvent {

@@ -143,6 +143,7 @@ pub fn resolve_managed_account_relay_targets(
     validate_rules(rules)
         .map_err(|err| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, err)))?;
 
+    let deadline = Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT;
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     for rule in rules {
@@ -154,6 +155,7 @@ pub fn resolve_managed_account_relay_targets(
             registry,
             credential_store,
             endpoints,
+            deadline,
         )?;
         targets.push(target);
     }
@@ -203,23 +205,15 @@ fn resolve_single_managed_provider(
     registry: &StoredAccountRegistry,
     credential_store: &dyn CredentialStore,
     endpoints: &ManagedRelayEndpointPolicy,
+    deadline: Instant,
 ) -> Result<RoutedRelayTarget> {
     let profile = managed_api_key_profile(provider_id)?;
-    let binding = registry
-        .selected_binding(provider_id)?
-        .ok_or_else(|| Error::NoSelectedAccount(provider_id.to_owned()))?;
-    let (lease, account) = registry.acquire_selected_use_snapshot_with_deadline(
-        &binding,
-        Instant::now() + MANAGED_TARGET_LEASE_TIMEOUT,
-    )?;
+    let (lease, account) =
+        registry.acquire_current_selected_use_snapshot_with_deadline(provider_id, deadline)?;
 
-    if account.state != StoredAccountState::Complete
-        || account.provider_id != provider_id
-        || account.id != binding.account_id
-        || account.account_incarnation != binding.account_incarnation
-    {
+    if account.state != StoredAccountState::Complete || account.provider_id != provider_id {
         return Err(Error::StaleAccount {
-            account_id: binding.account_id,
+            account_id: account.id,
         });
     }
 
@@ -243,7 +237,6 @@ fn resolve_single_managed_provider(
         })?;
     let raw = secret.expose();
     if raw.is_empty()
-        || raw.iter().all(u8::is_ascii_whitespace)
         || raw.first().is_some_and(u8::is_ascii_whitespace)
         || raw.last().is_some_and(u8::is_ascii_whitespace)
     {
