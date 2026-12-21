@@ -7675,6 +7675,27 @@ fn child_gate_terminal_reason(
     }
 }
 
+fn preserve_attempt_report_escalations(
+    outcome: &mut AssignmentExecutionOutcome,
+    report: &OrchestratorReviewReport,
+) {
+    outcome
+        .escalation_proposals
+        .extend(report.escalation_proposals.iter().cloned());
+    outcome.escalation_proposals.extend(
+        report
+            .worker_reports
+            .iter()
+            .flat_map(|w| w.escalation_proposals.iter().cloned()),
+    );
+    outcome.escalation_proposals.extend(
+        report
+            .audit_reports
+            .iter()
+            .flat_map(|a| a.escalation_proposals.iter().cloned()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decide_child_attempt(
     context: &AssignmentExecutionContext<'_, '_>,
@@ -7888,6 +7909,7 @@ fn decide_child_attempt(
             corrective_retry_used,
         });
         if capacity_retry {
+            preserve_attempt_report_escalations(outcome, &attempt_report);
             return Ok(ChildAttemptDisposition::Retry);
         }
         return Ok(ChildAttemptDisposition::Finish {
@@ -7961,21 +7983,7 @@ fn decide_child_attempt(
     }
     // Capture escalation proposals emitted on this child attempt BEFORE any
     // structural or validation-repair retry can discard `attempt_report`.
-    outcome
-        .escalation_proposals
-        .extend(attempt_report.escalation_proposals.iter().cloned());
-    outcome.escalation_proposals.extend(
-        attempt_report
-            .worker_reports
-            .iter()
-            .flat_map(|w| w.escalation_proposals.iter().cloned()),
-    );
-    outcome.escalation_proposals.extend(
-        attempt_report
-            .audit_reports
-            .iter()
-            .flat_map(|a| a.escalation_proposals.iter().cloned()),
-    );
+    preserve_attempt_report_escalations(outcome, &attempt_report);
     let weekly_exhaustion = external_run
         .observed_weekly_allowance_exhaustion()
         .is_some();
