@@ -152,10 +152,13 @@ Routed mode is the default and uses `route-rules.json`, optional
 `relay-settings.json`, and the `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*`
 groups above (stripping inbound vendor auth headers). `--mode fixed` instead
 uses only the legacy `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` variables (ignoring
-routed document environment variables, while retaining the library relay's
-same-dialect inbound auth header passthrough when neither relay auth nor
-upstream auth is configured). There is never an implicit fallback between the
-two. Command-line flags take precedence over variables.
+routed document environment variables). When upstream auth is unset in
+`--mode fixed` and inbound and upstream dialects match, the library relay
+retains same-dialect inbound auth header passthrough: with relay bearer auth
+enabled, `Authorization` is stripped while `x-api-key` and `x-goog-api-key`
+still pass through; with relay bearer auth unset, `Authorization` also passes
+through. There is never an implicit fallback between routed and fixed modes.
+Command-line flags take precedence over variables.
 
 | Flag                      | Variable (`CODING_AGENT_MANAGER_RELAY_` prefix) | Default       |
 | ------------------------- | ----------------------------------------------- | ------------- |

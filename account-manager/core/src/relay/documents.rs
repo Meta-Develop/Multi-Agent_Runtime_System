@@ -527,6 +527,12 @@ fn forbidden_document_roots_with(
             roots.push(PathBuf::from(value).join(".gemini"));
         }
     }
+    // Protect Gemini CLI workspace settings (`<cwd>/.gemini/settings.json`)
+    // alongside user and system settings without blocking unrelated documents
+    // in `cwd`.
+    if let Some(cwd) = cwd {
+        roots.push(cwd.join(".gemini"));
+    }
     // Reuse Gemini CLI's canonical system-settings resolution so platform
     // defaults, explicit overrides, and derived sibling `system-defaults.json`
     // (including when `GEMINI_CLI_SYSTEM_SETTINGS_PATH` is explicitly empty)
@@ -809,6 +815,21 @@ mod tests {
             "config.toml",
             r#"{"schemaVersion":1,"rules":[]}"#,
         );
+        let cwd_gemini_dir = dir.path().join(".gemini");
+        fs::create_dir_all(&cwd_gemini_dir).expect("mkdir .gemini");
+        let cwd_gemini_settings = write(
+            &cwd_gemini_dir,
+            "settings.json",
+            r#"{"schemaVersion":1,"rules":[]}"#,
+        );
+        assert!(matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_gemini_settings).expect("canonicalize"),
+            default_roots.clone(),
+        ));
+        assert!(!matches_any_forbidden_root(
+            &fs::canonicalize(&cwd_rules).expect("canonicalize"),
+            default_roots,
+        ));
         let empty_codex_roots = forbidden_document_roots_with(
             Some(&data_dir),
             Some(&home_dir),

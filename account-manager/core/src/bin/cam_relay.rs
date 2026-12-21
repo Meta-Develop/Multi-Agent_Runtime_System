@@ -9,9 +9,12 @@
 //! credentials come exclusively from `CODING_AGENT_MANAGER_RELAY_TARGET_*`
 //! environment groups (all inbound vendor auth headers are stripped). In legacy
 //! `--mode fixed`, upstream credentials come from
-//! `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` when configured; when neither relay
-//! auth nor upstream auth is set and inbound and upstream dialects match, the
-//! library relay retains its same-dialect inbound auth header passthrough.
+//! `CODING_AGENT_MANAGER_RELAY_UPSTREAM_*` when configured; when upstream auth
+//! is unset and inbound and upstream dialects match, the library relay retains
+//! its same-dialect inbound auth header passthrough (if relay bearer auth is
+//! enabled, `Authorization` is stripped while `x-api-key` and `x-goog-api-key`
+//! still pass through; if relay bearer auth is unset, `Authorization` also
+//! passes through).
 
 use std::collections::HashSet;
 use std::ffi::OsString;
