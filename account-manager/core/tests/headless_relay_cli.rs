@@ -1336,12 +1336,12 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
         ],
         &as_refs(&envs),
     );
-    const QUOTA_GATED_ERR: &str = "cam-relay: a route rule sets maxUtilization but is shadowed or lacks a reachable ungated seed route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers\n";
+    const QUOTA_GATED_ERR: &str = "cam-relay: a route rule sets maxUtilization but is shadowed or its provider lacks a reachable ungated seed route; standalone cam-relay populates quota observations only from forwarded upstream response headers\n";
     assert_failure(&refused, 1, QUOTA_GATED_ERR);
     assert_clean(&refused, &sandbox);
 
-    // An ungated seed rule shadowed by an earlier catch-all ungated rule for
-    // another model on the same provider can never execute and is rejected.
+    // An earlier catch-all ungated rule on the same provider shadows both the
+    // quota-gated rule and any later ungated rule for that provider.
     let shadowed_seed = sandbox.file(
         "shadowed-seed.json",
         r#"{"schemaVersion":1,"rules":[{"matchModel":"*","providerId":"codex-cli","targetModel":"other-model"},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model","maxUtilization":0.8},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"upstream-model"}]}"#,
@@ -1377,6 +1377,26 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
     );
     assert_failure(&gated_shadowed, 1, QUOTA_GATED_ERR);
     assert_clean(&gated_shadowed, &sandbox);
+
+    // A reachable ungated route for another model on the same provider is
+    // accepted because account-wide unified headers (`model: None`) can seed
+    // every model on that account.
+    let cross_model_seed = sandbox.file(
+        "cross-model-seed.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"opus","providerId":"codex-cli","targetModel":"model-a","maxUtilization":0.8},{"matchModel":"sonnet","providerId":"codex-cli","targetModel":"model-b"}]}"#,
+    );
+    let cross_model_ok = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            cross_model_seed.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&envs),
+    );
+    assert!(cross_model_ok.status.success(), "{cross_model_ok:?}");
+    assert_clean(&cross_model_ok, &sandbox);
 
     // Existing v1 documents with padded `targetModel` remain backward-compatible
     // and match trimmed quota observations using one normalized representation.
@@ -2045,7 +2065,9 @@ mod live_tests {
             let seen = seen.lock().expect("lock");
             assert_eq!(seen.len(), 2);
             assert_eq!(seen[0].0["reasoning_effort"], "low");
+            assert_eq!(seen[0].0["model"], "upstream-model");
             assert_eq!(seen[1].0["reasoning_effort"], "high");
+            assert_eq!(seen[1].0["model"], "upstream-model");
         }
 
         let (status, log) = relay_ref.terminate("TERM");

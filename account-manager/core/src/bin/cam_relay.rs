@@ -65,8 +65,10 @@ OPTIONS:
                                 Default: the data-directory file; a missing default means no
                                 rules, a missing explicit path is an error. Standalone cam-relay
                                 starts with an empty in-memory quota cache populated only from
-                                forwarded upstream response headers, so every (provider, model)
-                                pair with a maxUtilization rule must also have an ungated rule.
+                                forwarded upstream response headers, so every provider with a
+                                maxUtilization rule must have a reachable ungated route (and the
+                                gated rule must not be shadowed by an earlier ungated route on
+                                the same provider).
     --relay-settings <path>     relay-settings.json (env CODING_AGENT_MANAGER_RELAY_SETTINGS),
                                 same missing-file rules.
     --check-config              Validate everything without binding a socket, then exit
@@ -408,23 +410,22 @@ fn build_plan(settings: &Settings) -> Result<Plan, CliError> {
                     "a route rule names a provider with no CODING_AGENT_MANAGER_RELAY_TARGET_* configuration",
                 ));
             }
-            let reachable_ungated_pairs: HashSet<(&str, &str)> = rules
+            let reachable_ungated_providers: HashSet<&str> = rules
                 .iter()
                 .enumerate()
                 .filter(|(index, rule)| {
                     rule.max_utilization.is_none()
                         && !is_shadowed_by_earlier_same_provider_ungated(&rules, *index)
                 })
-                .map(|(_, rule)| (rule.provider_id.as_str(), rule.target_model.trim()))
+                .map(|(_, rule)| rule.provider_id.as_str())
                 .collect();
             if rules.iter().enumerate().any(|(index, rule)| {
                 rule.max_utilization.is_some()
                     && (is_shadowed_by_earlier_same_provider_ungated(&rules, index)
-                        || !reachable_ungated_pairs
-                            .contains(&(rule.provider_id.as_str(), rule.target_model.trim())))
+                        || !reachable_ungated_providers.contains(rule.provider_id.as_str()))
             }) {
                 return Err(fail(
-                    "a route rule sets maxUtilization but is shadowed or lacks a reachable ungated seed route for the same provider and target model; standalone cam-relay populates quota observations only from forwarded upstream response headers",
+                    "a route rule sets maxUtilization but is shadowed or its provider lacks a reachable ungated seed route; standalone cam-relay populates quota observations only from forwarded upstream response headers",
                 ));
             }
             Ok(Plan::Routed {

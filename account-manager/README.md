@@ -186,11 +186,14 @@ missing, invalid, or points into a managed vendor home or credential store is an
 error. `--check-config` validates everything without opening a socket and prints
 a secret-free summary. Standalone `cam-relay` starts with an empty in-memory
 quota cache and records quota observations only from forwarded upstream response
-headers scoped to `(providerId, targetModel)`. If every route for a given
-`(providerId, targetModel)` sets `maxUtilization`, no request can seed that
-observation, so validation rejects such permanently ineligible rules unless an
-ungated route exists for the same provider and target model. The process stops
-gracefully on `SIGINT` and `SIGTERM` (and `Ctrl+C` / `Ctrl+Break` on Windows).
+headers (model-scoped for standard rate-limit headers, and account-wide for
+unified subscription headers such as `anthropic-ratelimit-unified-*`).
+Validation therefore rejects any `maxUtilization` rule that is shadowed by an
+earlier ungated rule on the same provider or belongs to a provider with no
+reachable ungated route; for upstreams that emit only model-scoped headers,
+include a reachable ungated route for that target model as well. The process
+stops gracefully on `SIGINT` and `SIGTERM` (and `Ctrl+C` / `Ctrl+Break` on
+Windows).
 In a container, copy only the non-secret `route-rules.json` and
 `relay-settings.json` into a dedicated staging directory (never bind-mount the
 desktop application data directory itself) and ensure the non-root `relay` user
