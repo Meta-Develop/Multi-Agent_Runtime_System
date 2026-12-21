@@ -122,25 +122,74 @@ fn help_and_version_exit_zero() {
 #[test]
 fn rejects_malformed_invocations() {
     let sandbox = Sandbox::new();
-    let cases: &[&[&str]] = &[
-        &["--bogus"],
-        &["--port", "70000"],
-        &["--port", "abc"],
-        &["--bind", "not-an-ip"],
-        &["--port", "1", "--port", "2"],
-        &["--check-config", "--check-config"],
-        &["--bind"],
-        &["--mode", "auto"],
-        &["--allow-non-loopback=1"],
-        &["--auth-token-env", "bad name"],
-        &["--auth-token-env", "ABSENT_TOKEN_VAR_X"],
-        &["--mode", "fixed", "--route-rules", "x.json"],
+    let cases: &[(&[&str], &str, bool)] = &[
+        (&["--bogus"], "unknown argument", true),
+        (
+            &["--port", "70000"],
+            "the port must be an integer from 0 to 65535",
+            true,
+        ),
+        (
+            &["--port", "abc"],
+            "the port must be an integer from 0 to 65535",
+            true,
+        ),
+        (
+            &["--bind", "not-an-ip"],
+            "the bind address must be an IP address",
+            true,
+        ),
+        (
+            &["--port", "1", "--port", "2"],
+            "duplicate flag --port",
+            true,
+        ),
+        (
+            &["--check-config", "--check-config"],
+            "duplicate flag --check-config",
+            true,
+        ),
+        (&["--bind"], "--bind requires a value", false),
+        (
+            &["--mode", "auto"],
+            "the mode must be `routed` or `fixed`",
+            true,
+        ),
+        (
+            &["--allow-non-loopback=1"],
+            "--allow-non-loopback does not take a value",
+            true,
+        ),
+        (
+            &["--auth-token-env", "bad name"],
+            "--auth-token-env must be a valid variable name",
+            true,
+        ),
+        (
+            &["--auth-token-env", "ABSENT_TOKEN_VAR_X"],
+            "the configured auth token environment variable is not set",
+            true,
+        ),
+        (
+            &["--mode", "fixed", "--route-rules", "x.json"],
+            "route rules and relay settings apply only to routed mode",
+            false,
+        ),
     ];
-    for args in cases {
+    for &(args, expected, attach_empty_docs) in cases {
         let mut full = vec!["--check-config"];
         full.extend_from_slice(args);
-        let output = sandbox.run(&full, &[]);
+        let output = if attach_empty_docs {
+            sandbox.run_with_empty_documents(&full, &[])
+        } else {
+            sandbox.run(&full, &[])
+        };
         assert!(!output.status.success(), "{args:?} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "{args:?} stderr did not contain {expected:?}: {stderr}"
+        );
         assert_clean(&output, &sandbox);
     }
 }
@@ -148,13 +197,31 @@ fn rejects_malformed_invocations() {
 #[test]
 fn rejects_invalid_environment_values() {
     let sandbox = Sandbox::new();
-    for (name, value) in [
-        ("CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK", "yes"),
-        ("CODING_AGENT_MANAGER_RELAY_PORT", "99999"),
-        ("CODING_AGENT_MANAGER_RELAY_BIND", "nope"),
+    for (name, value, expected) in [
+        (
+            "CODING_AGENT_MANAGER_RELAY_ALLOW_NON_LOOPBACK",
+            "yes",
+            "must be one of 1, true, 0, false",
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_PORT",
+            "99999",
+            "the port must be an integer from 0 to 65535",
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_BIND",
+            "nope",
+            "the bind address must be an IP address",
+        ),
     ] {
-        let output = sandbox.run(&["--check-config"], &[(name, value)]);
+        let output = sandbox.run_with_empty_documents(&["--check-config"], &[(name, value)]);
         assert!(!output.status.success(), "{name}={value} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "{name}={value} stderr did not contain {expected:?}: {stderr}"
+        );
+        assert_clean(&output, &sandbox);
     }
 }
 
@@ -184,14 +251,25 @@ fn env_var_cannot_implicitly_enable_fixed_mode() {
 fn custom_auth_token_env_errors_never_echo_identifier_shaped_argument() {
     let sandbox = Sandbox::new();
     let sentinel = "FAKE_SECRET_314159";
-    for envs in [&[][..], &[(sentinel, "")][..]] {
-        let output = sandbox.run(&["--check-config", "--auth-token-env", sentinel], envs);
+    for (envs, expected) in [
+        (
+            &[][..],
+            "the configured auth token environment variable is not set",
+        ),
+        (
+            &[(sentinel, "")][..],
+            "the configured auth token environment variable is set but empty",
+        ),
+    ] {
+        let output = sandbox
+            .run_with_empty_documents(&["--check-config", "--auth-token-env", sentinel], envs);
         assert!(!output.status.success());
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected {expected:?} in stderr: {stderr}"
         );
+        let combined = format!("{}{}", String::from_utf8_lossy(&output.stdout), stderr);
         assert!(
             !combined.contains(sentinel),
             "custom auth-token-env argument leaked: {combined}"
@@ -208,11 +286,21 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
     let codex_dir = sandbox.home.path().join("vendor-codex");
     let cursor_dir = sandbox.home.path().join("vendor-cursor");
     let grok_auth = sandbox.home.path().join("grok-auth-override.json");
+    let gemini_system_dir = sandbox.home.path().join("vendor-gemini-system");
+    let gemini_system_settings = gemini_system_dir.join("settings.json");
+    let gemini_derived_defaults = gemini_system_dir.join("system-defaults.json");
     std::fs::create_dir_all(&codex_dir).expect("mkdir");
     std::fs::create_dir_all(&cursor_dir).expect("mkdir");
+    std::fs::create_dir_all(&gemini_system_dir).expect("mkdir");
     let codex_target = codex_dir.join("rules.json");
     let cursor_target = cursor_dir.join("rules.json");
-    for path in [&codex_target, &cursor_target, &grok_auth] {
+    for path in [
+        &codex_target,
+        &cursor_target,
+        &grok_auth,
+        &gemini_system_settings,
+        &gemini_derived_defaults,
+    ] {
         std::fs::write(path, r#"{"schemaVersion":1,"rules":[]}"#).expect("write");
     }
 
@@ -235,6 +323,12 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             grok_auth.as_path(),
             "grok-auth",
         ),
+        (
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+            gemini_system_settings.as_path(),
+            gemini_derived_defaults.as_path(),
+            "gemini-derived-defaults",
+        ),
     ];
     for (env_name, env_path, doc_path, label) in env_cases {
         let env_str = env_path.to_str().expect("utf8");
@@ -249,6 +343,12 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
             &[(env_name, env_str)],
         );
         assert!(!output.status.success(), "direct {label} must fail");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("may not resolve into managed vendor or credential paths"),
+            "unexpected diagnostic for {label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_clean(&output, &sandbox);
 
         #[cfg(unix)]
@@ -266,6 +366,12 @@ fn documents_resolving_into_managed_or_vendor_homes_are_refused() {
                 &[(env_name, env_str)],
             );
             assert!(!output.status.success(), "symlinked {label} must fail");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("may not resolve into managed vendor or credential paths"),
+                "unexpected symlink diagnostic for {label}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             assert_clean(&output, &sandbox);
         }
     }
@@ -644,9 +750,18 @@ mod live_tests {
             let mut command = sandbox.command(args);
             command.envs(envs.iter().copied());
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = command.spawn().expect("spawn cam-relay");
-            let stderr = child.stderr.take().expect("stderr pipe");
+            let child = command.spawn().expect("spawn cam-relay");
+            // Transfer ownership into `Relay` immediately so any readiness
+            // timeout or parse panic kills and reaps the child via `Drop`.
+            let (_unused_tx, empty_rx) = mpsc::channel();
+            let mut relay = Self {
+                child,
+                port: 0,
+                stderr: empty_rx,
+            };
+            let stderr = relay.child.stderr.take().expect("stderr pipe");
             let (sender, receiver) = mpsc::channel();
+            relay.stderr = receiver;
             std::thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     if sender.send(line).is_err() {
@@ -655,23 +770,19 @@ mod live_tests {
                 }
             });
             let deadline = Instant::now() + Duration::from_secs(20);
-            let mut port = None;
-            while port.is_none() {
+            while relay.port == 0 {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let line = receiver
+                let line = relay
+                    .stderr
                     .recv_timeout(remaining)
                     .expect("relay announced its listener");
                 if let Some(rest) = line.strip_prefix("cam-relay: listening on ") {
                     let address = rest.split_whitespace().next().expect("address");
                     let address: SocketAddr = address.parse().expect("socket address");
-                    port = Some(address.port());
+                    relay.port = address.port();
                 }
             }
-            Self {
-                child,
-                port: port.expect("port"),
-                stderr: receiver,
-            }
+            relay
         }
 
         fn url(&self) -> String {
