@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the parent host: OUT=/existing/private/dir MARS_GROK_BIN=/absolute/grok ./scripts/operator/diagnose-grok-launch.sh
+# Run on the parent host: OUT=/existing/private/dir MARS_GROK_BIN=/absolute/grok R38_SUMMARY=/path/to/summary.json ./scripts/operator/diagnose-grok-launch.sh
 # Up to 15 sequential 180-second probes. No credentials are read/copied by this script;
 # only systemd read-only mounts expose auth.json to Grok. Do not run with bash -x.
 set -euo pipefail

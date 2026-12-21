@@ -709,8 +709,9 @@ Existing session behavior remains owned by Orca.
 
 ### Installed account contract
 
-Read-only inspection used the installed 1.4.282 program resources mounted at
-`/mnt/c/Users/testuser/AppData/Local/Programs/orca/resources`. No user credentials,
+Read-only inspection used the installed 1.4.282 program resources under
+`%LOCALAPPDATA%\Programs\orca\resources` (WSL mount
+`/mnt/c/Users/<user>/AppData/Local/Programs/orca/resources`). No user credentials,
 account profiles, vaults, or session stores were read.
 
 Sources under `app.asar.unpacked/out/`:

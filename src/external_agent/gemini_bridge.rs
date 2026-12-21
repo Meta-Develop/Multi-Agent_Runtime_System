@@ -1526,7 +1526,7 @@ fn run_linux_offline(
     if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
     }
-    let vendor_root = &pins.vendor_root;
+    let vendor_root = pins.vendor_root;
     let grant = spec
         .verified_live_token_grant()
         .map_err(anyhow::Error::msg)?
@@ -1790,7 +1790,7 @@ fn run_linux_online(
     if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
     }
-    let vendor_root = &pins.vendor_root;
+    let vendor_root = pins.vendor_root;
     let read_only = spec.workspace_access == WorkspaceAccess::ReadOnly;
     if !read_only && spec.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree {
         bail!("managed Gemini OAuth is restricted to a writable managed child worktree");
