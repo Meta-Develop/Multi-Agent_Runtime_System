@@ -520,9 +520,58 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     PY
     )"
 
+    # Normalize timestamps across the staged rootfs tree so ext4 inode mtimes
+    # are deterministic regardless of wall-clock build time.
+    ${pkgs.findutils}/bin/find "$rootfs_dir" -exec ${pkgs.coreutils}/bin/touch -h -d '@1' {} +
+
+    # Derive deterministic RFC 4122 UUIDs for the ext4 filesystem UUID and
+    # directory hash_seed from the clean source revision + closure store paths.
+    read -r rootfs_uuid rootfs_hash_seed < <(${pkgs.python3}/bin/python3 - \
+      "${nixSystem}" \
+      "${marsSourceIdentity.revision}" \
+      "${closure}/store-paths" <<'PY'
+    import hashlib
+    import pathlib
+    import sys
+
+    nix_system, source_rev, closure_path = sys.argv[1:4]
+    closure_bytes = pathlib.Path(closure_path).read_bytes()
+
+    def derive_uuid(label: bytes) -> str:
+        digest = bytearray(
+            hashlib.sha256(
+                b"mars.darwin_vm.rootfs.v1\x00"
+                + label
+                + b"\x00"
+                + nix_system.encode("utf-8")
+                + b"\x00"
+                + source_rev.encode("ascii")
+                + b"\x00"
+                + closure_bytes
+            ).digest()[:16]
+        )
+        # Set RFC 4122 version 5 (name-based) and variant 1 bits.
+        digest[6] = (digest[6] & 0x0F) | 0x50
+        digest[8] = (digest[8] & 0x3F) | 0x80
+        h = digest.hex()
+        return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+    print(derive_uuid(b"fs_uuid"), derive_uuid(b"hash_seed"))
+    PY
+    )
+
     rootfs_img="$out/guest/rootfs.ext4"
     ${pkgs.coreutils}/bin/truncate -s "''${image_mb}M" "$rootfs_img"
-    ${pkgs.e2fsprogs}/bin/mkfs.ext4 -q -F -d "$rootfs_dir" -L mars-vm-root -m 0 -O ^has_journal "$rootfs_img"
+    TZ=UTC SOURCE_DATE_EPOCH=1 E2FSPROGS_FAKE_TIME=1 \
+      ${pkgs.e2fsprogs}/bin/mkfs.ext4 \
+      -q -F \
+      -d "$rootfs_dir" \
+      -L mars-vm-root \
+      -U "$rootfs_uuid" \
+      -E "hash_seed=$rootfs_hash_seed,root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0" \
+      -m 0 \
+      -O ^has_journal \
+      "$rootfs_img"
     ${pkgs.e2fsprogs}/bin/e2fsck -fn "$rootfs_img"
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_img"
 

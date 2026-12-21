@@ -10,15 +10,16 @@ use crate::darwin_vm::manifest::{
 };
 use crate::darwin_vm::permit::ConsumedQualificationPermit;
 use crate::darwin_vm::release_policy::{
-    verify_detached_policy_signature_only, ProductionReleasePolicyV1,
+    verify_detached_policy_signature_only, ProductionReleasePolicyV1, SignedPolicyRevocationV1,
     SignedProductionReleasePolicyV1, VerifiedProductionPolicy,
 };
 #[cfg(any(target_os = "macos", test))]
 use crate::darwin_vm::DARWIN_VM_INSTALL_ROOT;
 use crate::darwin_vm::{
-    validate_cdhash_hex, validate_non_empty_token, validate_sha256_hex, DarwinArch,
-    HelperSigningMode, TrustedEd25519Key, DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT,
-    DARWIN_VM_GENERATIONS_SUBDIR, DARWIN_VM_HELPER_ENTITLEMENT, DARWIN_VM_MAX_ROOTFS_BYTES,
+    validate_cdhash_hex, validate_non_empty_token, validate_sha256_hex, validate_trust_root_set,
+    DarwinArch, HelperSigningMode, TrustRootPurpose, TrustedEd25519Key,
+    DARWIN_VM_FORBIDDEN_NETWORK_ENTITLEMENT, DARWIN_VM_GENERATIONS_SUBDIR,
+    DARWIN_VM_HELPER_ENTITLEMENT, DARWIN_VM_MAX_ROOTFS_BYTES, DARWIN_VM_REVOCATION_FILENAME,
 };
 #[cfg(any(target_os = "macos", test))]
 use crate::host_storage::EmbeddedVmObservation;
@@ -924,15 +925,12 @@ pub struct OfflineHostEvidence<'a> {
     pub hardware_model: Option<&'a str>,
 }
 
-/// Strictly read-only, bounded, in-process inspection of an install root.
+/// Strictly read-only, bounded, in-process inspection of an install root using
+/// a single combined trust-root slice.
 ///
-/// Verifies full protected ancestry and descriptor-relative traversal
-/// (`openat(..., O_NOFOLLOW | O_CLOEXEC)` on Unix) for selector, manifest,
-/// policy, and helper artifacts. Establishes exact helper SHA-256, size,
-/// ownership, single-link, and `(dev, ino)` incarnation BEFORE and AFTER
-/// passing the helper to `Security.framework`, refusing tampered or unverified
-/// helper paths. Creates zero files/directories, launches zero subprocesses,
-/// and performs zero network lookups.
+/// Validates cross-purpose key-material isolation first, separates keys by
+/// [`TrustRootPurpose::ReleaseManifest`] vs [`TrustRootPurpose::Production`],
+/// and delegates to [`inspect_install_root_offline_separated`].
 #[allow(clippy::too_many_arguments)]
 pub fn inspect_install_root_offline(
     install_root: &Path,
@@ -949,6 +947,82 @@ pub fn inspect_install_root_offline(
     Option<StaticCodeSignatureInfo>,
     OfflineProductionPolicyState,
 ) {
+    if let Err(err) = validate_trust_root_set(trusted_keys) {
+        return (
+            InstallRootState::Unknown(format!("invalid trust-root configuration: {err}")),
+            OfflineManifestState::Invalid(format!("trust-root isolation check failed: {err}")),
+            None,
+            OfflineProductionPolicyState::InvalidDenied(format!(
+                "trust-root isolation check failed: {err}"
+            )),
+        );
+    }
+    let manifest_keys: Vec<TrustedEd25519Key> = trusted_keys
+        .iter()
+        .filter(|k| k.purpose == TrustRootPurpose::ReleaseManifest)
+        .cloned()
+        .collect();
+    let production_keys: Vec<TrustedEd25519Key> = trusted_keys
+        .iter()
+        .filter(|k| k.purpose == TrustRootPurpose::Production)
+        .cloned()
+        .collect();
+    inspect_install_root_offline_separated(
+        install_root,
+        host_identity,
+        host_evidence,
+        &manifest_keys,
+        &production_keys,
+        local_generation_floor,
+        now_unix_secs,
+        require_root_owned,
+        inspect_helper_sig,
+    )
+}
+
+/// Strictly read-only, bounded, in-process inspection of an install root with
+/// explicitly separated `ReleaseManifest` and `Production` trust roots and
+/// signed monotonic revocation-floor loading (`revocation.json`).
+///
+/// Enforces:
+/// - Global key-ID and Ed25519 public-key uniqueness across both trust-root slices,
+///   plus strict purpose pinning (`ReleaseManifest` only in `manifest_trust_roots`,
+///   `Production` only in `production_trust_roots`).
+/// - Descriptor-relative `openat(..., O_NOFOLLOW | O_CLOEXEC)` reads for
+///   `current-generation`, `generations/<sha>/darwin-vm-manifest.json`,
+///   `revocation.json`, `policy.json`, and helper executable artifacts.
+/// - Fail-closed handling of tampered, unreadable, or untrusted `revocation.json`
+///   (never silently falling back to `local_generation_floor`).
+/// - Pre- and post-`Security.framework` `(size, sha256, dev, ino)` helper binding.
+/// - Zero disk mutations, zero subprocesses, and zero network lookups.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_install_root_offline_separated(
+    install_root: &Path,
+    host_identity: &ExecutableBuildIdentity,
+    host_evidence: &OfflineHostEvidence<'_>,
+    manifest_trust_roots: &[TrustedEd25519Key],
+    production_trust_roots: &[TrustedEd25519Key],
+    local_generation_floor: u64,
+    now_unix_secs: Option<u64>,
+    require_root_owned: bool,
+    inspect_helper_sig: impl FnOnce(&Path) -> Option<StaticCodeSignatureInfo>,
+) -> (
+    InstallRootState,
+    OfflineManifestState,
+    Option<StaticCodeSignatureInfo>,
+    OfflineProductionPolicyState,
+) {
+    if let Err(err) = validate_separated_trust_roots(manifest_trust_roots, production_trust_roots) {
+        return (
+            InstallRootState::Unknown(format!("invalid separated trust roots: {err}")),
+            OfflineManifestState::Invalid(format!("trust-root separation check failed: {err}")),
+            None,
+            OfflineProductionPolicyState::InvalidDenied(format!(
+                "trust-root separation check failed: {err}"
+            )),
+        );
+    }
+
     let root_state = match fs::symlink_metadata(install_root) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (
@@ -994,17 +1068,31 @@ pub fn inspect_install_root_offline(
         },
     };
 
-    let inspect_policy = |verified_manifest: Option<(&str, &DarwinVmReleaseManifestV1)>| {
-        inspect_policy_file_offline(
-            install_root,
-            trusted_keys,
-            host_evidence,
-            verified_manifest,
-            local_generation_floor,
-            now_unix_secs,
-            require_root_owned,
-        )
-    };
+    let revocation_floor = inspect_revocation_floor_offline(
+        install_root,
+        production_trust_roots,
+        local_generation_floor,
+        require_root_owned,
+    );
+
+    let inspect_policy =
+        |verified_manifest: Option<(&str, &DarwinVmReleaseManifestV1)>| match &revocation_floor {
+            RevocationFloorState::InvalidDenied(reason) => {
+                OfflineProductionPolicyState::InvalidDenied(reason.clone())
+            }
+            RevocationFloorState::Unknown(reason) => {
+                OfflineProductionPolicyState::Unknown(reason.clone())
+            }
+            RevocationFloorState::Effective(effective_floor) => inspect_policy_file_offline(
+                install_root,
+                production_trust_roots,
+                host_evidence,
+                verified_manifest,
+                *effective_floor,
+                now_unix_secs,
+                require_root_owned,
+            ),
+        };
 
     let selector = match read_relative_bounded_under_root(
         install_root,
@@ -1084,18 +1172,28 @@ pub fn inspect_install_root_offline(
         }
     };
 
-    if trusted_keys.is_empty() {
-        // Without pinned local trust roots we never pass manifest-supplied paths
-        // to Security.framework and report offline trust verification as unknown.
+    if manifest_trust_roots.is_empty() {
+        // Without pinned local manifest trust roots we never pass manifest-supplied
+        // paths to Security.framework and report offline trust verification as unknown.
+        let policy_state = if production_trust_roots.is_empty() {
+            match &revocation_floor {
+                RevocationFloorState::InvalidDenied(reason) => {
+                    OfflineProductionPolicyState::InvalidDenied(reason.clone())
+                }
+                _ => OfflineProductionPolicyState::Unknown(
+                    "no pinned local production trust root configured".to_owned(),
+                ),
+            }
+        } else {
+            inspect_policy(None)
+        };
         return (
             root_state,
             OfflineManifestState::Unknown(
                 "no pinned local manifest trust root configured".to_owned(),
             ),
             None,
-            OfflineProductionPolicyState::Unknown(
-                "no pinned local production trust root configured".to_owned(),
-            ),
+            policy_state,
         );
     }
 
@@ -1112,7 +1210,7 @@ pub fn inspect_install_root_offline(
             }
         };
 
-    let verified = match signed_manifest.verify(trusted_keys) {
+    let verified = match signed_manifest.verify(manifest_trust_roots) {
         Ok(verified) => verified,
         Err(err) => {
             // Unverified manifest: strictly refuse to pass its helper path to Security.framework.
@@ -1187,6 +1285,80 @@ pub fn inspect_install_root_offline(
     (root_state, manifest_state, helper_sig, policy_state)
 }
 
+fn validate_separated_trust_roots(
+    manifest_trust_roots: &[TrustedEd25519Key],
+    production_trust_roots: &[TrustedEd25519Key],
+) -> Result<()> {
+    for key in manifest_trust_roots {
+        ensure!(
+            key.purpose == TrustRootPurpose::ReleaseManifest,
+            "manifest trust root '{}' has wrong purpose {:?}; expected ReleaseManifest",
+            key.key_id,
+            key.purpose
+        );
+    }
+    for key in production_trust_roots {
+        ensure!(
+            key.purpose == TrustRootPurpose::Production,
+            "production trust root '{}' has wrong purpose {:?}; expected Production",
+            key.key_id,
+            key.purpose
+        );
+    }
+    let mut combined =
+        Vec::with_capacity(manifest_trust_roots.len() + production_trust_roots.len());
+    combined.extend_from_slice(manifest_trust_roots);
+    combined.extend_from_slice(production_trust_roots);
+    validate_trust_root_set(&combined)
+}
+
+enum RevocationFloorState {
+    Effective(u64),
+    Unknown(String),
+    InvalidDenied(String),
+}
+
+fn inspect_revocation_floor_offline(
+    install_root: &Path,
+    production_trust_roots: &[TrustedEd25519Key],
+    base_generation_floor: u64,
+    require_root_owned: bool,
+) -> RevocationFloorState {
+    match read_relative_bounded_under_root(
+        install_root,
+        &[DARWIN_VM_REVOCATION_FILENAME],
+        MAX_OFFLINE_JSON_BYTES,
+        require_root_owned,
+    ) {
+        Ok(None) => RevocationFloorState::Effective(base_generation_floor),
+        Err(err) => {
+            RevocationFloorState::InvalidDenied(format!("revocation file inspection failed: {err}"))
+        }
+        Ok(Some(bytes)) => {
+            if production_trust_roots.is_empty() {
+                return RevocationFloorState::Unknown(
+                    "no pinned local production trust root configured to verify revocation.json"
+                        .to_owned(),
+                );
+            }
+            let signed: SignedPolicyRevocationV1 = match serde_json::from_slice(&bytes) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return RevocationFloorState::InvalidDenied(format!(
+                        "revocation file parse failed: {err}"
+                    ));
+                }
+            };
+            match signed.verify_floor(production_trust_roots, base_generation_floor) {
+                Ok(effective) => RevocationFloorState::Effective(effective),
+                Err(err) => RevocationFloorState::InvalidDenied(format!(
+                    "revocation file verification failed: {err}"
+                )),
+            }
+        }
+    }
+}
+
 fn invalid_helper_sig(reason: &str) -> StaticCodeSignatureInfo {
     StaticCodeSignatureInfo {
         valid: false,
@@ -1240,6 +1412,11 @@ fn inspect_policy_file_offline(
         Ok(None) => OfflineProductionPolicyState::AbsentDenied,
         Err(err) => OfflineProductionPolicyState::InvalidDenied(err.to_string()),
         Ok(Some(bytes)) => {
+            if trusted_keys.is_empty() {
+                return OfflineProductionPolicyState::Unknown(
+                    "no pinned local production trust root configured".to_owned(),
+                );
+            }
             match serde_json::from_slice::<SignedProductionReleasePolicyV1>(&bytes) {
                 Err(err) => OfflineProductionPolicyState::InvalidDenied(format!(
                     "policy parse failed: {err}"
@@ -1376,11 +1553,21 @@ fn sanitize_bounded(value: &str) -> String {
     out
 }
 
-/// Compiled-in pinned production trust roots for offline doctor verification.
+/// Compiled-in pinned release-manifest trust roots for offline verification
+/// (`TrustRootPurpose::ReleaseManifest`).
 ///
-/// Phase 5v-a intentionally ships zero production trust roots so embedded VM
-/// admission remains deny-by-default/unknown until physical Mac qualification
-/// completes and an offline production key ceremony pins release roots in 5v-e.
+/// Intentionally ships empty until offline release-manifest signing roots are
+/// pinned in the 5v-e release ceremony; strictly separated from
+/// [`PINNED_PRODUCTION_TRUST_ROOTS`].
+#[cfg(any(target_os = "macos", test))]
+pub const PINNED_RELEASE_MANIFEST_TRUST_ROOTS: &[TrustedEd25519Key] = &[];
+
+/// Compiled-in pinned production trust roots for offline detached release
+/// policies and monotonic revocations (`TrustRootPurpose::Production`).
+///
+/// Intentionally ships empty so embedded VM admission remains
+/// deny-by-default/unknown until physical Mac qualification completes and an
+/// offline production key ceremony pins release roots in 5v-e.
 #[cfg(any(target_os = "macos", test))]
 pub const PINNED_PRODUCTION_TRUST_ROOTS: &[TrustedEd25519Key] = &[];
 
@@ -1404,10 +1591,11 @@ pub(crate) fn collect_offline_observation_native() -> EmbeddedVmObservation {
         .ok()
         .map(|d| d.as_secs());
     let (install_root, manifest, helper_signature, production_policy) =
-        inspect_install_root_offline(
+        inspect_install_root_offline_separated(
             Path::new(DARWIN_VM_INSTALL_ROOT),
             &host_identity,
             &host_evidence,
+            PINNED_RELEASE_MANIFEST_TRUST_ROOTS,
             PINNED_PRODUCTION_TRUST_ROOTS,
             1,
             now,
@@ -2458,5 +2646,313 @@ mod tests {
             assert!(matches!(fifo_m_state, OfflineManifestState::Invalid(_)));
             assert!(fifo_sig.is_none());
         }
+    }
+
+    #[test]
+    fn separated_trust_roots_and_signed_revocation_floor_enforce_strict_isolation_and_fail_closed()
+    {
+        use crate::darwin_vm::release_policy::PolicyRevocationV1;
+        use crate::darwin_vm::{
+            canonical_json_bytes, domain_separated_message, hex_encode, SignatureEnvelopeV1,
+            DOMAIN_POLICY_REVOCATION_V1, DOMAIN_PRODUCTION_POLICY_V1, DOMAIN_RELEASE_MANIFEST_V1,
+        };
+        use ed25519_compact::Seed;
+
+        let m_seed = Seed::new([0x41; 32]);
+        let m_kp = ed25519_compact::KeyPair::from_seed(m_seed);
+        let m_trust = TrustedEd25519Key {
+            key_id: "manifest-root-v1".to_owned(),
+            purpose: TrustRootPurpose::ReleaseManifest,
+            public_key_hex: hex_encode(m_kp.pk.as_ref()),
+        };
+
+        let p_seed = Seed::new([0x42; 32]);
+        let p_kp = ed25519_compact::KeyPair::from_seed(p_seed);
+        let p_trust = TrustedEd25519Key {
+            key_id: "prod-root-v1".to_owned(),
+            purpose: TrustRootPurpose::Production,
+            public_key_hex: hex_encode(p_kp.pk.as_ref()),
+        };
+
+        // Reusing the same Ed25519 public key across manifest and production roots fails closed.
+        let dup_prod = TrustedEd25519Key {
+            key_id: "prod-reused-pk".to_owned(),
+            purpose: TrustRootPurpose::Production,
+            public_key_hex: m_trust.public_key_hex.clone(),
+        };
+        let (_temp, temp_root) = crate::darwin_vm::manifest::tests::canonical_temp_dir();
+        let root = temp_root.join("vm-root");
+        fs::create_dir(&root).unwrap();
+        harden_test_tree(&root);
+
+        let host = ExecutableBuildIdentity {
+            package_version: "0.3.0".to_owned(),
+            source_revision: Some(CLEAN_REV.to_owned()),
+            source_state: SourceState::Clean,
+            executable_sha256: Some(sha(b"host-mars-binary")),
+        };
+        let host_evidence = OfflineHostEvidence {
+            arch: Some(DarwinArch::Aarch64),
+            macos_build: Some("24E263"),
+            hardware_model: Some("Mac15,9"),
+        };
+
+        let (_, dup_m, _, dup_p) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            std::slice::from_ref(&m_trust),
+            &[dup_prod],
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert!(matches!(dup_m, OfflineManifestState::Invalid(_)));
+        assert!(matches!(
+            dup_p,
+            OfflineProductionPolicyState::InvalidDenied(_)
+        ));
+
+        // Wrong-purpose key in manifest slice fails closed.
+        let (_, wrong_m, _, wrong_p) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            std::slice::from_ref(&p_trust),
+            &[],
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert!(matches!(wrong_m, OfflineManifestState::Invalid(_)));
+        assert!(matches!(
+            wrong_p,
+            OfflineProductionPolicyState::InvalidDenied(_)
+        ));
+
+        // Build a complete generation + signed manifest + generation-3 production policy.
+        let helper_bytes = b"helper-bin-phase5vb";
+        let helper_sha = crate::artifacts::state_auth::sha256_hex(helper_bytes);
+        let mut manifest = sample_manifest(DarwinArch::Aarch64, HelperSigningMode::DeveloperId);
+        manifest.helper.sha256 = helper_sha.clone();
+        manifest.helper.size_bytes = helper_bytes.len() as u64;
+        let m_canon = canonical_json_bytes(&manifest).unwrap();
+        let manifest_sha = crate::artifacts::state_auth::sha256_hex(&m_canon);
+        let m_msg = domain_separated_message(DOMAIN_RELEASE_MANIFEST_V1, &m_canon);
+        let m_sig = m_kp.sk.sign(&m_msg, None);
+        let signed_manifest = SignedDarwinVmReleaseManifestV1 {
+            manifest: manifest.clone(),
+            signature: SignatureEnvelopeV1 {
+                algorithm: "ed25519".to_owned(),
+                key_id: m_trust.key_id.clone(),
+                signature_hex: hex_encode(m_sig.as_ref()),
+            },
+        };
+
+        let gen_dir = root.join("generations").join(&manifest_sha);
+        fs::create_dir_all(gen_dir.join("libexec")).unwrap();
+        fs::write(gen_dir.join("libexec/mars-darwin-vm"), helper_bytes).unwrap();
+        fs::write(
+            gen_dir.join("darwin-vm-manifest.json"),
+            serde_json::to_vec(&signed_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("current-generation"), format!("{manifest_sha}\n")).unwrap();
+
+        let sign_policy = |generation: u64| {
+            let policy = ProductionReleasePolicyV1 {
+                schema_version: 1,
+                generation,
+                issued_at_unix_secs: 1_765_000_000,
+                expires_at_unix_secs: 1_766_000_000,
+                revoked_before_generation: 1,
+                macos_build: "24E263".to_owned(),
+                hardware_model: "Mac15,9".to_owned(),
+                hardware_arch: DarwinArch::Aarch64,
+                package_version: manifest.package_version.clone(),
+                source_revision: manifest.source_revision.clone(),
+                host_mars_sha256: manifest.host_mars.sha256.clone(),
+                helper_sha256: manifest.helper.sha256.clone(),
+                helper_cdhash_hex: manifest.helper.cdhash_hex.clone(),
+                helper_team_id: "TEAM123456".to_owned(),
+                helper_designated_requirement:
+                    "anchor apple generic and certificate leaf[subject.OU] = \"TEAM123456\""
+                        .to_owned(),
+                manifest_sha256: manifest_sha.clone(),
+                guest_kernel_sha256: manifest.guest_image.kernel.sha256.clone(),
+                guest_initrd_sha256: manifest.guest_image.initrd.sha256.clone(),
+                guest_rootfs_sha256: manifest.guest_image.rootfs.expanded_sha256.clone(),
+                guest_closure_sha256: manifest.guest_image.nix_closure_sha256.clone(),
+                protocol_version: 1,
+                storage_schema_version: 1,
+                runtime_profile: "default".to_owned(),
+                network_profile: "none".to_owned(),
+                approved_capabilities: vec!["offline_sandbox".to_owned()],
+                physical_qualification_receipt_digests: vec!["d".repeat(64)],
+            };
+            let p_canon = canonical_json_bytes(&policy).unwrap();
+            let p_msg = domain_separated_message(DOMAIN_PRODUCTION_POLICY_V1, &p_canon);
+            let p_sig = p_kp.sk.sign(&p_msg, None);
+            SignedProductionReleasePolicyV1 {
+                policy,
+                signature: SignatureEnvelopeV1 {
+                    algorithm: "ed25519".to_owned(),
+                    key_id: p_trust.key_id.clone(),
+                    signature_hex: hex_encode(p_sig.as_ref()),
+                },
+            }
+        };
+
+        // Install generation-3 policy (valid before revocation).
+        fs::write(
+            root.join("policy.json"),
+            serde_json::to_vec(&sign_policy(3)).unwrap(),
+        )
+        .unwrap();
+        harden_test_tree(&root);
+        let (_, m_ok, _, p_ok) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            std::slice::from_ref(&m_trust),
+            std::slice::from_ref(&p_trust),
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert_eq!(m_ok, OfflineManifestState::VerifiedCleanMatch);
+        assert!(matches!(
+            p_ok,
+            OfflineProductionPolicyState::VerifiedForTuple { generation: 3, .. }
+        ));
+
+        // Install signed revocation.json raising floor to 5 -> generation-3 policy must be refused.
+        let rev = PolicyRevocationV1 {
+            schema_version: 1,
+            generation_floor: 5,
+            issued_at_unix_secs: 1_765_050_000,
+            reason: "revoke generations < 5".to_owned(),
+        };
+        let r_canon = canonical_json_bytes(&rev).unwrap();
+        let r_msg = domain_separated_message(DOMAIN_POLICY_REVOCATION_V1, &r_canon);
+        let r_sig = p_kp.sk.sign(&r_msg, None);
+        let signed_rev = SignedPolicyRevocationV1 {
+            revocation: rev,
+            signature: SignatureEnvelopeV1 {
+                algorithm: "ed25519".to_owned(),
+                key_id: p_trust.key_id.clone(),
+                signature_hex: hex_encode(r_sig.as_ref()),
+            },
+        };
+        fs::write(
+            root.join(DARWIN_VM_REVOCATION_FILENAME),
+            serde_json::to_vec(&signed_rev).unwrap(),
+        )
+        .unwrap();
+        harden_test_tree(&root);
+        let (_, _, _, p_revoked) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            std::slice::from_ref(&m_trust),
+            std::slice::from_ref(&p_trust),
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert!(matches!(
+            p_revoked,
+            OfflineProductionPolicyState::SignatureOnlyUnmatched(_)
+        ));
+
+        // Generation-5 policy meets raised revocation floor 5 -> verified!
+        fs::write(
+            root.join("policy.json"),
+            serde_json::to_vec(&sign_policy(5)).unwrap(),
+        )
+        .unwrap();
+        harden_test_tree(&root);
+        let (_, _, _, p_gen5) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            std::slice::from_ref(&m_trust),
+            std::slice::from_ref(&p_trust),
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert!(matches!(
+            p_gen5,
+            OfflineProductionPolicyState::VerifiedForTuple { generation: 5, .. }
+        ));
+
+        // Revocation signed by wrong-purpose manifest key fails closed (InvalidDenied).
+        let wrong_rev = PolicyRevocationV1 {
+            schema_version: 1,
+            generation_floor: 9,
+            issued_at_unix_secs: 1_765_060_000,
+            reason: "wrong purpose key".to_owned(),
+        };
+        let wr_canon = canonical_json_bytes(&wrong_rev).unwrap();
+        let wr_msg = domain_separated_message(DOMAIN_POLICY_REVOCATION_V1, &wr_canon);
+        let wr_sig = m_kp.sk.sign(&wr_msg, None);
+        let signed_wrong_rev = SignedPolicyRevocationV1 {
+            revocation: wrong_rev,
+            signature: SignatureEnvelopeV1 {
+                algorithm: "ed25519".to_owned(),
+                key_id: m_trust.key_id.clone(),
+                signature_hex: hex_encode(wr_sig.as_ref()),
+            },
+        };
+        fs::write(
+            root.join(DARWIN_VM_REVOCATION_FILENAME),
+            serde_json::to_vec(&signed_wrong_rev).unwrap(),
+        )
+        .unwrap();
+        harden_test_tree(&root);
+        let (_, _, _, p_wrong_key_rev) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            std::slice::from_ref(&m_trust),
+            std::slice::from_ref(&p_trust),
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert!(matches!(
+            p_wrong_key_rev,
+            OfflineProductionPolicyState::InvalidDenied(_)
+        ));
+
+        // Tampered revocation.json fails closed (InvalidDenied), never silently falling back to floor 1.
+        fs::write(
+            root.join(DARWIN_VM_REVOCATION_FILENAME),
+            b"{\"corrupt\":true}",
+        )
+        .unwrap();
+        harden_test_tree(&root);
+        let (_, _, _, p_tampered_rev) = inspect_install_root_offline_separated(
+            &root,
+            &host,
+            &host_evidence,
+            &[m_trust],
+            &[p_trust],
+            1,
+            Some(1_765_100_000),
+            false,
+            |_| Some(dev_id_signature()),
+        );
+        assert!(matches!(
+            p_tampered_rev,
+            OfflineProductionPolicyState::InvalidDenied(_)
+        ));
     }
 }
