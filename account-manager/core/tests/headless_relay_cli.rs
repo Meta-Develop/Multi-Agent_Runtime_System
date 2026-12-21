@@ -1253,7 +1253,14 @@ fn check_config_accepts_valid_routed_and_fixed_configuration() {
 
     // Reserved protocol headers such as `content-type` must be refused as
     // custom upstream auth headers during `--check-config`.
-    for reserved in ["content-type", "anthropic-version", "accept"] {
+    for reserved in [
+        "content-type",
+        "anthropic-version",
+        "accept",
+        "via",
+        "proxy-connection",
+        "proxy-authentication-info",
+    ] {
         let mut bad_header_envs = routed_envs("http://127.0.0.1:9/");
         bad_header_envs.push((
             "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_HEADER".into(),
@@ -1275,6 +1282,45 @@ fn check_config_accepts_valid_routed_and_fixed_configuration() {
             "cam-relay: i/o error: upstream credential header name is not allowed\n",
         );
         assert_clean(&bad_header, &sandbox);
+    }
+
+    // Self-targeting upstream endpoints (pointing back to the relay's own
+    // bind address and port) must be rejected in both routed and fixed modes.
+    for self_url in ["http://127.0.0.1:8787/", "http://localhost:8787/"] {
+        let self_routed_envs = routed_envs(self_url);
+        let self_routed = sandbox.run(
+            &[
+                "--check-config",
+                "--route-rules",
+                rules.to_str().expect("utf8"),
+                "--relay-settings",
+                settings.to_str().expect("utf8"),
+            ],
+            &as_refs(&self_routed_envs),
+        );
+        assert_failure(
+            &self_routed,
+            1,
+            "cam-relay: relay upstream endpoint cannot target the relay listener itself\n",
+        );
+        assert_clean(&self_routed, &sandbox);
+
+        let self_fixed = sandbox.run(
+            &["--check-config", "--mode", "fixed"],
+            &[
+                ("CODING_AGENT_MANAGER_RELAY_UPSTREAM_URL", self_url),
+                (
+                    "CODING_AGENT_MANAGER_RELAY_UPSTREAM_DIALECT",
+                    "openai-chat-completions",
+                ),
+            ],
+        );
+        assert_failure(
+            &self_fixed,
+            1,
+            "cam-relay: relay upstream endpoint cannot target the relay listener itself\n",
+        );
+        assert_clean(&self_fixed, &sandbox);
     }
 
     let bad_ipv6 = sandbox.run(
@@ -1616,6 +1662,85 @@ fn quota_gated_rules_require_an_ungated_route_for_same_provider_and_target_model
     );
     assert_failure(&refused_non_overlapping, 1, QUOTA_GATED_ERR);
     assert_clean(&refused_non_overlapping, &sandbox);
+
+    // Even when an intervening provider B overlaps part of the later gated
+    // rule's pattern (`work-x*`), if a narrower rule on provider A blocks that
+    // exact overlap (`work-x*`) between B and the gated rule, no model can
+    // reach the gated rule.
+    let mut blocked_overlap_envs = vec![
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_DIALECT".to_owned(),
+            "openai-images-generations".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_ACCOUNT_ID".to_owned(),
+            "acct-img".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CODEX_CLI_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_URL".to_owned(),
+            "http://127.0.0.1:9/".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_DIALECT".to_owned(),
+            "openai-chat-completions".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_ACCOUNT_ID".to_owned(),
+            "acct-chat".to_owned(),
+        ),
+        (
+            "CODING_AGENT_MANAGER_RELAY_TARGET_CLAUDE_CODE_AUTH_TOKEN".to_owned(),
+            UPSTREAM_TOKEN.to_owned(),
+        ),
+    ];
+    let blocked_overlap = sandbox.file(
+        "blocked-fallback-overlap.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"work-x*","providerId":"claude-code","targetModel":"claude-model"},{"matchModel":"work-x*","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8}]}"#,
+    );
+    let refused_blocked_overlap = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            blocked_overlap.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&blocked_overlap_envs),
+    );
+    assert_failure(&refused_blocked_overlap, 1, QUOTA_GATED_ERR);
+    assert_clean(&refused_blocked_overlap, &sandbox);
+
+    // Positive control: if the intervening blocker on A is strictly narrower
+    // (`work-xy*`) than B's overlap (`work-x*`), models such as `work-xz` still
+    // flow past B into the later gated rule on A.
+    let partial_blocker = sandbox.file(
+        "partial-blocker-leaves-gap.json",
+        r#"{"schemaVersion":1,"rules":[{"matchModel":"work-*","providerId":"codex-cli","targetModel":"gpt-image-1"},{"matchModel":"work-x*","providerId":"claude-code","targetModel":"claude-model"},{"matchModel":"work-xy*","providerId":"codex-cli","targetModel":"gpt-image-1","reasoningBudget":{"kind":"effort","effort":"low"}},{"matchModel":"work-*","providerId":"codex-cli","targetModel":"gpt-image-1","maxUtilization":0.8}]}"#,
+    );
+    let allowed_partial_blocker = sandbox.run(
+        &[
+            "--check-config",
+            "--route-rules",
+            partial_blocker.to_str().expect("utf8"),
+            "--relay-settings",
+            settings_arg,
+        ],
+        &as_refs(&blocked_overlap_envs),
+    );
+    assert!(
+        allowed_partial_blocker.status.success(),
+        "{allowed_partial_blocker:?}"
+    );
+    assert_clean(&allowed_partial_blocker, &sandbox);
+    blocked_overlap_envs.clear();
 }
 
 #[test]
