@@ -9,7 +9,7 @@ supervision, all independent review, acceptance and publication on qualified
 control roles. It requests canonical `low`, standard headless streaming JSON,
 and fail-closed availability; it never rewrites the request to `xhigh`.
 
-Before a live run, record that the selected CAM account is `work2`, its exact
+Before a live run, record the selected CAM account, its exact
 principal/incarnation and selection revision, the installed executable/version,
 and its observed menu/catalog digest supporting **both** `grok-4.6` and `low`.
 Record capacity without inventing a balance. A catalog banner is not inference

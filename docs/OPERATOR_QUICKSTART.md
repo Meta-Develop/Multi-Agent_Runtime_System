@@ -958,7 +958,7 @@ succeeds. Do not fabricate metadata or copy credentials into the cache.
 Inspect `normalized_input.catalogs` in the final report's
 `role_economics_profile.execution.selection_decisions[].provenance` for the
 actual admitted catalog. `account-observe-models-unobserved-sha256:` with
-`models: []` means CAM supplied no usable observed models. The work2 account's
+`models: []` means CAM supplied no usable observed models. The selected Grok CAM account's
 operator-reported native catalog on 2026-10-17 lists `grok-4.7` (default),
 `grok-4.7-build-fast`, `grok-4.6`, and `grok-4.5`, and its cache exists.
 The run must still admit the selected model and effort from CAM-bound metadata.
@@ -1392,7 +1392,7 @@ acceptance evidence.
 | `explicit Grok executable may not be a symlink` | `MARS_GROK_BIN` is a symlink. Set it with `readlink -f` to the real file, then `test -f` and `test ! -L`. |
 | `CAM model/effort metadata is unobserved or unusable` | CAM login completed but no usable model observation was supplied. Check the selected account's native `models_cache.json` and the saved selector catalog; a separate CLI listing does not replace CAM-bound metadata. |
 | `the loaded Grok priors explicitly prohibit this judgment authority` | Use the mixed Codex-control / Grok-Worker plan above. The bundled Grok priors do not authorize supervisors or other judgment roles. |
-| `You are not authenticated.` followed by a valid `grok models` listing, exit 0 | Grok 1.0.60 prints this banner even for a working CAM work2 session. Catalog discovery ignores auth banners and flags, records `auth=not_asserted_by_catalog` in catalog revision evidence, and checks only bounded valid model availability, successful exit and verified containment. Do not renew login based on this banner. |
+| `You are not authenticated.` followed by a valid `grok models` listing, exit 0 | Grok 1.0.60 prints this banner even for a working CAM Grok session. Catalog discovery ignores auth banners and flags, records `auth=not_asserted_by_catalog` in catalog revision evidence, and checks only bounded valid model availability, successful exit and verified containment. Do not renew login based on this banner. |
 | `provider_auth_required` in a Grok worker failure | The worker inference emitted a 401/403/unauthenticated error in its stream or bounded private native inference log. The run fails closed as an environment authentication failure. Check the selected CAM account's native login; a model listing cannot establish authentication. |
 | `network_unavailable` with native `dns error: failed to lookup address information` | Grok's own `strict` profile prevented inference DNS on the WSL host, where `/etc/resolv.conf` resolves to `/mnt/wsl/resolv.conf`. An earlier resolver-profile run also returned no tool progress. MARS now passes `--sandbox off` for headless Grok workers and reviewers inside required outer containment (ACP stays strict); inspect the bounded redacted native inference tail. |
 
@@ -1636,7 +1636,7 @@ from MARS's pre-existing catalog-header check in `f57624fa`, not a new R38b2 or
 R39r1 authentication check. Comparing those patches shows cache projection,
 resolver-profile and failure-evidence changes, but no change to that check.
 
-At 21:44 JST the parent ran the same CAM work2 account without the inner
+A follow-up parent probe ran the same CAM Grok account without the inner
 sandbox and received `rc=0` with text/usage/end. At 21:45 it also confirmed
 `grok --no-auto-update models` returned exit 0 and the full list including
 `grok-4.6` after printing `You are not authenticated.` Its native log recorded
@@ -1655,7 +1655,7 @@ session authentication. The partial R39s2 workaround added a separate ACP
 initialization solely to obtain that boolean. Both that probe and all native-auth
 boolean parsing, plumbing and catalog refusals have been removed.
 
-The parent's 22:20 JST directive establishes that the same work2 home always
+Follow-up verification established that the same CAM Grok home always
 prints `You are not authenticated.` followed by the full model list, exit 0,
 while direct inference succeeds with a reply and `rc=0`. No catalog banner or
 auth flag is a valid authentication signal. Catalog observation now establishes

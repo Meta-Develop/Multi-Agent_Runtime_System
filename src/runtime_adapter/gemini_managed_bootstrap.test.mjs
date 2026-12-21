@@ -507,10 +507,12 @@ exec env -i HOME=/profile GEMINI_CLI_HOME=/profile GEMINI_CLI_SYSTEM_SETTINGS_PA
 `;
   for (const name of ["installed", "replay", "hostile-config", "sdk", "alias", "profile", "ambient-file", "preloaded", "tools", "tools-write-refusal", "tools-edit-refusal", "mcp-empty", "tool-spoof", "shell", "extensions", "logging-backend", "setup-methods", "receiver", "ownership", "unclassified", "unknown-dependency", "userinfo"]) {
     test(`installed 0.41.2 offline namespace: ${name}`, { timeout: 45000 }, () => {
+      const installedVendorRoot = process.env.MARS_GEMINI_PINNED_VENDOR_ROOT;
+      assert.ok(installedVendorRoot, "Verification must supply MARS_GEMINI_PINNED_VENDOR_ROOT pointing to an installed Gemini CLI 0.41.2 closure (no skipped binding test)");
       const root = mkdtempSync(join(tmpdir(), "mars-gemini-phase-j-"));
       assert.match(root, /^\/tmp\/mars-gemini-phase-j-[A-Za-z0-9]+$/);
       try {
-        const result = spawnSync("/usr/bin/unshare", ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "/bin/bash", "-c", sandbox, "phase-j", root, directory, process.execPath, name, VENDOR_ROOT], { encoding: "utf8", timeout: 40000, maxBuffer: 1024 * 1024 });
+        const result = spawnSync("/usr/bin/unshare", ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "/bin/bash", "-c", sandbox, "phase-j", root, directory, process.execPath, name, installedVendorRoot], { encoding: "utf8", timeout: 40000, maxBuffer: 1024 * 1024 });
         if (result.stdout) console.log(result.stdout.trim());
         assert.equal(result.error, undefined, String(result.error));
         assert.equal(result.status, 0, result.stderr);
@@ -522,7 +524,9 @@ exec env -i HOME=/profile GEMINI_CLI_HOME=/profile GEMINI_CLI_SYSTEM_SETTINGS_PA
     });
   }
   test("bound source transformer refuses changed bytes and unknown closure members", () => {
-    const original = readFileSync(`${VENDOR_ROOT}/chunk-ZP3RCUP6.js`);
+    const installedVendorRoot = process.env.MARS_GEMINI_PINNED_VENDOR_ROOT;
+    assert.ok(installedVendorRoot, "Verification must supply MARS_GEMINI_PINNED_VENDOR_ROOT pointing to an installed Gemini CLI 0.41.2 closure (no skipped binding test)");
+    const original = readFileSync(`${installedVendorRoot}/chunk-ZP3RCUP6.js`);
     const modified = Buffer.from(original); modified[100] ^= 1;
     assert.throws(() => instrumentVendor("chunk-ZP3RCUP6.js", modified), /source_drift/);
     assert.throws(() => instrumentVendor("unlisted.js", original), /source_drift/);

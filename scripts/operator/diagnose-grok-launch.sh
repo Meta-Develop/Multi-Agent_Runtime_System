@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the parent host: OUT=/existing/private/dir MARS_GROK_BIN=/absolute/grok R38_SUMMARY=/path/to/summary.json ./scripts/operator/diagnose-grok-launch.sh
+# Run on the parent host: OUT=/existing/private/dir MARS_GROK_BIN=/absolute/grok MARS_GROK_ACCOUNT=<cam-account> R38_SUMMARY=/path/to/summary.json ./scripts/operator/diagnose-grok-launch.sh
 # Up to 15 sequential 180-second probes. No credentials are read/copied by this script;
 # only systemd read-only mounts expose auth.json to Grok. Do not run with bash -x.
 set -euo pipefail
@@ -24,9 +24,12 @@ grok = Path(os.environ['MARS_GROK_BIN'])
 if not grok.is_absolute() or grok.is_symlink() or not grok.is_file() or not os.access(grok, os.X_OK):
     raise SystemExit('MARS_GROK_BIN must be an absolute, regular, non-symlink executable path')
 grok = grok.resolve(strict=True)
-cam = Path.home() / '.local/share/coding-agent-manager/accounts/grok-cli/work2'
+account = os.environ.get('MARS_GROK_ACCOUNT', '')
+if not account or not re.fullmatch(r'[A-Za-z0-9._-]+', account) or account in ('.', '..'):
+    raise SystemExit('Set MARS_GROK_ACCOUNT to a single-segment CAM grok-cli account name')
+cam = Path.home() / '.local/share/coding-agent-manager/accounts/grok-cli' / account
 if not (cam / 'auth.json').is_file() or (cam / 'auth.json').is_symlink():
-    raise SystemExit('Expected a regular, non-symlink CAM work2 auth.json (not read)')
+    raise SystemExit(f'Expected a regular, non-symlink CAM {account} auth.json (not read)')
 runtime_root = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'))
 summary_env = os.environ.get('R38_SUMMARY')
 if not summary_env:

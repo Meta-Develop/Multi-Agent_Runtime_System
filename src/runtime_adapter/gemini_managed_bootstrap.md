@@ -87,8 +87,10 @@ and cleanup checks remain applicable.
 Run `node --test src/runtime_adapter/gemini_code_assist_wire.test.mjs` with Node
 22.22.2. The source-binding case requires `MARS_CODE_ASSIST_PUBLIC_SOURCE`
 pointing to the installed pinned bundle; it reads/hashes text without executing
-vendor code. Installed-module bootstrap tests require their documented isolated
-namespace prerequisites. No synthetic test establishes real provider acceptance.
+vendor code. Installed-module and source-transformer bootstrap tests require
+`MARS_GEMINI_PINNED_VENDOR_ROOT` pointing to the installed Gemini CLI 0.41.2
+closure (and, for offline namespace tests, their documented isolated namespace
+prerequisites). No synthetic test establishes real provider acceptance.
 
 Real route qualification still requires the exact selected account, compatible
 model catalog/prior, complete provider metadata, substantive confined edits,
