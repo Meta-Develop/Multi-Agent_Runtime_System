@@ -7,7 +7,7 @@ comparison has been measured by adding this tool. A single workflow, fixture,
 or three-task pilot cannot establish superiority, production economics or a
 named default. Reports always retain those restrictions, including for real runs.
 
-The contract follows [the evaluation guidance in README](../README.md#provisional-model-mix-evaluation-fixtures),
+The contract follows [the evaluation guidance](reference/DEVELOPMENT_AND_EVALUATION.md#provisional-model-mix-evaluation-fixtures),
 [`src/evaluation.rs`](../src/evaluation.rs), the
 [operator quickstart](OPERATOR_QUICKSTART.md),
 [pricing guidance](OPERATOR_PRICING.md) and

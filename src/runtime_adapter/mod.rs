@@ -65,6 +65,23 @@ impl GeminiBootstrapDescriptor {
     }
 
     #[cfg(target_os = "linux")]
+    fn require_nix_store_path(name: &str, path: &Path) -> Result<()> {
+        use std::path::Component;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+            || !path.starts_with("/nix/store")
+            || path == Path::new("/nix/store")
+        {
+            bail!(
+                "{name} must be a canonical immutable path under /nix/store (the read-only store exposed to the confined Gemini bridge)"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn resolve_pins() -> Result<GeminiBootstrapPins> {
         let node = Self::require_absolute_env_path("MARS_GEMINI_PINNED_NODE")?;
         let node_resolved = match env::var_os("MARS_GEMINI_PINNED_NODE_RESOLVED") {
@@ -77,6 +94,7 @@ impl GeminiBootstrapDescriptor {
             }
             _ => node.clone(),
         };
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_NODE_RESOLVED", &node_resolved)?;
         let node_sha256 = env::var("MARS_GEMINI_PINNED_NODE_SHA256")
             .ok()
             .filter(|v| v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -85,6 +103,7 @@ impl GeminiBootstrapDescriptor {
             )?;
         let gemini = Self::require_absolute_env_path("MARS_GEMINI_PINNED_BIN")?;
         let vendor_root = Self::require_absolute_env_path("MARS_GEMINI_PINNED_VENDOR_ROOT")?;
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_VENDOR_ROOT", &vendor_root)?;
         Ok(GeminiBootstrapPins {
             node,
             node_resolved,
@@ -109,6 +128,21 @@ impl GeminiBootstrapDescriptor {
                 "Gemini managed bootstrap requires the exact pinned executable and default adapter arguments"
             );
         }
+        let canonical_node = std::fs::canonicalize(&pins.node)?;
+        if canonical_node != pins.node_resolved
+            || std::fs::canonicalize(&pins.node_resolved)? != pins.node_resolved
+        {
+            bail!("Gemini pinned Node entry changed target");
+        }
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_NODE_RESOLVED", &canonical_node)?;
+        let canonical_vendor = std::fs::canonicalize(&pins.vendor_root)
+            .context("failed to canonicalize Gemini pinned vendor root")?;
+        if canonical_vendor != pins.vendor_root || !canonical_vendor.is_dir() {
+            bail!(
+                "Gemini pinned vendor root must be an existing canonical directory under /nix/store"
+            );
+        }
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_VENDOR_ROOT", &canonical_vendor)?;
         Ok(pins)
     }
 }

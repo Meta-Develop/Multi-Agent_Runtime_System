@@ -303,7 +303,7 @@ support cancellation without a corrective-input consumer. Cancellation targets
 registered child processes across runtimes. Review and merge authority are unchanged.
 
 
-### Runtime foundations and limitations
+## Runtime foundations and limitations
 
 The hidden `mars agent run` compatibility command runs a Fake assignment in
 an isolated managed worktree. Use `mars run` for the supported runtime and role gates.
@@ -340,7 +340,7 @@ claims live in the repository-authenticated `authenticated-claims-state-v1`
 snapshot namespace; `claims.json` is retained only as a signed version-3
 retirement tombstone that makes legacy version-2 writers fail closed.
 
-### Authenticated state migration and foundations
+## Authenticated state migration and foundations
 
 `mars state migrate --repo . --json` is a non-mutating dry-run for legacy
 `maco/state` data. `mars state migrate --repo . --apply --json` is the explicit
@@ -868,4 +868,3 @@ Durable project guidance under `.agents/docs`, `.agents/skills`, and
 `.agents/workflows` may appear in repository maps. Local-only agent scratch
 state under `.agents/temp`, `.agents/storage`, and `.agents/live` is excluded
 from repository maps, semantic maps, and task-path proposal helpers.
-

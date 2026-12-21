@@ -29,7 +29,7 @@ PIN = {
     "rev": "b6916ba032e02122d6ed3064f40cabe937363d43",
     "narHash": "sha256-sZXy8mzUMi2cOGulhoW4HWAZB6JhXOAx1x8J4auZFWk=",
 }
-STORE = "/nix/store/afsckw7mm8bl4f96994picw0rgjdn2jf-source"
+STORE = "/nix/store/00000000000000000000000000000000-source"
 
 
 def locked(pin):

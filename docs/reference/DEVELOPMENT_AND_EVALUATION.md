@@ -1067,4 +1067,3 @@ views, or systemd containment return an explicit unsupported-platform error.
 They do not silently fall back to weaker path or process checks. The Nix flake
 evaluates Linux and Darwin development shells; Windows builds require a separate
 Rust target/toolchain and are not provided by this flake.
-

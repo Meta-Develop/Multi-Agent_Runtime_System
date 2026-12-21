@@ -136,13 +136,18 @@ not establish the actual provider bill.
 ## Gemini: pinned private bootstrap and wire lane
 
 - Pin: CLI **0.41.2** and Node **22.22.2**, configured via operator-supplied
-  environment pins (`MARS_GEMINI_PINNED_NODE`, `MARS_GEMINI_PINNED_NODE_SHA256`,
+  environment pins (`MARS_GEMINI_PINNED_NODE`, optional
+  `MARS_GEMINI_PINNED_NODE_RESOLVED`, `MARS_GEMINI_PINNED_NODE_SHA256`,
   `MARS_GEMINI_PINNED_BIN`, `MARS_GEMINI_PINNED_VENDOR_ROOT`) validated by
   `GeminiBootstrapDescriptor` and the imported closure/digests in
   [`gemini_managed_bootstrap.mjs`](../../src/runtime_adapter/gemini_managed_bootstrap.mjs).
-  Ambient PATH, a different CLI version, arbitrary operator arguments and a
-  replaced closure are refused. Node launches the managed bootstrap directly;
-  it does not execute a generic telemetry command as the managed route.
+  Both the resolved Node executable and `MARS_GEMINI_PINNED_VENDOR_ROOT` must be
+  canonical immutable paths under `/nix/store` (the read-only store mounted into
+  the confined bridge profile); the bridge verifies and launches the resolved
+  `/nix/store` Node executable directly. Ambient PATH, a different CLI version,
+  arbitrary operator arguments and a replaced closure are refused. Node launches
+  the managed bootstrap directly; it does not execute a generic telemetry command
+  as the managed route.
 - Authority: selected personal OAuth account, finite live token reservation,
   authenticated private socket, PID/start/cgroup identity, nonce, ordered ACKs,
   source closure and native-tool journal. Read-only roles admit the existing

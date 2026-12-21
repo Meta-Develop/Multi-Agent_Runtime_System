@@ -1521,6 +1521,7 @@ fn run_linux_offline(
     if fs::canonicalize(&pins.node)? != pins.node_resolved {
         bail!("Gemini pinned Node entry changed target");
     }
+    super::validate_external_program_identity(&pins.node_resolved, false)?;
     let node = read_bounded_regular_file_nofollow(&pins.node_resolved, 128 * 1024 * 1024)?;
     if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
@@ -1616,11 +1617,16 @@ fn run_linux_offline(
         ("PATH".into(), "/nonexistent".into()),
         ("LANG".into(), "C.UTF-8".into()),
     ]);
-    let sealed =
-        seal_assignment_process_launch_grant(spec, &pins.node, &argv, staging.path()?, &spec.cwd)?;
+    let sealed = seal_assignment_process_launch_grant(
+        spec,
+        &pins.node_resolved,
+        &argv,
+        staging.path()?,
+        &spec.cwd,
+    )?;
     let mut process = ProcessSpec::direct(
         "Gemini managed bootstrap",
-        &pins.node,
+        &pins.node_resolved,
         argv,
         &spec.cwd,
         65536,
@@ -1783,6 +1789,7 @@ fn run_linux_online(
     if fs::canonicalize(&pins.node)? != pins.node_resolved {
         bail!("Gemini pinned Node entry changed target");
     }
+    super::validate_external_program_identity(&pins.node_resolved, false)?;
     let node = read_bounded_regular_file_nofollow(&pins.node_resolved, 128 * 1024 * 1024)?;
     if sha256_hex(&node) != pins.node_sha256 {
         bail!("Gemini pinned Node identity mismatch");
@@ -1969,11 +1976,16 @@ fn run_linux_online(
             bail!("managed Gemini launch spec removed a required private environment binding");
         }
     }
-    let sealed =
-        seal_assignment_process_launch_grant(spec, &pins.node, &argv, staging.path()?, &spec.cwd)?;
+    let sealed = seal_assignment_process_launch_grant(
+        spec,
+        &pins.node_resolved,
+        &argv,
+        staging.path()?,
+        &spec.cwd,
+    )?;
     let mut process = ProcessSpec::direct(
         "Gemini managed bootstrap",
-        &pins.node,
+        &pins.node_resolved,
         argv,
         &spec.cwd,
         65536,
@@ -3521,8 +3533,9 @@ mod tests {
         )?;
         let prompt = temp.path().join("prompt.txt");
         fs::write(&prompt, "Read source.rs; no changes or delegation.")?;
+        let pins = Descriptor::resolve_pins()?;
         let command = ExternalAgentCommand::codex(
-            Descriptor::GEMINI,
+            pins.gemini,
             &repo,
             &prompt,
             artifacts.join("log.jsonl"),
