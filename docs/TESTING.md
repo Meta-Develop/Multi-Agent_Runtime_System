@@ -101,11 +101,12 @@ filter for a focused edit and a complete shard for the corresponding review gate
 
 The Linux `normal_intake_cursor_checks_bound_node_before_account_scoring` test
 requires the exact pinned Cursor vendor sources and is ignored by default. Set
-`MARS_CURSOR_PINNED_ROOT_FOR_TEST` to their `share/cursor-agent` directory when
-it differs from the test's default Nix store path, then run:
+`MARS_CURSOR_PINNED_ROOT_FOR_TEST` to the installed `share/cursor-agent`
+directory, then run:
 
 ```sh
-cargo test --locked --lib normal_intake_cursor_checks_bound_node_before_account_scoring -- --ignored
+MARS_CURSOR_PINNED_ROOT_FOR_TEST=/path/to/share/cursor-agent \
+  cargo test --locked --lib normal_intake_cursor_checks_bound_node_before_account_scoring -- --ignored
 ```
 
 This test only copies and hashes

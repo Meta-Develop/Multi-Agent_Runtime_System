@@ -20,11 +20,13 @@ pub(super) fn run_grok_preflight_hook() {
 #[test]
 #[ignore = "requires the exact installed Cursor pin and delegated user-systemd containment"]
 fn cursor_managed_actual_pinned_import_is_preconfined_and_parent_acked() -> Result<()> {
-    const DEFAULT_ROOT: &str = "/nix/store/00000000000000000000000000000000-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
     const MARKER: &str = "MARS_CURSOR_PINNED_IMPORT_GATE1_PASS";
     let root = PathBuf::from(
         std::env::var_os("MARS_CURSOR_PINNED_ROOT_FOR_TEST")
-            .unwrap_or_else(|| OsString::from(DEFAULT_ROOT)),
+            .filter(|v| !v.is_empty())
+            .context(
+                "set MARS_CURSOR_PINNED_ROOT_FOR_TEST to the installed Cursor share/cursor-agent directory",
+            )?,
     );
     let node = root.join("node");
     let temp = tempfile::tempdir()?;
@@ -255,14 +257,16 @@ fn cursor_managed_bootstrap_argv_roundtrips_utf8_and_escaped_controls() -> Resul
 #[test]
 #[ignore = "requires the exact installed Cursor pin and delegated user-systemd containment"]
 fn cursor_managed_worker_writes_only_assigned_path_and_runs_parent_owned_check() -> Result<()> {
-    const DEFAULT_ROOT: &str = "/nix/store/00000000000000000000000000000000-cursor-cli-0-unstable-2026-04-08/share/cursor-agent";
     const MARKER: &str = "MARS_CURSOR_PROVIDERLESS_GATE2_PASS";
     const ASSIGNED: &str = "assigned.txt";
     const EXPECTED: &str = "managed Cursor providerless qualification\n";
 
     let root = PathBuf::from(
         std::env::var_os("MARS_CURSOR_PINNED_ROOT_FOR_TEST")
-            .unwrap_or_else(|| OsString::from(DEFAULT_ROOT)),
+            .filter(|v| !v.is_empty())
+            .context(
+                "set MARS_CURSOR_PINNED_ROOT_FOR_TEST to the installed Cursor share/cursor-agent directory",
+            )?,
     );
     let prefix = root
         .parent()
