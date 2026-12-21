@@ -1197,6 +1197,69 @@ impl RunBudgetLedger {
         Ok(ledger)
     }
 
+    /// Hydrates a [`RunBudgetLedger`] from an authenticated paused
+    /// [`RunBudgetReport`] (for example when resuming a Run paused in
+    /// `AwaitingHuman`), preserving all prior settled charges, live dispatch
+    /// bindings, consumed totals, and strict cumulative ceilings across waves.
+    pub(super) fn from_paused_report(
+        plan_limits: RunBudgetLimits,
+        cli_limits: RunBudgetLimits,
+        plan_max_duration_seconds: Option<u64>,
+        cli_max_duration_seconds: Option<u64>,
+        paused_report: &RunBudgetReport,
+    ) -> Result<Self> {
+        if paused_report.active_reservations != 0 || paused_report.reserved.tokens != 0 {
+            return Err(BudgetError::InconsistentState);
+        }
+        let ledger = Self::new_composed(
+            plan_limits,
+            cli_limits,
+            plan_max_duration_seconds,
+            cli_max_duration_seconds,
+        )?;
+        {
+            let mut state = ledger.lock_state()?;
+            let mut max_id = 0u64;
+            for binding in &paused_report.dispatch_bindings {
+                if binding.state == BudgetDispatchState::Admitted || binding.reservation_id == 0 {
+                    return Err(BudgetError::InconsistentState);
+                }
+                let id = BudgetReservationId(binding.reservation_id);
+                max_id = max_id.max(binding.reservation_id);
+                state.dispatch_bindings.insert(id, binding.clone());
+                state.durable_dispatches.insert(id);
+            }
+            for charge in &paused_report.charges {
+                max_id = max_id.max(charge.reservation_id);
+            }
+            state.charges = paused_report.charges.clone();
+            state.next_reservation_id = max_id.checked_add(1).ok_or(BudgetError::TokenOverflow)?;
+            state.consumed_tokens = paused_report.consumed.tokens;
+            state.consumed_cost_usd = paused_report.consumed.cost_usd.unwrap_or(0.0);
+            state.usage_complete = paused_report.usage_complete;
+            state.cost_complete = paused_report.cost_complete;
+            for role_report in &paused_report.roles {
+                if role_report.active_reservations != 0 || role_report.reserved.tokens != 0 {
+                    return Err(BudgetError::InconsistentState);
+                }
+                state.roles.insert(
+                    role_report.role,
+                    RoleState {
+                        consumed_tokens: role_report.consumed.tokens,
+                        consumed_cost_usd: role_report.consumed.cost_usd.unwrap_or(0.0),
+                        reserved_tokens: 0,
+                        reserved_cost_usd: 0.0,
+                        unknown_reserved_costs: 0,
+                        active_reservations: 0,
+                        usage_complete: role_report.usage_complete,
+                        cost_complete: role_report.consumed.cost_usd.is_some(),
+                    },
+                );
+            }
+        }
+        Ok(ledger)
+    }
+
     fn attach_rolling_budget(&mut self) -> Result<()> {
         let Some(binding) = current_rolling_binding() else {
             return Ok(());

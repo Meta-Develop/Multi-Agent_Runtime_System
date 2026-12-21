@@ -394,3 +394,417 @@ fn e2e_run_supervisor_plan_live_o2_cli_budget_override_and_serial_abort_fail_clo
 
     Ok(())
 }
+
+#[test]
+fn e2e_awaiting_human_pause_approve_reject_and_same_run_resume_completes_cleanly() -> Result<()> {
+    let (temp, repo_path) = injected_repository();
+    fs::create_dir_all(repo_path.join("src"))?;
+    fs::write(repo_path.join("src/policy.rs"), "pub fn policy() {}\n")?;
+    fs::write(repo_path.join("src/extra.rs"), "pub fn extra() {}\n")?;
+    commit_injected_repository(&repo_path, "add policy and extra modules");
+
+    let initial_assignment = injected_named_assignment("o1-initial", "README.md");
+    let mut plan = injected_multi_plan(vec![initial_assignment.clone()], 0);
+    plan.max_child_assignments = 4;
+    plan.max_depth = 2;
+    plan.semantic_coordination = SemanticCoordinationMode::Warn;
+    inject_priced_process_roles(&mut plan, FRONTIER_PROFILE_MODEL, 1.0);
+    let budget = injected_run_budget(None, Some(50_000), None, None, 2_000, 1_000);
+    let options = injected_options(&repo_path, temp.path(), "e2e-awaiting-human-resume");
+    let run_id = options.run_id.clone();
+
+    let _prior = budget::bind_priced_budget_fixture_prior(&repo_path)?;
+    commit_injected_repository(&repo_path, "commit budget fixture prior");
+    let _selection = crate::supervise::scheduler::install_selected_child_budget_fixture(
+        &plan,
+        &options,
+        &temp,
+        budget::priced_budget_fixture_profile()?,
+        2,
+    )?;
+
+    let runtime_model_catalog = test_runtime_model_catalog(&plan, options.runtime)?;
+    let mut plan_metadata = SupervisorPlanMetadata {
+        run_budget: budget,
+        operator_pricing: synthetic_fixture_pricing(&plan, options.runtime)?,
+        dynamic_o1_expansion: Some(DynamicO1ExpansionPolicy {
+            max_replan_rounds: 2,
+            autonomous_within_budget: false,
+        }),
+        ..SupervisorPlanMetadata::default()
+    };
+    crate::supervise::scheduler::carry_selected_concurrent_fixture_metadata(
+        &plan,
+        &options,
+        &runtime_model_catalog,
+        &mut plan_metadata,
+    )?;
+
+    let dispatched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runner = {
+        let dispatched = Arc::clone(&dispatched);
+        move |command: &ExternalAgentCommand,
+              _: &ProcessCancellation,
+              _: Option<ExternalPreActionReviewRuntime<'_>>| {
+            let name = command
+                .output_last_message
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            let raw_id = injected_command_assignment_id(command);
+            let assignment_id = raw_id
+                .split("-review-auditor")
+                .next()
+                .unwrap_or(&raw_id)
+                .to_string();
+            let path = if assignment_id == "o1-initial" {
+                "README.md"
+            } else if assignment_id.contains("esc-human-policy") {
+                "src/policy.rs"
+            } else {
+                panic!("unexpected assignment id: {assignment_id} ({name})");
+            };
+            let synthetic_assignment = injected_named_assignment(&assignment_id, path);
+            if name.contains("review-auditor") {
+                let child = injected_child_report(&synthetic_assignment);
+                write_injected_json(
+                    &command.output_last_message,
+                    &injected_auditor_report(&synthetic_assignment, &child),
+                );
+                write_injected_usage(command, 20, 10);
+            } else {
+                dispatched
+                    .lock()
+                    .expect("dispatched lock")
+                    .push(assignment_id.clone());
+                let prompt = fs::read_to_string(&command.prompt).expect("read prompt");
+                if assignment_id != "o1-initial" {
+                    assert!(
+                        prompt.contains("Human approval provenance:"),
+                        "human-approved O1 prompt must include approval provenance: {prompt}"
+                    );
+                    assert!(
+                        prompt.contains("Operator scope guidance: Keep policy strict"),
+                        "human-approved O1 prompt must include sanitized operator guidance: {prompt}"
+                    );
+                }
+                let mut child = injected_child_report(&synthetic_assignment);
+                if assignment_id == "o1-initial" {
+                    child.escalation_proposals = vec![
+                        EscalationProposal {
+                            proposal_id: "esc-human-policy".to_string(),
+                            origin_assignment_id: "o1-initial".to_string(),
+                            origin_role: AgentRole::ChildOrchestrator,
+                            kind: EscalationProposalKind::HumanDecisionRequired,
+                            summary: "Need operator approval for policy module".to_string(),
+                            evidence: vec!["src/policy.rs:1".to_string()],
+                            suggested_paths: vec![PathBuf::from("src/policy.rs")],
+                            blocking: true,
+                        },
+                        EscalationProposal {
+                            proposal_id: "esc-out-of-scope".to_string(),
+                            origin_assignment_id: "o1-initial".to_string(),
+                            origin_role: AgentRole::ChildOrchestrator,
+                            kind: EscalationProposalKind::NewDomainNeeded,
+                            summary: "Optional extra module".to_string(),
+                            evidence: vec!["src/extra.rs:1".to_string()],
+                            suggested_paths: vec![PathBuf::from("src/extra.rs")],
+                            blocking: true,
+                        },
+                    ];
+                }
+                write_injected_json(&command.output_last_message, &child);
+                write_injected_usage(command, 40, 20);
+            }
+            injected_verified_run(command)
+        }
+    };
+
+    // Phase 1: Initial Run pauses cleanly in AwaitingHuman without finalizing.
+    let paused_report = run_supervisor_plan_with_runner_and_creation(
+        LoadedSupervisorPlan {
+            plan,
+            consultant: SupervisorConsultantPlan::default(),
+            assignment_metadata: AssignmentMetadata::new(),
+            plan_metadata,
+        },
+        options.clone(),
+        2,
+        SupervisorExecutionRuntime::NonpublishableSimulation,
+        SupervisorWorktreeCreation::TestOnly,
+        Ok(runtime_model_catalog.clone()),
+        &runner,
+    )?;
+    assert!(!paused_report.success);
+    assert_eq!(
+        paused_report.run_lifecycle,
+        SupervisorRunLifecycle::Resumable
+    );
+    assert!(SyncStore::open(&repo_path)?.snapshot()?.is_empty());
+    let status = crate::supervise::supervisor_status(&repo_path, run_id.clone())?;
+    assert_eq!(status.lifecycle, SupervisorRunLifecycle::Resumable);
+    let awaiting = crate::supervise::inspect_supervisor_awaiting_human(&repo_path, run_id.clone())?;
+    assert_eq!(awaiting.len(), 2);
+
+    // Phase 2: Fail-closed checks before all decisions exist.
+    let early_resume = crate::supervise::resume_supervisor_run(&repo_path, run_id.clone())?;
+    assert!(!early_resume.success);
+    assert!(early_resume
+        .diagnostic
+        .as_deref()
+        .unwrap_or_default()
+        .contains("esc-human-policy"));
+
+    let policy_rec = awaiting
+        .iter()
+        .find(|r| r.proposal.proposal_id == "esc-human-policy")
+        .expect("esc-human-policy");
+    let extra_rec = awaiting
+        .iter()
+        .find(|r| r.proposal.proposal_id == "esc-out-of-scope")
+        .expect("esc-out-of-scope");
+
+    // Forged digest and protected override path fail closed.
+    let forged = crate::supervise::OperatorEscalationDecision {
+        schema_version: crate::supervise::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+        run_id: run_id.as_str().to_string(),
+        proposal_id: "esc-human-policy".to_string(),
+        proposal_sha256: "f".repeat(64),
+        decided_by: "attacker".to_string(),
+        approval_note: "forged".to_string(),
+        action: crate::supervise::OperatorEscalationAction::Reject {
+            rationale: "forged".to_string(),
+        },
+    };
+    assert!(crate::supervise::record_supervisor_escalation_decision(&repo_path, forged).is_err());
+
+    // Phase 3: Record authenticated ApproveReplan + Reject decisions (with idempotency + conflict guard).
+    let approve_decision = crate::supervise::OperatorEscalationDecision {
+        schema_version: crate::supervise::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+        run_id: run_id.as_str().to_string(),
+        proposal_id: "esc-human-policy".to_string(),
+        proposal_sha256: policy_rec.proposal.canonical_sha256()?,
+        decided_by: "owner".to_string(),
+        approval_note: "Approved scoped policy workstream".to_string(),
+        action: crate::supervise::OperatorEscalationAction::ApproveReplan {
+            override_paths: Vec::new(),
+            additional_guidance: Some("Keep policy strict".to_string()),
+        },
+    };
+    let receipt1 = crate::supervise::record_supervisor_escalation_decision(
+        &repo_path,
+        approve_decision.clone(),
+    )?;
+    assert!(!receipt1.already_recorded);
+    assert_eq!(
+        receipt1.remaining_awaiting_human_ids,
+        vec!["esc-out-of-scope"]
+    );
+
+    // Identical replay is idempotent.
+    let replay = crate::supervise::record_supervisor_escalation_decision(
+        &repo_path,
+        approve_decision.clone(),
+    )?;
+    assert!(replay.already_recorded);
+
+    // Conflicting decision for same proposal fails closed.
+    let conflict = crate::supervise::OperatorEscalationDecision {
+        action: crate::supervise::OperatorEscalationAction::Reject {
+            rationale: "Changed mind".to_string(),
+        },
+        ..approve_decision
+    };
+    assert!(crate::supervise::record_supervisor_escalation_decision(&repo_path, conflict).is_err());
+
+    let reject_decision = crate::supervise::OperatorEscalationDecision {
+        schema_version: crate::supervise::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+        run_id: run_id.as_str().to_string(),
+        proposal_id: "esc-out-of-scope".to_string(),
+        proposal_sha256: extra_rec.proposal.canonical_sha256()?,
+        decided_by: "owner".to_string(),
+        approval_note: "Defer optional module".to_string(),
+        action: crate::supervise::OperatorEscalationAction::Reject {
+            rationale: "Out of scope for this milestone".to_string(),
+        },
+    };
+    let receipt2 =
+        crate::supervise::record_supervisor_escalation_decision(&repo_path, reject_decision)?;
+    assert!(!receipt2.already_recorded);
+    assert!(receipt2.remaining_awaiting_human_ids.is_empty());
+
+    // Plain runnerless resume explains runner-backed continuation is required for ApproveReplan.
+    let runnerless = crate::supervise::resume_supervisor_run(&repo_path, run_id.clone())?;
+    assert!(!runnerless.success);
+    assert!(runnerless
+        .diagnostic
+        .as_deref()
+        .unwrap_or_default()
+        .contains("runner-backed"));
+
+    // Phase 4: Same-run continuation dispatches ONLY the approved dynamic O1 and finalizes cleanly.
+    let final_report = crate::supervise::scheduler::resume_supervisor_run_with_runner_and_creation(
+        &repo_path,
+        run_id.clone(),
+        options,
+        SupervisorExecutionRuntime::NonpublishableSimulation,
+        SupervisorWorktreeCreation::TestOnly,
+        Ok(runtime_model_catalog),
+        &runner,
+    )?;
+    assert!(
+        final_report.success,
+        "resumed run must succeed: {final_report:#?}"
+    );
+    assert_eq!(final_report.run_id, run_id);
+    assert_eq!(
+        final_report.run_lifecycle,
+        SupervisorRunLifecycle::Finalized
+    );
+    assert_eq!(final_report.plan_revisions.len(), 1);
+    assert_eq!(final_report.orchestrator_reports.len(), 2);
+    let dispatched_list = dispatched.lock().expect("lock").clone();
+    assert_eq!(
+        dispatched_list.len(),
+        2,
+        "o1-initial must NOT be re-dispatched on same-run resume: {dispatched_list:?}"
+    );
+    assert_eq!(dispatched_list[0], "o1-initial");
+    assert!(dispatched_list[1].contains("esc-human-policy"));
+    assert!(!crate::supervise::has_unresolved_escalations(
+        &final_report.escalation_records
+    ));
+    assert!(final_report.escalation_records.iter().any(|r| {
+        r.proposal.proposal_id == "esc-human-policy"
+            && matches!(r.state, EscalationDispositionState::Resolved { .. })
+    }));
+    assert!(final_report.escalation_records.iter().any(|r| {
+        r.proposal.proposal_id == "esc-out-of-scope"
+            && matches!(r.state, EscalationDispositionState::Rejected { .. })
+    }));
+    assert!(SyncStore::open(&repo_path)?.snapshot()?.is_empty());
+    let final_status = crate::supervise::supervisor_status(&repo_path, run_id)?;
+    assert_eq!(final_status.lifecycle, SupervisorRunLifecycle::Finalized);
+    Ok(())
+}
+
+#[test]
+fn e2e_awaiting_human_pure_rejection_finalizes_same_run_via_resume() -> Result<()> {
+    let (temp, repo_path) = injected_repository();
+    let initial_assignment = injected_named_assignment("o1-initial", "README.md");
+    let mut plan = injected_multi_plan(vec![initial_assignment.clone()], 0);
+    plan.max_child_assignments = 4;
+    plan.max_depth = 2;
+    inject_priced_process_roles(&mut plan, FRONTIER_PROFILE_MODEL, 1.0);
+    let budget = injected_run_budget(None, Some(50_000), None, None, 2_000, 1_000);
+    let options = injected_options(&repo_path, temp.path(), "e2e-awaiting-human-reject-only");
+    let run_id = options.run_id.clone();
+
+    let _prior = budget::bind_priced_budget_fixture_prior(&repo_path)?;
+    commit_injected_repository(&repo_path, "commit budget fixture prior");
+    let _selection = crate::supervise::scheduler::install_selected_child_budget_fixture(
+        &plan,
+        &options,
+        &temp,
+        budget::priced_budget_fixture_profile()?,
+        1,
+    )?;
+    let runtime_model_catalog = test_runtime_model_catalog(&plan, options.runtime)?;
+    let mut plan_metadata = SupervisorPlanMetadata {
+        run_budget: budget,
+        operator_pricing: synthetic_fixture_pricing(&plan, options.runtime)?,
+        dynamic_o1_expansion: Some(DynamicO1ExpansionPolicy {
+            max_replan_rounds: 2,
+            autonomous_within_budget: false,
+        }),
+        ..SupervisorPlanMetadata::default()
+    };
+    crate::supervise::scheduler::carry_selected_concurrent_fixture_metadata(
+        &plan,
+        &options,
+        &runtime_model_catalog,
+        &mut plan_metadata,
+    )?;
+
+    let runner = |command: &ExternalAgentCommand,
+                  _: &ProcessCancellation,
+                  _: Option<ExternalPreActionReviewRuntime<'_>>| {
+        let name = command
+            .output_last_message
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        if name.contains("review-auditor") {
+            let child = injected_child_report(&initial_assignment);
+            write_injected_json(
+                &command.output_last_message,
+                &injected_auditor_report(&initial_assignment, &child),
+            );
+            write_injected_usage(command, 20, 10);
+        } else {
+            let mut child = injected_child_report(&initial_assignment);
+            child.escalation_proposals.push(EscalationProposal {
+                proposal_id: "esc-defer".to_string(),
+                origin_assignment_id: "o1-initial".to_string(),
+                origin_role: AgentRole::ChildOrchestrator,
+                kind: EscalationProposalKind::HumanDecisionRequired,
+                summary: "Should we rewrite CLI help text?".to_string(),
+                evidence: vec!["README.md:1".to_string()],
+                suggested_paths: Vec::new(),
+                blocking: true,
+            });
+            write_injected_json(&command.output_last_message, &child);
+            write_injected_usage(command, 40, 20);
+        }
+        injected_verified_run(command)
+    };
+
+    let paused = run_supervisor_plan_with_runner_and_creation(
+        LoadedSupervisorPlan {
+            plan,
+            consultant: SupervisorConsultantPlan::default(),
+            assignment_metadata: AssignmentMetadata::new(),
+            plan_metadata,
+        },
+        options,
+        1,
+        SupervisorExecutionRuntime::NonpublishableSimulation,
+        SupervisorWorktreeCreation::TestOnly,
+        Ok(runtime_model_catalog),
+        &runner,
+    )?;
+    assert!(!paused.success);
+    assert_eq!(paused.run_lifecycle, SupervisorRunLifecycle::Resumable);
+
+    let awaiting = crate::supervise::inspect_supervisor_awaiting_human(&repo_path, run_id.clone())?;
+    assert_eq!(awaiting.len(), 1);
+    let reject = crate::supervise::OperatorEscalationDecision {
+        schema_version: crate::supervise::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+        run_id: run_id.as_str().to_string(),
+        proposal_id: "esc-defer".to_string(),
+        proposal_sha256: awaiting[0].proposal.canonical_sha256()?,
+        decided_by: "owner".to_string(),
+        approval_note: "Keep CLI help unchanged".to_string(),
+        action: crate::supervise::OperatorEscalationAction::Reject {
+            rationale: "Not needed in this run".to_string(),
+        },
+    };
+    let receipt = crate::supervise::record_supervisor_escalation_decision(&repo_path, reject)?;
+    assert!(receipt.remaining_awaiting_human_ids.is_empty());
+
+    let resumed = crate::supervise::resume_supervisor_run(&repo_path, run_id.clone())?;
+    assert!(
+        resumed.success,
+        "pure-rejection resume must succeed: {resumed:#?}"
+    );
+    assert!(resumed.resumed);
+    assert_eq!(resumed.lifecycle, SupervisorRunLifecycle::Finalized);
+    let final_report = resumed.final_report.expect("final report");
+    assert!(final_report.success);
+    assert_eq!(final_report.escalation_records.len(), 1);
+    assert!(matches!(
+        final_report.escalation_records[0].state,
+        EscalationDispositionState::Rejected { .. }
+    ));
+    Ok(())
+}
