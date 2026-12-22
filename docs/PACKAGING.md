@@ -345,4 +345,4 @@ contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProf
   Live installation switches the generation selector atomically after fsyncing
   staged files on the same filesystem while quiescent; production admission
   remains denied by default until an offline-signed detached production policy
-  is installed after physical qualification (5v-b through 5v-e).
+  is installed after Phase 5v-e physical signed qualification.
