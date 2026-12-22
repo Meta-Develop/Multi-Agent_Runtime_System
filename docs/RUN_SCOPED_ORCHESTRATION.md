@@ -1,0 +1,83 @@
+# Run-Scoped Orchestration Architecture
+
+## 1. Overview and Core Principles
+
+MARS targets a **local-first, Run-scoped orchestration model** where a single `mars run` invocation can carry a goal from planning through execution, dynamic restructuring, internal escalation resolution, verified integration, and temporary worktree/branch cleanup, while still preserving explicit human intervention escape hatches.
+
+Core principles:
+
+1. **Local Git Sufficiency**: A local Git repository with a valid `HEAD` commit is sufficient for full multi-agent isolation, path claims, diff collection, and integration. External remotes and forge integrations (such as GitHub Issues or Pull Requests) are optional adapters, never runtime prerequisites.
+2. **Run-First Automation with Escape Hatches**: Routine work should complete end-to-end inside `mars run` without requiring manual `merge` or `worktree` subcommands, while keeping operator intervention paths (`mars steer`, `mars agents stop`, `AwaitingHuman` pauses, and explicit review-only stop modes) available whenever human judgment is required.
+3. **Single Top Authority per Run (Single O2)**: Each Run has exactly one top-level O2 supervisor owning budget, scheduling, acceptance, and integration authority. The hierarchy depth remains fixed at three tiers (`O2 (depth 0) -> O1 (depth 1) -> Terminal Worker / Researcher / Auditor (depth 2)`). Lower roles never spawn peer O2 supervisors or sibling O1 coordinators on their own.
+4. **Run-Scoped Closure Invariant**: Artifacts and temporary state created inside a Run—internal escalations, dynamically added O1 departments, and MARS-owned temporary worktrees/branches—must resolve cleanly before the Run closes, rather than leaking into untracked local branches or external issue trackers.
+
+```mermaid
+flowchart TD
+    Operator["Operator / Goal (Local Git)"] --> O2["O2 Top Supervisor (Single Authority per Run)"]
+    Operator -.->|"Optional intervention (steer / pause / review-only)"| O2
+    O2 -->|"Initial plan & dynamic re-plan"| O1A["O1 Department A"]
+    O2 -->|"Approved escalation -> new department"| O1B["O1 Department B (Dynamically Added)"]
+    O1A --> WA["Terminal Worker / Researcher"]
+    O1B --> WB["Terminal Worker / Researcher"]
+    WA -->|"Structured EscalationProposal"| O1A
+    O1A -->|"Upward escalation"| O2
+    O2 -->|"Verified finalization -> RunRetirement"| Cleanup["Clean Local Git State"]
+```
+
+---
+
+## 2. Pillar 1: Dynamic O1 Expansion (Re-Planning) Under a Single O2
+
+### Problem
+Static upfront plans break down when implementation or research uncovers a significantly harder problem or an unexpected domain that was not visible at planning time. Allowing lower-level agents to spawn peer O2 supervisors would fragment merge authority and budget control.
+
+### Architecture
+- **O2-Exclusive Expansion**: Only the Run's single O2 supervisor may dynamically add new O1 departments (`OrchestratorAssignment` with nested `worker_assignments`) as appended **Plan Revisions** during an active Run.
+- **Generalized Follow-Up Graph**: Extend the authenticated, lease-fenced `follow_up_queue` / `follow_up_cascade` machinery (currently restricted to single-assignment terminal dependent updates) to admit O1-level sub-plans as graph nodes.
+- **Fail-Closed Control Guards**:
+  - Dynamically added O1 departments share the Run's existing `run_budget`, `max_child_assignments`, and a bounded `max_replan_rounds` ceiling.
+  - Hierarchy depth stays fixed at `O2 -> O1 -> Terminal`; O1 never creates nested O1s.
+  - Overlapping claim scopes between existing and newly added O1 departments are serialized or ordered by explicit dependency edges under the existing disjoint-admission rules.
+  - Within configured budget and round ceilings, O2 may autonomously approve and launch new O1 departments; only actions exceeding authority, failing pre-claim viability, overlapping already-failed assignments, or requiring human policy choices pause in `AwaitingHuman`.
+  - **Initial Plan Digest Boundary and Per-Revision Artifact Index**: `assignments/supervisor-plan.json` remains strictly immutable and bound to the initial digest-verified plan written at run initialization. Whenever O2 admits a dynamic O1 wave (either autonomously or upon `AwaitingHuman` resume), the supervisor writes a write-once authenticated `assignments/plan-revision-<N>.json` artifact (`PlanRevisionArtifact`, schema version 1) alongside `PlanRevision` report entries, `assignment_traceability`, and authenticated `plan_revision_admitted` checkpoint records. Post-run operations (`merge --source-run-id` decision-ref lookups and `evidence_only_reaudit`) verify contiguous `1..=K` revision artifacts against the finalized report's `plan_revisions` before indexing initial or dynamic assignment IDs, deliberately refusing the entire source run fail-closed on missing (including pre-Phase-4 runs with recorded `plan_revisions`), out-of-sequence, unindexed, colliding, out-of-shape, or tampered revision artifacts.
+
+---
+
+## 3. Pillar 2: Run-Scoped Structured Escalations (No External Issue Dependency)
+
+### Problem
+When a Worker, Researcher, or O1 discovers an out-of-scope architectural defect, missing prerequisite, or new domain requirement, free-form prose in `findings` or `remaining_risk` is easy to overlook, while routing internal mid-run discoveries to an external Issue tracker (e.g., GitHub Issues) couples local execution to external services.
+
+### Architecture
+- **Internal `EscalationProposal` Contract**: Report contracts carry typed, Run-scoped escalation proposals containing `proposal_id`, `origin_assignment_id`, `origin_role`, `kind` (`new_domain_needed`, `scope_expansion`, `architecture_conflict`, `human_decision_required`), `summary`, `evidence`, `suggested_paths`, and `blocking`.
+- **Mandatory Terminal Disposition Within the Run**:
+  - `Pending -> ApprovedReplan -> Resolved`: O2 approves the proposal, spawns a dynamic O1 or follow-up assignment, and verifies its completion.
+  - `Pending -> AwaitingHuman -> (ApprovedReplan | Rejected)`: O2 pauses the Run for operator input and resolves the proposal inside the same Run after response.
+  - `Pending -> Rejected`: O2 explicitly rejects the proposal with recorded rationale.
+- **Completion Invariant**: Mirroring `follow_up_terminal_succeeded`, a Run fails closed and cannot finalize as `success` (or trigger post-finalization lane retirement) while any `EscalationProposal`—regardless of its `blocking` flag—remains in a non-terminal state (`Pending`, `ApprovedReplan`, or `AwaitingHuman`).
+
+---
+
+## 4. Pillar 3: Structural Worktree and Branch Retirement
+
+### Problem
+Relying on prompt-level rules to tidy up temporary branches leaves stale worktrees and temporary local branches behind. Conversely, naive automatic deletion risks destroying user-owned branches, unmerged commits, active claims, or crashing mid-cleanup and leaving orphaned directories.
+
+### Safety Invariants
+1. **Strict Ownership (`CreatedByMars` Only)**: Automatic branch deletion is permitted only when `ManagedBranchOwnership::CreatedByMars` (`binding.branch_created_by_mars == true`). Both `ManagedBranchOwnership::Preexisting` and `ManagedBranchOwnership::Unknown` branches are always preserved.
+2. **Dedicated Retirement Transaction**: Existing `ManagedRemovalSafety::GarbageCollection` semantics remain unchanged and branch-retaining. Run retirement uses a dedicated `ManagedRemovalSafety::RunRetirement` state carrying both the target snapshot and explicit branch eligibility (`ZeroCommit { base_oid }` or `MergedInto { integration_ref }`).
+3. **Full Six-Phase Crash-Safe Recovery**: Retirement executes through the existing six-phase state machine (`RemovePrepared -> WorktreeQuarantined -> MetadataQuarantined -> WorktreeDeleted -> MetadataDeleted -> BranchDeleted`) with identity-aware quarantine recovery (supporting direct moves, container-backed payloads, and prepared-but-empty containers) and idempotent post-deletion completion.
+4. **Dual-Transaction Atomic Ref Protection**: For `MergedInto { integration_ref }`, deletion locks both the canonical direct `integration_ref` and the retiring branch ref using two separate `git2::Transaction` instances acquired in deterministic lexicographical order, verifies `ReferenceType::Direct` (rejecting symbolic-ref aliases even at matching OIDs), verifies expected OIDs and commit ancestry under both locks, commits only the retiring-ref transaction, and drops the integration-ref lock only afterward.
+5. **Creation-Time Incarnation Binding and Post-Finalization Ordering**: The supervisor captures an authoritative creation-time incarnation binding `(name, generation, nonce, created_branch_oid, branch_created_by_mars)` when creating each lane and verifies it against the current authenticated `ManagedIncarnation` before retiring. Retirement runs strictly after both `artifact_writer.finalize(...)` and any applicable `checkpoint.finalized(...)` succeed.
+
+---
+
+## 5. Phased Implementation Plan
+
+| Phase | Scope | Status / Notes |
+| --- | --- | --- |
+| **Phase 1** | Crash-safe `RunRetirement` transaction in `src/worktree` (`CreatedByMars` only, `ZeroCommit` and `MergedInto` eligibility, dual-transaction ref locking, 6-phase identity-aware recovery), creation-time incarnation binding, and post-finalization wiring in `src/supervise` for clean, inactive, finalized lanes with no unique unmerged commits. | Implemented and validated on macOS + Linux (`mars-linux`). Existing `mars run` `primary_worktree_untouched` invariants and default-off legacy `merge --auto-reap-merged` CLI behavior remain preserved. Unmerged discarded branch deletion is deferred until explicit owner-authorized discard exists. |
+| **Phase 2** | Run-scoped `EscalationProposal` report contract (`src/supervise/escalation.rs`), O2 disposition state machine (`Pending / ApprovedReplan / AwaitingHuman / Rejected / Resolved`), report propagation (`WorkerReport` / `AuditorReport` / `OrchestratorReviewReport` -> `SupervisorFinalReport`), and fail-closed completion invariant in supervisor finalization and follow-up terminal gates. | Implemented and validated on macOS + Linux (`mars-linux`). |
+| **Phase 3** | Single-O2 dynamic O1 expansion controller (`src/supervise/dynamic_replan.rs`) enforcing `AgentRole::Supervisor`-only expansion authority, fixed 3-tier hierarchy (`O2 -> O1 -> Terminal`), `max_replan_rounds`, shared `max_child_assignments` and remaining budget headroom checks, `PlanRevision` audit trail, automatic disjoint claim-scope dependency edge serialization, and opt-in live mid-run O2 wave dispatch in `src/supervise/scheduler.rs` with authenticated `plan_revision_admitted` checkpoint records. | Implemented and validated via unit, checkpoint, and multi-wave scheduler tests on macOS + Linux (`mars-linux`). Opt-in via plan `dynamic_o1_expansion`; plans without `autonomous_within_budget: true` (or proposals requiring human decisions, missing/protected `suggested_paths`, failing pre-claim viability, overlapping failed assignments, targeting a primary worktree, running under evidence-only re-audit, or exceeding round/capacity/budget limits) fail closed into `AwaitingHuman` or `Pending` while preserving child worktrees for inspection. |
+| **Phase 3.5** | `AwaitingHuman` operator inspection, authenticated decision recording (`mars supervise resolve-escalation`), same-run continuation (`mars supervise resume --continue-approved`), and selector-linked conservative cost headroom projection for dynamic O1 waves. | Implemented and validated on Linux (delegated systemd user scope on `mars-linux`) plus cross-platform unit tests on macOS. Preserves frozen executable allowlist, archived operator prior data, cumulative run-budget ledger, and non-publishable simulation boundaries across pause/resume waves. |
+| **Phase 4** | Authenticated write-once `assignments/plan-revision-<N>.json` artifacts (`PlanRevisionArtifact`) written at every live dynamic O1 admission site and verified post-run indexing of dynamic O1 assignment IDs in `merge --source-run-id` and `evidence_only_reaudit`. | Implemented and validated: pure-logic path/shape/artifact validation runs on macOS and Linux; authenticated `ArtifactRunWriter`/`ArtifactRunReader` persistence, `merge --source-run-id`, `evidence_only_reaudit`, and live multi-wave / `AwaitingHuman` resume E2E tests are verified on Linux (including delegated systemd user scope on `mars-linux`), as `safe_state` temp scavenging for authenticated artifact writes is Linux-only. Preserves initial `assignments/supervisor-plan.json` digest immutability and fails closed run-wide on missing, out-of-order, colliding, non-canonical, out-of-shape, or unindexed revision artifacts. |

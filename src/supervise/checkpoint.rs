@@ -22,6 +22,10 @@ const PHASE_FINAL_REPORT_PLANNED: &str = "final_report_planned";
 const PHASE_FINAL_REPORT_COMMITTED: &str = "final_report_committed";
 const PHASE_FINALIZATION_STARTED: &str = "artifact_finalization_started";
 const PHASE_FINALIZED: &str = "artifact_finalized";
+const PHASE_RUN_LANE_RETIREMENT_DISPOSITION: &str = "run_lane_retirement_disposition";
+const PHASE_PLAN_REVISION_ADMITTED: &str = "plan_revision_admitted";
+const PHASE_AWAITING_HUMAN_PAUSED: &str = "awaiting_human_paused";
+const PHASE_ESCALATION_DECISION_RECORDED: &str = "escalation_decision_recorded";
 
 #[cfg(test)]
 #[derive(Debug)]
@@ -136,6 +140,59 @@ struct FinalReportPlannedCheckpoint {
     budget: Option<RunBudgetReport>,
     report_json: String,
     publish_requested: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retirement_incarnations: Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunLaneRetirementDispositionCheckpoint {
+    version: u32,
+    lane_name: String,
+    generation: u64,
+    nonce: String,
+    settled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DynamicAssignmentCheckpointEntry {
+    pub(super) assignment_id: String,
+    pub(super) index: usize,
+    pub(super) claim_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanRevisionAdmittedCheckpoint {
+    version: u32,
+    revision: super::dynamic_replan::PlanRevision,
+    added_assignments: Vec<DynamicAssignmentCheckpointEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AwaitingHumanPausedCheckpoint {
+    version: u32,
+    artifact: ArtifactRunResumeBinding,
+    budget: RunBudgetReport,
+    escalation_records: Vec<super::escalation::EscalationRecord>,
+    paused_state_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EscalationDecisionCheckpoint {
+    version: u32,
+    decision: super::escalation::OperatorEscalationDecision,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AwaitingHumanPauseSnapshot {
+    pub(super) artifact: ArtifactRunResumeBinding,
+    pub(super) escalation_records: Vec<super::escalation::EscalationRecord>,
+    pub(super) paused_state_sha256: String,
+    pub(super) recorded_decisions: BTreeMap<String, super::escalation::OperatorEscalationDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +239,7 @@ pub(super) struct FinalReportResumePlan {
     pub(super) artifact: ArtifactRunResumeBinding,
     pub(super) artifact_committed: bool,
     pub(super) publish_requested: bool,
+    pub(super) retirement_incarnations: Vec<crate::worktree::ManagedWorktreeIncarnationBinding>,
 }
 
 #[derive(Debug)]
@@ -190,8 +248,13 @@ pub(super) struct SupervisorCheckpointSnapshot {
     pub(super) pending_assignments: Vec<String>,
     pub(super) uncertain_assignments: Vec<String>,
     pub(super) final_report: Option<FinalReportResumePlan>,
+    pub(super) awaiting_human_pause: Option<AwaitingHumanPauseSnapshot>,
     pub(super) finalization_started: bool,
     pub(super) finalized: bool,
+    pub(super) settled_retirement_incarnations: BTreeSet<(String, u64, String)>,
+    pub(super) plan_revisions: Vec<super::dynamic_replan::PlanRevision>,
+    assignment_count: usize,
+    scheduler_closed: bool,
     pub(super) run_budget: RunBudgetReport,
     live_reservations: BTreeMap<u64, BudgetReservation>,
     primary_base: Oid,
@@ -305,6 +368,12 @@ pub(super) struct SupervisorCheckpointWriter {
     journal: StateJournal,
     append_recovery_failed: bool,
     assignment_states: BTreeMap<String, AssignmentResumeState>,
+    next_plan_revision: u32,
+    next_assignment_index: usize,
+    scheduler_closed: bool,
+    awaiting_human_paused: bool,
+    awaiting_human_records: BTreeMap<String, super::escalation::EscalationRecord>,
+    recorded_escalation_decisions: BTreeMap<String, super::escalation::OperatorEscalationDecision>,
 }
 
 pub(super) struct SupervisorCheckpointPreparation<'a> {
@@ -375,6 +444,12 @@ impl SupervisorCheckpointWriter {
             journal: StateJournal::create(authenticator, run_id.as_str())?,
             assignment_states,
             append_recovery_failed: false,
+            next_plan_revision: 1,
+            next_assignment_index: assignment_ids.len(),
+            scheduler_closed: false,
+            awaiting_human_paused: false,
+            awaiting_human_records: BTreeMap::new(),
+            recorded_escalation_decisions: BTreeMap::new(),
         };
         let assignment_claim_paths = plan
             .assignments
@@ -398,6 +473,187 @@ impl SupervisorCheckpointWriter {
             },
         )?;
         Ok(writer)
+    }
+
+    pub(super) fn plan_revision_admitted(
+        &mut self,
+        revision: &super::dynamic_replan::PlanRevision,
+        added_assignments: &[DynamicAssignmentCheckpointEntry],
+    ) -> Result<()> {
+        if self.scheduler_closed {
+            bail!("plan revision checkpoint cannot be written after scheduler close");
+        }
+        if revision.revision != self.next_plan_revision {
+            bail!(
+                "plan revision checkpoint revision {} is out of order (expected {})",
+                revision.revision,
+                self.next_plan_revision
+            );
+        }
+        if added_assignments.is_empty()
+            || added_assignments.len() != revision.added_o1_assignment_ids.len()
+        {
+            bail!("plan revision checkpoint requires non-empty added_assignments matching added_o1_assignment_ids");
+        }
+        let mut seen = BTreeSet::new();
+        for (offset, (entry, expected_id)) in added_assignments
+            .iter()
+            .zip(revision.added_o1_assignment_ids.iter())
+            .enumerate()
+        {
+            let expected_index = self
+                .next_assignment_index
+                .checked_add(offset)
+                .context("plan revision checkpoint assignment index overflowed")?;
+            if entry.assignment_id != *expected_id
+                || entry.assignment_id.trim().is_empty()
+                || entry.index != expected_index
+                || !seen.insert(entry.assignment_id.as_str())
+                || self.assignment_states.contains_key(&entry.assignment_id)
+            {
+                bail!(
+                    "plan revision checkpoint assignment '{}' has invalid index or duplicate identity",
+                    entry.assignment_id
+                );
+            }
+            if entry.claim_paths.is_empty()
+                || entry.claim_paths.iter().collect::<BTreeSet<_>>().len()
+                    != entry.claim_paths.len()
+            {
+                bail!(
+                    "plan revision checkpoint assignment '{}' requires non-empty unique claim_paths",
+                    entry.assignment_id
+                );
+            }
+        }
+        self.append(
+            PHASE_PLAN_REVISION_ADMITTED,
+            None,
+            &PlanRevisionAdmittedCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                revision: revision.clone(),
+                added_assignments: added_assignments.to_vec(),
+            },
+        )?;
+        for entry in added_assignments {
+            self.assignment_states
+                .insert(entry.assignment_id.clone(), AssignmentResumeState::Pending);
+        }
+        self.next_plan_revision = self
+            .next_plan_revision
+            .checked_add(1)
+            .context("plan revision checkpoint counter overflowed")?;
+        self.next_assignment_index = self
+            .next_assignment_index
+            .checked_add(added_assignments.len())
+            .context("plan revision checkpoint assignment count overflowed")?;
+        self.awaiting_human_paused = false;
+        self.awaiting_human_records.clear();
+        self.recorded_escalation_decisions.clear();
+        Ok(())
+    }
+
+    /// Durably pauses this Run in `AwaitingHuman` state inside the authenticated
+    /// checkpoint journal, pinning the exact unfinalized artifact binding and
+    /// paused state digest so operator decisions can resume the same Run.
+    pub(super) fn awaiting_human_paused(
+        &mut self,
+        artifact: ArtifactRunResumeBinding,
+        budget: RunBudgetReport,
+        escalation_records: &[super::escalation::EscalationRecord],
+        paused_state_sha256: String,
+    ) -> Result<()> {
+        if self.scheduler_closed {
+            bail!("cannot pause checkpoint in AwaitingHuman after scheduler close");
+        }
+        if !is_canonical_lower_hex_64(&paused_state_sha256) {
+            bail!("awaiting-human pause requires a canonical 64-char SHA-256 paused_state_sha256");
+        }
+        if !super::escalation::has_awaiting_human(escalation_records) {
+            bail!("awaiting-human pause requires at least one escalation record in AwaitingHuman state");
+        }
+        let mut by_id = BTreeMap::new();
+        for record in escalation_records {
+            record.proposal.validate()?;
+            if by_id
+                .insert(record.proposal.proposal_id.clone(), record.clone())
+                .is_some()
+            {
+                bail!(
+                    "duplicate escalation proposal_id '{}' in awaiting-human checkpoint",
+                    record.proposal.proposal_id
+                );
+            }
+        }
+        self.append(
+            PHASE_AWAITING_HUMAN_PAUSED,
+            None,
+            &AwaitingHumanPausedCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                artifact,
+                budget,
+                escalation_records: escalation_records.to_vec(),
+                paused_state_sha256,
+            },
+        )?;
+        self.awaiting_human_paused = true;
+        self.awaiting_human_records = by_id;
+        self.recorded_escalation_decisions.clear();
+        Ok(())
+    }
+
+    /// Records an authenticated operator decision for one `AwaitingHuman`
+    /// escalation proposal in this paused Run.
+    ///
+    /// Returns `Ok(true)` if an identical decision was already recorded
+    /// (idempotent), `Ok(false)` if newly appended, and fails closed on wrong
+    /// run/proposal/digest, non-`AwaitingHuman` state, or conflicting decisions.
+    pub(super) fn record_escalation_decision(
+        &mut self,
+        run_id: &RunId,
+        decision: &super::escalation::OperatorEscalationDecision,
+    ) -> Result<bool> {
+        if self.scheduler_closed || !self.awaiting_human_paused {
+            bail!(
+                "cannot record escalation decision for run '{}': run is not currently paused in AwaitingHuman",
+                run_id.as_str()
+            );
+        }
+        let record = self
+            .awaiting_human_records
+            .get(&decision.proposal_id)
+            .with_context(|| {
+                format!(
+                    "unknown escalation proposal '{}' in paused run '{}'",
+                    decision.proposal_id,
+                    run_id.as_str()
+                )
+            })?;
+        decision.validate_for(run_id.as_str(), record)?;
+        if let Some(existing) = self
+            .recorded_escalation_decisions
+            .get(&decision.proposal_id)
+        {
+            if existing == decision {
+                return Ok(true);
+            }
+            bail!(
+                "conflicting operator escalation decision already recorded for proposal '{}' in run '{}'",
+                decision.proposal_id,
+                run_id.as_str()
+            );
+        }
+        self.append(
+            PHASE_ESCALATION_DECISION_RECORDED,
+            Some(&decision.proposal_id),
+            &EscalationDecisionCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                decision: decision.clone(),
+            },
+        )?;
+        self.recorded_escalation_decisions
+            .insert(decision.proposal_id.clone(), decision.clone());
+        Ok(false)
     }
 
     pub(super) fn assignment_started(
@@ -520,14 +776,28 @@ impl SupervisorCheckpointWriter {
                 budget,
                 pending_assignments,
             },
-        )
+        )?;
+        self.scheduler_closed = true;
+        self.awaiting_human_paused = false;
+        Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn final_report_planned(
         &mut self,
         report: &SupervisorFinalReport,
         report_bytes: &[u8],
         artifact: ArtifactRunResumeBinding,
+    ) -> Result<()> {
+        self.final_report_planned_with_retirements(report, report_bytes, artifact, &[])
+    }
+
+    pub(super) fn final_report_planned_with_retirements(
+        &mut self,
+        report: &SupervisorFinalReport,
+        report_bytes: &[u8],
+        artifact: ArtifactRunResumeBinding,
+        retirement_incarnations: &[crate::worktree::ManagedWorktreeIncarnationBinding],
     ) -> Result<()> {
         let report_json = String::from_utf8(report_bytes.to_vec())
             .context("normalized supervisor final report is not UTF-8")?;
@@ -540,6 +810,7 @@ impl SupervisorCheckpointWriter {
                 budget: report.run_budget.clone(),
                 report_json,
                 publish_requested: report.publishable,
+                retirement_incarnations: retirement_incarnations.to_vec(),
             },
         )
     }
@@ -593,6 +864,24 @@ impl SupervisorCheckpointWriter {
                 report_sha256: crate::artifacts::state_auth::sha256_hex(report_bytes),
                 budget: report.run_budget.clone(),
                 publish_requested: report.publishable,
+            },
+        )
+    }
+
+    pub(super) fn record_run_lane_retirement_disposition(
+        &mut self,
+        incarnation: &crate::worktree::ManagedWorktreeIncarnationBinding,
+        settled: bool,
+    ) -> Result<()> {
+        self.append(
+            PHASE_RUN_LANE_RETIREMENT_DISPOSITION,
+            Some(&incarnation.name),
+            &RunLaneRetirementDispositionCheckpoint {
+                version: SUPERVISE_CHECKPOINT_VERSION,
+                lane_name: incarnation.name.clone(),
+                generation: incarnation.generation,
+                nonce: incarnation.nonce.clone(),
+                settled,
             },
         )
     }
@@ -1044,11 +1333,35 @@ fn checkpoint_writer_and_snapshot(
                 .map(|id| (id.clone(), AssignmentResumeState::Started)),
         )
         .collect();
+    let next_plan_revision = u32::try_from(snapshot.plan_revisions.len() + 1)
+        .context("checkpoint plan revision counter overflowed")?;
+    let next_assignment_index = snapshot.assignment_count;
+    let scheduler_closed = snapshot.scheduler_closed;
+    let (awaiting_human_paused, awaiting_human_records, recorded_escalation_decisions) =
+        if let Some(pause) = snapshot.awaiting_human_pause.as_ref() {
+            (
+                true,
+                pause
+                    .escalation_records
+                    .iter()
+                    .map(|record| (record.proposal.proposal_id.clone(), record.clone()))
+                    .collect(),
+                pause.recorded_decisions.clone(),
+            )
+        } else {
+            (false, BTreeMap::new(), BTreeMap::new())
+        };
     Ok((
         SupervisorCheckpointWriter {
             journal,
             assignment_states,
             append_recovery_failed: false,
+            next_plan_revision,
+            next_assignment_index,
+            scheduler_closed,
+            awaiting_human_paused,
+            awaiting_human_records,
+            recorded_escalation_decisions,
         },
         snapshot,
     ))
@@ -1102,7 +1415,7 @@ fn analyze_checkpoint_records(
     if first.phase != PHASE_PREPARED || first.subject.is_some() {
         bail!("authenticated journal is not a supervise checkpoint");
     }
-    let prepared: PreparedCheckpoint = decode_payload(first)?;
+    let mut prepared: PreparedCheckpoint = decode_payload(first)?;
     validate_version(prepared.version)?;
     let primary_base = Oid::from_str(&prepared.primary_base)
         .context("authenticated supervise primary base is malformed")?;
@@ -1145,11 +1458,145 @@ fn analyze_checkpoint_records(
     let mut dispatches = BTreeSet::new();
     let mut live_bindings = BTreeMap::new();
     let mut final_report = None;
+    let mut awaiting_human_pause: Option<AwaitingHumanPauseSnapshot> = None;
     let mut final_report_committed = false;
     let mut finalization_started = false;
     let mut finalized = false;
+    let mut settled_retirement_incarnations: BTreeSet<(String, u64, String)> = BTreeSet::new();
+    let mut plan_revisions: Vec<super::dynamic_replan::PlanRevision> = Vec::new();
     for record in records.iter().skip(1) {
         match record.phase.as_str() {
+            PHASE_PLAN_REVISION_ADMITTED => {
+                if record.subject.is_some() || scheduler_closed {
+                    bail!("checkpoint plan revision admission is invalid or late");
+                }
+                let payload: PlanRevisionAdmittedCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                let expected_revision = u32::try_from(plan_revisions.len() + 1)
+                    .context("checkpoint plan revision counter overflowed")?;
+                if payload.revision.revision != expected_revision {
+                    bail!(
+                        "checkpoint plan revision {} is out of order (expected {expected_revision})",
+                        payload.revision.revision
+                    );
+                }
+                if payload.added_assignments.is_empty()
+                    || payload.added_assignments.len()
+                        != payload.revision.added_o1_assignment_ids.len()
+                {
+                    bail!(
+                        "checkpoint plan revision added_assignments do not match revision metadata"
+                    );
+                }
+                for (entry, expected_id) in payload
+                    .added_assignments
+                    .iter()
+                    .zip(payload.revision.added_o1_assignment_ids.iter())
+                {
+                    if entry.assignment_id != *expected_id
+                        || entry.assignment_id.trim().is_empty()
+                        || entry.index != prepared.assignment_ids.len()
+                        || assignments.contains_key(&entry.assignment_id)
+                        || prepared
+                            .assignment_claim_paths
+                            .contains_key(&entry.assignment_id)
+                    {
+                        bail!(
+                            "checkpoint plan revision assignment '{}' has invalid index or duplicate identity",
+                            entry.assignment_id
+                        );
+                    }
+                    if entry.claim_paths.is_empty()
+                        || entry.claim_paths.iter().collect::<BTreeSet<_>>().len()
+                            != entry.claim_paths.len()
+                    {
+                        bail!(
+                            "checkpoint plan revision assignment '{}' has empty or duplicate claim_paths",
+                            entry.assignment_id
+                        );
+                    }
+                    prepared.assignment_ids.push(entry.assignment_id.clone());
+                    prepared
+                        .assignment_claim_paths
+                        .insert(entry.assignment_id.clone(), entry.claim_paths.clone());
+                    assignments.insert(entry.assignment_id.clone(), AssignmentResumeState::Pending);
+                }
+                plan_revisions.push(payload.revision);
+                awaiting_human_pause = None;
+            }
+            PHASE_AWAITING_HUMAN_PAUSED => {
+                if record.subject.is_some() || scheduler_closed {
+                    bail!("checkpoint awaiting-human pause is invalid or late");
+                }
+                let payload: AwaitingHumanPausedCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                if !is_canonical_lower_hex_64(&payload.paused_state_sha256) {
+                    bail!("checkpoint awaiting-human pause has invalid paused_state_sha256");
+                }
+                if !super::escalation::has_awaiting_human(&payload.escalation_records) {
+                    bail!("checkpoint awaiting-human pause has no AwaitingHuman escalation record");
+                }
+                let mut seen_proposals = BTreeSet::new();
+                for esc in &payload.escalation_records {
+                    esc.proposal.validate()?;
+                    if !seen_proposals.insert(esc.proposal.proposal_id.as_str()) {
+                        bail!(
+                            "checkpoint awaiting-human pause has duplicate proposal_id '{}'",
+                            esc.proposal.proposal_id
+                        );
+                    }
+                }
+                validate_live_budget_report(&payload.budget, &live_bindings)?;
+                run_budget = payload.budget;
+                awaiting_human_pause = Some(AwaitingHumanPauseSnapshot {
+                    artifact: payload.artifact,
+                    escalation_records: payload.escalation_records,
+                    paused_state_sha256: payload.paused_state_sha256,
+                    recorded_decisions: BTreeMap::new(),
+                });
+            }
+            PHASE_ESCALATION_DECISION_RECORDED => {
+                if scheduler_closed {
+                    bail!("checkpoint escalation decision followed scheduler closure");
+                }
+                let subject = required_subject(record)?;
+                let payload: EscalationDecisionCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                if payload.decision.proposal_id != subject {
+                    bail!(
+                        "checkpoint escalation decision subject '{}' does not match proposal_id '{}'",
+                        subject,
+                        payload.decision.proposal_id
+                    );
+                }
+                let pause = awaiting_human_pause.as_mut().context(
+                    "checkpoint escalation decision recorded without an active awaiting-human pause",
+                )?;
+                let esc_record = pause
+                    .escalation_records
+                    .iter()
+                    .find(|esc| esc.proposal.proposal_id == payload.decision.proposal_id)
+                    .with_context(|| {
+                        format!(
+                            "checkpoint escalation decision references unknown proposal '{}'",
+                            payload.decision.proposal_id
+                        )
+                    })?;
+                payload.decision.validate_for(run_id.as_str(), esc_record)?;
+                if let Some(existing) = pause.recorded_decisions.get(&payload.decision.proposal_id)
+                {
+                    if existing != &payload.decision {
+                        bail!(
+                            "checkpoint contains conflicting operator escalation decisions for '{}'",
+                            payload.decision.proposal_id
+                        );
+                    }
+                } else {
+                    pause
+                        .recorded_decisions
+                        .insert(payload.decision.proposal_id.clone(), payload.decision);
+                }
+            }
             PHASE_ASSIGNMENT_STARTED => {
                 let subject = required_subject(record)?;
                 let payload: AssignmentCheckpoint = decode_payload(record)?;
@@ -1363,6 +1810,7 @@ fn analyze_checkpoint_records(
                 run_budget = payload.budget.clone();
                 scheduler_budget = Some(payload.budget);
                 scheduler_closed = true;
+                awaiting_human_pause = None;
             }
             PHASE_FINAL_REPORT_PLANNED => {
                 if record.subject.is_some() || !scheduler_closed || final_report.is_some() {
@@ -1386,6 +1834,7 @@ fn analyze_checkpoint_records(
                     artifact: payload.artifact,
                     artifact_committed: false,
                     publish_requested: payload.publish_requested,
+                    retirement_incarnations: payload.retirement_incarnations,
                 });
             }
             PHASE_FINAL_REPORT_COMMITTED => {
@@ -1437,6 +1886,38 @@ fn analyze_checkpoint_records(
                     finalized = true;
                 }
             }
+            PHASE_RUN_LANE_RETIREMENT_DISPOSITION => {
+                if !finalized {
+                    bail!(
+                        "checkpoint run lane retirement disposition recorded before finalization"
+                    );
+                }
+                let payload: RunLaneRetirementDispositionCheckpoint = decode_payload(record)?;
+                validate_version(payload.version)?;
+                if record.subject.as_deref() != Some(payload.lane_name.as_str()) {
+                    bail!(
+                        "checkpoint run lane retirement subject does not match payload lane_name"
+                    );
+                }
+                let plan = final_report
+                    .as_ref()
+                    .context("checkpoint run lane retirement disposition has no planned report")?;
+                let matches_planned = plan.retirement_incarnations.iter().any(|inc| {
+                    inc.name == payload.lane_name
+                        && inc.generation == payload.generation
+                        && inc.nonce == payload.nonce
+                });
+                if !matches_planned {
+                    bail!("checkpoint run lane retirement disposition does not match any planned incarnation");
+                }
+                if payload.settled {
+                    settled_retirement_incarnations.insert((
+                        payload.lane_name,
+                        payload.generation,
+                        payload.nonce,
+                    ));
+                }
+            }
             _ => bail!("authenticated supervise checkpoint contains an unknown transition"),
         }
     }
@@ -1463,8 +1944,13 @@ fn analyze_checkpoint_records(
         pending_assignments,
         uncertain_assignments: uncertain_assignments.into_iter().collect(),
         final_report,
+        awaiting_human_pause,
         finalization_started,
         finalized,
+        settled_retirement_incarnations,
+        plan_revisions,
+        assignment_count: prepared.assignment_ids.len(),
+        scheduler_closed,
         run_budget,
         live_reservations,
         primary_base,
@@ -1995,6 +2481,255 @@ mod auditor_failure_probes {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn plan_revision_admitted_checkpoint_persists_and_replays_dynamic_assignments() -> Result<()> {
+        let mut fixture = prepare("plan-revision-replay")?;
+        fixture.ledger.release(fixture.id)?;
+        let budget = fixture.ledger.report()?;
+        fixture.checkpoint.assignment_completed(
+            &fixture.plan.assignments[0],
+            0,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+        let revision = super::super::dynamic_replan::PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-sec".to_string()],
+            added_o1_assignment_ids: vec!["o1-replan-r1-1-esc-sec".to_string()],
+            added_dependency_edges: vec![(
+                "o1-replan-r1-1-esc-sec".to_string(),
+                fixture.plan.assignments[0].id.clone(),
+            )],
+            rationale: "Admit security O1".to_string(),
+        };
+        let dynamic_assignment: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "o1-replan-r1-1-esc-sec",
+            "phase": "execution",
+            "task": "Security audit",
+            "assigned_paths": ["src/auth"]
+        }))?;
+        // Out-of-order revision number and bad index must be rejected by writer before append.
+        let mut wrong_rev = revision.clone();
+        wrong_rev.revision = 2;
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &wrong_rev,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 1,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 2,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+
+        fixture.checkpoint.plan_revision_admitted(
+            &revision,
+            &[DynamicAssignmentCheckpointEntry {
+                assignment_id: dynamic_assignment.id.clone(),
+                index: 1,
+                claim_paths: dynamic_assignment.assigned_paths.clone(),
+            }],
+        )?;
+        // Duplicate dynamic assignment or repeated revision number must be rejected fail-closed.
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: dynamic_assignment.id.clone(),
+                    index: 2,
+                    claim_paths: dynamic_assignment.assigned_paths.clone(),
+                }],
+            )
+            .is_err());
+
+        fixture.checkpoint.assignment_started(
+            &dynamic_assignment,
+            1,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+        )?;
+        fixture.checkpoint.assignment_completed(
+            &dynamic_assignment,
+            1,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+        fixture
+            .checkpoint
+            .scheduler_closed(fixture.writer.resume_binding()?, budget)?;
+        // Writing a plan revision after scheduler_closed must be rejected fail-closed.
+        let late_revision = super::super::dynamic_replan::PlanRevision {
+            revision: 2,
+            trigger_proposal_ids: vec!["esc-late".to_string()],
+            added_o1_assignment_ids: vec!["o1-replan-r2-1-esc-late".to_string()],
+            added_dependency_edges: Vec::new(),
+            rationale: "Late revision".to_string(),
+        };
+        assert!(fixture
+            .checkpoint
+            .plan_revision_admitted(
+                &late_revision,
+                &[DynamicAssignmentCheckpointEntry {
+                    assignment_id: "o1-replan-r2-1-esc-late".to_string(),
+                    index: 2,
+                    claim_paths: vec![PathBuf::from("src/late.rs")],
+                }],
+            )
+            .is_err());
+        drop(fixture.checkpoint);
+        drop(fixture.writer);
+
+        let (reopened, snapshot) = open_supervisor_checkpoint(&fixture.repo, &fixture.run_id)?;
+        assert_eq!(snapshot.plan_revisions, vec![revision]);
+        assert_eq!(snapshot.completed_assignments.len(), 2);
+        assert!(snapshot
+            .completed_assignments
+            .contains(&"o1-replan-r1-1-esc-sec".to_string()));
+        assert!(snapshot.pending_assignments.is_empty());
+        assert!(snapshot.uncertain_assignments.is_empty());
+
+        // Tampering with revision sequence or index fails closed on replay.
+        let mut out_of_order = reopened.journal.records().to_vec();
+        let rev_record = out_of_order
+            .iter_mut()
+            .find(|r| r.phase == PHASE_PLAN_REVISION_ADMITTED)
+            .expect("plan_revision_admitted record present");
+        rev_record.payload["revision"]["revision"] = json!(2);
+        assert!(analyze_checkpoint_records(&out_of_order, &fixture.run_id).is_err());
+
+        let mut bad_index = reopened.journal.records().to_vec();
+        let rev_record = bad_index
+            .iter_mut()
+            .find(|r| r.phase == PHASE_PLAN_REVISION_ADMITTED)
+            .expect("plan_revision_admitted record present");
+        rev_record.payload["added_assignments"][0]["index"] = json!(2);
+        assert!(analyze_checkpoint_records(&bad_index, &fixture.run_id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn awaiting_human_pause_and_escalation_decision_checkpoints_enforce_fail_closed_replay(
+    ) -> Result<()> {
+        let mut fixture = prepare("awaiting-human-checkpoint")?;
+        fixture.ledger.release(fixture.id)?;
+        let budget = fixture.ledger.report()?;
+        fixture.checkpoint.assignment_completed(
+            &fixture.plan.assignments[0],
+            0,
+            Some(fixture.writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+
+        let proposal = super::super::escalation::EscalationProposal {
+            proposal_id: "esc-cp-1".to_string(),
+            origin_assignment_id: "parent".to_string(),
+            origin_role: AgentRole::ChildOrchestrator,
+            kind: super::super::escalation::EscalationProposalKind::HumanDecisionRequired,
+            summary: "Confirm schema migration".to_string(),
+            evidence: vec!["src/schema.rs:10".to_string()],
+            suggested_paths: vec![PathBuf::from("src/schema.rs")],
+            blocking: true,
+        };
+        let proposal_sha = proposal.canonical_sha256()?;
+        let records = vec![super::super::escalation::EscalationRecord {
+            proposal: proposal.clone(),
+            state: super::super::escalation::EscalationDispositionState::AwaitingHuman {
+                question: "explicit human decision required".to_string(),
+            },
+        }];
+
+        // Empty paused_state_sha256 fails closed.
+        assert!(fixture
+            .checkpoint
+            .awaiting_human_paused(
+                fixture.writer.resume_binding()?,
+                budget.clone(),
+                &records,
+                "not-a-sha".to_string(),
+            )
+            .is_err());
+
+        let paused_sha = "a".repeat(64);
+        fixture.checkpoint.awaiting_human_paused(
+            fixture.writer.resume_binding()?,
+            budget.clone(),
+            &records,
+            paused_sha.clone(),
+        )?;
+
+        let approve = super::super::escalation::OperatorEscalationDecision {
+            schema_version: super::super::escalation::OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+            run_id: fixture.run_id.as_str().to_string(),
+            proposal_id: "esc-cp-1".to_string(),
+            proposal_sha256: proposal_sha.clone(),
+            decided_by: "owner".to_string(),
+            approval_note: "Approved".to_string(),
+            action: super::super::escalation::OperatorEscalationAction::ApproveReplan {
+                override_paths: vec![PathBuf::from("src/schema.rs")],
+                additional_guidance: Some("Keep backward compatible".to_string()),
+            },
+        };
+
+        // Wrong proposal digest fails closed.
+        let mut forged = approve.clone();
+        forged.proposal_sha256 = "f".repeat(64);
+        assert!(fixture
+            .checkpoint
+            .record_escalation_decision(&fixture.run_id, &forged)
+            .is_err());
+
+        // First recording succeeds; identical replay is idempotent.
+        assert!(!fixture
+            .checkpoint
+            .record_escalation_decision(&fixture.run_id, &approve)?);
+        assert!(fixture
+            .checkpoint
+            .record_escalation_decision(&fixture.run_id, &approve)?);
+
+        // Conflicting decision for the same proposal fails closed.
+        let reject = super::super::escalation::OperatorEscalationDecision {
+            action: super::super::escalation::OperatorEscalationAction::Reject {
+                rationale: "Conflict".to_string(),
+            },
+            ..approve.clone()
+        };
+        assert!(fixture
+            .checkpoint
+            .record_escalation_decision(&fixture.run_id, &reject)
+            .is_err());
+
+        drop(fixture.checkpoint);
+        drop(fixture.writer);
+
+        let (_reopened, snapshot) = open_supervisor_checkpoint(&fixture.repo, &fixture.run_id)?;
+        let pause = snapshot
+            .awaiting_human_pause
+            .as_ref()
+            .expect("awaiting_human_pause restored");
+        assert_eq!(pause.paused_state_sha256, paused_sha);
+        assert_eq!(pause.recorded_decisions.get("esc-cp-1"), Some(&approve));
         Ok(())
     }
 }

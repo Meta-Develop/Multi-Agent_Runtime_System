@@ -54,7 +54,7 @@ use crate::{
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
-use git2::{ErrorCode, ObjectType, Oid, Repository, Status, StatusOptions};
+use git2::{ErrorCode, ObjectType, Oid, Repository, Status};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
@@ -362,6 +362,50 @@ fn assignment_decision_refs_from_run_artifacts(
         })?;
     let value: Value = serde_json::from_slice(&bytes)
         .context("source supervise supervisor-plan.json is unparseable")?;
+    let report_bytes = reader
+        .read(&reader.finalization().final_report)
+        .with_context(|| {
+            format!(
+                "source supervise run '{}' is missing its finalized report",
+                source_run_id.as_str()
+            )
+        })?;
+    let report_value: Value = serde_json::from_slice(&report_bytes)
+        .context("source supervise finalized report is unparseable")?;
+    let expected_revisions: Vec<crate::supervise::PlanRevision> =
+        match report_value.get("plan_revisions") {
+            Some(raw) => serde_json::from_value(raw.clone())
+                .context("source supervise finalized report has invalid plan_revisions")?,
+            None => Vec::new(),
+        };
+    let initial_assignments = parse_plan_value_assignments(&value).with_context(|| {
+        format!(
+            "source supervise run '{}' assignment decision_refs could not be read",
+            source_run_id.as_str()
+        )
+    })?;
+    let mut initial_ids = BTreeSet::new();
+    for assignment in &initial_assignments {
+        if !initial_ids.insert(assignment.id.clone()) {
+            bail!(
+                "source supervise run '{}' supervisor-plan.json contains duplicate assignment id '{}'",
+                source_run_id.as_str(),
+                assignment.id
+            );
+        }
+    }
+    let dynamic_assignments =
+        crate::supervise::dynamic_replan::load_authenticated_plan_revision_assignments(
+            &reader,
+            &initial_ids,
+            Some(&expected_revisions),
+        )
+        .with_context(|| {
+            format!(
+                "source supervise run '{}' dynamic plan revision artifacts could not be verified",
+                source_run_id.as_str()
+            )
+        })?;
     let side_ids = options
         .sides
         .iter()
@@ -370,7 +414,11 @@ fn assignment_decision_refs_from_run_artifacts(
             ArbitrationSideSpec::Primary => None,
         })
         .collect::<BTreeSet<_>>();
-    assignment_decision_refs_from_plan_value(&value, &side_ids).with_context(|| {
+    assignment_decision_refs_from_assignments(
+        initial_assignments.into_iter().chain(dynamic_assignments),
+        &side_ids,
+    )
+    .with_context(|| {
         format!(
             "source supervise run '{}' assignment decision_refs could not be read",
             source_run_id.as_str()
@@ -378,19 +426,36 @@ fn assignment_decision_refs_from_run_artifacts(
     })
 }
 
-fn assignment_decision_refs_from_plan_value(
-    value: &Value,
-    side_ids: &BTreeSet<&str>,
-) -> Result<Vec<DecisionRef>> {
+fn parse_plan_value_assignments(value: &Value) -> Result<Vec<OrchestratorAssignment>> {
     let assignments = value
         .get("assignments")
         .and_then(Value::as_array)
         .context("source supervise supervisor-plan.json is missing assignments")?;
-    let mut references = Vec::new();
-    let mut matched = false;
+    let mut parsed = Vec::with_capacity(assignments.len());
     for (index, raw) in assignments.iter().enumerate() {
         let assignment: OrchestratorAssignment = serde_json::from_value(raw.clone())
             .with_context(|| format!("source supervise plan assignment {index} is unparseable"))?;
+        parsed.push(assignment);
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+fn assignment_decision_refs_from_plan_value(
+    value: &Value,
+    side_ids: &BTreeSet<&str>,
+) -> Result<Vec<DecisionRef>> {
+    let assignments = parse_plan_value_assignments(value)?;
+    assignment_decision_refs_from_assignments(assignments, side_ids)
+}
+
+fn assignment_decision_refs_from_assignments(
+    assignments: impl IntoIterator<Item = OrchestratorAssignment>,
+    side_ids: &BTreeSet<&str>,
+) -> Result<Vec<DecisionRef>> {
+    let mut references = Vec::new();
+    let mut matched = false;
+    for assignment in assignments {
         if side_ids.contains(assignment.id.as_str()) {
             matched = true;
             references.extend(assignment.decision_refs);
@@ -4132,7 +4197,7 @@ fn capture_candidate_boundary(
 }
 
 fn capture_repository_status(repo: &Repository) -> Result<Vec<u8>> {
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -4234,7 +4299,7 @@ fn collection_base_oid(metadata: &WorktreeMergeMetadata) -> Result<Option<Oid>> 
 }
 
 fn collect_changed_paths(repo: &Repository) -> Result<Vec<ChangedPath>> {
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)

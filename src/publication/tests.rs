@@ -3442,6 +3442,7 @@ fn publication_network_capability_callsites_are_exactly_audited() {
             "publication.rs",
             "publication.rs",
             "supervise.rs",
+            "supervise.rs",
         ]
     );
     assert_eq!(

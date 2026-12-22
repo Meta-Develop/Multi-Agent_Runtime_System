@@ -631,17 +631,15 @@ fn is_regular_file(path: &Path) -> bool {
 }
 
 fn binary_on_path_for_platform(binary: &str) -> bool {
-    if binary_on_path(binary) {
-        return true;
-    }
-
     #[cfg(target_os = "windows")]
     {
-        binary_on_path(&format!("{binary}.exe"))
+        binary_on_path(binary) || binary_on_path(&format!("{binary}.exe"))
     }
 
     #[cfg(not(target_os = "windows"))]
-    false
+    {
+        binary_on_path(binary)
+    }
 }
 
 /// Mask an email as `a***@example.com`. Only the first local-part character

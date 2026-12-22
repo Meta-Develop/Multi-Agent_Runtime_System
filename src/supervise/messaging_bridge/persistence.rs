@@ -43,6 +43,8 @@ const STATE_INSTANCE_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0supervisor-messaging-state-instance\0v1\0");
 const CREDENTIAL_DERIVATION_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0supervisor-messaging-agent-credential\0v1\0");
+const DYNAMIC_CREDENTIAL_DERIVATION_DOMAIN: AuthenticationDomain =
+    AuthenticationDomain::new(b"MACO\0supervisor-messaging-dynamic-agent-credential\0v1\0");
 const MIGRATED_DESCRIPTOR_NAME: &str = "migrated-session.json";
 const MIGRATED_DESCRIPTOR_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0supervisor-messaging-migrated-descriptor\0v1\0");
@@ -117,9 +119,7 @@ pub(crate) fn migration_export(
         bail!("messaging migration exceeds its worktree bound");
     }
     for name in names.iter() {
-        let name = name
-            .context("invalid messaging worktree name")?
-            .context("messaging worktree name is missing")?;
+        let name = name.context("invalid messaging worktree name")?;
         workdirs.push(repo.find_worktree(name)?.path().to_path_buf());
     }
     let mut history = MessagingMigrationHistory::default();
@@ -170,6 +170,10 @@ pub(crate) fn migration_export(
                     credentials,
                     &hierarchy_from_wire(&body.hierarchy),
                     body.limits.clone(),
+                    |revision, agent_id| {
+                        derive_dynamic_credential(authenticator, &frozen, revision, agent_id)
+                            .map_err(|_| crate::messaging::MessagingError::IntegrityKeyDerivation)
+                    },
                 )?)
             } else {
                 None
@@ -257,7 +261,7 @@ pub(crate) fn migration_import(
         body.repository = authenticator.binding().clone();
         body.state_instance_id = instance_id;
         body.state_directory_identity = instance.identity().clone();
-        let (descriptor, _, _) = sign_descriptor(&authenticator, &body)?;
+        let (descriptor, frozen_target, _) = sign_descriptor(&authenticator, &body)?;
         let source_sha256 = sha256_hex(&session.descriptor_bytes);
         let mac = authenticator.sign(
             MIGRATED_DESCRIPTOR_DOMAIN,
@@ -299,6 +303,9 @@ pub(crate) fn migration_import(
                 &hierarchy_from_wire(&body.hierarchy),
                 body.limits.clone(),
                 events,
+                |revision, agent_id| {
+                    derive_dynamic_credential(&authenticator, &frozen_target, revision, agent_id)
+                },
             )?;
         }
         instance_lock.verify(&instance)?;
@@ -669,6 +676,18 @@ impl PersistentMessagingBinding {
         Ok(tag.as_str().to_string())
     }
 
+    /// Deterministically derives an in-memory messaging credential for a
+    /// dynamically admitted O1 identity bound to `(initial_descriptor, revision, agent_id)`.
+    pub(super) fn dynamic_credential_for(&self, revision: u32, agent_id: &str) -> Result<String> {
+        self.verify()?;
+        derive_dynamic_credential(
+            &self.authenticator,
+            &self.frozen_descriptor_bytes,
+            revision,
+            agent_id,
+        )
+    }
+
     pub(super) fn store_path(&self) -> Result<PathBuf> {
         self.verify()?;
         self.state_instance
@@ -981,6 +1000,24 @@ fn credential_derivation_payload(
     let digest = sha256_hex(frozen_descriptor_bytes);
     serde_json::to_vec(&(digest, agent_id))
         .context("failed to encode supervisor messaging credential derivation payload")
+}
+
+fn derive_dynamic_credential(
+    authenticator: &RepositoryAuthenticator,
+    frozen_descriptor_bytes: &[u8],
+    revision: u32,
+    agent_id: &str,
+) -> Result<String> {
+    if revision == 0 {
+        bail!("dynamic supervisor messaging credential requires revision >= 1");
+    }
+    let digest = sha256_hex(frozen_descriptor_bytes);
+    let payload = serde_json::to_vec(&(digest, revision, agent_id))
+        .context("failed to encode dynamic supervisor messaging credential payload")?;
+    let tag = authenticator
+        .sign(DYNAMIC_CREDENTIAL_DERIVATION_DOMAIN, &payload)
+        .context("failed to derive dynamic supervisor messaging credential")?;
+    Ok(tag.as_str().to_string())
 }
 
 fn derive_state_instance_id(
@@ -1529,6 +1566,213 @@ mod tests {
             )?;
         }
         assert!(repository_auth_writer(&repo_path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_credential_uses_dedicated_domain_separate_from_initial_credentials() -> Result<()> {
+        let (_temp, repo_path) = auth_repo();
+        let hierarchy = hierarchy();
+        let identities = launched_identities();
+        let (mut writer, _run_directory) = reserve_writer(&repo_path, "messaging-dynamic-domain");
+        let (binding, _) =
+            PersistentMessagingBinding::prepare(&mut writer, &hierarchy, &identities)?;
+
+        let initial_coord = binding.credential_for("coordinator")?;
+        let dynamic_r1_coord = binding.dynamic_credential_for(1, "coordinator")?;
+        let dynamic_r1_o1 = binding.dynamic_credential_for(1, "dyn-o1")?;
+        let dynamic_r2_o1 = binding.dynamic_credential_for(2, "dyn-o1")?;
+        // Verify domain separation directly against the legacy initial-credential domain
+        // over the exact same `(digest, revision, agent_id)` payload.
+        let digest = sha256_hex(&binding.frozen_descriptor_bytes);
+        let payload = serde_json::to_vec(&(digest, 1u32, "dyn-o1"))?;
+        let legacy_domain_tag = binding
+            .authenticator
+            .sign(CREDENTIAL_DERIVATION_DOMAIN, &payload)?;
+        assert_ne!(
+            dynamic_r1_o1,
+            legacy_domain_tag.as_str(),
+            "dynamic credential derivation must use a distinct domain from initial credentials"
+        );
+        assert_ne!(initial_coord, dynamic_r1_coord);
+        assert_ne!(dynamic_r1_o1, dynamic_r2_o1);
+        assert!(binding.dynamic_credential_for(0, "dyn-o1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tampered_authority_extended_journal_record_fails_closed_on_recovery() -> Result<()> {
+        let (_temp, repo_path) = auth_repo();
+        let hierarchy = hierarchy();
+        let identities = launched_identities();
+        let (mut writer, run_directory) = reserve_writer(&repo_path, "messaging-dynamic-tamper");
+        let (binding, _) =
+            PersistentMessagingBinding::prepare(&mut writer, &hierarchy, &identities)?;
+        let store_path = binding.store_path()?;
+        let initial_creds = migration_credentials(&binding.authenticator, &binding.body)?;
+        let mut broker = crate::messaging::MessagingBroker::create(
+            &store_path,
+            initial_creds,
+            &binding.hierarchy,
+            binding.body.limits.clone(),
+        )?;
+        let mut added = BTreeMap::new();
+        added.insert("dyn-o1".to_string(), RoleCategory::DelegatingCoordinator);
+        let dyn_secret = binding.dynamic_credential_for(1, "dyn-o1")?;
+        let presented =
+            broker.extend_authority(1, added, vec![("dyn-o1".to_string(), dyn_secret)])?;
+        broker.send_direct(&presented[0].1, "worker", json!({"phase": "dynamic"}))?;
+        drop(broker);
+        drop(binding);
+        drop(writer);
+
+        // Corrupt the persisted AuthorityExtended line on disk.
+        let original = std::fs::read_to_string(&store_path)?;
+        let tampered = original.replacen("\"dyn-o1\"", "\"dyn-evil\"", 1);
+        assert_ne!(original, tampered);
+        std::fs::write(&store_path, &tampered)?;
+
+        assert!(
+            super::super::recover_supervisor_messaging_session(&run_directory).is_err(),
+            "recover_supervisor_messaging_session must fail closed on tampered AuthorityExtended"
+        );
+
+        // Restore and verify clean recovery succeeds and exposes the dynamic O1 capability.
+        std::fs::write(&store_path, &original)?;
+        super::super::recover_supervisor_messaging_session(&run_directory)?;
+        super::super::with_supervisor_messaging_session(&run_directory, |factory| {
+            assert!(factory.capability_for("dyn-o1").is_ok());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn migration_round_trip_preserves_dynamic_authority_extended_session_and_messages() -> Result<()>
+    {
+        use crate::machine_global::{
+            with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let base = std::fs::canonicalize(temp.path())?;
+        let repo_path = base.join("repo");
+        Repository::init(&repo_path)?;
+        let control = SafeRoot::open_or_create(base.join("control"))?;
+        let config_path = base.join("machine-global.json");
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: base.join("machine-state"),
+                repository_state_root: Some(control.path().to_path_buf()),
+                supervisor_worktree_root: None,
+                roots: Vec::new(),
+            })?,
+        )?;
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))?;
+        let selection = RepositoryStateSelection::load(&config_path)?
+            .with_test_registry(base.join("registrations"));
+
+        // Seed a legacy repo-local messaging session with AuthorityExtended + a dynamic-O1 message.
+        repository_auth_writer(&repo_path)?
+            .into_authenticator()
+            .context("seed legacy auth")?;
+        let hierarchy = hierarchy();
+        let identities = launched_identities();
+        let (mut writer, run_directory) = reserve_writer(&repo_path, "messaging-dynamic-migrate");
+        let (binding, fresh) =
+            PersistentMessagingBinding::prepare(&mut writer, &hierarchy, &identities)?;
+        assert!(fresh);
+        let initial_creds = migration_credentials(&binding.authenticator, &binding.body)?;
+        let source_dyn_secret = binding.dynamic_credential_for(1, "dyn-o1")?;
+        let store_path = binding.store_path()?;
+        let mut broker = crate::messaging::MessagingBroker::create(
+            &store_path,
+            initial_creds,
+            &binding.hierarchy,
+            binding.body.limits.clone(),
+        )?;
+        let mut added = BTreeMap::new();
+        added.insert("dyn-o1".to_string(), RoleCategory::DelegatingCoordinator);
+        let presented = broker.extend_authority(
+            1,
+            added,
+            vec![("dyn-o1".to_string(), source_dyn_secret.clone())],
+        )?;
+        let sent = broker.send_direct(
+            &presented[0].1,
+            "worker",
+            json!({"from": "dyn-o1", "stage": "pre-migration"}),
+        )?;
+        drop(broker);
+        drop(binding);
+        drop(writer);
+
+        // Execute the full repository state migration pipeline (export -> verify_source -> import).
+        let report = with_test_repository_state_selection(selection.clone(), || {
+            crate::state_migration::migrate_repository_state(&repo_path, true)
+        })?;
+        assert_eq!(
+            report.status,
+            crate::state_migration::StateMigrationStatus::Applied,
+            "expected migration to complete: {report:?}"
+        );
+
+        // Clear any process-local session cache entry and recover against the migrated external state.
+        if let Ok(mut sessions) = super::super::run_sessions().lock() {
+            sessions.remove(&run_directory);
+        }
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            let migrated_binding = PersistentMessagingBinding::open(&run_directory)?;
+            let target_dyn_secret = migrated_binding.dynamic_credential_for(1, "dyn-o1")?;
+            assert_ne!(
+                source_dyn_secret, target_dyn_secret,
+                "migrated dynamic credential must be re-derived under target repository binding"
+            );
+            drop(migrated_binding);
+
+            super::super::recover_supervisor_messaging_session(&run_directory)?;
+            super::super::with_supervisor_messaging_session(&run_directory, |factory| {
+                let mut broker = factory.open_or_create()?;
+                let worker = factory.capability_for("worker")?;
+                let dyn_o1 = factory.capability_for("dyn-o1")?;
+                let delivered = broker
+                    .receive_next(&worker)?
+                    .context("migrated dynamic-O1 message must survive migration")?;
+                assert_ne!(
+                    delivered.id, sent.id,
+                    "migrated message id must re-bind to the target external store path"
+                );
+                assert!(
+                    delivered.id.as_str().ends_with("-00000000000000000001"),
+                    "migrated message must preserve its sequence number: {}",
+                    delivered.id
+                );
+                assert_eq!(delivered.sender_id, "dyn-o1");
+                assert_eq!(
+                    delivered.payload,
+                    json!({"from": "dyn-o1", "stage": "pre-migration"})
+                );
+                broker.acknowledge(&worker, &delivered.id)?;
+
+                let post = broker.send_direct(
+                    &dyn_o1,
+                    "worker",
+                    json!({"from": "dyn-o1", "stage": "post-migration"}),
+                )?;
+                let post_delivered = broker
+                    .receive_next(&worker)?
+                    .context("post-migration dynamic-O1 message must be deliverable")?;
+                assert_eq!(post_delivered.id, post.id);
+                broker.acknowledge(&worker, &post_delivered.id)?;
+                Ok(())
+            })
+        })?;
         Ok(())
     }
 }

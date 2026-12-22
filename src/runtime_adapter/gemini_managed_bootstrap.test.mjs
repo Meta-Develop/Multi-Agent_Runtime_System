@@ -22,7 +22,7 @@ function physicalResponse(text, status = 200) {
     body: Readable.from([Buffer.from(text)]), url: "https://cloudcode-pa.googleapis.com/", ok: status === 200 };
 }
 
-async function scenario(name) {
+async function scenario(name, vendorRoot = VENDOR_ROOT) {
   process.chdir("/candidate");
   const events = []; let sends = 0; let refreshes = 0; let quotaSends = 0;
   let terminalGate;
@@ -36,11 +36,12 @@ async function scenario(name) {
   if (name === "preloaded") {
     // Still inside the empty, network-denied namespace. A cached core may not
     // certify source hook coverage, even if all remaining imports are guarded.
-    await import(pathToFileURL(`${VENDOR_ROOT}/core-3VUBXSSG.js`).href);
+    await import(pathToFileURL(`${vendorRoot}/core-3VUBXSSG.js`).href);
   }
   if (name === "profile") process.env.NODE_OPTIONS = "--inspect";
   if (name === "ambient-file") mkdirSync("/profile/.gemini");
   const load = () => loadOfflineCodeAssist({
+    vendorRoot,
     parent: {
       observeTool: async (event) => { events.push(event); return true; },
       admit: async (event) => { events.push(event); return true; },
@@ -99,7 +100,7 @@ async function scenario(name) {
     assert.equal(touched, false); assert.equal(sends, 0); return;
   }
   if (name === "alias") {
-    await assert.rejects(import(pathToFileURL(`${VENDOR_ROOT}/core-3VUBXSSG.js`).href + "?copy=1"), /import_alias/);
+    await assert.rejects(import(pathToFileURL(`${vendorRoot}/core-3VUBXSSG.js`).href + "?copy=1"), /import_alias/);
     assert.equal(sends, 0); return;
   }
   const config = new b.core.Config(params);
@@ -224,7 +225,7 @@ async function scenario(name) {
   }
   if (name === "ownership") {
     const foreign = createCodeAssistWireUnit({ parent: { admit: async () => assert.fail("foreign admission"), record: async () => true } });
-    assert.throws(() => bindCodeAssistClient0412(client, foreign, readFileSync(`${VENDOR_ROOT}/chunk-ZP3RCUP6.js`)), /client_owner_drift/);
+    assert.throws(() => bindCodeAssistClient0412(client, foreign, readFileSync(`${vendorRoot}/chunk-ZP3RCUP6.js`)), /client_owner_drift/);
     assert.equal(b.unit.snapshot().stopped, true); assert.equal(foreign.snapshot().stopped, true);
     assert.equal(sends, 0); return;
   }
@@ -253,7 +254,7 @@ async function scenario(name) {
 }
 
 if (process.argv[2] === "--offline-scenario") {
-  await scenario(process.argv[3]);
+  await scenario(process.argv[3], process.argv[4] || VENDOR_ROOT);
 } else {
   test("read-only managed result preserves Worker mutation and terminal requirements", () => {
     assert.equal(managedSessionResult("read_only", "completed", false, ["Observed ", "read-only result"]).toString(),
@@ -444,7 +445,7 @@ if (process.argv[2] === "--offline-scenario") {
       put(join(profile, "system.json"), "{}\n");
       put(join(profile, "defaults.json"), "{}\n");
       const manifest = join(control, "launch.json");
-      const launch = { candidate, model: "synthetic-model", nonce: "a".repeat(64),
+      const launch = { candidate, model: "synthetic-model", vendorRoot: VENDOR_ROOT, nonce: "a".repeat(64),
         promptSha256: hash("synthetic-prompt"), bootstrapSha256: hash(bootstrap), wireSha256: hash(wire) };
       put(manifest, JSON.stringify(launch));
       const invalidChannel = join(control, "invalid-channel.json");
@@ -484,6 +485,7 @@ root="$1"
 owned="$2"
 node="$3"
 scenario="$4"
+vendor_root="$5"
 mount --make-rprivate /
 mount -t tmpfs -o mode=700 tmpfs "$root"
 mkdir -p "$root"/{nix/store,owned,candidate,profile,proc,sys,dev,tmp}
@@ -501,14 +503,16 @@ mount -t sysfs sysfs "$root/sys"
 touch "$root/dev/null"
 mount --bind /dev/null "$root/dev/null"
 cd "$root/candidate"
-exec env -i HOME=/profile GEMINI_CLI_HOME=/profile GEMINI_CLI_SYSTEM_SETTINGS_PATH=/profile/system.json GEMINI_CLI_SYSTEM_DEFAULTS_PATH=/profile/defaults.json PATH=/nonexistent LANG=C.UTF-8 /usr/sbin/chroot "$root" "$node" /owned/gemini_managed_bootstrap.test.mjs --offline-scenario "$scenario"
+exec env -i HOME=/profile GEMINI_CLI_HOME=/profile GEMINI_CLI_SYSTEM_SETTINGS_PATH=/profile/system.json GEMINI_CLI_SYSTEM_DEFAULTS_PATH=/profile/defaults.json PATH=/nonexistent LANG=C.UTF-8 /usr/sbin/chroot "$root" "$node" /owned/gemini_managed_bootstrap.test.mjs --offline-scenario "$scenario" "$vendor_root"
 `;
   for (const name of ["installed", "replay", "hostile-config", "sdk", "alias", "profile", "ambient-file", "preloaded", "tools", "tools-write-refusal", "tools-edit-refusal", "mcp-empty", "tool-spoof", "shell", "extensions", "logging-backend", "setup-methods", "receiver", "ownership", "unclassified", "unknown-dependency", "userinfo"]) {
     test(`installed 0.41.2 offline namespace: ${name}`, { timeout: 45000 }, () => {
+      const installedVendorRoot = process.env.MARS_GEMINI_PINNED_VENDOR_ROOT;
+      assert.ok(installedVendorRoot, "Verification must supply MARS_GEMINI_PINNED_VENDOR_ROOT pointing to an installed Gemini CLI 0.41.2 closure (no skipped binding test)");
       const root = mkdtempSync(join(tmpdir(), "mars-gemini-phase-j-"));
       assert.match(root, /^\/tmp\/mars-gemini-phase-j-[A-Za-z0-9]+$/);
       try {
-        const result = spawnSync("/usr/bin/unshare", ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "/bin/bash", "-c", sandbox, "phase-j", root, directory, process.execPath, name], { encoding: "utf8", timeout: 40000, maxBuffer: 1024 * 1024 });
+        const result = spawnSync("/usr/bin/unshare", ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "/bin/bash", "-c", sandbox, "phase-j", root, directory, process.execPath, name, installedVendorRoot], { encoding: "utf8", timeout: 40000, maxBuffer: 1024 * 1024 });
         if (result.stdout) console.log(result.stdout.trim());
         assert.equal(result.error, undefined, String(result.error));
         assert.equal(result.status, 0, result.stderr);
@@ -520,7 +524,9 @@ exec env -i HOME=/profile GEMINI_CLI_HOME=/profile GEMINI_CLI_SYSTEM_SETTINGS_PA
     });
   }
   test("bound source transformer refuses changed bytes and unknown closure members", () => {
-    const original = readFileSync(`${VENDOR_ROOT}/chunk-ZP3RCUP6.js`);
+    const installedVendorRoot = process.env.MARS_GEMINI_PINNED_VENDOR_ROOT;
+    assert.ok(installedVendorRoot, "Verification must supply MARS_GEMINI_PINNED_VENDOR_ROOT pointing to an installed Gemini CLI 0.41.2 closure (no skipped binding test)");
+    const original = readFileSync(`${installedVendorRoot}/chunk-ZP3RCUP6.js`);
     const modified = Buffer.from(original); modified[100] ^= 1;
     assert.throws(() => instrumentVendor("chunk-ZP3RCUP6.js", modified), /source_drift/);
     assert.throws(() => instrumentVendor("unlisted.js", original), /source_drift/);

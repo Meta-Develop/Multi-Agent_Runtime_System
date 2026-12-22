@@ -1267,6 +1267,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         generated_follow_up: None,
         path_proposal: proposal.diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         resolved_routing_policy,
         applied_depth_decision: None,
         applied_fanout_decision,
@@ -4528,6 +4529,7 @@ fn supervisor_plan_and_consultant_from_provider_session(
         generated_follow_up: None,
         path_proposal: session.proposal().diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         resolved_routing_policy,
         applied_depth_decision: None,
         applied_fanout_decision: None,
@@ -5689,6 +5691,29 @@ fn supervisor_plan_metadata_from_value(
         })
         .transpose()?
         .unwrap_or_default();
+    let dynamic_o1_expansion = value
+        .get("dynamic_o1_expansion")
+        .map(|policy| -> Result<DynamicO1ExpansionPolicy> {
+            let policy = serde_json::from_value::<DynamicO1ExpansionPolicy>(policy.clone())
+                .context("dynamic_o1_expansion is invalid")?;
+            if max_depth > MAX_RUN_SCOPED_HIERARCHY_DEPTH {
+                bail!(
+                    "dynamic_o1_expansion requires fixed 3-tier hierarchy (max_depth <= {MAX_RUN_SCOPED_HIERARCHY_DEPTH}, got {max_depth})"
+                );
+            }
+            if policy.autonomous_within_budget
+                && run_budget.limits.has_any_ceiling()
+                && !run_budget
+                    .role_token_reservations
+                    .contains_key(&AgentRole::ChildOrchestrator)
+            {
+                bail!(
+                    "dynamic_o1_expansion with autonomous_within_budget and run_budget ceilings requires a positive run_budget.role_token_reservations.child_orchestrator entry"
+                );
+            }
+            Ok(policy)
+        })
+        .transpose()?;
     let raw_assignments = value
         .get("assignments")
         .and_then(Value::as_array)
@@ -5709,6 +5734,7 @@ fn supervisor_plan_metadata_from_value(
         execution_target,
         path_proposal,
         router,
+        dynamic_o1_expansion,
         resolved_routing_policy,
         task_routing_assessment,
         normal_intake_selection,
@@ -6572,6 +6598,13 @@ fn supervisor_plan_value_with_depth_evidence(
             "concurrency".to_string(),
             serde_json::to_value(plan_metadata.admission)
                 .context("failed to serialize concurrency plan field")?,
+        );
+    }
+    if let Some(dynamic_o1_expansion) = &plan_metadata.dynamic_o1_expansion {
+        object.insert(
+            "dynamic_o1_expansion".to_string(),
+            serde_json::to_value(dynamic_o1_expansion)
+                .context("failed to serialize dynamic_o1_expansion plan field")?,
         );
     }
     if let Some(execution_target) = &plan_metadata.execution_target {
@@ -8028,6 +8061,47 @@ fn source_auditor_repair_denial(
         .context("source assignment has no typed parent-auditor rejection")
 }
 
+fn load_authenticated_source_plan_and_assignment(
+    reader: &ArtifactRunReader,
+    repo: &Path,
+    source_report: &SupervisorFinalReport,
+    assignment_id: &str,
+) -> Result<(LoadedSupervisorPlan, OrchestratorAssignment)> {
+    let source_plan_bytes = reader
+        .read("assignments/supervisor-plan.json")
+        .context("authenticated source run has no normalized supervisor plan")?;
+    let source_plan_text = String::from_utf8(source_plan_bytes)
+        .context("authenticated source supervisor plan is not UTF-8")?;
+    let source_loaded =
+        parse_supervisor_plan_with_consultant_in_repo(&source_plan_text, Some(repo))?;
+    let initial_ids: BTreeSet<String> = source_loaded
+        .plan
+        .assignments
+        .iter()
+        .map(|assignment| assignment.id.clone())
+        .collect();
+    let dynamic_assignments = super::dynamic_replan::load_authenticated_plan_revision_assignments(
+        reader,
+        &initial_ids,
+        Some(&source_report.plan_revisions),
+    )
+    .context("authenticated source run dynamic plan revisions failed verification")?;
+    let source_assignment = source_loaded
+        .plan
+        .assignments
+        .iter()
+        .chain(dynamic_assignments.iter())
+        .find(|assignment| assignment.id == assignment_id)
+        .cloned()
+        .with_context(|| {
+            format!(
+                "authenticated source plan has no assignment '{}'",
+                assignment_id
+            )
+        })?;
+    Ok((source_loaded, source_assignment))
+}
+
 pub(super) fn evidence_only_reaudit_plan_from_source(
     repo: &Path,
     source_run_id: &RunId,
@@ -8038,25 +8112,12 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
     let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, source_run_id)
         .context("evidence-only re-audit source is not an authenticated finalized run")?;
     let source_report = read_supervisor_final_report(&reader)?;
-    let source_plan_bytes = reader
-        .read("assignments/supervisor-plan.json")
-        .context("authenticated source run has no normalized supervisor plan")?;
-    let source_plan_text = String::from_utf8(source_plan_bytes)
-        .context("authenticated source supervisor plan is not UTF-8")?;
-    let source_loaded =
-        parse_supervisor_plan_with_consultant_in_repo(&source_plan_text, Some(repo))?;
-    let source_assignment = source_loaded
-        .plan
-        .assignments
-        .iter()
-        .find(|assignment| assignment.id == assignment_id)
-        .cloned()
-        .with_context(|| {
-            format!(
-                "authenticated source plan has no assignment '{}'",
-                assignment_id
-            )
-        })?;
+    let (source_loaded, source_assignment) = load_authenticated_source_plan_and_assignment(
+        &reader,
+        repo,
+        &source_report,
+        &assignment_id,
+    )?;
     let attempt = source_report
         .evidence_only_reaudit
         .as_ref()
@@ -8129,6 +8190,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         execution_target: None,
         path_proposal: source_loaded.plan_metadata.path_proposal.clone(),
         router: source_loaded.plan_metadata.router.clone(),
+        dynamic_o1_expansion: None,
         resolved_routing_policy: source_loaded.plan_metadata.resolved_routing_policy.clone(),
         applied_depth_decision: None,
         applied_fanout_decision: None,
@@ -8155,20 +8217,14 @@ pub(super) fn verify_evidence_only_reaudit_source(
         ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, &operation.source_run_id)
             .context("evidence-only re-audit source is not an authenticated finalized run")?;
     let source_report = read_supervisor_final_report(&reader)?;
-    let source_plan_bytes = reader
-        .read("assignments/supervisor-plan.json")
-        .context("authenticated source run has no normalized supervisor plan")?;
-    let source_plan_text = String::from_utf8(source_plan_bytes)
-        .context("authenticated source supervisor plan is not UTF-8")?;
-    let source_loaded =
-        parse_supervisor_plan_with_consultant_in_repo(&source_plan_text, Some(repo))?;
-    let source_assignment = source_loaded
-        .plan
-        .assignments
-        .iter()
-        .find(|assignment| assignment.id == operation.assignment_id)
-        .context("authenticated source plan does not contain the re-audit assignment")?;
-    if source_assignment != expected_assignment {
+    let (source_loaded, source_assignment) = load_authenticated_source_plan_and_assignment(
+        &reader,
+        repo,
+        &source_report,
+        &operation.assignment_id,
+    )
+    .context("authenticated source plan does not contain the re-audit assignment")?;
+    if &source_assignment != expected_assignment {
         bail!("evidence-only re-audit assignment differs from its authenticated source plan");
     }
     if source_loaded.plan_metadata.task_routing_assessment.as_ref() != expected_assessment {
@@ -8277,6 +8333,63 @@ pub fn resume_supervisor_run(
     // Without Unix safe-root handles, let checkpoint opening produce the typed refusal.
     #[cfg(unix)]
     if let Some(report) = read_finalized_supervisor_report(&repo, &run_id)? {
+        let mut retirement_diagnostic = None;
+        match open_supervisor_checkpoint_for_resume(&repo, &run_id) {
+            Ok((mut checkpoint, snapshot)) => {
+                if let Some(plan) = snapshot.final_report.as_ref() {
+                    if plan.report == report {
+                        let checkpoint_finalized = if snapshot.finalized {
+                            true
+                        } else if snapshot.finalization_started {
+                            // Recover the crash window between `artifact_writer.finalize()`
+                            // and `checkpoint.finalized()` before replaying retirement.
+                            checkpoint.finalized(&plan.report, &plan.report_bytes)?;
+                            true
+                        } else {
+                            false
+                        };
+                        if checkpoint_finalized && !plan.retirement_incarnations.is_empty() {
+                            let outstanding: Vec<_> = plan
+                                .retirement_incarnations
+                                .iter()
+                                .filter(|inc| {
+                                    !snapshot.settled_retirement_incarnations.contains(&(
+                                        inc.name.clone(),
+                                        inc.generation,
+                                        inc.nonce.clone(),
+                                    ))
+                                })
+                                .cloned()
+                                .collect();
+                            if !outstanding.is_empty() {
+                                super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                                    &repo,
+                                    &report,
+                                    &outstanding,
+                                    Some(&mut checkpoint),
+                                );
+                            }
+                        }
+                    } else {
+                        retirement_diagnostic = Some(
+                            "authenticated checkpoint planned report differs from finalized report; skipped post-finalization lane retirement replay"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let is_absent = message.contains("No such file or directory")
+                    || message.contains("not found")
+                    || message.contains("does not exist");
+                if !is_absent {
+                    retirement_diagnostic = Some(format!(
+                        "could not open supervise checkpoint for post-finalization lane retirement replay: {message}"
+                    ));
+                }
+            }
+        }
         return Ok(SupervisorResumeReport {
             run_id,
             repo: PathBuf::from("."),
@@ -8293,7 +8406,7 @@ pub fn resume_supervisor_run(
             pending_assignments: Vec::new(),
             uncertain_assignments: Vec::new(),
             gate_denial: None,
-            diagnostic: None,
+            diagnostic: retirement_diagnostic,
             final_report: Some(report),
         });
     }
@@ -8345,6 +8458,103 @@ pub fn resume_supervisor_run(
         });
     }
     let Some(plan) = snapshot.final_report.as_ref() else {
+        if let Some(pause) = snapshot.awaiting_human_pause.as_ref() {
+            let awaiting_ids =
+                super::escalation::awaiting_human_proposal_ids(&pause.escalation_records);
+            let missing: Vec<String> = awaiting_ids
+                .iter()
+                .filter(|id| !pause.recorded_decisions.contains_key(*id))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let mut refusal = resume_refusal(
+                    &run_id,
+                    SupervisorRunLifecycle::Resumable,
+                    ResumeCheckpointDenial::UnsupportedLifecycle,
+                    snapshot.completed_assignments,
+                    snapshot.pending_assignments,
+                    snapshot.uncertain_assignments,
+                    Some(format!(
+                        "run '{}' is paused in AwaitingHuman; record authenticated operator decisions for [{}] via `mars supervise resolve-escalation --run-id {} --proposal-id <ID> --decision approve|reject ...` before resuming",
+                        run_id.as_str(),
+                        missing.join(", "),
+                        run_id.as_str(),
+                    )),
+                )?;
+                refusal.budget_reconciled_from_checkpoint = recovered_live_budget.is_some();
+                refusal.run_budget = recovered_live_budget;
+                return Ok(refusal);
+            }
+            let approve_ids: Vec<String> = awaiting_ids
+                .iter()
+                .filter(|id| {
+                    matches!(
+                        pause.recorded_decisions.get(*id).map(|d| &d.action),
+                        Some(super::escalation::OperatorEscalationAction::ApproveReplan { .. })
+                    )
+                })
+                .cloned()
+                .collect();
+            if !approve_ids.is_empty() {
+                let mut refusal = resume_refusal(
+                    &run_id,
+                    SupervisorRunLifecycle::Resumable,
+                    ResumeCheckpointDenial::UnsupportedLifecycle,
+                    snapshot.completed_assignments,
+                    snapshot.pending_assignments,
+                    snapshot.uncertain_assignments,
+                    Some(format!(
+                        "run '{}' has human-approved replan decision(s) [{}] that require runner-backed same-run continuation; run `mars supervise resume {} --continue-approved --machine-global-config <PATH> --machine-global-runtime-root-id <ID>`",
+                        run_id.as_str(),
+                        approve_ids.join(", "),
+                        run_id.as_str(),
+                    )),
+                )?;
+                refusal.budget_reconciled_from_checkpoint = recovered_live_budget.is_some();
+                refusal.run_budget = recovered_live_budget;
+                return Ok(refusal);
+            }
+            let manager = WorktreeManager::new(&repo);
+            if let Err(error) = snapshot
+                .verify_primary_binding(&repo, &manager)
+                .and_then(|_| snapshot.verify_completed_worktrees(&manager))
+            {
+                return resume_refusal(
+                    &run_id,
+                    SupervisorRunLifecycle::Interrupted,
+                    ResumeCheckpointDenial::IntegrityFailure,
+                    snapshot.completed_assignments,
+                    snapshot.pending_assignments,
+                    snapshot.uncertain_assignments,
+                    Some(format!("{error:#}")),
+                );
+            }
+            let report = super::scheduler::finalize_paused_run_from_rejections(
+                &repo,
+                &run_id,
+                &mut checkpoint,
+                &snapshot,
+            )?;
+            return Ok(SupervisorResumeReport {
+                run_id,
+                repo: PathBuf::from("."),
+                lifecycle: SupervisorRunLifecycle::Finalized,
+                success: report.success,
+                resumed: true,
+                budget_reconciled_from_checkpoint: recovered_live_budget.is_some(),
+                run_budget: report.run_budget.clone(),
+                completed_assignments: report
+                    .orchestrator_reports
+                    .iter()
+                    .map(|child| child.id.clone())
+                    .collect(),
+                pending_assignments: Vec::new(),
+                uncertain_assignments: Vec::new(),
+                gate_denial: None,
+                diagnostic: None,
+                final_report: Some(report),
+            });
+        }
         let mut refusal = resume_refusal(
             &run_id,
             SupervisorRunLifecycle::Interrupted,
@@ -8486,6 +8696,28 @@ pub fn resume_supervisor_run(
         .context("resumed supervise finalization did not publish a verified final report")?;
     if report != plan.report {
         bail!("resumed finalized report differs from its authenticated checkpoint plan");
+    }
+    if !plan.retirement_incarnations.is_empty() {
+        let outstanding: Vec<_> = plan
+            .retirement_incarnations
+            .iter()
+            .filter(|inc| {
+                !snapshot.settled_retirement_incarnations.contains(&(
+                    inc.name.clone(),
+                    inc.generation,
+                    inc.nonce.clone(),
+                ))
+            })
+            .cloned()
+            .collect();
+        if !outstanding.is_empty() {
+            super::scheduler::retire_finalized_run_lanes_with_checkpoint(
+                &repo,
+                &report,
+                &outstanding,
+                Some(&mut checkpoint),
+            );
+        }
     }
     Ok(SupervisorResumeReport {
         run_id,
@@ -8686,7 +8918,9 @@ fn supervisor_status_snapshot(
                 )?;
                 (SupervisorRunLifecycle::Uncertain, Some(denial))
             }
-            Ok(snapshot) if snapshot.final_report.is_some() => {
+            Ok(snapshot)
+                if snapshot.final_report.is_some() || snapshot.awaiting_human_pause.is_some() =>
+            {
                 (SupervisorRunLifecycle::Resumable, None)
             }
             Ok(_) => {
@@ -8919,6 +9153,8 @@ fn supervisor_collect_lifecycle_snapshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| RunArtifactFamily::Supervise.final_report_relative_path());
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id,
         role: AgentRole::Supervisor,
@@ -11478,6 +11714,303 @@ mod generated_design_decision_lifecycle_tests {
         assert!(validated.profile().risk >= crate::selection::RiskLevel::High);
         assert!(validated.profile().horizon >= crate::selection::TaskHorizon::Long);
 
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_o1_expansion_plan_metadata_parses_validates_depth_and_binds_digest() -> Result<()> {
+        let base_json = json!({
+            "task": "Dynamic O1 expansion plan metadata check",
+            "max_depth": 2,
+            "max_child_assignments": 4,
+            "assignments": [
+                {
+                    "id": "o1-core",
+                    "phase": "execution",
+                    "task": "Core domain",
+                    "assigned_paths": ["src/core.rs"]
+                }
+            ]
+        });
+        let base_plan: SupervisorPlan = serde_json::from_value(base_json.clone())?;
+        let base_meta = supervisor_plan_metadata_from_value(&base_json, base_plan.max_depth)?;
+        assert!(base_meta.dynamic_o1_expansion.is_none());
+        let base_value = supervisor_plan_value(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &base_meta,
+        )?;
+        assert!(base_value.get("dynamic_o1_expansion").is_none());
+        let base_digest = normalized_supervisor_plan_sha256(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &base_meta,
+        )?;
+
+        let mut enabled_json = base_json.clone();
+        enabled_json["dynamic_o1_expansion"] = json!({
+            "max_replan_rounds": 2,
+            "autonomous_within_budget": true
+        });
+        let enabled_meta = supervisor_plan_metadata_from_value(&enabled_json, base_plan.max_depth)?;
+        assert_eq!(
+            enabled_meta.dynamic_o1_expansion,
+            Some(DynamicO1ExpansionPolicy {
+                max_replan_rounds: 2,
+                autonomous_within_budget: true,
+            })
+        );
+        let enabled_value = supervisor_plan_value(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &enabled_meta,
+        )?;
+        assert_eq!(
+            enabled_value.get("dynamic_o1_expansion"),
+            Some(&json!({
+                "max_replan_rounds": 2,
+                "autonomous_within_budget": true
+            }))
+        );
+        let enabled_digest = normalized_supervisor_plan_sha256(
+            &base_plan,
+            &SupervisorConsultantPlan::default(),
+            &AssignmentMetadata::new(),
+            &enabled_meta,
+        )?;
+        assert_ne!(
+            base_digest, enabled_digest,
+            "dynamic_o1_expansion must bind into the normalized plan digest"
+        );
+
+        // Fixed 3-tier hierarchy guard rejects max_depth > 2 when dynamic_o1_expansion is set.
+        let err = supervisor_plan_metadata_from_value(&enabled_json, 3)
+            .expect_err("dynamic_o1_expansion must reject max_depth > 2");
+        assert!(format!("{err:#}").contains("fixed 3-tier hierarchy"));
+
+        // Autonomous expansion under a run_budget ceiling requires a ChildOrchestrator reservation.
+        let mut budgeted_missing_res = enabled_json.clone();
+        budgeted_missing_res["run_budget"] = json!({
+            "hard_tokens": 10000
+        });
+        let err = supervisor_plan_metadata_from_value(&budgeted_missing_res, base_plan.max_depth)
+            .expect_err(
+                "budgeted autonomous dynamic O1 expansion requires child_orchestrator reservation",
+            );
+        assert!(format!("{err:#}").contains("role_token_reservations.child_orchestrator"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evidence_only_reaudit_indexes_authenticated_dynamic_o1_plan_revision_and_fails_closed(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let repo = temp.path().to_path_buf();
+        let initial_plan_json = json!({
+            "version": 1,
+            "task": "Initial run before dynamic O1 admission",
+            "max_depth": 2,
+            "max_child_assignments": 4,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "task": "Initial module",
+                    "assigned_paths": ["README.md"]
+                }
+            ]
+        })
+        .to_string();
+        let dynamic_id = "o1-replan-r1-1-esc-auth";
+        let dynamic_assignment = OrchestratorAssignment {
+            id: dynamic_id.to_string(),
+            assignment_shape: None,
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: Some(RoleCategory::DelegatingCoordinator),
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from("src/auth.rs")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some("Resolve run-scoped auth escalation".to_string()),
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: Some("Dynamically admitted in revision 1".to_string()),
+            decision_refs: Vec::new(),
+        };
+        let revision = PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-auth".to_string()],
+            added_o1_assignment_ids: vec![dynamic_id.to_string()],
+            added_dependency_edges: vec![(dynamic_id.to_string(), "o1-initial".to_string())],
+            rationale: "Admit auth department".to_string(),
+        };
+        let rev_artifact = PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: revision.clone(),
+            admitted_assignments: vec![dynamic_assignment.clone()],
+        };
+
+        let run_id = RunId::new("reaudit-dynamic-source")?;
+        let binding = CandidateValidationBinding {
+            version: 1,
+            agent_id: dynamic_id.to_string(),
+            primary_head: Some("1".repeat(40)),
+            agent_head: Some("2".repeat(40)),
+            merge_base: Some("1".repeat(40)),
+            diff_oid: "3".repeat(40),
+        };
+        let denial = GateDenial::new(
+            run_id.as_str(),
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            },
+            VerifiedGateContext::new(
+                dynamic_id,
+                GateCheckSource::Auditor,
+                std::iter::empty::<&Path>(),
+            )?,
+        )?;
+        let report: SupervisorFinalReport = serde_json::from_value(json!({
+            "version": 1,
+            "run_id": run_id,
+            "role": "supervisor",
+            "repo": ".",
+            "plan_file": "plan.json",
+            "run_dir": ".",
+            "publishable": false,
+            "success": false,
+            "accepted": false,
+            "rejected": true,
+            "status": "rejected",
+            "run_lifecycle": "finalized",
+            "remaining_risk": "evidence gap on dynamic O1",
+            "next_safe_action": "re-audit",
+            "plan_revisions": [revision],
+            "orchestrator_reports": [{
+                "id": dynamic_id,
+                "role": "child_orchestrator",
+                "accepted": false,
+                "rejected": true,
+                "status": "rejected",
+                "gate_denials": [denial]
+            }],
+            "assignment_traceability": [{
+                "assignment_id": dynamic_id,
+                "depth": 1,
+                "flattened_index": 1,
+                "produced_diff_binding": binding
+            }]
+        }))?;
+
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "dynamic-reaudit-fixture",
+        )?;
+        writer.write_bytes(
+            "assignments/supervisor-plan.json",
+            initial_plan_json.as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md",
+            b"# prompt\n",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md.measurements.json",
+            br#"{"chars":9}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            plan_revision_artifact_relative_path(1)?,
+            &serde_json::to_vec(&rev_artifact)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            &serde_json::to_vec(&report)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+
+        // Authenticated dynamic O1 assignment succeeds for plan construction and source verification.
+        let reaudit = evidence_only_reaudit_plan_from_source(&repo, &run_id, dynamic_id)?;
+        assert_eq!(reaudit.plan.assignments.len(), 1);
+        assert_eq!(reaudit.plan.assignments[0], dynamic_assignment);
+        let operation = reaudit
+            .plan_metadata
+            .evidence_only_reaudit
+            .as_ref()
+            .context("expected evidence_only_reaudit metadata")?;
+        verify_evidence_only_reaudit_source(
+            &repo,
+            operation,
+            &reaudit.plan.assignments[0],
+            reaudit.plan_metadata.task_routing_assessment.as_ref(),
+        )?;
+
+        // Mutating expected dynamic assignment fails closed.
+        let mut tampered = reaudit.plan.assignments[0].clone();
+        tampered.notes = Some("Tampered note".to_string());
+        let err = verify_evidence_only_reaudit_source(
+            &repo,
+            operation,
+            &tampered,
+            reaudit.plan_metadata.task_routing_assessment.as_ref(),
+        )
+        .expect_err("mutating dynamic re-audit assignment must fail closed");
+        assert!(format!("{err:#}").contains("differs from its authenticated source plan"));
+
+        // Unknown dynamic ID fails closed.
+        assert!(
+            evidence_only_reaudit_plan_from_source(&repo, &run_id, "o1-replan-r9-9-ghost").is_err()
+        );
+
+        // Missing assignments/plan-revision-1.json fails closed when report claims plan_revisions.
+        let missing_run_id = RunId::new("reaudit-dynamic-missing-rev")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            missing_run_id.clone(),
+            "dynamic-reaudit-missing-rev",
+        )?;
+        writer.write_bytes(
+            "assignments/supervisor-plan.json",
+            initial_plan_json.as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            &serde_json::to_vec(&report)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+        let missing_err =
+            evidence_only_reaudit_plan_from_source(&repo, &missing_run_id, dynamic_id)
+                .expect_err("missing revision artifact must fail closed");
+        assert!(
+            format!("{missing_err:#}")
+                .contains("authenticated source run dynamic plan revisions failed verification"),
+            "unexpected error: {missing_err:#}"
+        );
         Ok(())
     }
 }

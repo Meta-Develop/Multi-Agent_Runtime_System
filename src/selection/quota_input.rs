@@ -72,7 +72,7 @@ pub fn runtime_pool_states(
             entitlement_capacity_units: capacity,
             entitlement_remaining_units: remaining,
             pool_pressure_basis_points: pool.pool_pressure_basis_points,
-            reset_remaining_basis_points: None,
+            reset_remaining_basis_points: pool.reset_remaining_basis_points,
             observed_consumption_units: pool.observed_consumption_units,
             marginal_cost_microunits: pool.marginal_cost_microunits,
             exhausted: pool.exhausted,

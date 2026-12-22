@@ -299,7 +299,14 @@ fn init_doctor_repo() -> Result<TempDir> {
 
 fn run_doctor(repo_path: &Path, json: bool) -> Result<Output> {
     let mut command = cli_without_machine_global_bindings();
-    command.arg("doctor").arg("--repo").arg(repo_path);
+    // Explicitly opt out of the macOS Option A Lima VM bridge so doctor smoke
+    // tests always exercise the native host diagnostic surface rather than
+    // depending on HOME removal to suppress bridge auto-detection.
+    command
+        .env("MARS_MACOS_NO_VM_BRIDGE", "1")
+        .arg("doctor")
+        .arg("--repo")
+        .arg(repo_path);
     if json {
         command.arg("--json");
     }
@@ -411,6 +418,32 @@ fn doctor_json_reports_the_eleven_rows_in_order() -> Result<()> {
     }
 
     let any_fail = checks.iter().any(|check| check["status"] == "FAIL");
+    #[cfg(target_os = "macos")]
+    {
+        let embedded = &storage["observations"]["macos_route"]["embedded_vm"];
+        assert!(
+            embedded.is_object(),
+            "macOS doctor report must expose optional storage.observations.macos_route.embedded_vm"
+        );
+        for key in [
+            "route_state",
+            "native_arch",
+            "translation",
+            "hv_support",
+            "install_root",
+            "helper_identity",
+            "production_policy",
+            "source_parity",
+            "detail",
+        ] {
+            assert!(
+                embedded[key].is_string(),
+                "embedded_vm.{key} must be a string"
+            );
+        }
+        assert_eq!(checks[0]["status"], "FAIL");
+        assert!(has_failures);
+    }
     assert_eq!(
         has_failures,
         any_fail || report["storage"]["has_failures"] == true
@@ -969,7 +1002,7 @@ fn cli_literal_entrypoint_accepts_machine_global_environment_bindings() -> Resul
 }
 
 #[cfg(unix)]
-const ISSUE33_CLAIMS_V1: &[u8] = include_bytes!("fixtures/issue33/agent-files-claims-v1.json");
+const ISSUE33_CLAIMS_V1: &[u8] = include_bytes!("fixtures/issue33/legacy-claims-v1.json");
 #[cfg(unix)]
 const ISSUE33_CLAIMS_V1_SHA256: &str =
     "58076fb067d6bbc560926628b8930075d0674eae025b945619f0890000995291";

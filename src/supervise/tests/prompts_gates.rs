@@ -1040,6 +1040,7 @@ fn injected_direct_worker_assignment() -> OrchestratorAssignment {
 
 fn injected_direct_worker_report(assignment: &OrchestratorAssignment) -> WorkerReport {
     WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,

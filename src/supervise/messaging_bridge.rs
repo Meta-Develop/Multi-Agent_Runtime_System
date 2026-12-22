@@ -21,7 +21,6 @@ use super::{
     role_authority::RoleCategory as AssignmentRoleCategory, ArtifactRunWriter,
     OrchestratorAssignment, SupervisorPlan, SupervisorPlanMetadata, WorkerAssignment,
 };
-#[cfg(test)]
 use crate::artifacts::state_auth::random_identifier;
 use crate::{
     hierarchy_ledger::{HierarchyLedgerSnapshot, RoleCategory},
@@ -105,8 +104,10 @@ const fn hierarchy_role_category(category: AssignmentRoleCategory) -> RoleCatego
 pub(super) struct SupervisorMessagingSessionFactory {
     artifact_root: SafeRoot,
     store_path: PathBuf,
+    initial_hierarchy: HierarchyLedgerSnapshot,
     hierarchy: HierarchyLedgerSnapshot,
     limits: MessagingLimits,
+    initial_registry: CredentialRegistry,
     registry: CredentialRegistry,
     capabilities: BTreeMap<String, PresentedCredential>,
     persistent: Option<PersistentMessagingBinding>,
@@ -180,8 +181,10 @@ impl SupervisorMessagingSessionFactory {
         Ok(Self {
             artifact_root,
             store_path,
+            initial_hierarchy: hierarchy.clone(),
             hierarchy: hierarchy.clone(),
             limits,
+            initial_registry: registry.clone(),
             registry,
             capabilities,
             persistent: None,
@@ -235,8 +238,10 @@ impl SupervisorMessagingSessionFactory {
         Ok(Self {
             artifact_root,
             store_path,
+            initial_hierarchy: hierarchy.clone(),
             hierarchy: hierarchy.clone(),
             limits,
+            initial_registry: registry.clone(),
             registry,
             capabilities,
             persistent: Some(binding),
@@ -290,7 +295,19 @@ impl SupervisorMessagingSessionFactory {
 
     fn open_authenticated_broker(&self) -> Result<MessagingBroker> {
         self.verify_run_and_binding()?;
-        let broker = if self.persistent.is_some() {
+        let has_dynamic_extensions =
+            self.hierarchy.effective_categories != self.initial_hierarchy.effective_categories;
+        let broker = if has_dynamic_extensions {
+            MessagingBroker::open_with_dynamic_extensions(
+                &self.store_path,
+                self.initial_registry.clone(),
+                self.registry.clone(),
+                &self.initial_hierarchy,
+                &self.hierarchy,
+                self.limits.clone(),
+            )
+            .context("failed to open dynamically extended supervisor messaging broker")?
+        } else if self.persistent.is_some() {
             MessagingBroker::open(
                 &self.store_path,
                 self.registry.clone(),
@@ -314,6 +331,139 @@ impl SupervisorMessagingSessionFactory {
             binding.verify()?;
         }
         Ok(broker)
+    }
+
+    fn replay_persisted_dynamic_extensions(&mut self) -> Result<()> {
+        let Some(binding) = self.persistent.as_ref() else {
+            return Ok(());
+        };
+        let extensions = MessagingBroker::inspect_authority_extensions(
+            &self.store_path,
+            self.initial_registry.clone(),
+            &self.initial_hierarchy,
+            self.limits.clone(),
+        )
+        .context("failed to inspect persisted dynamic messaging authority extensions")?;
+        for (revision, added_identities) in extensions {
+            for (agent_id, role_category) in added_identities {
+                let secret = binding
+                    .dynamic_credential_for(revision, &agent_id)
+                    .with_context(|| {
+                        format!(
+                            "failed to re-derive dynamic supervisor messaging credential for {agent_id:?} (revision {revision})"
+                        )
+                    })?;
+                let capability = self
+                    .registry
+                    .register(agent_id.clone(), secret)
+                    .with_context(|| {
+                        format!(
+                            "failed to register recovered dynamic messaging identity {agent_id:?}"
+                        )
+                    })?;
+                self.hierarchy
+                    .effective_categories
+                    .insert(agent_id.clone(), role_category);
+                self.capabilities.insert(agent_id, capability);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns how many additional identities can still be registered in this
+    /// session before hitting `limits.max_credentials` or `MAX_AUTHORITY_IDENTITIES`.
+    pub(super) fn remaining_credential_capacity(&self) -> usize {
+        let ceiling = self
+            .limits
+            .max_credentials
+            .min(crate::messaging::MAX_CREDENTIALS_HARD_LIMIT)
+            .min(crate::messaging::MAX_AUTHORITY_IDENTITIES);
+        let used = self
+            .registry
+            .len()
+            .max(self.hierarchy.effective_categories.len());
+        ceiling.saturating_sub(used)
+    }
+
+    fn admit_dynamic_o1_assignments(
+        &mut self,
+        revision: u32,
+        added_assignments: &[OrchestratorAssignment],
+    ) -> Result<()> {
+        if revision == 0 || added_assignments.is_empty() {
+            bail!("dynamic supervisor messaging admission requires revision >= 1 and non-empty assignments");
+        }
+        let mut added_identities = BTreeMap::new();
+        for assignment in added_assignments {
+            let identity = LaunchedMessagingIdentity::from_orchestrator(assignment);
+            if self
+                .hierarchy
+                .effective_categories
+                .contains_key(&identity.agent_id)
+                || added_identities
+                    .insert(identity.agent_id.clone(), identity.role_category)
+                    .is_some()
+            {
+                bail!(
+                    "dynamic supervisor messaging admission encountered duplicate identity {:?}",
+                    identity.agent_id
+                );
+            }
+            for worker in &assignment.worker_assignments {
+                let worker_identity = LaunchedMessagingIdentity::from_worker(worker);
+                if self
+                    .hierarchy
+                    .effective_categories
+                    .contains_key(&worker_identity.agent_id)
+                    || added_identities
+                        .insert(
+                            worker_identity.agent_id.clone(),
+                            worker_identity.role_category,
+                        )
+                        .is_some()
+                {
+                    bail!(
+                        "dynamic supervisor messaging admission encountered duplicate worker identity {:?}",
+                        worker_identity.agent_id
+                    );
+                }
+            }
+        }
+        let mut added_credentials = Vec::with_capacity(added_identities.len());
+        for agent_id in added_identities.keys() {
+            let secret = if let Some(binding) = &self.persistent {
+                binding.dynamic_credential_for(revision, agent_id)?
+            } else {
+                random_identifier()
+                    .context("failed to generate dynamic supervisor messaging credential")?
+            };
+            added_credentials.push((agent_id.clone(), secret));
+        }
+        let mut staged_registry = self.registry.clone();
+        for (agent_id, secret) in &added_credentials {
+            staged_registry
+                .register(agent_id.clone(), secret.clone())
+                .with_context(|| {
+                    format!(
+                        "failed to stage dynamic supervisor messaging credential for {agent_id:?}"
+                    )
+                })?;
+        }
+        let mut broker = self.open_existing_broker()?;
+        let presented = broker
+            .extend_authority(revision, added_identities.clone(), added_credentials)
+            .context("failed to persist dynamic supervisor messaging authority extension")?;
+        drop(broker);
+        self.registry = staged_registry;
+        for (agent_id, role_category) in added_identities {
+            self.hierarchy
+                .effective_categories
+                .insert(agent_id, role_category);
+        }
+        for (agent_id, capability) in presented {
+            self.capabilities.insert(agent_id, capability);
+        }
+        Ok(())
     }
 
     /// Opens the run's authenticated broker, creating its durable journal on first use.
@@ -512,6 +662,7 @@ pub(super) fn initialize_supervisor_messaging_session(
         }
         factory.fresh_worker_request_parents = Mutex::new(Some(parents));
     } else {
+        factory.replay_persisted_dynamic_extensions()?;
         drop(
             factory
                 .open_existing_broker()
@@ -521,6 +672,22 @@ pub(super) fn initialize_supervisor_messaging_session(
 
     sessions.insert(run_directory, factory);
     Ok(())
+}
+
+fn recover_persistent_supervisor_messaging_factory(
+    run_directory: &Path,
+) -> Result<SupervisorMessagingSessionFactory> {
+    let binding = PersistentMessagingBinding::open(run_directory)
+        .context("failed to authenticate supervisor messaging session descriptor")?;
+    let mut factory =
+        SupervisorMessagingSessionFactory::from_persistent_binding(run_directory, binding)?;
+    factory.replay_persisted_dynamic_extensions()?;
+    drop(
+        factory
+            .open_existing_broker()
+            .context("failed to recover durable supervisor messaging journal")?,
+    );
+    Ok(factory)
 }
 
 /// Authenticates and replays an existing durable session, retaining legacy credential refusals.
@@ -540,15 +707,7 @@ pub(super) fn recover_supervisor_messaging_session(run_directory: &Path) -> Resu
     }
 
     if has_descriptor {
-        let binding = PersistentMessagingBinding::open(run_directory)
-            .context("failed to authenticate supervisor messaging session descriptor")?;
-        let factory =
-            SupervisorMessagingSessionFactory::from_persistent_binding(run_directory, binding)?;
-        drop(
-            factory
-                .open_existing_broker()
-                .context("failed to recover durable supervisor messaging journal")?,
-        );
+        let factory = recover_persistent_supervisor_messaging_factory(run_directory)?;
         sessions.insert(run_directory.to_path_buf(), factory);
         return Ok(());
     }
@@ -581,6 +740,25 @@ pub(super) fn forget_supervisor_messaging_session_for_test(run_directory: &Path)
     Ok(())
 }
 
+/// Drops any cached process-local session for `run_directory`, performs a fresh
+/// cold recovery from disk, and runs `operation` against the recovered factory
+/// without relying on the global cache to retain an already-finalized run while
+/// concurrent tests call `initialize_supervisor_messaging_session`.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn with_cold_recovered_supervisor_messaging_session_for_test<T>(
+    run_directory: &Path,
+    operation: impl FnOnce(&SupervisorMessagingSessionFactory) -> Result<T>,
+) -> Result<T> {
+    {
+        let mut sessions = run_sessions()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+        sessions.remove(run_directory);
+    }
+    let factory = recover_persistent_supervisor_messaging_factory(run_directory)?;
+    operation(&factory)
+}
+
 #[cfg(test)]
 pub(super) fn legacy_initialize_supervisor_messaging_session_for_test(
     writer: &mut ArtifactRunWriter,
@@ -608,6 +786,49 @@ pub(super) fn legacy_initialize_supervisor_messaging_session_for_test(
         .context("legacy supervisor messaging pre-launch journal creation failed")?;
     sessions.insert(run_directory, factory);
     Ok(())
+}
+
+/// Returns the remaining messaging credential capacity for `run_directory`,
+/// recovering a persisted session if present. Returns `Ok(None)` when no
+/// messaging session has been initialized for `run_directory`.
+pub(super) fn remaining_messaging_credential_capacity(
+    run_directory: &Path,
+) -> Result<Option<usize>> {
+    {
+        let sessions = run_sessions()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+        if let Some(factory) = sessions.get(run_directory) {
+            return Ok(Some(factory.remaining_credential_capacity()));
+        }
+    }
+    if !authenticated_descriptor_present(run_directory)? {
+        return Ok(None);
+    }
+    recover_supervisor_messaging_session(run_directory)?;
+    let sessions = run_sessions()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+    Ok(sessions
+        .get(run_directory)
+        .map(SupervisorMessagingSessionFactory::remaining_credential_capacity))
+}
+
+/// Durably admits newly synthesized O1 assignments from an O2 [`PlanRevision`]
+/// into the run's authenticated messaging session and HMAC-chained journal.
+pub(super) fn admit_dynamic_o1_messaging_identities(
+    run_directory: &Path,
+    revision: u32,
+    added_assignments: &[OrchestratorAssignment],
+) -> Result<()> {
+    recover_supervisor_messaging_session(run_directory)?;
+    let mut sessions = run_sessions()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+    let factory = sessions
+        .get_mut(run_directory)
+        .context("supervisor messaging session is not initialized")?;
+    factory.admit_dynamic_o1_assignments(revision, added_assignments)
 }
 
 pub(super) fn with_supervisor_messaging_session<T>(
@@ -1260,6 +1481,42 @@ mod tests {
             )?;
             assert!(symlink_store.open_or_create().is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remaining_credential_capacity_decrements_with_dynamic_o1_admissions() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let initial_hierarchy = hierarchy();
+        let initial_identities = launched_identities();
+        let mut factory = SupervisorMessagingSessionFactory::new(
+            temporary.path(),
+            &initial_hierarchy,
+            &initial_identities,
+        )?;
+        let initial_remaining = factory.remaining_credential_capacity();
+        assert_eq!(
+            initial_remaining,
+            MessagingLimits::default().max_credentials.saturating_sub(
+                initial_hierarchy
+                    .effective_categories
+                    .len()
+                    .max(initial_identities.len())
+            )
+        );
+        drop(factory.open_or_create()?);
+
+        let dynamic: OrchestratorAssignment = serde_json::from_value(json!({
+            "id": "o1-replan-r1-1-cap",
+            "phase": "execution",
+            "task": "Check messaging credential capacity",
+            "assigned_paths": ["src/cap.rs"]
+        }))?;
+        factory.admit_dynamic_o1_assignments(1, &[dynamic])?;
+        assert_eq!(
+            factory.remaining_credential_capacity(),
+            initial_remaining - 1
+        );
         Ok(())
     }
 }

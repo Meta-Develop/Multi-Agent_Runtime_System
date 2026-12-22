@@ -22,6 +22,17 @@ pub(crate) use identity::effort_matches_request;
 pub use identity::{IdentityBasis, RuntimeIdentityObservation};
 pub(crate) mod vibe;
 
+/// Operator-supplied executable and vendor-closure pins for the managed Gemini bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub(crate) struct GeminiBootstrapPins {
+    pub(crate) node: PathBuf,
+    pub(crate) node_resolved: PathBuf,
+    pub(crate) node_sha256: String,
+    pub(crate) gemini: PathBuf,
+    pub(crate) vendor_root: String,
+}
+
 /// Exact owned bootstrap selection. This is not a capability or identity claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", test))]
@@ -29,32 +40,190 @@ pub(crate) struct GeminiBootstrapDescriptor;
 
 #[cfg(any(target_os = "linux", test))]
 impl GeminiBootstrapDescriptor {
-    #[cfg(target_os = "linux")]
-    pub(crate) const NODE: &str =
-        "/nix/store/6x6v11xjf0psckgqmyhfyhw9bdma0rn6-nodejs-22.22.2/bin/node";
-    #[cfg(target_os = "linux")]
-    pub(crate) const NODE_RESOLVED: &str =
-        "/nix/store/vs03s8q30qg698zzpbszk08j4shb0gsl-nodejs-slim-22.22.2/bin/node";
-    #[cfg(target_os = "linux")]
-    pub(crate) const NODE_SHA256: &str =
-        "ee614b3f5d9fb5aa59845aa18fb620e5b259a3cd907353b4fd43d904a76c5191";
+    pub(crate) const DEFAULT_VENDOR_ROOT: &str =
+        "/nix/store/00000000000000000000000000000000-gemini-cli-0.41.2/share/gemini-cli";
+    #[cfg(test)]
     pub(crate) const GEMINI: &str =
-        "/nix/store/xxd1smzi0a54ldwpc3l8d4v7k2bgjcpl-gemini-cli-0.41.2/bin/gemini";
+        "/nix/store/00000000000000000000000000000000-gemini-cli-0.41.2/bin/gemini";
     pub(crate) const BOOTSTRAP: &str = include_str!("gemini_managed_bootstrap.mjs");
     pub(crate) const WIRE: &str = include_str!("gemini_code_assist_wire.mjs");
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn select(config: &RuntimeAdapterConfig, program: &Path) -> Result<Self> {
+    fn require_absolute_env_path(name: &str) -> Result<PathBuf> {
+        let value = env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .with_context(|| {
+                format!(
+                    "Gemini managed bootstrap requires explicit operator pin environment variable {name}"
+                )
+            })?;
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            bail!("{name} must be an absolute path");
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn require_nix_store_path(name: &str, path: &Path) -> Result<()> {
+        use std::path::Component;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+            || !path.starts_with("/nix/store")
+            || path == Path::new("/nix/store")
+        {
+            bail!(
+                "{name} must be a canonical immutable path under /nix/store (the read-only store exposed to the confined Gemini bridge)"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_pins() -> Result<GeminiBootstrapPins> {
+        let node = Self::require_absolute_env_path("MARS_GEMINI_PINNED_NODE")?;
+        let node_resolved = match env::var_os("MARS_GEMINI_PINNED_NODE_RESOLVED") {
+            Some(value) if !value.is_empty() => {
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    bail!("MARS_GEMINI_PINNED_NODE_RESOLVED must be an absolute path");
+                }
+                path
+            }
+            _ => node.clone(),
+        };
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_NODE_RESOLVED", &node_resolved)?;
+        let node_sha256 = env::var("MARS_GEMINI_PINNED_NODE_SHA256")
+            .ok()
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .context(
+                "Gemini managed bootstrap requires 64-lowercase-hex MARS_GEMINI_PINNED_NODE_SHA256",
+            )?;
+        let gemini = Self::require_absolute_env_path("MARS_GEMINI_PINNED_BIN")?;
+        let vendor_root_path = Self::require_absolute_env_path("MARS_GEMINI_PINNED_VENDOR_ROOT")?;
+        Self::require_nix_store_path("MARS_GEMINI_PINNED_VENDOR_ROOT", &vendor_root_path)?;
+        let vendor_root = vendor_root_path
+            .to_str()
+            .context("Gemini pinned vendor root must be valid UTF-8")?
+            .to_owned();
+        Ok(GeminiBootstrapPins {
+            node,
+            node_resolved,
+            node_sha256,
+            gemini,
+            vendor_root,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn require_immutable_nix_store_entry(name: &str, path: &Path, expect_dir: bool) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        Self::require_nix_store_path(name, path)?;
+        let metadata = std::fs::symlink_metadata(path)
+            .with_context(|| format!("failed to inspect {name} {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("{name} must not be a symlink: {}", path.display());
+        }
+        if expect_dir {
+            if !metadata.is_dir() {
+                bail!(
+                    "{name} must be a directory under /nix/store: {}",
+                    path.display()
+                );
+            }
+        } else if !metadata.is_file() {
+            bail!(
+                "{name} must be a regular file under /nix/store: {}",
+                path.display()
+            );
+        }
+        if metadata.uid() != 0 || metadata.permissions().mode() & 0o222 != 0 {
+            bail!(
+                "{name} must be root-owned and read-only (non-writable) under /nix/store: {}",
+                path.display()
+            );
+        }
+        let store_root = Path::new("/nix/store");
+        for ancestor in path.ancestors().skip(1) {
+            let meta = std::fs::symlink_metadata(ancestor).with_context(|| {
+                format!("failed to inspect {name} ancestor {}", ancestor.display())
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != 0 {
+                bail!(
+                    "{name} ancestor must be a root-owned non-symlink directory: {}",
+                    ancestor.display()
+                );
+            }
+            let mode = meta.permissions().mode();
+            if ancestor != store_root && ancestor.starts_with(store_root) {
+                if mode & 0o222 != 0 {
+                    bail!(
+                        "{name} store ancestor must be read-only (non-writable): {}",
+                        ancestor.display()
+                    );
+                }
+            } else {
+                let root_sticky = mode & 0o1000 != 0;
+                if mode & 0o022 != 0 && !root_sticky {
+                    bail!(
+                        "{name} ancestor must not be group/world-writable: {}",
+                        ancestor.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn select(
+        config: &RuntimeAdapterConfig,
+        program: &Path,
+    ) -> Result<GeminiBootstrapPins> {
+        let pins = Self::resolve_pins()?;
         let mut expected = RuntimeAdapterConfig::defaults_for(AdapterId::GeminiCli);
         expected.binary = config.binary.clone();
         if config != &expected
-            || std::fs::canonicalize(program)? != std::fs::canonicalize(Self::GEMINI)?
+            || std::fs::canonicalize(program)? != std::fs::canonicalize(&pins.gemini)?
         {
             bail!(
                 "Gemini managed bootstrap requires the exact pinned executable and default adapter arguments"
             );
         }
-        Ok(Self)
+        let canonical_node = std::fs::canonicalize(&pins.node)?;
+        if canonical_node.as_os_str() != pins.node_resolved.as_os_str()
+            || std::fs::canonicalize(&pins.node_resolved)?.as_os_str()
+                != pins.node_resolved.as_os_str()
+        {
+            bail!("Gemini pinned Node entry changed target");
+        }
+        Self::require_immutable_nix_store_entry(
+            "MARS_GEMINI_PINNED_NODE_RESOLVED",
+            &canonical_node,
+            false,
+        )?;
+        let canonical_vendor = std::fs::canonicalize(&pins.vendor_root)
+            .context("failed to canonicalize Gemini pinned vendor root")?;
+        let canonical_vendor_str = canonical_vendor
+            .to_str()
+            .context("Gemini pinned vendor root must be valid UTF-8")?;
+        if canonical_vendor_str != pins.vendor_root {
+            bail!(
+                "Gemini pinned vendor root must use its exact canonical path spelling under /nix/store"
+            );
+        }
+        Self::require_immutable_nix_store_entry(
+            "MARS_GEMINI_PINNED_VENDOR_ROOT",
+            &canonical_vendor,
+            true,
+        )?;
+        Ok(GeminiBootstrapPins {
+            node_resolved: canonical_node,
+            vendor_root: canonical_vendor_str.to_owned(),
+            ..pins
+        })
     }
 }
 

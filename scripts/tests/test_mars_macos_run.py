@@ -14,7 +14,7 @@ except ImportError:  # pragma: no cover
     fcntl = None
 
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'mars-macos-run.py'
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / 'macos' / 'mars-macos-run.py'
 SPEC = importlib.util.spec_from_file_location('mars_macos_run', SCRIPT_PATH)
 MOD = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None

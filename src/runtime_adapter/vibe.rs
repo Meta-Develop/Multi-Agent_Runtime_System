@@ -23,6 +23,257 @@ const MAX_FINAL_TEXT_BYTES: usize = 256 * 1024;
 const MAX_MODEL_ID_LEN: usize = 256;
 /// Maximum accepted length of the export `outcome` string.
 const MAX_OUTCOME_BYTES: usize = 64;
+/// Maximum accepted size of Vibe's local `model_catalog_cache.json` (4 MiB).
+const MAX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum accepted number of models in a single Vibe catalog snapshot.
+const MAX_MODEL_CATALOG_MODELS: usize = 512;
+
+/// One model entry scanned from Vibe's local `model_catalog_cache.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VibeCatalogModel {
+    pub id: String,
+    pub publisher: Option<String>,
+    pub max_context_length: Option<u64>,
+    pub supported_efforts: Vec<String>,
+}
+
+/// Immutable snapshot of one bounded Vibe model catalog cache observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VibeAdvertisedCatalogObservation {
+    models: Vec<VibeCatalogModel>,
+    stored_at_timestamp: Option<i64>,
+    source_sha256: String,
+    observed_at_unix_millis: u64,
+}
+
+impl VibeAdvertisedCatalogObservation {
+    pub fn models(&self) -> &[VibeCatalogModel] {
+        &self.models
+    }
+
+    #[cfg(test)]
+    pub fn slugs(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|model| model.id.as_str())
+    }
+
+    pub const fn stored_at_timestamp(&self) -> Option<i64> {
+        self.stored_at_timestamp
+    }
+
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    pub const fn observed_at_unix_millis(&self) -> u64 {
+        self.observed_at_unix_millis
+    }
+}
+
+fn is_known_reasoning_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+/// Parse Vibe's bounded `model_catalog_cache.json` payload without exposing
+/// opaque account cache keys or auth metadata.
+pub fn parse_vibe_model_catalog_cache(
+    bytes: &[u8],
+    observed_at_unix_millis: u64,
+) -> Result<VibeAdvertisedCatalogObservation> {
+    if observed_at_unix_millis == 0 {
+        bail!("Vibe model catalog observation requires a non-zero timestamp");
+    }
+    if bytes.is_empty() {
+        bail!("Vibe model catalog cache is empty");
+    }
+    if bytes.len() > MAX_MODEL_CATALOG_BYTES {
+        bail!(
+            "Vibe model catalog cache exceeds {MAX_MODEL_CATALOG_BYTES} bytes: {} bytes",
+            bytes.len()
+        );
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(bytes).context("parse Vibe model_catalog_cache.json")?;
+    let map = root
+        .as_object()
+        .context("Vibe model_catalog_cache.json root must be a JSON object")?;
+
+    // Select the newest cached account catalog deterministically without
+    // surfacing any opaque OIDC/account key string in errors or outputs.
+    let mut selected_entry: Option<(Option<i64>, &str, &Vec<serde_json::Value>)> = None;
+    for (key, value) in map {
+        let Some(entry) = value.as_object() else {
+            continue;
+        };
+        let Some(raw_models) = entry
+            .get("payload")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|payload| payload.get("models"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        let stored_at = entry
+            .get("stored_at_timestamp")
+            .and_then(serde_json::Value::as_i64);
+        let replace = match &selected_entry {
+            None => true,
+            Some((best_ts, best_key, _)) => {
+                (stored_at.unwrap_or(i64::MIN), key.as_str())
+                    > (best_ts.unwrap_or(i64::MIN), *best_key)
+            }
+        };
+        if replace {
+            selected_entry = Some((stored_at, key.as_str(), raw_models));
+        }
+    }
+
+    let Some((stored_at_timestamp, _, raw_models)) = selected_entry else {
+        bail!("Vibe model_catalog_cache.json contains no payload.models array");
+    };
+    if raw_models.is_empty() {
+        bail!("Vibe model_catalog_cache.json payload.models is empty");
+    }
+    if raw_models.len() > MAX_MODEL_CATALOG_MODELS {
+        bail!(
+            "Vibe model_catalog_cache.json exceeds {MAX_MODEL_CATALOG_MODELS} models: {}",
+            raw_models.len()
+        );
+    }
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut models = Vec::with_capacity(raw_models.len());
+    for raw_model in raw_models {
+        let object = raw_model
+            .as_object()
+            .context("Vibe model catalog entry must be a JSON object")?;
+        let raw_id = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("Vibe model catalog entry is missing string id")?;
+        let id = validate_model(Some(raw_id))?.to_string();
+        if !seen_ids.insert(id.clone()) {
+            bail!("Vibe model catalog cache repeats model id '{id}'");
+        }
+        let publisher = object
+            .get("publisher")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.len() <= 64)
+            .map(str::to_string);
+        let max_context_length = object
+            .get("max_context_length")
+            .and_then(serde_json::Value::as_u64);
+        let mut supported_efforts = Vec::new();
+        if let Some(raw_efforts) = object
+            .get("parameters")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|params| params.get("reasoning"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in raw_efforts {
+                if let Some(raw_effort) = item.as_str() {
+                    let normalized = raw_effort.trim().to_ascii_lowercase();
+                    if is_known_reasoning_effort(&normalized)
+                        && !supported_efforts.contains(&normalized)
+                    {
+                        supported_efforts.push(normalized);
+                    }
+                }
+            }
+        }
+        models.push(VibeCatalogModel {
+            id,
+            publisher,
+            max_context_length,
+            supported_efforts,
+        });
+    }
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(VibeAdvertisedCatalogObservation {
+        models,
+        stored_at_timestamp,
+        source_sha256: crate::artifacts::state_auth::sha256_hex(bytes),
+        observed_at_unix_millis,
+    })
+}
+
+/// Resolve the local Vibe home directory (`VIBE_HOME`, else `$HOME/.vibe`).
+#[cfg_attr(test, allow(dead_code))]
+pub fn resolve_vibe_home() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("VIBE_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".vibe"))
+}
+
+/// Read and parse `$VIBE_HOME/model_catalog_cache.json` via bounded no-follow I/O.
+///
+/// Returns `Ok(None)` when the cache file is absent; fails closed on symlinks,
+/// non-regular files, oversized payloads, or malformed catalog JSON.
+pub fn discover_vibe_model_catalog_from_home(
+    vibe_home: &Path,
+    observed_at_unix_millis: u64,
+) -> Result<Option<VibeAdvertisedCatalogObservation>> {
+    use std::io::Read;
+
+    let path = vibe_home.join("model_catalog_cache.json");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to inspect Vibe model catalog cache {}",
+                    path.display()
+                )
+            });
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!(
+            "Vibe model catalog cache {} must be a regular non-symlink file",
+            path.display()
+        );
+    }
+    if metadata.len() as usize > MAX_MODEL_CATALOG_BYTES {
+        bail!(
+            "Vibe model catalog cache {} exceeds {MAX_MODEL_CATALOG_BYTES} bytes",
+            path.display()
+        );
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(&path)
+        .with_context(|| format!("failed to open Vibe model catalog cache {}", path.display()))?;
+    let opened_meta = file.metadata().with_context(|| {
+        format!(
+            "failed to stat opened Vibe model catalog cache {}",
+            path.display()
+        )
+    })?;
+    if !opened_meta.is_file() {
+        bail!(
+            "Vibe model catalog cache {} is not a regular file",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_MODEL_CATALOG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read Vibe model catalog cache {}", path.display()))?;
+    parse_vibe_model_catalog_cache(&bytes, observed_at_unix_millis).map(Some)
+}
 
 /// Tools explicitly permitted during read-only Vibe runs.
 pub(crate) const VIBE_READ_ONLY_TOOLS: [&str; 1] = ["read_file"];

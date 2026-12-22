@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
-    "desktop_supply_chain", Path(__file__).resolve().parents[1] / "check_desktop_supply_chain.py"
+    "desktop_supply_chain", Path(__file__).resolve().parents[1] / "ci" / "check_desktop_supply_chain.py"
 )
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
@@ -128,7 +128,7 @@ class DesktopSupplyChainTests(unittest.TestCase):
             results = [subprocess.CompletedProcess([], 0, json.dumps(report))]
             results += [subprocess.CompletedProcess([], 0)] * 2
             with (
-                patch.object(MODULE, "__file__", str(root / "scripts/check_desktop_supply_chain.py")),
+                patch.object(MODULE, "__file__", str(root / "scripts/ci/check_desktop_supply_chain.py")),
                 patch.object(MODULE.sys, "argv", ["check_desktop_supply_chain.py"]),
                 patch.object(MODULE.subprocess, "run", side_effect=results) as run,
             ):

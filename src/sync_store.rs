@@ -934,6 +934,18 @@ impl RepositoryStateRoot {
         Ok(bound)
     }
 
+    pub(crate) fn try_lock_nonblocking_create(&self) -> Result<RepositoryStateLock> {
+        self.verify_context()?;
+        let lock = KernelStateLock::try_acquire_exclusive_direct(&self.root, self.lock_file)?;
+        let bound = RepositoryStateLock {
+            root_identity: self.root.identity().clone(),
+            state_file: self.state_file,
+            _lock: BoundStateLock::from_lock(&self.root, lock)?,
+        };
+        self.verify_lock(&bound)?;
+        Ok(bound)
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn read(
@@ -1704,6 +1716,26 @@ impl SyncStore {
         };
         let store = Self { remote, ..store };
         Ok(store)
+    }
+
+    /// Opens an existing durable claims store without running initialization
+    /// or acquiring any blocking lock. Callers must acquire a non-blocking
+    /// lock (such as [`Self::try_lock_authenticated_snapshot`]) before reading
+    /// or authenticating state.
+    pub(crate) fn open_existing_without_init(repo_path: impl AsRef<Path>) -> Result<Self> {
+        let repo = crate::git_repository::discover(repo_path.as_ref()).with_context(|| {
+            format!(
+                "failed to discover repository from {}",
+                repo_path.as_ref().display()
+            )
+        })?;
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let state = RepositoryStateRoot::open_existing(&repo, "claims.json", "claims.lock")?;
+        Ok(Self {
+            repo_path,
+            state,
+            remote: None,
+        })
     }
 
     #[cfg(test)]
@@ -3044,6 +3076,119 @@ impl SyncStore {
         })
     }
 
+    /// Non-blocking variant of [`Self::lock_authenticated_snapshot`] for GC
+    /// recovery and destructive boundaries that already hold the
+    /// managed-worktree registry lock, preventing lock-order inversion with
+    /// callers that lock claims before the registry.
+    ///
+    /// - If `claims.lock` exists, acquires it non-blockingly and reads the
+    ///   authenticated claims snapshot.
+    /// - If `claims.lock` is missing while authenticated (`claims/`) or legacy
+    ///   (`claims.json`) claims state exists on disk, fails closed.
+    /// - If no claims state exists at all, creates and holds `claims.lock`
+    ///   non-blockingly (`LOCK_EX | LOCK_NB`), re-verifies under the held lock
+    ///   that no claims state appeared concurrently (reading it if authenticated
+    ///   state did appear), and returns the held `LockedClaimsSnapshot` so no
+    ///   concurrent first writer can acquire a claim before quarantine.
+    pub(crate) fn try_lock_authenticated_snapshot_or_absent_guard(
+        &self,
+    ) -> Result<LockedClaimsSnapshot> {
+        let lock = match self.state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockBusy) => {
+                bail!(
+                    "durable claims lock is busy; deferring recovery to avoid lock-order inversion"
+                );
+            }
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                let auth_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?;
+                let legacy_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(self.state.state_file)?;
+                if auth_exists || legacy_exists {
+                    bail!(
+                        "claims state exists while claims.lock is missing; refusing unsafe recovery"
+                    );
+                }
+                self.state.try_lock_nonblocking_create()?
+            }
+            Err(ExistingClaimRevalidationError::StateUnavailable { source }) => {
+                return Err(source)
+                    .context("failed to acquire non-blocking claims lock during recovery");
+            }
+            Err(other) => {
+                bail!("failed to acquire non-blocking claims lock during recovery: {other:?}");
+            }
+        };
+        let claims = finish_with_lock_verification(
+            (|| {
+                let auth_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?;
+                let legacy_exists = self
+                    .state
+                    .root()
+                    .direct_child_exists(self.state.state_file)?;
+                if auth_exists {
+                    let store = self.open_authenticated_store(&lock)?;
+                    let coordinator = coordinator_from_authenticated(&store.current().value)?;
+                    coordinator.snapshot().map_err(Into::into)
+                } else if legacy_exists {
+                    bail!(
+                        "legacy claims state appeared before claims initialization; refusing unsafe recovery"
+                    );
+                } else {
+                    Ok(Vec::new())
+                }
+            })(),
+            self.state.verify(&lock),
+        )?;
+        Ok(LockedClaimsSnapshot {
+            state: self.state.clone(),
+            lock,
+            claims,
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn try_lock_authenticated_snapshot(&self) -> Result<LockedClaimsSnapshot> {
+        let lock = match self.state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockBusy) => {
+                bail!("durable claims lock is busy; deferring run-retirement recovery to avoid lock-order inversion");
+            }
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                bail!("durable claims lock is missing during run-retirement recovery");
+            }
+            Err(ExistingClaimRevalidationError::StateUnavailable { source }) => {
+                return Err(source)
+                    .context("failed to acquire non-blocking claims lock during recovery");
+            }
+            Err(other) => {
+                bail!("failed to acquire non-blocking claims lock during recovery: {other:?}");
+            }
+        };
+        let claims = finish_with_lock_verification(
+            (|| {
+                let store = self.open_authenticated_store(&lock)?;
+                let coordinator = coordinator_from_authenticated(&store.current().value)?;
+                coordinator.snapshot().map_err(Into::into)
+            })(),
+            self.state.verify(&lock),
+        )?;
+        Ok(LockedClaimsSnapshot {
+            state: self.state.clone(),
+            lock,
+            claims,
+        })
+    }
+
     fn with_locked_update<T>(
         &self,
         operation: impl FnOnce(
@@ -3939,7 +4084,7 @@ mod tests {
 
     #[cfg(unix)]
     const ISSUE33_CLAIMS_V1: &[u8] =
-        include_bytes!("../tests/fixtures/issue33/agent-files-claims-v1.json");
+        include_bytes!("../tests/fixtures/issue33/legacy-claims-v1.json");
     #[cfg(unix)]
     const ISSUE33_CLAIMS_V1_SHA256: &str =
         "58076fb067d6bbc560926628b8930075d0674eae025b945619f0890000995291";

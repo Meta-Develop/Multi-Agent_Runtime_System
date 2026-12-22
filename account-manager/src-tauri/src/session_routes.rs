@@ -1102,7 +1102,7 @@ print(json.dumps(body))
                 "/usr/bin/python3",
                 "-I",
                 "-c",
-                include_str!("../../../scripts/workbench-wsl.py")
+                include_str!("../../../scripts/workbench/workbench-wsl.py")
             ]
         );
         assert_eq!(

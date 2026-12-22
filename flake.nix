@@ -22,7 +22,7 @@
 
       forEachSystem = lib.genAttrs systems;
       supplyChainPins =
-        builtins.fromTOML (builtins.readFile ./scripts/supply_chain_pins.toml);
+        builtins.fromTOML (builtins.readFile ./scripts/ci/supply_chain_pins.toml);
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
 
       # The package fileset has no `.git`, so identity comes from the flake.
@@ -59,7 +59,6 @@
         root = ./.;
         fileset = lib.fileset.unions [
           ./.cargo
-          ./assets
           ./benches
           ./build.rs
           ./Cargo.lock
@@ -69,6 +68,19 @@
           ./rust-toolchain.toml
           ./src
           camHeadlessLibSrc
+        ];
+      };
+
+      # Separate fileset for the Linux guest VM image derivation (`packaging/`)
+      # so the existing `mars` package fileset and Darwin package evaluation
+      # stay completely independent of VM image and Xcode assets.
+      darwinVmImageSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./packaging
+          ./flake.nix
+          ./flake.lock
+          ./Cargo.lock
         ];
       };
 
@@ -327,9 +339,12 @@
     in
     {
       packages = forEachSystem (system:
-        let pkgs = pkgsFor system;
-        in rec {
+        let
+          pkgs = pkgsFor system;
           mars = marsPackageFor system;
+        in
+        {
+          inherit mars;
           default = mars;
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           runtime-test-helpers = pkgs.runCommand "mars-runtime-test-helpers" { } ''
@@ -340,6 +355,13 @@
             ln -s ${pkgs.coreutils}/bin/stat "$out/bin/stat"
             ln -s ${lib.getBin pkgs.util-linux}/bin/findmnt "$out/bin/findmnt"
           '';
+          darwin-vm-image = import ./packaging/darwin-vm/image.nix {
+            inherit pkgs lib marsSourceIdentity;
+            marsPackage = mars;
+            imageSrc = darwinVmImageSrc;
+            flakeLockPath = ./flake.lock;
+            cargoLockPath = ./Cargo.lock;
+          };
         });
 
       apps = forEachSystem (system: rec {
@@ -359,7 +381,7 @@
           pkgs = pkgsFor system;
           rustToolchain = rustToolchainFor pkgs;
 
-          # Hashes are for the pin versions in scripts/supply_chain_pins.toml.
+          # Hashes are for the pin versions in scripts/ci/supply_chain_pins.toml.
           # Refresh both hashes when those versions change.
           cargo-audit = pkgs.rustPlatform.buildRustPackage {
             pname = "cargo-audit";

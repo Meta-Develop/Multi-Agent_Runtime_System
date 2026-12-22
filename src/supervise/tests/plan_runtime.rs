@@ -179,7 +179,7 @@ fn operator_prior_binding_rejects_unsupported_path_confinement() {
 
 fn operator_summary_report() -> SupervisorFinalReport {
     serde_json::from_str(include_str!(
-        "../../../fixtures/schemas/supervisor-final-report-v1.valid.json"
+        "../../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
     ))
     .unwrap()
 }
@@ -451,8 +451,8 @@ fn operator_contract_plan_loader_is_strict_bounded_and_schema_visible() {
     unknown_field["unexpected"] = json!(true);
     assert!(schemas.validate(&unknown_field, index).is_err());
     for fixture in [
-        include_str!("../../../fixtures/schemas/operator-pricing-plan-v1.valid.json"),
-        include_str!("../../../fixtures/schemas/operator-pricing-plan-zero-v1.valid.json"),
+        include_str!("../../../tests/fixtures/schemas/operator-pricing-plan-v1.valid.json"),
+        include_str!("../../../tests/fixtures/schemas/operator-pricing-plan-zero-v1.valid.json"),
     ] {
         let mut fixture_plan: SupervisorPlan = serde_json::from_str(fixture).unwrap();
         assert!(operator_pricing::load(fixture, &mut fixture_plan)
@@ -1294,6 +1294,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         } else if row.task_class == "localized_code_change"
             && row.effort == crate::selection::ReasoningEffort::Xhigh
         {
+            row.execution_cost_microunits = 100_000;
             row.review_cost_microunits = 5_000;
             row.rereview_cost_microunits = 1_000;
         }
@@ -1372,10 +1373,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
                 .expect("built-in selector priors")
                 .models
                 .into_iter()
-                .filter(|prior| prior.runtime == "codex")
-                .filter(|prior| {
-                    crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
-                })
+                .filter(|prior| prior.runtime == "codex" && prior.model == FRONTIER_PROFILE_MODEL)
                 .map(|prior| prior.model),
         )
         .expect("Codex selector catalog"),
@@ -3849,6 +3847,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
         generated_follow_up: None,
         path_proposal: Default::default(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         task_routing_assessment: None,
         normal_intake_selection: None,
         normal_intake_decision: None,
@@ -3912,6 +3911,7 @@ fn supervisor_traceability_binds_ordinary_success_to_observed_paths_and_diff() {
         generated_follow_up: None,
         path_proposal: Default::default(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         task_routing_assessment: None,
         normal_intake_selection: None,
         normal_intake_decision: None,
@@ -4095,6 +4095,7 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         generated_follow_up: None,
         path_proposal: Default::default(),
         router: SupervisorRouterConfig::default(),
+        dynamic_o1_expansion: None,
         task_routing_assessment: None,
         normal_intake_selection: None,
         normal_intake_decision: None,

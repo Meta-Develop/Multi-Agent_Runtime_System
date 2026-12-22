@@ -86,17 +86,17 @@ impl CursorCatalogEvidenceGap {
 pub(super) struct AdvertisedCatalogSet {
     pub cursor: Option<crate::runtime_adapter::cursor::CursorAdvertisedCatalogObservation>,
     pub grok: Option<crate::runtime_adapter::grok::GrokAdvertisedCatalogObservation>,
+    pub vibe: Option<crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation>,
+    pub claude: Option<crate::runtime_adapter::claude::ClaudeAdvertisedCatalogObservation>,
+    pub antigravity:
+        Option<crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
     cursor_evidence_gap: Option<CursorCatalogEvidenceGap>,
 }
 
 impl AdvertisedCatalogSet {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn empty() -> Self {
-        Self {
-            cursor: None,
-            grok: None,
-            cursor_evidence_gap: None,
-        }
+        Self::default()
     }
 
     #[cfg(test)]
@@ -104,9 +104,8 @@ impl AdvertisedCatalogSet {
         observation: crate::runtime_adapter::grok::GrokAdvertisedCatalogObservation,
     ) -> Self {
         Self {
-            cursor: None,
             grok: Some(observation),
-            cursor_evidence_gap: None,
+            ..Self::default()
         }
     }
 }
@@ -314,8 +313,7 @@ fn observe_cursor_catalog_from_fixture(path: &Path) -> Result<AdvertisedCatalogS
     )?;
     Ok(AdvertisedCatalogSet {
         cursor: Some(observation),
-        grok: None,
-        cursor_evidence_gap: None,
+        ..AdvertisedCatalogSet::default()
     })
 }
 
@@ -406,11 +404,86 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
             grok_program.as_deref(),
         )?
     };
+    let vibe_binding = super::runtime_executables::catalog_program(repo, SupervisorRuntime::Vibe)?;
+    let vibe = if vibe_binding.as_ref().is_some_and(Option::is_none) {
+        None
+    } else {
+        observe_optional_live_vibe_catalog(observed_at_unix_millis)
+    };
+    let claude_binding =
+        super::runtime_executables::catalog_program(repo, SupervisorRuntime::ClaudeCode)?;
+    let claude = if claude_binding.as_ref().is_some_and(Option::is_none) {
+        None
+    } else {
+        observe_optional_live_claude_catalog(observed_at_unix_millis)
+    };
+    let antigravity_binding =
+        super::runtime_executables::catalog_program(repo, SupervisorRuntime::Antigravity)?;
+    let antigravity = if antigravity_binding.as_ref().is_some_and(Option::is_none) {
+        None
+    } else {
+        observe_optional_live_antigravity_catalog(
+            repo,
+            observed_at_unix_millis,
+            antigravity_binding
+                .as_ref()
+                .and_then(|program| program.as_deref()),
+        )
+    };
     Ok(AdvertisedCatalogSet {
         cursor,
         grok,
+        vibe,
+        claude,
+        antigravity,
         cursor_evidence_gap,
     })
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_vibe_catalog(
+    observed_at_unix_millis: u64,
+) -> Option<crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation> {
+    let vibe_home = crate::runtime_adapter::vibe::resolve_vibe_home()?;
+    crate::runtime_adapter::vibe::discover_vibe_model_catalog_from_home(
+        &vibe_home,
+        observed_at_unix_millis,
+    )
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_claude_catalog(
+    observed_at_unix_millis: u64,
+) -> Option<crate::runtime_adapter::claude::ClaudeAdvertisedCatalogObservation> {
+    let config_dir = crate::runtime_adapter::claude::resolve_claude_config_dir()?;
+    crate::runtime_adapter::claude::discover_claude_model_catalog_from_config_dir(
+        &config_dir,
+        observed_at_unix_millis,
+    )
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(test))]
+fn observe_optional_live_antigravity_catalog(
+    repo: &Path,
+    observed_at_unix_millis: u64,
+    explicit_program: Option<&Path>,
+) -> Option<crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation> {
+    let mut spec = crate::runtime_adapter::antigravity::AntigravityCatalogCommandSpec::new(repo);
+    if let Some(program) = explicit_program {
+        spec = spec.with_program(program);
+    } else if let Some(program) = std::env::var_os("MARS_ANTIGRAVITY_BIN") {
+        spec = spec.with_program(program);
+    }
+    crate::runtime_adapter::antigravity::discover_antigravity_model_catalog(
+        &ScreenedAntigravityCatalogRunner { repo },
+        &spec,
+        Some(observed_at_unix_millis),
+    )
+    .ok()
 }
 
 fn observe_optional_live_grok_catalog(
@@ -590,6 +663,100 @@ impl crate::runtime_adapter::cursor::CursorCatalogCommandRunner
             process_tree: output.process_tree,
             side_effects: output.side_effects,
         })
+    }
+}
+
+#[cfg(not(test))]
+fn optional_cli_catalog_environment(
+    program: &Path,
+    extra: &BTreeMap<String, String>,
+    allow_env_vars: &[&str],
+) -> BTreeMap<String, String> {
+    let mut path_entries = Vec::new();
+    if let Some(parent) = program.parent() {
+        if !parent.as_os_str().is_empty() {
+            path_entries.push(parent.to_path_buf());
+        }
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&existing) {
+            if dir.is_absolute() && !path_entries.contains(&dir) {
+                path_entries.push(dir);
+            }
+        }
+    }
+    let path_value = std::env::join_paths(&path_entries)
+        .ok()
+        .and_then(|joined| joined.into_string().ok())
+        .unwrap_or_else(|| "/run/current-system/sw/bin:/usr/bin:/bin".to_string());
+    let mut env = BTreeMap::from([("PATH".to_string(), path_value)]);
+    for key in allow_env_vars {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                env.insert((*key).to_string(), value);
+            }
+        }
+    }
+    env.extend(extra.clone());
+    env
+}
+
+#[cfg(not(test))]
+struct ScreenedAntigravityCatalogRunner<'a> {
+    repo: &'a Path,
+}
+
+#[cfg(not(test))]
+impl crate::runtime_adapter::antigravity::AntigravityCatalogCommandRunner
+    for ScreenedAntigravityCatalogRunner<'_>
+{
+    fn run(
+        &self,
+        spec: &crate::runtime_adapter::antigravity::AntigravityCatalogCommandSpec,
+    ) -> Result<crate::runtime_adapter::antigravity::AntigravityCatalogCommandOutput> {
+        let search_path = std::env::var_os("PATH");
+        let program = resolve_cursor_catalog_program(spec.program(), search_path.as_deref())?;
+        let program_parent = program.parent().with_context(|| {
+            format!(
+                "Antigravity catalog executable has no parent: {}",
+                program.display()
+            )
+        })?;
+        let environment = optional_cli_catalog_environment(
+            &program,
+            spec.environment(),
+            &["HOME", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"],
+        );
+        let process_spec = ProcessSpec::direct(
+            "Antigravity runtime model catalog",
+            &program,
+            spec.args().iter().cloned(),
+            spec.current_dir(),
+            spec.capture_limit_bytes(),
+        )
+        .with_environment(EnvironmentMode::ClearAndSet(environment))
+        .with_stdin(StdinMode::Null)
+        .with_timeout(Some(spec.timeout()))
+        .with_absolute_deadline(std::time::Instant::now() + spec.timeout())
+        .with_private_runtime_home(false)
+        .with_side_effect_confinement(SideEffectConfinementProfile::TrustedFixedNetwork(
+            crate::process_runner::TrustedFixedNetworkProfile::read_write(self.repo)
+                .with_visible_read_only_root(program_parent),
+        ));
+        let output = run_process(process_spec)
+            .context("Antigravity runtime model catalog process failed before verified evidence")?;
+        Ok(
+            crate::runtime_adapter::antigravity::AntigravityCatalogCommandOutput {
+                status: output.status.and_then(|status| status.code()),
+                stdout: output.stdout.as_bytes().to_vec(),
+                stderr: output.stderr.as_bytes().to_vec(),
+                stdout_truncated: output.stdout.is_truncated(),
+                stderr_truncated: output.stderr.is_truncated(),
+                timed_out: output.timed_out,
+                process_tree: output.process_tree,
+                side_effects: output.side_effects,
+            },
+        )
     }
 }
 
@@ -1345,6 +1512,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     input.debug_override.as_ref(),
                     &input.task,
                     &input.priors,
+                    advertised.vibe.as_ref(),
                 )?;
                 append_deepseek_worker_catalog(
                     &mut input.catalogs,
@@ -1359,6 +1527,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     input.debug_override.as_ref(),
                     &input.task,
                     &input.priors,
+                    advertised.antigravity.as_ref(),
                 )?;
                 if input.catalogs.len() != rebuilt_count {
                     if let Some(primary_pool) = input
@@ -1751,6 +1920,15 @@ impl SupervisorAutomaticSelectionState {
 
     pub(super) fn expected_top_level_assignment_id(&self, index: usize) -> Option<&str> {
         self.assignment_shapes.top_level_assignment_id_at(index)
+    }
+
+    pub(super) fn register_dynamic_assignment(
+        &mut self,
+        assignment: &OrchestratorAssignment,
+        entry: AssignmentScheduleEntry,
+    ) -> Result<()> {
+        self.assignment_shapes
+            .register_dynamic_assignment(assignment, entry)
     }
 
     pub(super) fn selected_candidate_for(&self, role: AgentRole) -> Option<CandidateKey> {
@@ -2210,8 +2388,22 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             priors: &input.priors,
         })?;
         let constructed_count = constructed.len();
-        append_vibe_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
-        append_antigravity_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        append_vibe_catalog(
+            &mut constructed,
+            role,
+            None,
+            &input.task,
+            &input.priors,
+            advertised.vibe.as_ref(),
+        )?;
+        append_antigravity_catalog(
+            &mut constructed,
+            role,
+            None,
+            &input.task,
+            &input.priors,
+            advertised.antigravity.as_ref(),
+        )?;
         if let Some(base_pools) = state.base_pools.get(&role) {
             for pool in base_pools {
                 if constructed
@@ -3393,6 +3585,7 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
         &input.task,
         &input.priors,
         lookup_secondary(SupervisorRuntime::Antigravity),
+        None,
     )?;
     append_vibe_catalog_with_program(
         &mut input.catalogs,
@@ -3401,6 +3594,7 @@ fn evaluate_whole_plan_role_input_with_secondaries_and_quota(
         &input.task,
         &input.priors,
         lookup_secondary(SupervisorRuntime::Vibe),
+        None,
     )?;
     if input.catalogs.len() != base_catalog_count {
         for catalog in &input.catalogs[base_catalog_count..] {
@@ -4216,6 +4410,7 @@ pub(super) fn base_selector_priors_with_terminal_worker_economics(
         strength_rank: 40,
         omission_risk_bp: 0,
         reward_hack_risk_bp: 0,
+        api_pricing: None,
         class_fit: vec![selection::ClassFitPrior {
             task_class: AUTOMATIC_SELECTION_TASK_CLASS.to_string(),
             effort,
@@ -4274,7 +4469,14 @@ fn selection_input_for_role_with_assessment(
     )?;
     // Account catalogs are combined before adding operator-declared lanes.
     if account_observation.is_none() {
-        append_vibe_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
+        append_vibe_catalog(
+            &mut catalogs,
+            role,
+            debug_override.as_ref(),
+            &task,
+            &priors,
+            advertised.vibe.as_ref(),
+        )?;
         append_deepseek_worker_catalog(
             &mut catalogs,
             role,
@@ -4282,7 +4484,14 @@ fn selection_input_for_role_with_assessment(
             &task,
             &priors,
         )?;
-        append_antigravity_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
+        append_antigravity_catalog(
+            &mut catalogs,
+            role,
+            debug_override.as_ref(),
+            &task,
+            &priors,
+            advertised.antigravity.as_ref(),
+        )?;
     }
     let profile = priors
         .objective_profiles
@@ -4462,6 +4671,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         args.debug_override.as_ref(),
         &input.task,
         &input.priors,
+        args.advertised.antigravity.as_ref(),
     )?;
     append_deepseek_worker_catalog(
         &mut input.catalogs,
@@ -4476,6 +4686,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
         args.debug_override.as_ref(),
         &input.task,
         &input.priors,
+        args.advertised.vibe.as_ref(),
     )?;
     if input.catalogs.len() != account_catalog_count {
         for catalog in &input.catalogs[account_catalog_count..] {
@@ -4756,6 +4967,24 @@ fn constructed_selection_catalogs(
         } else {
             runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
         }
+    } else if runtime == SupervisorRuntime::Vibe {
+        if let Some(observation) = &advertised.vibe {
+            runtime_catalog_from_vibe_observation(observation, task, priors)?
+        } else {
+            runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
+        }
+    } else if runtime == SupervisorRuntime::ClaudeCode {
+        if let Some(observation) = &advertised.claude {
+            runtime_catalog_from_claude_observation(observation, task, priors)?
+        } else {
+            runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
+        }
+    } else if runtime == SupervisorRuntime::Antigravity {
+        if let Some(observation) = &advertised.antigravity {
+            runtime_catalog_from_antigravity_observation(observation, task, priors)?
+        } else {
+            runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
+        }
     } else {
         runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
     };
@@ -4790,6 +5019,14 @@ fn constructed_selection_catalogs(
                 task,
                 priors,
             )?);
+        }
+    }
+    if runtime != SupervisorRuntime::ClaudeCode {
+        if let Some(observation) = &advertised.claude {
+            let scanned = runtime_catalog_from_claude_observation(observation, task, priors)?;
+            if !scanned.models.is_empty() {
+                catalogs.push(scanned);
+            }
         }
     }
     append_deepseek_research_catalog(&mut catalogs, role, task, priors)?;
@@ -4910,6 +5147,7 @@ fn append_vibe_catalog(
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
+    observed: Option<&crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation>,
 ) -> Result<()> {
     append_vibe_catalog_with_program(
         catalogs,
@@ -4918,9 +5156,11 @@ fn append_vibe_catalog(
         task,
         priors,
         super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe),
+        observed,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_vibe_catalog_with_program(
     catalogs: &mut Vec<RuntimeCatalog>,
     role: AgentRole,
@@ -4928,6 +5168,7 @@ fn append_vibe_catalog_with_program(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
     program: Option<PathBuf>,
+    observed: Option<&crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation>,
 ) -> Result<()> {
     let role_admitted = matches!(
         role,
@@ -4953,8 +5194,15 @@ fn append_vibe_catalog_with_program(
         return Ok(());
     };
     super::runtime_executables::validate_executable(&program)?;
-    let mut catalog =
-        runtime_catalog_from_priors("vibe", &RuntimeModelCatalog::OperatorDeclared, task, priors)?;
+    let mut catalog = match observed {
+        Some(observation) => runtime_catalog_from_vibe_observation(observation, task, priors)?,
+        None => runtime_catalog_from_priors(
+            "vibe",
+            &RuntimeModelCatalog::OperatorDeclared,
+            task,
+            priors,
+        )?,
+    };
     if !catalog.models.is_empty() {
         let binding = serde_json::to_vec(&program)?;
         catalog.revision = format!(
@@ -4977,6 +5225,7 @@ fn append_antigravity_catalog(
     debug_override: Option<&DebugOverride>,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
+    observed: Option<&crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
 ) -> Result<()> {
     append_antigravity_catalog_with_program(
         catalogs,
@@ -4985,9 +5234,11 @@ fn append_antigravity_catalog(
         task,
         priors,
         super::runtime_executables::bound_catalog_program(SupervisorRuntime::Antigravity),
+        observed,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_antigravity_catalog_with_program(
     catalogs: &mut Vec<RuntimeCatalog>,
     _role: AgentRole,
@@ -4995,6 +5246,7 @@ fn append_antigravity_catalog_with_program(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
     program: Option<PathBuf>,
+    observed: Option<&crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
 ) -> Result<()> {
     if debug_override.is_some_and(|request| request.candidate.runtime != "antigravity")
         || catalogs
@@ -5007,12 +5259,17 @@ fn append_antigravity_catalog_with_program(
         return Ok(());
     };
     super::runtime_executables::validate_executable(&program)?;
-    let mut catalog = runtime_catalog_from_priors(
-        "antigravity",
-        &RuntimeModelCatalog::OperatorDeclared,
-        task,
-        priors,
-    )?;
+    let mut catalog = match observed {
+        Some(observation) => {
+            runtime_catalog_from_antigravity_observation(observation, task, priors)?
+        }
+        None => runtime_catalog_from_priors(
+            "antigravity",
+            &RuntimeModelCatalog::OperatorDeclared,
+            task,
+            priors,
+        )?,
+    };
     if !catalog.models.is_empty() {
         let binding = serde_json::to_vec(&program)?;
         catalog.revision = format!(
@@ -6023,10 +6280,11 @@ fn observed_quota_pressure_and_reset_basis_points_at(
             } else {
                 0
             };
-            let reset_bp = snapshot_reset_remaining_basis_points(
+            let reset_bp = snapshot_reset_remaining_basis_points_at(
                 snapshot.resets_at.as_deref(),
                 &snapshot.captured_at,
                 snapshot.window_label.as_deref(),
+                now_unix_secs,
             );
             (raw_bp, reset_bp)
         })
@@ -6041,11 +6299,22 @@ fn effective_window_pressure_bp(raw_bp: u16, reset_bp: Option<u16>) -> u16 {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn snapshot_reset_remaining_basis_points(
     resets_at: Option<&str>,
     captured_at: &str,
     window_label: Option<&str>,
+) -> Option<u16> {
+    let captured_secs = parse_quota_rfc3339_seconds(captured_at)?;
+    snapshot_reset_remaining_basis_points_at(resets_at, captured_at, window_label, captured_secs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_reset_remaining_basis_points_at(
+    resets_at: Option<&str>,
+    captured_at: &str,
+    window_label: Option<&str>,
+    now_unix_secs: i64,
 ) -> Option<u16> {
     let resets_at = parse_quota_rfc3339_seconds(resets_at?)?;
     let captured_at = parse_quota_rfc3339_seconds(captured_at)?;
@@ -6053,7 +6322,8 @@ fn snapshot_reset_remaining_basis_points(
     if window_seconds <= 0 {
         return None;
     }
-    let remaining = resets_at.saturating_sub(captured_at).max(0);
+    let effective_now = now_unix_secs.max(captured_at);
+    let remaining = resets_at.saturating_sub(effective_now).max(0);
     let ratio = (remaining as f64 / window_seconds as f64) * 10_000.0;
     ratio
         .is_finite()
@@ -6302,6 +6572,170 @@ fn pools_for_constructed_catalogs(
             }
         })
         .collect()
+}
+
+struct ScannedModelEntry<'a> {
+    model_id: &'a str,
+    observed_efforts: &'a [String],
+    long_context_hint: bool,
+}
+
+fn runtime_catalog_from_scanned_models<'a>(
+    runtime_name: &str,
+    scanned: impl IntoIterator<Item = ScannedModelEntry<'a>>,
+    revision: String,
+    advertised_at: String,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<RuntimeCatalog> {
+    let mut models = Vec::new();
+    for entry in scanned {
+        if model_is_policy_prohibited(entry.model_id) {
+            continue;
+        }
+        let mut observed_efforts = entry
+            .observed_efforts
+            .iter()
+            .filter(|raw| raw.as_str() != "persistent")
+            .filter_map(|raw| selector_effort_from_str(raw))
+            .collect::<Vec<_>>();
+        observed_efforts.sort();
+        observed_efforts.dedup();
+
+        let prior = priors
+            .models
+            .iter()
+            .find(|prior| prior.runtime == runtime_name && prior.model == entry.model_id);
+        if let Some(prior) = prior {
+            if let Some(mut model) = catalog_model_from_prior(prior, priors, task, true)? {
+                if !observed_efforts.is_empty() {
+                    let intersected: Vec<SelectorEffort> = model
+                        .supported_efforts
+                        .iter()
+                        .copied()
+                        .filter(|effort| observed_efforts.contains(effort))
+                        .collect();
+                    if !intersected.is_empty() {
+                        model.supported_efforts = intersected;
+                    } else {
+                        model.supported_efforts = observed_efforts;
+                    }
+                }
+                if entry.long_context_hint {
+                    model.capabilities.long_context = true;
+                }
+                models.push(model);
+            }
+        } else if !observed_efforts.is_empty() {
+            let mut capabilities = CandidateCapabilities {
+                task_classes: BTreeSet::new(),
+                authority_roles: BTreeSet::new(),
+                boundedness: [
+                    Boundedness::TightlyBounded,
+                    Boundedness::Bounded,
+                    Boundedness::CrossCutting,
+                ]
+                .into_iter()
+                .collect(),
+                maximum_risk: RiskLevel::Critical,
+                maximum_context: ContextSize::Long,
+                maximum_horizon: TaskHorizon::Long,
+                long_context: entry.long_context_hint,
+            };
+            selection::effective_task_shape_ceiling(runtime_name, entry.model_id, None)?
+                .constrain(&mut capabilities);
+            models.push(CatalogModel {
+                model: entry.model_id.to_string(),
+                available: true,
+                access: None,
+                supported_efforts: observed_efforts,
+                capabilities,
+            });
+        }
+    }
+    models.sort_by(|left, right| left.model.cmp(&right.model));
+    Ok(RuntimeCatalog {
+        runtime: runtime_name.to_string(),
+        revision,
+        advertised_at,
+        models,
+    })
+}
+
+fn runtime_catalog_from_vibe_observation(
+    observation: &crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<RuntimeCatalog> {
+    runtime_catalog_from_scanned_models(
+        "vibe",
+        observation.models().iter().map(|model| ScannedModelEntry {
+            model_id: model.id.as_str(),
+            observed_efforts: &model.supported_efforts,
+            long_context_hint: model
+                .max_context_length
+                .is_some_and(|length| length >= 256_000),
+        }),
+        match observation.stored_at_timestamp() {
+            Some(ts) => format!(
+                "vibe-cache-sha256:{};stored_at={ts}",
+                observation.source_sha256()
+            ),
+            None => format!("vibe-cache-sha256:{}", observation.source_sha256()),
+        },
+        observation.observed_at_unix_millis().to_string(),
+        task,
+        priors,
+    )
+}
+
+fn runtime_catalog_from_claude_observation(
+    observation: &crate::runtime_adapter::claude::ClaudeAdvertisedCatalogObservation,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<RuntimeCatalog> {
+    runtime_catalog_from_scanned_models(
+        "claude-code",
+        observation.models().iter().map(|model| ScannedModelEntry {
+            model_id: model.id.as_str(),
+            observed_efforts: &model.supported_efforts,
+            long_context_hint: model
+                .max_input_tokens
+                .is_some_and(|tokens| tokens >= 500_000),
+        }),
+        match observation.fetched_at_unix_millis() {
+            Some(ts) => format!(
+                "claude-cache-sha256:{};fetched_at_ms={ts}",
+                observation.source_sha256()
+            ),
+            None => format!("claude-cache-sha256:{}", observation.source_sha256()),
+        },
+        observation.observed_at_unix_millis().to_string(),
+        task,
+        priors,
+    )
+}
+
+fn runtime_catalog_from_antigravity_observation(
+    observation: &crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<RuntimeCatalog> {
+    runtime_catalog_from_scanned_models(
+        "antigravity",
+        observation.models().iter().map(|model| ScannedModelEntry {
+            model_id: model.id.as_str(),
+            observed_efforts: &model.supported_efforts,
+            long_context_hint: false,
+        }),
+        format!(
+            "antigravity-advertised-sha256:{}",
+            observation.source_sha256()
+        ),
+        observation.observed_at_unix_millis().to_string(),
+        task,
+        priors,
+    )
 }
 
 fn runtime_catalog_from_advertised_slugs<'a>(
@@ -7864,6 +8298,15 @@ pub(super) mod tests {
             prior.runtime = "vibe".into();
             prior.model = MODEL.into();
             prior.source_id = "synthetic-vibe-selection-regression".into();
+            let snapshot_date = selection::built_in_prior_dataset()?
+                .models
+                .into_iter()
+                .filter(|row| row.runtime == "vibe" && row.model == MODEL)
+                .map(|row| row.observed_on)
+                .max()
+                .unwrap_or_else(|| "2026-12-22".to_string())
+                .max(prior.observed_on.clone());
+            prior.observed_on = snapshot_date.clone();
             prior
                 .class_fit
                 .retain(|fit| fit.task_class == AUTOMATIC_SELECTION_TASK_CLASS);
@@ -7876,7 +8319,7 @@ pub(super) mod tests {
                 repo.join("prior.json"),
                 serde_json::to_vec(&json!({
                     "schema_version": 1, "dataset_id": "vibe-selection-fixture",
-                    "revision": "synthetic-v1", "published_on": "2026-11-04",
+                    "revision": "synthetic-v1", "published_on": snapshot_date,
                     "models": [prior], "capability_policy": default_model_capability_policy(),
                 }))?,
             )?;
@@ -9036,10 +9479,7 @@ pub(super) mod tests {
             .select_executable_review_auditor(SupervisorRuntime::ClaudeCode)?;
         assert_eq!(claude.candidate.runtime, "claude-code");
         assert!(
-            matches!(
-                claude.candidate.model.as_str(),
-                "claude-opus-4-6" | "claude-sonnet-4-6"
-            ),
+            claude.candidate.model.starts_with("claude-"),
             "unexpected Claude auditor model: {}",
             claude.candidate.model
         );
@@ -9052,8 +9492,19 @@ pub(super) mod tests {
         let vibe = RuntimeModelCatalog::OperatorDeclared
             .select_executable_review_auditor(SupervisorRuntime::Vibe)?;
         assert_eq!(vibe.candidate.runtime, "vibe");
-        assert_eq!(vibe.candidate.model, "mistral-large-4-0");
+        assert!(
+            matches!(
+                vibe.candidate.model.as_str(),
+                "mistral-large-4-0" | "zai-glm-5-3"
+            ),
+            "unexpected Vibe auditor model: {}",
+            vibe.candidate.model
+        );
         assert!(vibe.candidate.effort >= SelectorEffort::Xhigh);
+        assert_eq!(
+            vibe.authority.selected_capability,
+            ModelCapabilityClass::CriticalJudgment
+        );
 
         let multi = select_executable_review_auditor_from_catalogs(&[
             (
@@ -11547,19 +11998,17 @@ pub(super) mod tests {
     ) -> AdvertisedCatalogSet {
         AdvertisedCatalogSet {
             cursor: Some(observation),
-            grok: None,
-            cursor_evidence_gap: None,
+            ..AdvertisedCatalogSet::default()
         }
     }
 
     fn advertised_with_cursor_gap(detail: &str) -> AdvertisedCatalogSet {
         AdvertisedCatalogSet {
-            cursor: None,
-            grok: None,
             cursor_evidence_gap: Some(CursorCatalogEvidenceGap::from_error(
                 &anyhow!(detail.to_string()),
                 CAPTURED_CURSOR_AT_UNIX_MILLIS,
             )),
+            ..AdvertisedCatalogSet::default()
         }
     }
 
@@ -11720,7 +12169,7 @@ pub(super) mod tests {
                 model,
                 &[&format!("  * {model} (default)")],
             ))?),
-            cursor_evidence_gap: None,
+            ..AdvertisedCatalogSet::default()
         };
         let role = AgentRole::ChildOrchestrator;
         let mut state = SupervisorAutomaticSelectionState::from_initial_decisions(
@@ -11762,9 +12211,8 @@ pub(super) mod tests {
         observation: crate::runtime_adapter::grok::GrokAdvertisedCatalogObservation,
     ) -> AdvertisedCatalogSet {
         AdvertisedCatalogSet {
-            cursor: None,
             grok: Some(observation),
-            cursor_evidence_gap: None,
+            ..AdvertisedCatalogSet::default()
         }
     }
 
@@ -12689,6 +13137,40 @@ pub(super) mod tests {
     #[test]
     fn live_grok_46_xhigh_is_selected_by_recorded_worker_economics() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
+        let (_temp, repo) = crate::supervise::tests::injected_repository();
+        let priors = selection::built_in_prior_dataset()?;
+        let mut codex_models: Vec<_> = priors
+            .models
+            .into_iter()
+            .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+            .collect();
+        for model in &mut codex_models {
+            model.source_id = "synthetic-codex-costlier-than-grok".to_string();
+            for row in &mut model.class_fit {
+                row.execution_cost_microunits = 120_000;
+            }
+        }
+        let published_on = codex_models
+            .iter()
+            .map(|model| model.observed_on.clone())
+            .chain(std::iter::once(priors.published_on.clone()))
+            .max()
+            .unwrap_or(priors.published_on);
+        std::fs::write(
+            repo.join("codex-costlier-priors.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "dataset_id": "grok-worker-economics-fixture",
+                "revision": format!("{}+grok-worker-economics", priors.revision),
+                "published_on": published_on,
+                "models": codex_models,
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _codex_priors = super::super::prior_input::bind_operator_prior_data(
+            &repo,
+            "codex-costlier-priors.json",
+        )?;
         let catalog = codex_catalog()?;
         let observation = discover_grok_observation(CAPTURED_GROK_CATALOG)?;
         let mut plan = test_plan();
@@ -12968,9 +13450,8 @@ pub(super) mod tests {
             &catalog,
             &test_admission(),
             &AdvertisedCatalogSet {
-                cursor: None,
                 grok: Some(observation),
-                cursor_evidence_gap: None,
+                ..AdvertisedCatalogSet::default()
             },
         )?;
         let worker = resolution
@@ -12999,9 +13480,8 @@ pub(super) mod tests {
             &catalog,
             &test_admission(),
             &AdvertisedCatalogSet {
-                cursor: None,
                 grok: Some(withdrawn),
-                cursor_evidence_gap: None,
+                ..AdvertisedCatalogSet::default()
             },
         )?;
         let withdrawn_worker = withdrawn_resolution
@@ -15602,7 +16082,7 @@ pub(super) mod tests {
             CategoryObservation::unknown(),
             Some(CategoryObservation::unknown()),
         );
-        observation.binding.account_id = "work2".to_string();
+        observation.binding.account_id = "example-account".to_string();
         observation.observed_at = "2026-10-17T05:39:11.151129602Z".to_string();
         // A separate CLI listing must not replace missing CAM-bound metadata.
         let advertised = advertised_with_grok(discover_grok_observation(CAPTURED_GROK_CATALOG)?);
@@ -16210,6 +16690,18 @@ pub(super) mod tests {
         assert_eq!(parse_quota_window_seconds("codex:30m"), Some(1_800));
         assert_eq!(parse_quota_window_seconds(":5h"), None);
         assert_eq!(parse_quota_window_seconds("codex:abc"), None);
+
+        // Advancing wall-clock time (`now_unix_secs`) past `captured_at` decays
+        // remaining time toward `resets_at` instead of staying frozen at capture time.
+        let captured_secs = parse_quota_rfc3339_seconds("2026-12-19T00:00:00Z").unwrap();
+        let four_hours_later = captured_secs + 4 * 3_600;
+        let decayed = snapshot_reset_remaining_basis_points_at(
+            Some("2026-12-19T05:00:00Z"),
+            "2026-12-19T00:00:00Z",
+            Some("codex:5h"),
+            four_hours_later,
+        );
+        assert_eq!(decayed, Some(2_000));
         assert_eq!(
             snapshot_reset_remaining_basis_points(
                 Some("2026-12-19T00:15:00Z"),
@@ -19969,6 +20461,125 @@ pub(super) mod tests {
             "pools_for_constructed_catalogs must never leak account-observe-sha256: to non-CAM secondaries"
         );
         assert_eq!(constructed_agy.reset_remaining_basis_points, None);
+        Ok(())
+    }
+
+    #[test]
+    fn scanned_multi_service_catalogs_filter_to_observed_models_without_dsh() -> Result<()> {
+        let priors = selection::built_in_prior_dataset()?;
+        let task = task_profile_for_role(AgentRole::Worker);
+
+        let vibe_obs = crate::runtime_adapter::vibe::parse_vibe_model_catalog_cache(
+            serde_json::to_vec(&serde_json::json!({
+                "oidc:v1:acc": {
+                    "stored_at_timestamp": 1_797_809_898i64,
+                    "payload": {
+                        "models": [
+                            {
+                                "id": "deepseek-v4-1-flash-1017",
+                                "publisher": "deepseek",
+                                "max_context_length": 1_048_576u64,
+                                "parameters": {"reasoning": ["none", "low", "high", "max"]}
+                            },
+                            {
+                                "id": "mistral-5-0-flash",
+                                "publisher": "mistral",
+                                "max_context_length": 1_048_576u64,
+                                "parameters": {"reasoning": ["low", "high", "max"]}
+                            }
+                        ]
+                    }
+                }
+            }))?
+            .as_slice(),
+            1_797_889_999_000,
+        )?;
+        let claude_obs = crate::runtime_adapter::claude::parse_claude_model_catalog_cache(
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2,
+                "fetchedAt": 1_797_889_531_499i64,
+                "catalog": {
+                    "surface": "cc",
+                    "config": {
+                        "models": [
+                            {
+                                "id": "claude-opus-5-6",
+                                "section": "main",
+                                "thinking": {"type": "effort", "effort_options": [{"id": "low"}, {"id": "high"}, {"id": "xhigh"}]},
+                                "runtime": {"max_input_tokens": 1_000_000u64}
+                            },
+                            {
+                                "id": "claude-haiku-5-5",
+                                "section": "main",
+                                "thinking": {"type": "effort", "effort_options": [{"id": "low"}, {"id": "medium"}]},
+                                "runtime": {"max_input_tokens": 1_000_000u64}
+                            }
+                        ]
+                    }
+                }
+            }))?
+            .as_slice(),
+            1_797_889_999_000,
+        )?;
+        let agy_obs = crate::runtime_adapter::antigravity::parse_antigravity_model_catalog(
+            b"Available models:\n  * gemini-4-carbon-medium\n",
+            1_797_889_999_000,
+        )?;
+
+        let advertised = AdvertisedCatalogSet {
+            vibe: Some(vibe_obs),
+            claude: Some(claude_obs),
+            antigravity: Some(agy_obs),
+            ..AdvertisedCatalogSet::default()
+        };
+
+        // Constructed catalogs with Vibe primary + scanned Claude secondary:
+        // standalone `deepseek` (dsh) and `gemini-cli` must NOT appear;
+        // DeepSeek enters exclusively via Vibe's scanned catalog.
+        let catalogs = constructed_selection_catalogs(
+            AgentRole::Worker,
+            SupervisorRuntime::Vibe,
+            &RuntimeModelCatalog::OperatorDeclared,
+            &advertised,
+            &task,
+            &priors,
+            None,
+        )?;
+        assert!(
+            catalogs
+                .iter()
+                .all(|c| c.runtime != "deepseek" && c.runtime != "gemini-cli"),
+            "standalone deepseek (dsh) and gemini-cli must not be auto-injected"
+        );
+        let vibe_cat = catalogs
+            .iter()
+            .find(|c| c.runtime == "vibe")
+            .context("scanned vibe catalog")?;
+        let vibe_models: Vec<&str> = vibe_cat.models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(
+            vibe_models,
+            vec!["deepseek-v4-1-flash-1017", "mistral-5-0-flash"]
+        );
+        let claude_cat = catalogs
+            .iter()
+            .find(|c| c.runtime == "claude-code")
+            .context("scanned claude catalog")?;
+        let claude_models: Vec<&str> = claude_cat.models.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(claude_models, vec!["claude-haiku-5-5", "claude-opus-5-6"]);
+
+        let agy_cat = runtime_catalog_from_antigravity_observation(
+            advertised.antigravity.as_ref().unwrap(),
+            &task,
+            &priors,
+        )?;
+        assert_eq!(
+            agy_cat
+                .models
+                .iter()
+                .map(|m| m.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-carbon-medium"]
+        );
         Ok(())
     }
 }

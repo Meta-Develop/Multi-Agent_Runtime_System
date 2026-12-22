@@ -67,7 +67,7 @@ def check_workspace(root: Path, manifest: Path) -> None:
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[2]
     try:
         check_policies(root)
     except ValueError as error:

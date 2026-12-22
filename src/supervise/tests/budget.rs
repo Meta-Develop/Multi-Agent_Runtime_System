@@ -616,7 +616,7 @@ fn install_budget_fixture_models() -> InstalledModelCapabilityPolicy {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_priced_budget_fixture_prior(
+pub(super) fn bind_priced_budget_fixture_prior(
     repo: &Path,
 ) -> Result<crate::supervise::prior_input::OperatorPriorDataGuard> {
     use crate::supervise::{
@@ -670,7 +670,7 @@ fn bind_priced_budget_fixture_prior(
 }
 
 #[cfg(target_os = "linux")]
-fn priced_budget_fixture_profile() -> Result<(&'static str, ReasoningEffort)> {
+pub(super) fn priced_budget_fixture_profile() -> Result<(&'static str, ReasoningEffort)> {
     let lenses = single_parent_acceptance_review_lenses();
     let effort = lenses
         .first()
@@ -4109,7 +4109,7 @@ fn assert_pricing_report_contracts(budget: &RunBudgetReport) {
     assert!(legacy.charges.is_empty());
     assert!(!legacy.cost_complete);
     let mut report: Value = serde_json::from_str(include_str!(
-        "../../../fixtures/schemas/supervisor-final-report-v1.valid.json"
+        "../../../tests/fixtures/schemas/supervisor-final-report-v1.valid.json"
     ))
     .unwrap();
     report["run_budget"] = serde_json::to_value(budget).unwrap();

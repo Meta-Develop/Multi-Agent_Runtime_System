@@ -32,12 +32,13 @@ pub use envelope::{
 };
 pub use turn::*;
 
+pub(crate) use store::MAX_AUTHORITY_IDENTITIES;
 use store::{
     absolute_normalized_store_path, MessagingStore, StoreError, StoreEvent, StoreIntegrityKey,
 };
 
 const MAX_CREDENTIAL_SECRET_BYTES: usize = 4_096;
-const MAX_CREDENTIALS_HARD_LIMIT: usize = 4_096;
+pub(crate) const MAX_CREDENTIALS_HARD_LIMIT: usize = 4_096;
 const MAX_IDENTIFIER_BYTES: usize = 256;
 // Substring exclusion remains fail-closed, but one attempted append may spend
 // no more than this many bounded comparison-work units inspecting credentials.
@@ -359,6 +360,9 @@ pub enum MessagingError {
     Store(#[from] StoreError),
 }
 
+/// One append-only dynamic O1 authority extension revision `(revision, added_identities)`.
+pub(crate) type AuthorityExtensionRecord = (u32, BTreeMap<String, RoleCategory>);
+
 /// Durable authenticated direct-message and governed-channel broker.
 pub struct MessagingBroker {
     store: MessagingStore,
@@ -432,6 +436,117 @@ impl MessagingBroker {
         } else {
             Self::create(&path, credentials, hierarchy, limits)
         }
+    }
+
+    /// Opens an existing journal whose initial HMAC binding was established by
+    /// `initial_credentials` / `initial_hierarchy` and whose effective authority
+    /// was extended via append-only `AuthorityExtended` revisions.
+    pub(crate) fn open_with_dynamic_extensions(
+        path: impl AsRef<Path>,
+        initial_credentials: CredentialRegistry,
+        runtime_credentials: CredentialRegistry,
+        initial_hierarchy: &HierarchyLedgerSnapshot,
+        extended_hierarchy: &HierarchyLedgerSnapshot,
+        limits: MessagingLimits,
+    ) -> Result<Self, MessagingError> {
+        limits.validate()?;
+        validate_registry_binding(
+            &initial_credentials,
+            &initial_hierarchy.effective_categories,
+        )?;
+        validate_registry_binding(
+            &runtime_credentials,
+            &extended_hierarchy.effective_categories,
+        )?;
+        validate_registry_limits(&runtime_credentials, &limits)?;
+        let integrity_key = derive_store_integrity_key(&initial_credentials)?;
+        let path = absolute_normalized_store_path(path.as_ref())?;
+        let expected_broker_binding =
+            broker_instance_binding(&path, &initial_hierarchy.effective_categories)?;
+        let store = MessagingStore::open(
+            &path,
+            &expected_broker_binding,
+            &initial_hierarchy.effective_categories,
+            &limits,
+            integrity_key,
+        )?;
+        if store.effective_authority_binding() != &extended_hierarchy.effective_categories {
+            return Err(MessagingError::InconsistentState {
+                kind: "replayed extended messaging authority differs from expected hierarchy",
+            });
+        }
+        Self::from_store(store, runtime_credentials, initial_hierarchy, limits)
+    }
+
+    /// Authenticates and inspects append-only `AuthorityExtended` revisions
+    /// recorded in an existing journal using the initial descriptor credentials.
+    pub(crate) fn inspect_authority_extensions(
+        path: impl AsRef<Path>,
+        initial_credentials: CredentialRegistry,
+        initial_hierarchy: &HierarchyLedgerSnapshot,
+        limits: MessagingLimits,
+    ) -> Result<Vec<AuthorityExtensionRecord>, MessagingError> {
+        limits.validate()?;
+        validate_registry_binding(
+            &initial_credentials,
+            &initial_hierarchy.effective_categories,
+        )?;
+        validate_registry_limits(&initial_credentials, &limits)?;
+        let integrity_key = derive_store_integrity_key(&initial_credentials)?;
+        let path = absolute_normalized_store_path(path.as_ref())?;
+        let expected_broker_binding =
+            broker_instance_binding(&path, &initial_hierarchy.effective_categories)?;
+        let store = MessagingStore::open(
+            &path,
+            &expected_broker_binding,
+            &initial_hierarchy.effective_categories,
+            &limits,
+            integrity_key,
+        )?;
+        Ok(store.authority_extensions())
+    }
+
+    /// Durably appends a monotonic `AuthorityExtended` revision to the
+    /// authenticated journal and registers the corresponding runtime credentials.
+    pub(crate) fn extend_authority(
+        &mut self,
+        revision: u32,
+        added_identities: BTreeMap<String, RoleCategory>,
+        added_credentials: Vec<(String, String)>,
+    ) -> Result<Vec<(String, PresentedCredential)>, MessagingError> {
+        if revision == 0 || added_identities.is_empty() {
+            return Err(MessagingError::InconsistentState {
+                kind: "dynamic authority extension requires revision >= 1 and non-empty identities",
+            });
+        }
+        if added_identities.len() != added_credentials.len() {
+            return Err(MessagingError::InconsistentState {
+                kind: "dynamic authority extension credentials do not match added identities",
+            });
+        }
+        let mut staged_credentials = self.credentials.clone();
+        let mut presented = Vec::with_capacity(added_credentials.len());
+        let mut seen = BTreeSet::new();
+        for (agent_id, secret) in added_credentials {
+            if !added_identities.contains_key(&agent_id)
+                || !seen.insert(agent_id.clone())
+                || self.authority_binding.contains_key(&agent_id)
+            {
+                return Err(MessagingError::InconsistentState {
+                    kind: "dynamic authority extension identity is duplicate or mismatched",
+                });
+            }
+            let capability = staged_credentials.register(agent_id.clone(), secret)?;
+            presented.push((agent_id, capability));
+        }
+        validate_registry_limits(&staged_credentials, &self.limits)?;
+        self.store.append(StoreEvent::AuthorityExtended {
+            revision,
+            added_identities: added_identities.clone(),
+        })?;
+        self.credentials = staged_credentials;
+        self.authority_binding.extend(added_identities);
+        Ok(presented)
     }
 
     pub fn broker_instance_id(&self) -> &str {
@@ -922,6 +1037,28 @@ impl MessagingBroker {
                         });
                     }
                 }
+                StoreEvent::AuthorityExtended {
+                    added_identities, ..
+                } => {
+                    if index == 0 || added_identities.is_empty() {
+                        return Err(MessagingError::InconsistentState {
+                            kind: "authority extension is empty or precedes store creation",
+                        });
+                    }
+                    for (agent_id, role) in added_identities {
+                        if self.authority_binding.contains_key(&agent_id) {
+                            return Err(MessagingError::InconsistentState {
+                                kind: "authority extension duplicates an existing principal",
+                            });
+                        }
+                        if !self.credentials.contains_principal(&agent_id) {
+                            return Err(MessagingError::InconsistentState {
+                                kind: "authority extension principal lacks a runtime credential",
+                            });
+                        }
+                        self.authority_binding.insert(agent_id, role);
+                    }
+                }
                 StoreEvent::ChannelCreated { channel } => {
                     if index == 0 || self.channels.contains_key(&channel.channel_id) {
                         return Err(MessagingError::InconsistentState {
@@ -1276,16 +1413,20 @@ pub(crate) struct MigratedMessagingEvents {
     _source_lock: MessagingStore,
 }
 
-pub(crate) fn migration_export(
+pub(crate) fn migration_export<F>(
     path: &Path,
     logical_path: &Path,
-    credentials: CredentialRegistry,
+    initial_credentials: CredentialRegistry,
     hierarchy: &HierarchyLedgerSnapshot,
     limits: MessagingLimits,
-) -> Result<MigratedMessagingEvents, MessagingError> {
+    mut derive_dynamic_secret: F,
+) -> Result<MigratedMessagingEvents, MessagingError>
+where
+    F: FnMut(u32, &str) -> Result<String, MessagingError>,
+{
     limits.validate()?;
-    validate_registry_binding(&credentials, &hierarchy.effective_categories)?;
-    validate_registry_limits(&credentials, &limits)?;
+    validate_registry_binding(&initial_credentials, &hierarchy.effective_categories)?;
+    validate_registry_limits(&initial_credentials, &limits)?;
     let path = absolute_normalized_store_path(path)?;
     // Retirement renames the physical source without changing its authenticated
     // broker identity. Only offline migration supplies the original path.
@@ -1296,24 +1437,36 @@ pub(crate) fn migration_export(
         &expected_binding,
         &hierarchy.effective_categories,
         &limits,
-        derive_store_integrity_key(&credentials)?,
+        derive_store_integrity_key(&initial_credentials)?,
     )?;
-    let broker = MessagingBroker::from_store(store, credentials, hierarchy, limits)?;
+    let mut runtime_credentials = initial_credentials;
+    for (revision, added_identities) in store.authority_extensions() {
+        for agent_id in added_identities.keys() {
+            let secret = derive_dynamic_secret(revision, agent_id)?;
+            runtime_credentials.register(agent_id.clone(), secret)?;
+        }
+    }
+    validate_registry_limits(&runtime_credentials, &limits)?;
+    let broker = MessagingBroker::from_store(store, runtime_credentials, hierarchy, limits)?;
     Ok(MigratedMessagingEvents {
         events: broker.store.events().to_vec(),
         _source_lock: broker.store,
     })
 }
 
-pub(crate) fn migration_import(
+pub(crate) fn migration_import<F>(
     path: &Path,
-    credentials: CredentialRegistry,
+    initial_credentials: CredentialRegistry,
     hierarchy: &HierarchyLedgerSnapshot,
     limits: MessagingLimits,
     history: &MigratedMessagingEvents,
-) -> anyhow::Result<()> {
-    validate_registry_binding(&credentials, &hierarchy.effective_categories)?;
-    validate_registry_limits(&credentials, &limits)?;
+    mut derive_dynamic_secret: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(u32, &str) -> anyhow::Result<String>,
+{
+    validate_registry_binding(&initial_credentials, &hierarchy.effective_categories)?;
+    validate_registry_limits(&initial_credentials, &limits)?;
     let path = absolute_normalized_store_path(path)?;
     let old_id = match history.events.first() {
         Some(StoreEvent::Created {
@@ -1334,11 +1487,25 @@ pub(crate) fn migration_import(
         broker_instance_binding(&path, &hierarchy.effective_categories)?
     );
     let mut events = history.events.clone();
+    let mut extended_hierarchy = hierarchy.clone();
+    let mut runtime_credentials = initial_credentials.clone();
     for event in &mut events {
         match event {
             StoreEvent::Created {
                 broker_instance_id, ..
             } => *broker_instance_id = new_id.clone(),
+            StoreEvent::AuthorityExtended {
+                revision,
+                added_identities,
+            } => {
+                for (agent_id, role) in added_identities.iter() {
+                    let secret = derive_dynamic_secret(*revision, agent_id)?;
+                    runtime_credentials.register(agent_id.clone(), secret)?;
+                    extended_hierarchy
+                        .effective_categories
+                        .insert(agent_id.clone(), *role);
+                }
+            }
             StoreEvent::MessageSent { envelope } => {
                 envelope.id = message_id(&new_id, envelope.sequence, &limits)?;
             }
@@ -1358,8 +1525,23 @@ pub(crate) fn migration_import(
             StoreEvent::ChannelCreated { .. } => {}
         }
     }
-    MessagingStore::migration_import(&path, &events, derive_store_integrity_key(&credentials)?)?;
-    MessagingBroker::open(&path, credentials, hierarchy, limits)?;
+    MessagingStore::migration_import(
+        &path,
+        &events,
+        derive_store_integrity_key(&initial_credentials)?,
+    )?;
+    if extended_hierarchy.effective_categories == hierarchy.effective_categories {
+        MessagingBroker::open(&path, initial_credentials, hierarchy, limits)?;
+    } else {
+        MessagingBroker::open_with_dynamic_extensions(
+            &path,
+            initial_credentials,
+            runtime_credentials,
+            hierarchy,
+            &extended_hierarchy,
+            limits,
+        )?;
+    }
     Ok(())
 }
 
@@ -2284,5 +2466,200 @@ mod tests {
             std::fs::read(&path).expect("journal after payload refusal"),
             before_refusal
         );
+    }
+
+    #[test]
+    fn dynamic_authority_extension_persists_replays_and_rejects_duplicates_or_out_of_order() {
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let path = temporary.path().join("messages.jsonl");
+        let initial_snapshot = hierarchy();
+        let (initial_registry, coordinator, _, _, _) = credentials();
+        let limits = MessagingLimits::default();
+        let mut broker = MessagingBroker::create(
+            &path,
+            initial_registry.clone(),
+            &initial_snapshot,
+            limits.clone(),
+        )
+        .expect("create initial broker");
+
+        // Out-of-order revision (2 instead of 1) and duplicate principal must fail closed.
+        let mut bad_dup = BTreeMap::new();
+        bad_dup.insert(
+            "coordinator".to_string(),
+            RoleCategory::DelegatingCoordinator,
+        );
+        assert!(broker
+            .extend_authority(
+                1,
+                bad_dup,
+                vec![("coordinator".to_string(), "dup-secret".to_string())],
+            )
+            .is_err());
+        let mut added = BTreeMap::new();
+        added.insert(
+            "o1-replan-r1-1-sec".to_string(),
+            RoleCategory::DelegatingCoordinator,
+        );
+        assert!(broker
+            .extend_authority(
+                2,
+                added.clone(),
+                vec![(
+                    "o1-replan-r1-1-sec".to_string(),
+                    "dyn-o1-secret".to_string()
+                )],
+            )
+            .is_err());
+
+        // Revision 1 succeeds and enables messaging for the dynamically admitted O1.
+        let presented = broker
+            .extend_authority(
+                1,
+                added.clone(),
+                vec![(
+                    "o1-replan-r1-1-sec".to_string(),
+                    "dyn-o1-secret".to_string(),
+                )],
+            )
+            .expect("admit dynamic O1 authority revision 1");
+        let dyn_cred = presented[0].1.clone();
+        let sent = broker
+            .send_direct(&dyn_cred, "coordinator", "dynamic O1 reporting")
+            .expect("dynamic O1 sends direct message");
+        let received = broker
+            .receive_next(&coordinator)
+            .expect("coordinator receives dynamic O1 message")
+            .expect("pending dynamic O1 message");
+        assert_eq!(received.id, sent.id);
+        assert_eq!(received.sender_id, "o1-replan-r1-1-sec");
+        drop(broker);
+
+        // Inspect persisted extensions using only initial credentials, then reopen extended.
+        let extensions = MessagingBroker::inspect_authority_extensions(
+            &path,
+            initial_registry.clone(),
+            &initial_snapshot,
+            limits.clone(),
+        )
+        .expect("inspect persisted authority extensions");
+        assert_eq!(extensions, vec![(1, added.clone())]);
+
+        let mut extended_snapshot = initial_snapshot.clone();
+        extended_snapshot.effective_categories.extend(added);
+        let mut runtime_registry = initial_registry.clone();
+        let dyn_cred_reopened = runtime_registry
+            .register("o1-replan-r1-1-sec", "dyn-o1-secret")
+            .expect("re-register dynamic O1 credential");
+        let mut reopened = MessagingBroker::open_with_dynamic_extensions(
+            &path,
+            initial_registry,
+            runtime_registry,
+            &initial_snapshot,
+            &extended_snapshot,
+            limits,
+        )
+        .expect("reopen dynamically extended broker");
+        reopened
+            .send_direct(&dyn_cred_reopened, "coordinator", "post-reopen message")
+            .expect("dynamic O1 continues messaging after reopen");
+    }
+
+    #[test]
+    fn tampered_and_out_of_order_authority_extended_records_fail_closed_on_disk_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("messaging.jsonl");
+        let limits = MessagingLimits::default();
+        let initial_snapshot = hierarchy();
+        let (initial_registry, _, _, _, _) = credentials();
+
+        let mut broker = MessagingBroker::create(
+            &path,
+            initial_registry.clone(),
+            &initial_snapshot,
+            limits.clone(),
+        )
+        .expect("create broker");
+        let mut added = BTreeMap::new();
+        added.insert(
+            "o1-replan-r1-1-sec".to_string(),
+            RoleCategory::DelegatingCoordinator,
+        );
+        let presented = broker
+            .extend_authority(
+                1,
+                added.clone(),
+                vec![(
+                    "o1-replan-r1-1-sec".to_string(),
+                    "dyn-o1-secret".to_string(),
+                )],
+            )
+            .expect("admit revision 1");
+        broker
+            .send_direct(&presented[0].1, "coordinator", "before tamper")
+            .expect("send message");
+        drop(broker);
+
+        let original_bytes = std::fs::read_to_string(&path).expect("read journal");
+
+        // 1. Mutating an AuthorityExtended identity payload on disk breaks HMAC verification.
+        let tampered_identity =
+            original_bytes.replacen("o1-replan-r1-1-sec", "o1-replan-r1-1-bad", 1);
+        assert_ne!(tampered_identity, original_bytes);
+        std::fs::write(&path, &tampered_identity).expect("write tampered identity journal");
+        assert!(
+            MessagingBroker::inspect_authority_extensions(
+                &path,
+                initial_registry.clone(),
+                &initial_snapshot,
+                limits.clone(),
+            )
+            .is_err(),
+            "tampered AuthorityExtended payload must fail closed on inspect"
+        );
+        let mut runtime_registry = initial_registry.clone();
+        runtime_registry
+            .register("o1-replan-r1-1-sec", "dyn-o1-secret")
+            .expect("register");
+        let mut extended_snapshot = initial_snapshot.clone();
+        extended_snapshot.effective_categories.extend(added.clone());
+        assert!(
+            MessagingBroker::open_with_dynamic_extensions(
+                &path,
+                initial_registry.clone(),
+                runtime_registry.clone(),
+                &initial_snapshot,
+                &extended_snapshot,
+                limits.clone(),
+            )
+            .is_err(),
+            "tampered AuthorityExtended payload must fail closed on open"
+        );
+
+        // 2. Mutating the revision field on disk (making it out-of-order) fails closed.
+        let tampered_revision = original_bytes.replacen("\"revision\":1", "\"revision\":2", 1);
+        assert_ne!(tampered_revision, original_bytes);
+        std::fs::write(&path, &tampered_revision).expect("write out-of-order revision journal");
+        assert!(
+            MessagingBroker::inspect_authority_extensions(
+                &path,
+                initial_registry.clone(),
+                &initial_snapshot,
+                limits.clone(),
+            )
+            .is_err(),
+            "out-of-order AuthorityExtended revision must fail closed"
+        );
+
+        // 3. Restoring original bytes allows clean recovery again.
+        std::fs::write(&path, &original_bytes).expect("restore original journal");
+        let recovered = MessagingBroker::inspect_authority_extensions(
+            &path,
+            initial_registry,
+            &initial_snapshot,
+            limits,
+        )
+        .expect("restored journal inspects cleanly");
+        assert_eq!(recovered, vec![(1, added)]);
     }
 }

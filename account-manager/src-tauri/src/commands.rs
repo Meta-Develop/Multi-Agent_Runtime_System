@@ -1371,24 +1371,80 @@ fn save_relay_settings_at(path: &Path, settings: RelaySettings) -> Result<()> {
     crate::fsx::write_atomic(path, &bytes)
 }
 
+/// Resolve routed relay targets for desktop `start_relay`.
+///
+/// Explicit `CODING_AGENT_MANAGER_RELAY_TARGET_<KEY>_*` environment groups are
+/// always evaluated first (partial groups fail closed immediately). When
+/// `settings.allow_managed_api_key_targets` is `false` (the default), neither
+/// `AccountAuthority` nor `CredentialStore` is ever opened. When explicitly
+/// opted in, uncovered rule providers are resolved strictly through a local
+/// in-process account authority and `CredentialStore` (refusing remote
+/// authorities and vendor-written OAuth homes).
+fn resolve_desktop_routed_targets<FA, FS>(
+    rules: &[RouteRule],
+    settings: &RelaySettings,
+    load_authority: FA,
+    load_store: FS,
+    endpoints: &relay::ManagedRelayEndpointPolicy,
+) -> Result<Vec<relay::RoutedRelayTarget>>
+where
+    FA: FnOnce() -> Result<AccountAuthority>,
+    FS: FnOnce() -> Result<Box<dyn crate::storage::CredentialStore>>,
+{
+    let mut targets = relay::routed_targets_from_environment(rules)?;
+    if !settings.allow_managed_api_key_targets {
+        return Ok(targets);
+    }
+    let covered: std::collections::HashSet<&str> = targets
+        .iter()
+        .map(relay::RoutedRelayTarget::provider_id)
+        .collect();
+    let remaining_rules: Vec<RouteRule> = rules
+        .iter()
+        .filter(|rule| !covered.contains(rule.provider_id.as_str()))
+        .cloned()
+        .collect();
+    if remaining_rules.is_empty() {
+        return Ok(targets);
+    }
+    let authority = load_authority()?;
+    let registry = authority.in_process_registry()?;
+    let store = load_store()?;
+    let managed = relay::resolve_managed_account_relay_targets(
+        &remaining_rules,
+        registry,
+        store.as_ref(),
+        endpoints,
+    )?;
+    targets.extend(managed);
+    Ok(targets)
+}
+
 /// Start the rule-driven relay with its safe default loopback configuration.
 ///
-/// Rules and FR-9 defaults come only from validated durable native documents.
+/// Rules and relay settings come only from validated durable native documents.
 /// No listener configuration, account target, or authentication token crosses
 /// IPC, and the legacy singleton target can never become an implicit fallback.
 #[tauri::command]
 pub async fn start_relay() -> Result<RelayStatus> {
-    let (rules, settings) = tauri::async_runtime::spawn_blocking(|| {
+    let (rules, settings, targets) = tauri::async_runtime::spawn_blocking(|| {
         let rules = load_route_rules(&route_rules_path()?)?;
         let settings = load_relay_settings(&relay_settings_path()?)?;
-        Ok::<_, Error>((rules, settings))
+        let targets = resolve_desktop_routed_targets(
+            &rules,
+            &settings,
+            authority_client::account_authority,
+            storage::default_store,
+            &relay::ManagedRelayEndpointPolicy::new(),
+        )?;
+        Ok::<_, Error>((rules, settings, targets))
     })
     .await
     .map_err(|_| Error::ConfigRead {
         provider: "relay".to_owned(),
         reason: "relay setup worker failed".to_owned(),
     })??;
-    relay::start_routed_relay_with_settings(rules, settings).await
+    relay::start_routed_relay_with_managed_targets(rules, settings, targets).await
 }
 
 /// Stop the relay listener and return its resulting state.
@@ -2103,19 +2159,181 @@ mod tests {
             default_reasoning_budget: Some(ReasoningBudgetConfig::Effort {
                 effort: ReasoningEffort::High,
             }),
+            allow_managed_api_key_targets: true,
         };
         save_relay_settings_at(&path, settings.clone()).expect("save effort");
         assert_eq!(load_relay_settings(&path).expect("read effort"), settings);
+
+        // Default `allow_managed_api_key_targets: false` omits the field cleanly and round-trips.
+        let env_only = RelaySettings::default();
+        save_relay_settings_at(&path, env_only.clone()).expect("save default");
+        let serialized = fs::read_to_string(&path).expect("read raw settings");
+        assert!(!serialized.contains("allowManagedApiKeyTargets"));
+        assert_eq!(load_relay_settings(&path).expect("read default"), env_only);
 
         let invalid = RelaySettings {
             default_reasoning_budget: Some(ReasoningBudgetConfig::BudgetTokens {
                 budget_tokens: 9_999_999,
             }),
+            ..RelaySettings::default()
         };
         assert!(save_relay_settings_at(&path, invalid).is_err());
 
         fs::write(&path, b"{not valid json").expect("corrupt");
         assert!(save_relay_settings_at(&path, RelaySettings::default()).is_err());
+    }
+
+    #[test]
+    fn resolve_desktop_routed_targets_honors_opt_in_and_isolates_default_mode() {
+        use crate::model::AuthKind;
+        use crate::storage::{CredentialStore, Secret, SecretRef};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct MapStore(Mutex<HashMap<SecretRef, Vec<u8>>>);
+        impl CredentialStore for MapStore {
+            fn id(&self) -> &'static str {
+                "desktop-test-store"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn put(&self, key: &SecretRef, secret: &Secret) -> Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), secret.expose().to_vec());
+                Ok(())
+            }
+            fn get(&self, key: &SecretRef) -> Result<Option<Secret>> {
+                Ok(self.0.lock().unwrap().get(key).cloned().map(Secret::new))
+            }
+            fn delete(&self, key: &SecretRef) -> Result<()> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+
+        let rules = vec![
+            RouteRule {
+                match_model: "gemini-*".to_owned(),
+                provider_id: "gemini-cli".to_owned(),
+                target_model: "gemini-2.5-pro".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            },
+            RouteRule {
+                match_model: "claude-*".to_owned(),
+                provider_id: "claude-code".to_owned(),
+                target_model: "claude-sonnet-4-6".to_owned(),
+                max_utilization: None,
+                reasoning_budget: None,
+            },
+        ];
+
+        // 1. Default (`allow_managed_api_key_targets = false`) NEVER calls authority or store loaders.
+        let default_targets = resolve_desktop_routed_targets(
+            &rules,
+            &RelaySettings::default(),
+            || panic!("authority loader must not be invoked when opt-in is disabled"),
+            || panic!("credential store loader must not be invoked when opt-in is disabled"),
+            &relay::ManagedRelayEndpointPolicy::new(),
+        )
+        .expect("default env-only resolution succeeds");
+        assert!(default_targets.is_empty());
+
+        // 2. Opt-in (`allow_managed_api_key_targets = true`) resolves selected Complete API-key
+        // accounts for both gemini-cli and claude-code from the local in-process authority.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let metadata_path = crate::paths::stored_accounts_path(temp.path());
+        let registry = crate::account_authority::StoredAccountRegistry::new(metadata_path.clone());
+        let seed_store = MapStore(Mutex::new(HashMap::new()));
+        registry
+            .add_with_secret(
+                "gemini-cli",
+                "gem-desk",
+                "Gemini Desktop",
+                AuthKind::ApiKey,
+                &Secret::new(b"FAKE-DESK-GEM-KEY".to_vec()),
+                &seed_store,
+            )
+            .expect("add gemini");
+        let gem_sel = registry
+            .select_complete_revision("gemini-cli", "gem-desk", None)
+            .expect("select gemini");
+        registry
+            .add_with_secret(
+                "claude-code",
+                "claude-desk",
+                "Claude Desktop",
+                AuthKind::ApiKey,
+                &Secret::new(b"FAKE-DESK-CLAUDE-KEY".to_vec()),
+                &seed_store,
+            )
+            .expect("add claude");
+        let claude_sel = registry
+            .select_complete_revision("claude-code", "claude-desk", None)
+            .expect("select claude");
+
+        let opt_in = RelaySettings {
+            allow_managed_api_key_targets: true,
+            ..RelaySettings::default()
+        };
+        let resolved = resolve_desktop_routed_targets(
+            &rules,
+            &opt_in,
+            || {
+                Ok(AccountAuthority::InProcess(
+                    crate::account_authority::StoredAccountRegistry::new(metadata_path.clone()),
+                ))
+            },
+            || {
+                Ok(Box::new(MapStore(Mutex::new(
+                    seed_store.0.lock().unwrap().clone(),
+                ))))
+            },
+            &relay::ManagedRelayEndpointPolicy::new(),
+        )
+        .expect("opt-in managed target resolution must succeed");
+        assert_eq!(resolved.len(), 2);
+        let gem = resolved
+            .iter()
+            .find(|t| t.provider_id() == "gemini-cli")
+            .expect("gemini target");
+        assert_eq!(gem.account_id(), "gem-desk");
+        assert_eq!(
+            gem.account_incarnation(),
+            Some(gem_sel.account_incarnation.as_str())
+        );
+        let claude = resolved
+            .iter()
+            .find(|t| t.provider_id() == "claude-code")
+            .expect("claude target");
+        assert_eq!(claude.account_id(), "claude-desk");
+        assert_eq!(
+            claude.account_incarnation(),
+            Some(claude_sel.account_incarnation.as_str())
+        );
+
+        // 3. Authority failure fails closed without invoking CredentialStore.
+        let auth_err = resolve_desktop_routed_targets(
+            &rules,
+            &opt_in,
+            || {
+                Err(Error::AccountAuthorityUnavailable {
+                    state: "unavailable",
+                    reason: "remote authority does not expose local CredentialStore".to_owned(),
+                })
+            },
+            || panic!("store must not be opened when authority lookup fails"),
+            &relay::ManagedRelayEndpointPolicy::new(),
+        )
+        .err()
+        .expect("remote/unavailable authority must fail closed");
+        assert!(matches!(
+            auth_err,
+            Error::AccountAuthorityUnavailable { .. }
+        ));
     }
 
     #[test]

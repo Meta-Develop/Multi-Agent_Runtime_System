@@ -5,7 +5,7 @@ import unittest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PINS = ROOT / "scripts" / "supply_chain_pins.toml"
+PINS = ROOT / "scripts" / "ci" / "supply_chain_pins.toml"
 WORKFLOW = ROOT / ".github" / "workflows" / "supply-chain.yml"
 FLAKE = ROOT / "flake.nix"
 CONTRIBUTING = ROOT / "CONTRIBUTING.md"
@@ -28,7 +28,7 @@ class SupplyChainPinContractTests(unittest.TestCase):
         source = WORKFLOW.read_text(encoding="utf-8")
         active = self._active_text(source)
 
-        self.assertIn('pathlib.Path("scripts/supply_chain_pins.toml")', active)
+        self.assertIn('pathlib.Path("scripts/ci/supply_chain_pins.toml")', active)
         self.assertIn(
             'cargo install --locked --version "${CARGO_AUDIT}" cargo-audit',
             active,
@@ -59,7 +59,7 @@ class SupplyChainPinContractTests(unittest.TestCase):
         active = self._active_text(source)
 
         self.assertIn(
-            "builtins.fromTOML (builtins.readFile ./scripts/supply_chain_pins.toml)",
+            "builtins.fromTOML (builtins.readFile ./scripts/ci/supply_chain_pins.toml)",
             active,
         )
         self.assertIn("version = supplyChainPins.cargo_audit;", active)
@@ -78,25 +78,34 @@ class SupplyChainPinContractTests(unittest.TestCase):
         source = CONTRIBUTING.read_text(encoding="utf-8")
         active = self._active_text(source)
         self.assertIn(
-            "nix develop path:$PWD -c cargo audit --deny warnings",
+            "nix develop . -c cargo audit --deny warnings",
             active,
         )
         self.assertIn(
-            "nix develop path:$PWD -c cargo deny --locked check -D warnings "
+            "nix develop . -c cargo deny --locked check -D warnings "
             "advisories bans licenses sources",
             active,
         )
 
+    def test_documented_nix_commands_avoid_path_fetcher(self) -> None:
+        for document in (CONTRIBUTING, ROOT / "README.md", ROOT / "docs/PACKAGING.md"):
+            with self.subTest(document=document.relative_to(ROOT)):
+                active = self._active_text(document.read_text(encoding="utf-8"))
+                self.assertNotRegex(
+                    active,
+                    r"(?m)^[ \t]*nix[ \t]+[^\n]*path:\$PWD",
+                )
+
     def test_commented_pin_reads_are_rejected(self) -> None:
         source = WORKFLOW.read_text(encoding="utf-8")
         commented = source.replace(
-            'pathlib.Path("scripts/supply_chain_pins.toml")',
-            '# pathlib.Path("scripts/supply_chain_pins.toml")',
+            'pathlib.Path("scripts/ci/supply_chain_pins.toml")',
+            '# pathlib.Path("scripts/ci/supply_chain_pins.toml")',
             1,
         )
         self.assertNotEqual(commented, source)
         active = self._active_text(commented)
-        self.assertNotIn('pathlib.Path("scripts/supply_chain_pins.toml")', active)
+        self.assertNotIn('pathlib.Path("scripts/ci/supply_chain_pins.toml")', active)
 
     def _pins(self) -> dict[str, object]:
         with PINS.open("rb") as pin_file:

@@ -171,7 +171,7 @@ impl RouterState {
                 rule_index,
                 provider_id: rule.provider_id.clone(),
                 account_id: account.account_id.clone(),
-                target_model: rule.target_model.clone(),
+                target_model: rule.target_model.trim().to_owned(),
                 quota_resets_at: quota.and_then(|quota| quota.resets_at),
                 reasoning_budget: rule.reasoning_budget.clone(),
             });
@@ -321,6 +321,7 @@ fn applicable_quota(
         return None;
     }
 
+    let target_model = target_model.trim();
     let applicable: Vec<_> = provider
         .snapshots
         .iter()
@@ -330,7 +331,7 @@ fn applicable_quota(
                 && snapshot
                     .model
                     .as_deref()
-                    .is_none_or(|model| model == target_model)
+                    .is_none_or(|model| model.trim() == target_model)
         })
         .collect();
     if applicable.is_empty() {

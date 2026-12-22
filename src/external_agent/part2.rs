@@ -2129,16 +2129,14 @@ pub(crate) fn qualify_runtime_executable_for_selection(
         let config = RuntimeAdapterConfig::try_from_environment(runtime)?;
         (|| -> Result<()> {
             use crate::runtime_adapter::GeminiBootstrapDescriptor as Descriptor;
-            Descriptor::select(&config, &resolved)?;
+            let pins = Descriptor::select(&config, &resolved)?;
             // Match the managed bridge's installed Node binding without
             // running either executable or acquiring account credentials.
-            if fs::canonicalize(Descriptor::NODE)? != Path::new(Descriptor::NODE_RESOLVED) {
+            if fs::canonicalize(&pins.node)? != pins.node_resolved {
                 bail!("Gemini pinned Node entry changed target");
             }
-            validate_external_program_identity(Path::new(Descriptor::NODE_RESOLVED), false)?;
-            if external_program_sha256(Path::new(Descriptor::NODE_RESOLVED))?
-                != Descriptor::NODE_SHA256
-            {
+            validate_external_program_identity(&pins.node_resolved, true)?;
+            if external_program_sha256(&pins.node_resolved)? != pins.node_sha256 {
                 bail!("Gemini pinned Node identity mismatch");
             }
             Ok(())

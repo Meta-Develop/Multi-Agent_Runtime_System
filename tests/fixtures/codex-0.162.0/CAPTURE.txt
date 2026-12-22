@@ -28,7 +28,7 @@ policy and permission profile using the existing response fields.
 R44 round 3 captures, 2026-10-22:
 
 failed-lens-{0,1,2}.jsonl are the entire captured server prefixes from
-/home/testuser/agent-work/maco-e2e-20261015/runs/e2e-mixed-r44a2/repo/.maco/o2/runs/e2e-mixed-r44a2/logs/readme-worker-review-auditor-lens-{0,1,2}.jsonl.
+<run-root>/.maco/o2/runs/<run-id>/logs/readme-worker-review-auditor-lens-{0,1,2}.jsonl.
 They stopped at account/updated, respectively during inference, before the
 thread/start response, and before the turn/start response. Local host/home/cwd
 and thread/turn identities are normalized; method order and fields are intact.

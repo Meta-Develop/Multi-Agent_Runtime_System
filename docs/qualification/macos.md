@@ -963,21 +963,21 @@ second Linux host with `--ssh-trust`. That executor is candidate-only and not
 qualified. See [Supervised SSH qualification](supervised-ssh.md). A native macOS
 coordinator rejects the option.
 
-### Scripted Lima helpers (`scripts/mars-macos-setup.py` and `scripts/mars-macos-run.py`)
+### Scripted Lima helpers (`scripts/macos/mars-macos-setup.py` and `scripts/macos/mars-macos-run.py`)
 
 For standalone macOS users who want a repeatable Lima Linux setup without running
 every shell step by hand, this repository provides two stdlib-only Python 3.9+
-helpers mirroring the Windows WSL2 scripts (`scripts/mars-wsl-bootstrap.py` and
-`scripts/mars-wsl-run.py`):
+helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` and
+`scripts/wsl/mars-wsl-run.py`):
 
-- `python3 scripts/mars-macos-setup.py --plan|--check|--apply --vm mars-linux`
+- `python3 scripts/macos/mars-macos-setup.py --plan|--check|--apply --vm mars-linux`
   generates an isolated Lima VM config (`mounts: []`, `ssh.forwardAgent: false`),
   records ownership in `$HOME/<vm>.vm-record` with `created_by=mars-macos-setup`,
   enables non-root systemd user lingering, installs Linux prerequisites, verifies
   guest-local persistent filesystems (`ext4`/`xfs`/`btrfs`), builds a
   source-revision-bound `mars` binary using the committed `rust-toolchain.toml`
   channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
-- `python3 scripts/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
+- `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before
   launching `mars` inside a delegated `systemd-run --user --scope` unit. Child
@@ -1004,16 +1004,61 @@ Limitations and release rules for script-created VMs:
 
 ## What is prepared and what is qualified
 
-State as of 2026-12-14:
+State as of 2026-12-22:
 
 | Item | State |
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
+| Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
 | VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open |
+| Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
-| Native Darwin writable containment | Refused; open (later work) |
+| Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
+
+### Embedded Linux micro-VM offline preflight and qualification boundary (Phase 5v-a)
+
+- Native (unbridged) `mars doctor` on macOS — reached when no Option A Lima
+  `mars-linux` bridge (`src/macos_vm_bridge.rs`) is active or when
+  `MARS_MACOS_NO_VM_BRIDGE=1` is set — stays strictly offline and read-only. It
+  adds only the optional `storage.observations.macos_route.embedded_vm`
+  observation via in-process `sysctlbyname`, root-to-target ancestry-checked
+  bounded non-symlink file reads, and static `Security.framework` inspection
+  invoked with `kSecCSNoNetworkAccess` (`1 << 29`) only on helper paths bound
+  by a cryptographically verified manifest. That native path launches no helper
+  or subprocess, attaches no disk, boots no VM, creates no state, and performs
+  no network or trust-server lookup; Schema v2, all 11 host checks, all 10
+  storage checks, the 24-line text layout, native `platform=FAIL`, and the
+  failing exit status remain unchanged. (When `limactl` and a configured
+  `mars-linux` VM exist and `MARS_MACOS_NO_VM_BRIDGE` is unset, `mars doctor`
+  routes through `src/macos_vm_bridge.rs` to execute the guest Linux
+  `mars doctor` inside Lima instead of emitting the native macOS report.)
+- Qualification and production authorities stay cryptographically separated:
+  qualification permits and receipts use the `Qualification` Ed25519 trust root
+  and single-use consumption records held under an exclusive host-wide lock;
+  detached production policies and monotonic revocations use the separate
+  `Production` Ed25519 trust root (with distinct key material enforced across
+  purposes) and deny admission by default when absent.
+- `QualificationHelperIdentity` requires an invocation-bound consumed
+  qualification permit token (`ConsumedQualificationPermit`) and accepts only
+  the permit's declared signing mode (`ad_hoc` or pinned `developer_id`).
+  `ProductionHelperIdentity` requires a verified detached production policy,
+  pinned Developer ID Team ID, pinned designated requirement, Hardened Runtime,
+  and `com.apple.security.virtualization=true` (rejecting any presence of
+  `com.apple.vm.networking`), and explicitly refuses
+  `SecCodeSignatureFlags::adhoc`. Running-helper checks verify both an
+  on-disk `VerifiedOnDiskHelper` witness and the expected supervised PID and
+  high-resolution creation timestamp.
+- GitHub-hosted `macos-latest` (arm64) runners do not support nested
+  virtualization, so CI validates portable Rust compilation, signature/policy
+  fixtures, offline doctor contracts, and `Helper.swift` compilation/no-boot
+  preflight only. Phases 5v-b through 5v-d implement the host-side Rust
+  `AF_VSOCK` framing/session contracts, 4 KiB sector-aligned seed/firewall
+  contracts, six-class teardown + freeze/thaw state machine, `image.nix`
+  default-deny `nftables`/preflight systemd units, and `Helper.swift` (`0.4.0`)
+  lifecycle/pause/stop controls; the guest `AF_VSOCK` daemon, guest seed-disk
+  reader/cgroup executor, host vsock socket bridge, live signed guest VM boot,
+  and production release activation remain open for Phase 5v-e.
 
 On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
 no live MARS containment run on it is recorded here. Distribution restrictions

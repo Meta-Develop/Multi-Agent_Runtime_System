@@ -3334,7 +3334,7 @@ mod tests {
 
     #[test]
     fn catalog_accepts_exact_misleading_banner_without_asserting_authentication() -> Result<()> {
-        // Parent capture: Grok 1.0.60, CAM work2, models exit 0. Neither banner
+        // Parent capture: Grok 1.0.60, CAM account, models exit 0. Neither banner
         // nor any auth flag is a session-validity signal from this command.
         const PAYLOAD: &[u8] = b"You are not authenticated.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.7-build-fast\n  - grok-4.6\n  - grok-4.5\n";
         assert_eq!(

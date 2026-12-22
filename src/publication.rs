@@ -5651,7 +5651,7 @@ fn pr_body_with_publication_marker(body: &str, nonce: &str) -> Result<String> {
 fn has_uncommitted_changes(worktree_path: &Path) -> Result<bool> {
     let repo = crate::git_repository::open(worktree_path)
         .with_context(|| format!("failed to open agent worktree {}", worktree_path.display()))?;
-    let mut options = git2::StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repo
         .statuses(Some(&mut options))

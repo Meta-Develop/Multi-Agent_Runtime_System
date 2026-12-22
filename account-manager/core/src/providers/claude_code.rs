@@ -1336,6 +1336,47 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         Ok(Vec::new())
     }
 
+    fn observe_models_for_account(
+        &self,
+        account: &StoredAccountMetadata,
+    ) -> Result<
+        crate::account_authority::CategoryObservation<crate::account_authority::ModelsObservation>,
+    > {
+        use crate::account_authority::CategoryObservation;
+        #[cfg(unix)]
+        use crate::account_authority::{ObservationError, ObservationErrorKind};
+
+        if account.provider_id != self.id()
+            || !account_id_is_safe(&account.id)
+            || account.state != StoredAccountState::Complete
+        {
+            return Err(
+                self.config_read("model metadata requires a complete managed Claude Code account")
+            );
+        }
+        if account.auth_kind != AuthKind::OAuth
+            || account.material != StoredAccountMaterial::VendorHome
+        {
+            return Ok(CategoryObservation::unknown());
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(CategoryObservation::unavailable())
+        }
+        #[cfg(unix)]
+        {
+            let home = self.managed_oauth_home(account)?;
+            match read_managed_claude_model_catalog_dir(&home) {
+                Ok(None) => Ok(CategoryObservation::unknown()),
+                Ok(Some(models)) => Ok(CategoryObservation::observed(models)),
+                Err(message) => Ok(CategoryObservation::failed(ObservationError {
+                    kind: ObservationErrorKind::ConfigRead,
+                    message: message.to_string(),
+                })),
+            }
+        }
+    }
+
     fn plan_label(&self) -> Result<Option<String>> {
         let Some(home) = self.resolved_home() else {
             return Ok(None);
@@ -1688,6 +1729,199 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         }
     }
+}
+
+#[cfg(unix)]
+const MAX_CLAUDE_MODEL_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_CLAUDE_MODEL_CATALOG_FILES: usize = 64;
+#[cfg(unix)]
+const MAX_CLAUDE_MODEL_CATALOG_MODELS: usize = 512;
+
+#[cfg(unix)]
+fn read_managed_claude_model_catalog_dir(
+    managed_home: &Path,
+) -> std::result::Result<Option<crate::account_authority::ModelsObservation>, &'static str> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let cache_dir = managed_home.join("cache");
+    let catalog_dir = cache_dir.join("model-catalog");
+    for dir in [&cache_dir, &catalog_dir] {
+        let meta =
+            match fs::symlink_metadata(dir) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(
+                    "managed Claude Code model catalog directory failed bounded no-follow check",
+                ),
+            };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("managed Claude Code model catalog directory must not be a symlink");
+        }
+    }
+
+    let mut json_paths = Vec::new();
+    let entries = fs::read_dir(&catalog_dir)
+        .map_err(|_| "managed Claude Code model catalog directory could not be read")?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|_| "managed Claude Code model catalog directory entry could not be read")?;
+        let path = entry.path();
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+            continue;
+        }
+        json_paths.push(path);
+        if json_paths.len() > MAX_CLAUDE_MODEL_CATALOG_FILES {
+            return Err("managed Claude Code model catalog directory has too many cache files");
+        }
+    }
+    json_paths.sort();
+
+    let mut freshest: Option<(i64, crate::account_authority::ModelsObservation)> = None;
+    for path in json_paths {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| "managed Claude Code model catalog cache failed no-follow inspection")?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() > MAX_CLAUDE_MODEL_CATALOG_BYTES
+        {
+            return Err("managed Claude Code model catalog cache failed bounded no-follow check");
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|_| "managed Claude Code model catalog cache failed bounded no-follow read")?;
+        if !file
+            .metadata()
+            .map_err(|_| "managed Claude Code model catalog cache failed metadata verification")?
+            .is_file()
+        {
+            return Err("managed Claude Code model catalog cache is not a regular file");
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CLAUDE_MODEL_CATALOG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "managed Claude Code model catalog cache failed bounded read")?;
+        if bytes.len() as u64 > MAX_CLAUDE_MODEL_CATALOG_BYTES {
+            return Err("managed Claude Code model catalog cache exceeded size bound");
+        }
+        let (fetched_at_ms, observation) = parse_managed_claude_model_catalog(&bytes)
+            .map_err(|()| "managed Claude Code model catalog cache has invalid metadata")?;
+        let rank = fetched_at_ms.unwrap_or(i64::MIN);
+        if freshest
+            .as_ref()
+            .is_none_or(|(best_rank, _)| rank >= *best_rank)
+        {
+            freshest = Some((rank, observation));
+        }
+    }
+    Ok(freshest.map(|(_, obs)| obs))
+}
+
+#[cfg(unix)]
+fn is_valid_claude_cached_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b':'))
+}
+
+#[cfg(unix)]
+fn is_known_claude_observed_effort(effort: &str) -> bool {
+    matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+#[cfg(unix)]
+fn parse_managed_claude_model_catalog(
+    bytes: &[u8],
+) -> std::result::Result<(Option<i64>, crate::account_authority::ModelsObservation), ()> {
+    use crate::account_authority::{
+        validate_observed_models, ModelAccessOutcome, ModelCatalogProvenance,
+        ModelCatalogSourceKind, ModelsObservation, ObservedModel,
+    };
+
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CLAUDE_MODEL_CATALOG_BYTES {
+        return Err(());
+    }
+    let root: Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let object = root.as_object().ok_or(())?;
+    let fetched_at_ms = object.get("fetchedAt").and_then(Value::as_i64);
+    let fetched_at = fetched_at_ms.and_then(|millis| {
+        let nanos = i128::from(millis).checked_mul(1_000_000)?;
+        let dt = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
+        dt.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    });
+    let raw_models = object
+        .get("catalog")
+        .and_then(Value::as_object)
+        .and_then(|catalog| catalog.get("config"))
+        .and_then(Value::as_object)
+        .and_then(|config| config.get("models"))
+        .and_then(Value::as_array)
+        .ok_or(())?;
+    if raw_models.is_empty() || raw_models.len() > MAX_CLAUDE_MODEL_CATALOG_MODELS {
+        return Err(());
+    }
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut models = Vec::with_capacity(raw_models.len());
+    for raw_model in raw_models {
+        let entry = raw_model.as_object().ok_or(())?;
+        let model_id = entry.get("id").and_then(Value::as_str).ok_or(())?;
+        if !is_valid_claude_cached_model_id(model_id) || !seen_ids.insert(model_id.to_string()) {
+            return Err(());
+        }
+        let mut efforts = Vec::new();
+        if let Some(options) = entry
+            .get("thinking")
+            .and_then(Value::as_object)
+            .and_then(|thinking| thinking.get("effort_options"))
+            .and_then(Value::as_array)
+        {
+            for option in options {
+                if let Some(raw_effort) = option
+                    .as_object()
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    let normalized = raw_effort.trim().to_ascii_lowercase();
+                    if is_known_claude_observed_effort(&normalized)
+                        && !efforts.contains(&normalized)
+                    {
+                        efforts.push(normalized);
+                    }
+                }
+            }
+        }
+        models.push(ObservedModel {
+            model_id: model_id.to_string(),
+            supported_efforts: (!efforts.is_empty()).then_some(efforts),
+            default_effort: None,
+            access: ModelAccessOutcome::UnknownAccess,
+        });
+    }
+    models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
+    let observation = ModelsObservation {
+        models,
+        provenance: Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at,
+            client_version: None,
+            stale: false,
+            principal_binding: None,
+            access_basis: None,
+        }),
+    };
+    validate_observed_models(&observation).map_err(|_| ())?;
+    Ok((fetched_at_ms, observation))
 }
 
 #[cfg(test)]
@@ -3408,5 +3642,114 @@ mod tests {
             dir_row.account_incarnation.as_deref(),
             Some(work.account_incarnation.as_str())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_models_for_account_reads_managed_model_catalog_cache_and_refuses_symlinks() {
+        use crate::account_authority::{
+            ModelAccessOutcome, ModelCatalogSourceKind, ObservationOutcome,
+        };
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&data).expect("mkdir data");
+
+        let registry = StoredAccountRegistry::new(crate::paths::stored_accounts_path(&data));
+        let work = registry
+            .begin_add(
+                "claude-code",
+                "work",
+                "Work",
+                AuthKind::OAuth,
+                StoredAccountMaterial::VendorHome,
+            )
+            .expect("begin");
+        registry
+            .complete_add("claude-code", "work")
+            .expect("complete");
+        let slot_dir = data.join("accounts/claude-code/work");
+        fs::create_dir_all(&slot_dir).expect("mkdir slot");
+
+        let adapter = ClaudeCodeAdapter::with_home(&home).with_data_dir(&data);
+        // Without a managed model catalog cache, observation stays Unknown (even if ambient home has one).
+        let ambient_catalog_dir = home.join(".claude/cache/model-catalog");
+        fs::create_dir_all(&ambient_catalog_dir).expect("mkdir ambient");
+        let sample = serde_json::json!({
+            "version": 2,
+            "fetchedAt": 1_797_889_531_499i64,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "models": [
+                        {
+                            "id": "claude-opus-5-6",
+                            "section": "main",
+                            "thinking": {
+                                "type": "effort",
+                                "effort_options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}, {"id": "max"}]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        fs::write(
+            ambient_catalog_dir.join("ambient.json"),
+            serde_json::to_vec(&sample).expect("json"),
+        )
+        .expect("write ambient");
+        let mut complete_account = work.clone();
+        complete_account.state = StoredAccountState::Complete;
+        let without_managed = adapter
+            .observe_models_for_account(&complete_account)
+            .expect("observe without managed cache");
+        assert_eq!(without_managed.outcome, ObservationOutcome::Unknown);
+
+        // With a managed model catalog cache, observation returns Observed with parsed efforts.
+        let managed_catalog_dir = slot_dir.join("cache/model-catalog");
+        fs::create_dir_all(&managed_catalog_dir).expect("mkdir managed catalog");
+        fs::write(
+            managed_catalog_dir.join("managed.json"),
+            serde_json::to_vec(&sample).expect("json"),
+        )
+        .expect("write managed");
+        let observed = adapter
+            .observe_models_for_account(&complete_account)
+            .expect("observe with managed cache");
+        assert_eq!(observed.outcome, ObservationOutcome::Observed);
+        let content = observed.content.expect("models content");
+        assert_eq!(content.models.len(), 1);
+        assert_eq!(content.models[0].model_id, "claude-opus-5-6");
+        assert_eq!(
+            content.models[0].supported_efforts,
+            Some(vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string()
+            ])
+        );
+        assert_eq!(content.models[0].access, ModelAccessOutcome::UnknownAccess);
+        assert_eq!(
+            content.provenance.expect("provenance").source_kind,
+            ModelCatalogSourceKind::ManagedHomeCache
+        );
+
+        // Replacing the managed catalog JSON with a symlink fails closed.
+        fs::remove_file(managed_catalog_dir.join("managed.json")).expect("rm");
+        symlink(
+            ambient_catalog_dir.join("ambient.json"),
+            managed_catalog_dir.join("managed.json"),
+        )
+        .expect("symlink");
+        let failed = adapter
+            .observe_models_for_account(&complete_account)
+            .expect("observe symlinked cache");
+        assert!(matches!(failed.outcome, ObservationOutcome::Failed { .. }));
     }
 }

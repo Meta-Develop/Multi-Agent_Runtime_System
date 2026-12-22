@@ -196,6 +196,7 @@ source "{LIB}"
 
 
 
+@unittest.skipUnless(sys.platform == "linux", "Linux GNU coreutils stat -c required")
 class ArchiveTransportTests(unittest.TestCase):
     def _transport(
         self,
@@ -209,7 +210,7 @@ class ArchiveTransportTests(unittest.TestCase):
         archive_name: str = "codex-x86_64-unknown-linux-musl.tar.gz",
     ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], bytes]:
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
+            directory = Path(tmp).resolve()
             archive = directory / archive_name
             calls = directory / "calls.jsonl"
             if cached_payload is not None:

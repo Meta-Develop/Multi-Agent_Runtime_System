@@ -46,14 +46,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Detect shared-core lockfile drift
-        run: python3 scripts/check_desktop_lockfile.py --parse-only
+        run: python3 scripts/ci/check_desktop_lockfile.py --parse-only
       - name: Install repository Rust toolchain
         run: |
           rustup toolchain install
           rustc --version --verbose
           cargo --version --verbose
       - name: Verify consuming lockfiles with --locked
-        run: python3 scripts/check_desktop_lockfile.py --cargo-only
+        run: python3 scripts/ci/check_desktop_lockfile.py --cargo-only
 
   frontend:
     name: Account manager frontend
@@ -73,16 +73,10 @@ jobs:
       - run: npm run format:check
       - run: npm test
       - run: npm run build
-      - name: Check application versions agree
+      - name: Verify workbench release metadata, Dockerfile, and workflow guards
+        working-directory: .
         shell: bash
-        run: |
-          python3 - <<'PY'
-          import json, pathlib, tomllib
-          package = json.loads(pathlib.Path('package.json').read_text())['version']
-          native = tomllib.loads(pathlib.Path('src-tauri/Cargo.toml').read_text())['package']['version']
-          desktop = json.loads(pathlib.Path('src-tauri/tauri.conf.json').read_text())['version']
-          assert package == native == desktop, (package, native, desktop)
-          PY
+        run: python3 -I -B scripts/ci/verify_workbench_release.py check-all
 
   rust:
     name: Account manager ${{ matrix.mode }} (${{ matrix.os }})
@@ -550,10 +544,10 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item -LiteralPath $exe -Destination $stage
           Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
-          python scripts/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
+          python scripts/workbench/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item -LiteralPath 'scripts/workbench-SOURCE.json' -Destination $stage
-          Copy-Item -LiteralPath 'scripts/mars-wsl-setup.ps1', 'scripts/mars-wsl-bootstrap.py' -Destination $stage
+          Copy-Item -LiteralPath 'scripts/workbench/workbench-SOURCE.json' -Destination $stage
+          Copy-Item -LiteralPath 'scripts/wsl/mars-wsl-setup.ps1', 'scripts/wsl/mars-wsl-bootstrap.py' -Destination $stage
           $binary = Join-Path $stage 'mars-workbench.exe'
           $manifest = [ordered]@{
             schema = 1

@@ -132,7 +132,7 @@ apply.
 From a checkout of this repository:
 
 ```bash
-nix profile install path:$PWD#mars
+nix profile install .#mars
 mars --version
 ```
 
@@ -146,7 +146,7 @@ nix profile install github:Meta-Develop/Multi-Agent_Runtime_System#mars
 One-shot execution without a profile install:
 
 ```bash
-nix run path:$PWD -- --version
+nix run . -- --version
 ```
 
 A NixOS or Home Manager configuration can take the same package from this
@@ -243,9 +243,13 @@ source_revision={40-lowercase-hex-or-empty}
 source_state={clean|dirty|unknown}
 ```
 
-`package_version` is the crate version. `source_revision` is empty, or 40
-lowercase hexadecimal digits. `source_state` is `clean`, `dirty`, or
-`unknown`.
+`package_version` is the crate version defined in `Cargo.toml` and governed by
+the SemVer criteria in [docs/VERSIONING.md](VERSIONING.md). `source_revision`
+is empty, or 40 lowercase hexadecimal digits. `source_state` is `clean`,
+`dirty`, or `unknown`. Bump `package_version` (and its synchronized files listed
+in [docs/VERSIONING.md](VERSIONING.md)) whenever a release milestone changes
+user-visible behavior; `source_revision` tracks individual builds within that
+version.
 
 A Cargo install from a git checkout records that identity at compile time by
 probing git in `CARGO_MANIFEST_DIR`.
@@ -271,7 +275,7 @@ that commit plus a `-dirty` suffix; the suffix is removed and the state stays
 `dirty`. Any other combination is `unknown` with an empty revision.
 
 The build script asks Cargo to rerun it when the package inputs (`src`, tests,
-benches, assets, schemas, docs, scripts, the manifest, the lockfile, the
+benches, schemas, docs, scripts, the manifest, the lockfile, the
 flake, and this build script) change, and when the git HEAD, index, or current
 branch ref changes. Git resolves those paths, including when `.git` is a
 linked-worktree gitfile. An incremental rebuild therefore re-probes a dirty
@@ -282,3 +286,63 @@ identity is the one recorded at compile time.
 
 Enforcement of a repository minimum or required orchestrator version stays
 deferred and is not part of this identity surface.
+
+## macOS embedded Linux VM distribution (Phase 5v-a contracts)
+
+The embedded macOS containment architecture runs one headless,
+native-architecture Linux micro-VM per admitted invocation via Apple
+`Virtualization.framework` (`aarch64` first; `x86_64` separately qualified).
+Phase 5v-a establishes the build, provenance, signing, and offline preflight
+contracts while keeping native Darwin execution refused (`MacOsHasNoReviewedProfile`):
+
+- **Linux guest image derivation (`packaging/darwin-vm/image.nix`):** On Linux
+  systems (`aarch64-linux` and `x86_64-linux`), `flake.nix` exposes a
+  separately evaluable `packages.<system>.darwin-vm-image` attribute. It uses
+  the existing Linux `mars` closure, pinned `flake.lock`, and a separate
+  image-specific fileset (`packaging/`, lockfiles) so the default
+  `mars` package fileset, installed outputs, and Darwin evaluation remain
+  independent of VM image and Xcode tooling. The derivation rejects dirty or
+  unknown source identities, requires the real `kernel.configfile` with
+  unified cgroup v2, namespaces, virtio, and ext4 enabled, packages a
+  statically linked initrd BusyBox with complete `kmod` closure and fail-closed
+  module loading, builds an immutable ext4 `rootfs.ext4` strictly below
+  **5 GiB** with `mars`, `systemd`, delegated user-manager drop-in, D-Bus, Git,
+  ripgrep, and `bubblewrap`, and emits a clean-source `image-receipt.json` with
+  license provenance.
+- **Dedicated Swift helper (`packaging/darwin-vm/Helper.swift`):** Built
+  outside Cargo via `scripts/darwin-vm/build-darwin-vm-helper.sh` with a **macOS 12.0**
+  deployment floor (`VZGenericPlatformConfiguration` and destructive VM stop)
+  and `packaging/darwin-vm/Virtualization.entitlements`
+  (`com.apple.security.virtualization=true` only; `com.apple.vm.networking` is
+  excluded because Apple NAT is exempt). The helper build enforces clean-source
+  provenance, descriptor-bound ancestor checks, private `0700` staging,
+  exclusive atomic directory publication (`renameatx_np` with `RENAME_EXCL`),
+  and post-publication digest verification of both binary and receipt, binding
+  `Helper.swift` and entitlements digests into `helper-build-receipt.json`.
+  Local qualification uses `--signing-mode adhoc`
+  (`QualificationHelperIdentity`); production requires
+  `--signing-mode developer-id` with Hardened Runtime, secure timestamps,
+  notarization, and stapling (`ProductionHelperIdentity`).
+- **Release assembly and protected install root:**
+  `scripts/darwin-vm/assemble-darwin-vm-release.sh` verifies a clean Git checkout and
+  requires Ed25519-authenticated native-builder receipt envelopes
+  (`--builder-trust-roots` with distinct keys per builder role) for host `mars`
+  (`--host-receipt`), the Swift helper (`--helper-receipt`), and the Linux
+  guest image (`--image-receipt` / `image-receipt.signed.json`), checking exact
+  revision, package version, architecture, `flake.lock`/`Cargo.lock`,
+  `Helper.swift`/`Virtualization.entitlements` checkout digests, authenticated
+  `rust_version`, and `< 5 GiB` rootfs bounds. It copies from descriptor-bound
+  `openat(O_NOFOLLOW)` inputs into a private `0700` staging directory, emits
+  canonical UTF-8 JSON matching Rust byte-for-byte, publishes the generation
+  directory exclusively and atomically (`renameatx_np`/`renameat2`), and
+  re-verifies every published artifact digest for the protected macOS install
+  root:
+
+  ```text
+  /Library/Application Support/MARS/VM/generations/<manifest-sha256>/
+  ```
+
+  Live installation switches the generation selector atomically after fsyncing
+  staged files on the same filesystem while quiescent; production admission
+  remains denied by default until an offline-signed detached production policy
+  is installed after Phase 5v-e physical signed qualification.

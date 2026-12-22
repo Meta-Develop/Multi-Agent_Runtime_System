@@ -792,6 +792,8 @@ pub(super) fn supervisor_final_report_execution_fixture_bytes() -> Vec<u8> {
         .as_ref()
         .and_then(|execution| execution.usage.total_cost_usd);
     let report = SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: 1,
         run_id: RunId::new("fixture-run-v2").expect("run id"),
         role: AgentRole::Supervisor,
