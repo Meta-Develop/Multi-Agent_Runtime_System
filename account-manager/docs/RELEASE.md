@@ -5,15 +5,45 @@
 Semantic versioning. Until v1.0, minor versions may break compatibility, and the
 changelog says so explicitly when they do.
 
-Three files carry the version and must agree:
+These synchronized files carry the MARS Workbench / `coding-agent-manager`
+version and must agree:
 
-- `package.json`
-- `src-tauri/Cargo.toml`
-- `src-tauri/tauri.conf.json`
+- `account-manager/package.json`
+- `account-manager/package-lock.json` (top-level and `packages[""]`)
+- `account-manager/core/Cargo.toml`
+- `account-manager/src-tauri/Cargo.toml` (package and core path dependency)
+- `account-manager/src-tauri/tauri.conf.json`
+- `account-manager/src-tauri/deny.toml` (`coding-agent-manager` and
+  `coding-agent-manager-desktop` license exceptions)
+- `account-manager/nix/package.nix`
+- `Cargo.lock` and `account-manager/src-tauri/Cargo.lock`
 
-CI fails its version check if they disagree.
+Run the fail-closed verifier locally (and in CI) to check version parity,
+Dockerfile packaging/security invariants, and workflow SHA-pinning guards:
 
-## Current CI previews
+```sh
+python3 -I -B scripts/ci/verify_workbench_release.py check-all
+```
+
+Before cutting a release tag (`workbench-vX.Y.Z`; bare `vX.Y.Z` tags are
+reserved for root MARS releases per `docs/VERSIONING.md`), also verify tag
+parity and the dated `CHANGELOG.md` entry:
+
+```sh
+python3 -I -B scripts/ci/verify_workbench_release.py check-versions \
+  --tag workbench-v0.2.0 --require-changelog
+```
+
+To generate and strictly verify deterministic `SHA256SUMS.txt` manifests for a
+staged artifact directory (refusing symlinks, path traversal, duplicates, and
+unmanifested extra files):
+
+```sh
+python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir <stage-dir>
+python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir <stage-dir>
+```
+
+## Current CI previews and unsigned staging workflow
 
 The `macos-dmg-preview` job in `.github/workflows/account-manager.yml` builds
 unsigned preview `.dmg` files for `aarch64-apple-darwin` and
@@ -25,26 +55,38 @@ pushes to `main` and tags, and manual dispatches. The existing push ignore for
 exactly one image per target, runs `hdiutil verify` and `file`, and checks the
 relative SHA-256 manifest with `shasum -a 256 -c SHA256SUMS.txt`.
 
-These previews are unsigned and not notarized. The job uses no Apple or Tauri
-signing secrets. Its failure does not change the required account-manager gate.
-Adding the job does not establish a successful CI build or real-Mac acceptance;
-installation, Keychain behavior, and account-authority verification remain open.
+`.github/workflows/account-manager-release.yml` adds a manual-only
+(`workflow_dispatch`) unsigned staging workflow with least-privilege
+`contents: read` permissions and SHA-pinned actions. It runs
+`scripts/ci/verify_workbench_release.py check-all`, builds and smoke-tests the
+`account-manager/Dockerfile` `cam-relay` container image (verifying non-root UID
+`10001` and fail-closed non-loopback/auth-token startup refusal), stages
+unsigned macOS `.dmg`, Linux `.deb`/`.rpm`, and portable Windows artifacts, and
+generates/verifies per-platform and aggregate `SHA256SUMS.txt` manifests as
+14-day workflow artifacts. It does not hold signing credentials, does not create
+GitHub Releases, and does not push container images to a registry.
+
+These previews and staged bundles are unsigned and not notarized. The jobs use
+no Apple, Windows, GPG, or Tauri signing secrets. Adding the workflow does not
+establish a successful CI run or real-Mac acceptance; installation, Keychain
+behavior, and account-authority verification remain open.
 
 ## Planned release steps
 
-The release workflow and draft-release automation below are not yet implemented.
-Preview workflow artifacts do not satisfy these release gates.
+Signed release publication and automated draft GitHub Release creation remain
+open. Preview and unsigned staging workflow artifacts do not satisfy these
+release gates.
 
 1. Confirm `main` is green on all three platforms.
 2. Move `CHANGELOG.md`'s `Unreleased` section under the new version heading with
    today's date. Every user-visible change is listed; "various fixes" is not a
    changelog entry.
-3. Bump the version in the three files above in one commit (for example,
-   `Bump MARS Workbench version to 0.2.0`).
-4. After implementing and validating a release workflow, tag `v0.2.0` and push
-   the tag. That workflow must build every platform, attach checksummed
-   artifacts, and open a draft release. Current tag CI only provides checks
-   and previews.
+3. Bump the version in all synchronized files listed above in one commit (for
+   example, `Bump MARS Workbench version to 0.2.0`).
+4. After implementing and validating a signed release workflow, tag
+   `workbench-v0.2.0` and push the tag. That workflow must build every platform,
+   attach checksummed artifacts, and open a draft release. Current tag CI only
+   provides checks and previews.
 5. Review the draft: verify the artifact list is complete and the checksums are
    attached.
 6. Publish.
