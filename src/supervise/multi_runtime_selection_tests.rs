@@ -115,7 +115,7 @@ fn worker_selects_exact_cheapest_winner_across_vibe_claude_and_codex() -> Result
         let worker = decision_for(&resolution, AgentRole::Worker)?;
         let choice = worker.choice.as_ref().context("Worker choice")?;
         assert_eq!(choice.candidate.runtime, "vibe");
-        assert_eq!(choice.candidate.model, "mistral-large-4-0");
+        assert_eq!(choice.candidate.model, "deepseek-v4-1-flash-1017");
         assert!(worker
             .candidate_set
             .iter()
@@ -222,7 +222,8 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
         ],
     )?;
 
-    // With built-in provisional priors and bound Antigravity, Researcher selects gemini-4-carbon-medium.
+    // With built-in priors and bound Vibe + Antigravity, Researcher selects the cheapest
+    // benchmark-backed lane (Mistral-hosted deepseek-v4-1-flash-1017 via Vibe).
     let mut plan = bounded_researcher_plan()?;
     let resolution = resolve_for_plan(&mut plan)?;
     assert!(
@@ -232,8 +233,8 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
     );
     let researcher = decision_for(&resolution, AgentRole::Researcher)?;
     let choice = researcher.choice.as_ref().context("Researcher choice")?;
-    assert_eq!(choice.candidate.runtime, "antigravity");
-    assert_eq!(choice.candidate.model, "gemini-4-carbon-medium");
+    assert_eq!(choice.candidate.runtime, "vibe");
+    assert_eq!(choice.candidate.model, "deepseek-v4-1-flash-1017");
 
     // Authority roles evaluate both Codex and Antigravity freely under the
     // objective function rather than hardcoding a single runtime.
