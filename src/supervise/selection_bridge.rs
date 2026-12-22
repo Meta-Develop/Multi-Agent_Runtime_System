@@ -8298,6 +8298,15 @@ pub(super) mod tests {
             prior.runtime = "vibe".into();
             prior.model = MODEL.into();
             prior.source_id = "synthetic-vibe-selection-regression".into();
+            let snapshot_date = selection::built_in_prior_dataset()?
+                .models
+                .into_iter()
+                .filter(|row| row.runtime == "vibe" && row.model == MODEL)
+                .map(|row| row.observed_on)
+                .max()
+                .unwrap_or_else(|| "2026-12-22".to_string())
+                .max(prior.observed_on.clone());
+            prior.observed_on = snapshot_date.clone();
             prior
                 .class_fit
                 .retain(|fit| fit.task_class == AUTOMATIC_SELECTION_TASK_CLASS);
@@ -8310,7 +8319,7 @@ pub(super) mod tests {
                 repo.join("prior.json"),
                 serde_json::to_vec(&json!({
                     "schema_version": 1, "dataset_id": "vibe-selection-fixture",
-                    "revision": "synthetic-v1", "published_on": "2026-11-04",
+                    "revision": "synthetic-v1", "published_on": snapshot_date,
                     "models": [prior], "capability_policy": default_model_capability_policy(),
                 }))?,
             )?;
@@ -13128,6 +13137,40 @@ pub(super) mod tests {
     #[test]
     fn live_grok_46_xhigh_is_selected_by_recorded_worker_economics() -> Result<()> {
         let _fixture_policy = bind_fixture_routing_policy()?;
+        let (_temp, repo) = crate::supervise::tests::injected_repository();
+        let priors = selection::built_in_prior_dataset()?;
+        let mut codex_models: Vec<_> = priors
+            .models
+            .into_iter()
+            .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+            .collect();
+        for model in &mut codex_models {
+            model.source_id = "synthetic-codex-costlier-than-grok".to_string();
+            for row in &mut model.class_fit {
+                row.execution_cost_microunits = 120_000;
+            }
+        }
+        let published_on = codex_models
+            .iter()
+            .map(|model| model.observed_on.clone())
+            .chain(std::iter::once(priors.published_on.clone()))
+            .max()
+            .unwrap_or(priors.published_on);
+        std::fs::write(
+            repo.join("codex-costlier-priors.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "dataset_id": "grok-worker-economics-fixture",
+                "revision": format!("{}+grok-worker-economics", priors.revision),
+                "published_on": published_on,
+                "models": codex_models,
+                "capability_policy": default_model_capability_policy(),
+            }))?,
+        )?;
+        let _codex_priors = super::super::prior_input::bind_operator_prior_data(
+            &repo,
+            "codex-costlier-priors.json",
+        )?;
         let catalog = codex_catalog()?;
         let observation = discover_grok_observation(CAPTURED_GROK_CATALOG)?;
         let mut plan = test_plan();

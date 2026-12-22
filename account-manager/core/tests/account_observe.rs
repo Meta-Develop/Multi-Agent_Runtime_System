@@ -562,7 +562,10 @@ fn claude_observe_reports_unknown_quota_without_inventing_zeros_from_local_hints
     assert!(quota.content.is_none());
 
     let models = result.models.expect("models category");
+    #[cfg(unix)]
     assert_eq!(models.outcome, ObservationOutcome::Unknown);
+    #[cfg(not(unix))]
+    assert_eq!(models.outcome, ObservationOutcome::Unavailable);
 
     let auth = result.auth.expect("auth category");
     assert_eq!(auth.outcome, ObservationOutcome::Unavailable);
@@ -631,7 +634,10 @@ fn claude_observe_does_not_treat_local_credential_decoy_fields_as_observed_auth_
     assert!(quota.content.is_none());
 
     let models = result.models.expect("models category");
+    #[cfg(unix)]
     assert_eq!(models.outcome, ObservationOutcome::Unknown);
+    #[cfg(not(unix))]
+    assert_eq!(models.outcome, ObservationOutcome::Unavailable);
 
     let auth = result.auth.expect("auth category");
     assert_eq!(auth.outcome, ObservationOutcome::Unavailable);
