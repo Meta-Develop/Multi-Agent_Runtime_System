@@ -8,10 +8,20 @@
 //! - [`AntigravityStreamMode::WritableWorktree`]: read-only tools plus bounded
 //!   workspace edit/command tools with normalized mutation-path recording.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+
+use crate::{
+    artifacts::state_auth::sha256_hex,
+    process_runner::{
+        ProcessTreeEvidence, SideEffectConfinementEvidence, SideEffectConfinementProfileKind,
+    },
+};
 
 /// Maximum accepted size of a captured NDJSON stream (8 MiB).
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
@@ -19,6 +29,321 @@ const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STREAM_LINES: usize = 100_000;
 /// Maximum length of a conversation identifier.
 const MAX_CONVERSATION_ID_LEN: usize = 128;
+/// Maximum accepted size of `agy models` catalog output (512 KiB).
+const ANTIGRAVITY_CATALOG_MAX_BYTES: usize = 512 * 1024;
+/// Maximum accepted number of models advertised by `agy models`.
+const ANTIGRAVITY_CATALOG_MAX_MODELS: usize = 512;
+/// Bounded timeout for `agy models`.
+const ANTIGRAVITY_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Exact bounded command request for Antigravity's account-visible catalog (`agy models`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityCatalogCommandSpec {
+    program: PathBuf,
+    args: Vec<OsString>,
+    current_dir: PathBuf,
+    environment: BTreeMap<String, String>,
+    capture_limit_bytes: usize,
+    timeout: Duration,
+}
+
+impl AntigravityCatalogCommandSpec {
+    pub fn new(current_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            program: PathBuf::from("agy"),
+            args: vec![OsString::from("models")],
+            current_dir: current_dir.into(),
+            environment: BTreeMap::from([
+                ("NO_COLOR".to_string(), "1".to_string()),
+                ("TERM".to_string(), "dumb".to_string()),
+            ]),
+            capture_limit_bytes: ANTIGRAVITY_CATALOG_MAX_BYTES,
+            timeout: ANTIGRAVITY_CATALOG_TIMEOUT,
+        }
+    }
+
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    pub fn current_dir(&self) -> &Path {
+        &self.current_dir
+    }
+
+    pub fn environment(&self) -> &BTreeMap<String, String> {
+        &self.environment
+    }
+
+    pub const fn capture_limit_bytes(&self) -> usize {
+        self.capture_limit_bytes
+    }
+
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+/// Bounded command evidence returned by a production or hermetic Antigravity catalog runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityCatalogCommandOutput {
+    pub status: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub process_tree: ProcessTreeEvidence,
+    pub side_effects: SideEffectConfinementEvidence,
+}
+
+/// Injectable command boundary for `agy models`.
+pub trait AntigravityCatalogCommandRunner {
+    fn run(&self, spec: &AntigravityCatalogCommandSpec) -> Result<AntigravityCatalogCommandOutput>;
+}
+
+/// One model advertised by `agy models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityCatalogModel {
+    pub id: String,
+    pub supported_efforts: Vec<String>,
+}
+
+/// Immutable snapshot of one successful Antigravity model catalog observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityAdvertisedCatalogObservation {
+    models: Vec<AntigravityCatalogModel>,
+    source_sha256: String,
+    observed_at_unix_millis: u64,
+}
+
+impl AntigravityAdvertisedCatalogObservation {
+    pub fn models(&self) -> &[AntigravityCatalogModel] {
+        &self.models
+    }
+
+    #[cfg(test)]
+    pub fn slugs(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|model| model.id.as_str())
+    }
+
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    pub const fn observed_at_unix_millis(&self) -> u64 {
+        self.observed_at_unix_millis
+    }
+}
+
+fn strip_ansi_sequences(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_known_antigravity_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+fn looks_like_antigravity_model_slug(token: &str) -> bool {
+    validate_model(Some(token)).is_ok()
+        && token.contains('-')
+        && token.as_bytes()[0].is_ascii_alphanumeric()
+        && !token.contains("..")
+}
+
+/// Parse bounded `agy models` stdout (JSON or plain-text/tabular list) into concrete models.
+pub fn parse_antigravity_model_catalog(
+    bytes: &[u8],
+    observed_at_unix_millis: u64,
+) -> Result<AntigravityAdvertisedCatalogObservation> {
+    if observed_at_unix_millis == 0 {
+        bail!("Antigravity model catalog observation requires a non-zero timestamp");
+    }
+    if bytes.is_empty() {
+        bail!("Antigravity model catalog output is empty");
+    }
+    if bytes.len() > ANTIGRAVITY_CATALOG_MAX_BYTES {
+        bail!(
+            "Antigravity model catalog output exceeds {ANTIGRAVITY_CATALOG_MAX_BYTES} bytes: {} bytes",
+            bytes.len()
+        );
+    }
+    let text = std::str::from_utf8(bytes)
+        .context("Antigravity model catalog output is not valid UTF-8")?;
+    let cleaned = strip_ansi_sequences(text);
+    let trimmed = cleaned.trim();
+
+    let mut seen_ids = BTreeSet::new();
+    let mut models = Vec::new();
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let value: Value = serde_json::from_str(trimmed)
+            .context("failed to parse JSON Antigravity model catalog output")?;
+        let array = value
+            .as_array()
+            .or_else(|| value.get("models").and_then(Value::as_array))
+            .context("JSON Antigravity model catalog must be an array or object with 'models'")?;
+        for item in array {
+            let (raw_id, efforts) = match item {
+                Value::String(slug) => (slug.as_str(), Vec::new()),
+                Value::Object(obj) => {
+                    let slug = obj
+                        .get("id")
+                        .or_else(|| obj.get("slug"))
+                        .or_else(|| obj.get("model"))
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)
+                        .context("JSON Antigravity model entry is missing string id/slug")?;
+                    let mut efforts = Vec::new();
+                    if let Some(raw_efforts) = obj
+                        .get("supported_efforts")
+                        .or_else(|| obj.get("thinking_levels"))
+                        .or_else(|| obj.get("efforts"))
+                        .and_then(Value::as_array)
+                    {
+                        for raw in raw_efforts {
+                            if let Some(level) = raw.as_str() {
+                                let normalized = level.trim().to_ascii_lowercase();
+                                if is_known_antigravity_effort(&normalized)
+                                    && !efforts.contains(&normalized)
+                                {
+                                    efforts.push(normalized);
+                                }
+                            }
+                        }
+                    }
+                    (slug, efforts)
+                }
+                _ => bail!("JSON Antigravity model entry must be a string or object"),
+            };
+            let id = validate_model(Some(raw_id))?.to_string();
+            if !seen_ids.insert(id.clone()) {
+                bail!("Antigravity model catalog repeats model id '{id}'");
+            }
+            models.push(AntigravityCatalogModel {
+                id,
+                supported_efforts: efforts,
+            });
+        }
+    } else {
+        for raw_line in cleaned.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with("Available")
+                || line.starts_with("MODEL")
+                || line.starts_with("Model")
+                || line.starts_with("---")
+                || line.starts_with("===")
+            {
+                continue;
+            }
+            let stripped = line
+                .strip_prefix('*')
+                .or_else(|| line.strip_prefix('-'))
+                .unwrap_or(line)
+                .trim_start();
+            let token = stripped
+                .split(|ch: char| ch.is_whitespace() || ch == '\t' || ch == '|')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if !looks_like_antigravity_model_slug(token) {
+                continue;
+            }
+            let id = validate_model(Some(token))?.to_string();
+            if !seen_ids.insert(id.clone()) {
+                bail!("Antigravity model catalog repeats model id '{id}'");
+            }
+            models.push(AntigravityCatalogModel {
+                id,
+                supported_efforts: Vec::new(),
+            });
+        }
+    }
+
+    if models.is_empty() {
+        bail!("Antigravity model catalog output advertised no concrete models");
+    }
+    if models.len() > ANTIGRAVITY_CATALOG_MAX_MODELS {
+        bail!(
+            "Antigravity model catalog exceeds {ANTIGRAVITY_CATALOG_MAX_MODELS} models: {}",
+            models.len()
+        );
+    }
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(AntigravityAdvertisedCatalogObservation {
+        models,
+        source_sha256: sha256_hex(bytes),
+        observed_at_unix_millis,
+    })
+}
+
+/// Discover Antigravity's advertised model catalog through a screened `agy models` runner.
+pub fn discover_antigravity_model_catalog(
+    runner: &dyn AntigravityCatalogCommandRunner,
+    spec: &AntigravityCatalogCommandSpec,
+    observed_at_unix_millis: Option<u64>,
+) -> Result<AntigravityAdvertisedCatalogObservation> {
+    let observed_at = observed_at_unix_millis
+        .filter(|value| *value != 0)
+        .context("Antigravity model catalog observation requires a non-zero timestamp")?;
+    let output = runner
+        .run(spec)
+        .context("failed to execute Antigravity model catalog command")?;
+    if output.timed_out {
+        bail!("Antigravity model catalog command timed out");
+    }
+    if output.stdout_truncated || output.stderr_truncated {
+        bail!("Antigravity model catalog output was truncated");
+    }
+    if !matches!(output.process_tree, ProcessTreeEvidence::VerifiedEmpty(_)) {
+        bail!("Antigravity model catalog process tree was not verified empty");
+    }
+    if !matches!(
+        output.side_effects,
+        SideEffectConfinementEvidence::Verified(
+            SideEffectConfinementProfileKind::TrustedFixedNetwork
+        )
+    ) {
+        bail!("Antigravity model catalog side-effect confinement was not verified");
+    }
+    if output.status != Some(0) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Antigravity model catalog command failed with exit status {:?}: {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+    parse_antigravity_model_catalog(&output.stdout, observed_at)
+}
 
 /// Tools explicitly permitted during read-only Antigravity runs.
 const READ_ONLY_ALLOWED_TOOLS: [&str; 5] = [
@@ -885,6 +1210,64 @@ mod tests {
         assert!(validate_model(Some("")).is_err());
         assert!(validate_model(Some("--evil")).is_err());
         assert!(validate_model(Some("bad model")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_model_catalog_parser_handles_text_and_json_outputs() -> Result<()> {
+        let text = b"Available models:\n  * gemini-4-neon-high  (Frontier)\n  - gemini-4-carbon-medium  (Balanced)\n";
+        let parsed = parse_antigravity_model_catalog(text, 1_797_889_999_000)?;
+        assert_eq!(
+            parsed.slugs().collect::<Vec<_>>(),
+            vec!["gemini-4-carbon-medium", "gemini-4-neon-high"]
+        );
+
+        let json_out = br#"{"models":[{"id":"gemini-4-neon-high","thinking_levels":["low","high","xhigh"]},{"id":"gemini-4-carbon-medium","thinking_levels":["medium","high"]}]}"#;
+        let json_parsed = parse_antigravity_model_catalog(json_out, 1_797_889_999_000)?;
+        assert_eq!(json_parsed.models().len(), 2);
+        assert_eq!(
+            json_parsed.models()[1].supported_efforts,
+            vec!["low", "high", "xhigh"]
+        );
+
+        assert!(parse_antigravity_model_catalog(b"", 1).is_err());
+        assert!(parse_antigravity_model_catalog(b"Not authenticated", 1).is_err());
+
+        struct FakeRunner(Vec<u8>);
+        impl AntigravityCatalogCommandRunner for FakeRunner {
+            fn run(
+                &self,
+                spec: &AntigravityCatalogCommandSpec,
+            ) -> Result<AntigravityCatalogCommandOutput> {
+                assert_eq!(spec.args(), &[OsString::from("models")]);
+                assert!(spec.capture_limit_bytes() > 0);
+                assert!(!spec.timeout().is_zero());
+                assert!(!spec.environment().is_empty());
+                assert_eq!(spec.current_dir(), Path::new("/workspace"));
+                assert_eq!(spec.program(), Path::new("/opt/agy"));
+                Ok(AntigravityCatalogCommandOutput {
+                    status: Some(0),
+                    stdout: self.0.clone(),
+                    stderr: Vec::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    timed_out: false,
+                    process_tree: ProcessTreeEvidence::VerifiedEmpty(
+                        crate::process_runner::ContainmentBackend::DirectChild,
+                    ),
+                    side_effects: SideEffectConfinementEvidence::Verified(
+                        SideEffectConfinementProfileKind::TrustedFixedNetwork,
+                    ),
+                })
+            }
+        }
+        let spec = AntigravityCatalogCommandSpec::new("/workspace").with_program("/opt/agy");
+        let discovered = discover_antigravity_model_catalog(
+            &FakeRunner(text.to_vec()),
+            &spec,
+            Some(1_797_889_999_000),
+        )?;
+        assert_eq!(discovered, parsed);
         Ok(())
     }
 }

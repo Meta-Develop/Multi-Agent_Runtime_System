@@ -73,6 +73,304 @@ const LOCAL_HEAD_RESPONSE: &[u8] =
 #[cfg(target_os = "linux")]
 const HELPER_REGISTRATION_PREFIX: &str = "MARS-CLAUDE-HELPER-V1";
 
+const MAX_CLAUDE_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLAUDE_MODEL_CATALOG_MODELS: usize = 512;
+const MAX_CLAUDE_MODEL_CATALOG_FILES: usize = 64;
+
+/// One model entry scanned from Claude Code's `cache/model-catalog/*.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeCatalogModel {
+    pub id: String,
+    pub section: Option<String>,
+    pub max_input_tokens: Option<u64>,
+    pub supported_efforts: Vec<String>,
+}
+
+/// Immutable snapshot of one bounded Claude Code model catalog cache observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeAdvertisedCatalogObservation {
+    models: Vec<ClaudeCatalogModel>,
+    fetched_at_unix_millis: Option<i64>,
+    source_sha256: String,
+    observed_at_unix_millis: u64,
+}
+
+impl ClaudeAdvertisedCatalogObservation {
+    pub fn models(&self) -> &[ClaudeCatalogModel] {
+        &self.models
+    }
+
+    #[cfg(test)]
+    pub fn slugs(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|model| model.id.as_str())
+    }
+
+    pub const fn fetched_at_unix_millis(&self) -> Option<i64> {
+        self.fetched_at_unix_millis
+    }
+
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    pub const fn observed_at_unix_millis(&self) -> u64 {
+        self.observed_at_unix_millis
+    }
+}
+
+fn is_known_claude_reasoning_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+/// Parse one Claude Code `cache/model-catalog/*.json` payload via bounded validation.
+pub fn parse_claude_model_catalog_cache(
+    bytes: &[u8],
+    observed_at_unix_millis: u64,
+) -> anyhow::Result<ClaudeAdvertisedCatalogObservation> {
+    if observed_at_unix_millis == 0 {
+        anyhow::bail!("Claude Code model catalog observation requires a non-zero timestamp");
+    }
+    if bytes.is_empty() {
+        anyhow::bail!("Claude Code model catalog cache is empty");
+    }
+    if bytes.len() > MAX_CLAUDE_MODEL_CATALOG_BYTES {
+        anyhow::bail!(
+            "Claude Code model catalog cache exceeds {MAX_CLAUDE_MODEL_CATALOG_BYTES} bytes: {} bytes",
+            bytes.len()
+        );
+    }
+    let root: Value = serde_json::from_slice(bytes).map_err(|error| {
+        anyhow::anyhow!("failed to parse Claude Code model catalog JSON: {error}")
+    })?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Claude Code model catalog root must be a JSON object"))?;
+    let fetched_at_unix_millis = object.get("fetchedAt").and_then(Value::as_i64);
+    let raw_models = object
+        .get("catalog")
+        .and_then(Value::as_object)
+        .and_then(|catalog| catalog.get("config"))
+        .and_then(Value::as_object)
+        .and_then(|config| config.get("models"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Claude Code model catalog is missing catalog.config.models array")
+        })?;
+    if raw_models.is_empty() {
+        anyhow::bail!("Claude Code model catalog catalog.config.models is empty");
+    }
+    if raw_models.len() > MAX_CLAUDE_MODEL_CATALOG_MODELS {
+        anyhow::bail!(
+            "Claude Code model catalog exceeds {MAX_CLAUDE_MODEL_CATALOG_MODELS} models: {}",
+            raw_models.len()
+        );
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut models = Vec::with_capacity(raw_models.len());
+    for raw_model in raw_models {
+        let entry = raw_model.as_object().ok_or_else(|| {
+            anyhow::anyhow!("Claude Code model catalog entry must be a JSON object")
+        })?;
+        let raw_id = entry.get("id").and_then(Value::as_str).ok_or_else(|| {
+            anyhow::anyhow!("Claude Code model catalog entry is missing string id")
+        })?;
+        let id = validate_claude_model_id(Some(raw_id))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Claude Code model catalog contains invalid model id '{raw_id}'")
+            })?
+            .to_string();
+        if !seen_ids.insert(id.clone()) {
+            anyhow::bail!("Claude Code model catalog repeats model id '{id}'");
+        }
+        let section = entry
+            .get("section")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.len() <= 64)
+            .map(str::to_string);
+        let max_input_tokens = entry
+            .get("runtime")
+            .and_then(Value::as_object)
+            .and_then(|runtime| runtime.get("max_input_tokens"))
+            .and_then(Value::as_u64);
+        let mut supported_efforts = Vec::new();
+        if let Some(options) = entry
+            .get("thinking")
+            .and_then(Value::as_object)
+            .and_then(|thinking| thinking.get("effort_options"))
+            .and_then(Value::as_array)
+        {
+            for option in options {
+                if let Some(raw_effort) = option
+                    .as_object()
+                    .and_then(|item| item.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    let normalized = raw_effort.trim().to_ascii_lowercase();
+                    if is_known_claude_reasoning_effort(&normalized)
+                        && !supported_efforts.contains(&normalized)
+                    {
+                        supported_efforts.push(normalized);
+                    }
+                }
+            }
+        }
+        models.push(ClaudeCatalogModel {
+            id,
+            section,
+            max_input_tokens,
+            supported_efforts,
+        });
+    }
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(ClaudeAdvertisedCatalogObservation {
+        models,
+        fetched_at_unix_millis,
+        source_sha256: crate::artifacts::state_auth::sha256_hex(bytes),
+        observed_at_unix_millis,
+    })
+}
+
+/// Resolve the local Claude Code config directory (`CLAUDE_CONFIG_DIR`, else `$HOME/.claude`).
+#[cfg_attr(test, allow(dead_code))]
+pub fn resolve_claude_config_dir() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(std::path::PathBuf::from(explicit));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| std::path::PathBuf::from(home).join(".claude"))
+}
+
+/// Scan `$CLAUDE_CONFIG_DIR/cache/model-catalog/*.json` via bounded no-follow I/O
+/// and select the freshest valid catalog snapshot without surfacing cache filenames.
+pub fn discover_claude_model_catalog_from_config_dir(
+    config_dir: &Path,
+    observed_at_unix_millis: u64,
+) -> anyhow::Result<Option<ClaudeAdvertisedCatalogObservation>> {
+    use std::io::Read;
+
+    let cache_dir = config_dir.join("cache");
+    let catalog_dir = cache_dir.join("model-catalog");
+    for dir in [&cache_dir, &catalog_dir] {
+        let metadata = match std::fs::symlink_metadata(dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "failed to inspect Claude Code model catalog directory ({})",
+                    error.kind()
+                ));
+            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            anyhow::bail!("Claude Code model catalog directory must be a non-symlink directory");
+        }
+    }
+
+    let mut json_paths = Vec::new();
+    for entry in std::fs::read_dir(&catalog_dir).map_err(|error| {
+        anyhow::anyhow!(
+            "failed to read Claude Code model catalog directory ({})",
+            error.kind()
+        )
+    })? {
+        let entry = entry.map_err(|error| {
+            anyhow::anyhow!(
+                "failed to enumerate Claude Code model catalog entry ({})",
+                error.kind()
+            )
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+            continue;
+        }
+        json_paths.push(path);
+        if json_paths.len() > MAX_CLAUDE_MODEL_CATALOG_FILES {
+            anyhow::bail!(
+                "Claude Code model catalog directory exceeds {MAX_CLAUDE_MODEL_CATALOG_FILES} JSON files"
+            );
+        }
+    }
+    json_paths.sort();
+
+    let mut freshest: Option<ClaudeAdvertisedCatalogObservation> = None;
+    for path in json_paths {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to inspect Claude Code model catalog cache file ({})",
+                error.kind()
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!(
+                "Claude Code model catalog cache entry must be a regular non-symlink file"
+            );
+        }
+        if metadata.len() as usize > MAX_CLAUDE_MODEL_CATALOG_BYTES {
+            anyhow::bail!(
+                "Claude Code model catalog cache file exceeds {MAX_CLAUDE_MODEL_CATALOG_BYTES} bytes"
+            );
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+        }
+        let file = options.open(&path).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to open Claude Code model catalog cache file ({})",
+                error.kind()
+            )
+        })?;
+        if !file
+            .metadata()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to stat opened Claude Code model catalog cache file ({})",
+                    error.kind()
+                )
+            })?
+            .is_file()
+        {
+            anyhow::bail!("Claude Code model catalog cache entry is not a regular file");
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_CLAUDE_MODEL_CATALOG_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to read Claude Code model catalog cache file ({})",
+                    error.kind()
+                )
+            })?;
+        let candidate = parse_claude_model_catalog_cache(&bytes, observed_at_unix_millis)?;
+        let replace = match &freshest {
+            None => true,
+            Some(best) => {
+                (
+                    candidate.fetched_at_unix_millis.unwrap_or(i64::MIN),
+                    candidate.source_sha256.as_str(),
+                ) > (
+                    best.fetched_at_unix_millis.unwrap_or(i64::MIN),
+                    best.source_sha256.as_str(),
+                )
+            }
+        };
+        if replace {
+            freshest = Some(candidate);
+        }
+    }
+    Ok(freshest)
+}
+
 /// Validates that a Claude model identifier is syntactically safe for argv
 /// and broker binding without hardcoding a single model slug. Rejects
 /// surrounding whitespace so argv and broker model identity match byte-for-byte.
@@ -4664,5 +4962,95 @@ mod tests {
             resolve_configured_claude_executable_with_path(None, Some(abs_dir.as_os_str()))
                 .expect("default search succeeds on absolute PATH");
         assert_eq!(default_absolute_path, canonical_fixture);
+    }
+
+    #[test]
+    fn claude_model_catalog_cache_selects_freshest_snapshot_and_rejects_symlinks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            discover_claude_model_catalog_from_config_dir(temp.path(), 1_797_889_999_000)
+                .expect("missing catalog dir")
+                .is_none()
+        );
+
+        let catalog_dir = temp.path().join("cache").join("model-catalog");
+        std::fs::create_dir_all(&catalog_dir).expect("mkdir");
+        let older = serde_json::json!({
+            "version": 2,
+            "fetchedAt": 1_700_000_000_000i64,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "models": [
+                        {
+                            "id": "claude-sonnet-4-6",
+                            "section": "overflow",
+                            "thinking": {"type": "effort", "effort_options": [{"id": "high"}]},
+                            "runtime": {"max_input_tokens": 1_000_000}
+                        }
+                    ]
+                }
+            }
+        });
+        let newer = serde_json::json!({
+            "version": 2,
+            "fetchedAt": 1_797_889_531_499i64,
+            "catalog": {
+                "surface": "cc",
+                "config": {
+                    "models": [
+                        {
+                            "id": "claude-opus-5-6",
+                            "section": "main",
+                            "thinking": {
+                                "type": "effort",
+                                "effort_options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}, {"id": "max"}]
+                            },
+                            "runtime": {"max_input_tokens": 1_000_000}
+                        },
+                        {
+                            "id": "claude-haiku-4-5-20251001",
+                            "section": "overflow",
+                            "thinking": {"type": "none"},
+                            "runtime": {"max_input_tokens": 200_000}
+                        }
+                    ]
+                }
+            }
+        });
+        std::fs::write(
+            catalog_dir.join("older.json"),
+            serde_json::to_vec(&older).expect("older json"),
+        )
+        .expect("write older");
+        let newer_path = catalog_dir.join("newer.json");
+        std::fs::write(&newer_path, serde_json::to_vec(&newer).expect("newer json"))
+            .expect("write newer");
+
+        let observed =
+            discover_claude_model_catalog_from_config_dir(temp.path(), 1_797_889_999_000)
+                .expect("discover claude catalog")
+                .expect("catalog present");
+        assert_eq!(observed.fetched_at_unix_millis(), Some(1_797_889_531_499));
+        let slugs: Vec<&str> = observed.slugs().collect();
+        assert_eq!(slugs, vec!["claude-haiku-4-5-20251001", "claude-opus-5-6"]);
+        assert!(observed.models()[0].supported_efforts.is_empty());
+        assert_eq!(
+            observed.models()[1].supported_efforts,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+
+        #[cfg(unix)]
+        {
+            let symlink_cfg = temp.path().join("symlink-cfg");
+            let symlink_dir = symlink_cfg.join("cache").join("model-catalog");
+            std::fs::create_dir_all(&symlink_dir).expect("mkdir symlink dir");
+            std::os::unix::fs::symlink(&newer_path, symlink_dir.join("link.json"))
+                .expect("symlink");
+            assert!(
+                discover_claude_model_catalog_from_config_dir(&symlink_cfg, 1_797_889_999_000)
+                    .is_err()
+            );
+        }
     }
 }
