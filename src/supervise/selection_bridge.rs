@@ -6299,7 +6299,7 @@ fn effective_window_pressure_bp(raw_bp: u16, reset_bp: Option<u16>) -> u16 {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn snapshot_reset_remaining_basis_points(
     resets_at: Option<&str>,
     captured_at: &str,
