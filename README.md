@@ -149,7 +149,7 @@ Local read/plan commands (`mars repo map`, `mars llm`, `mars plan`) run portably
   - [Development, Benchmarks, Budgets, and Evaluation Reference](docs/reference/DEVELOPMENT_AND_EVALUATION.md) — install notes, Vibe runtime, Nix/offline builds, benchmarks, evaluation harness, objective profiles, budgets, quotas, priors, and platform boundaries.
   - [CLI Examples and Operational Contracts](docs/reference/CLI_EXAMPLES.md) — end-to-end CLI examples, reviewed merge apply workflow, gate-denial contract, primary-worktree targets, duplex review, and autopilot safety ledger.
 - **Guides and Runbooks:**
-  - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
+  - [Operator Quickstart](docs/OPERATOR_QUICKSTART.md) · [First-Run Setup](docs/FIRST_RUN_SETUP.md) · [Packaging](docs/PACKAGING.md) · [Versioning](docs/VERSIONING.md) · [Testing](docs/TESTING.md) · [State Recovery](docs/STATE_RECOVERY.md)
   - [Qualification Plans](docs/qualification/README.md) · [Run-Scoped Orchestration](docs/RUN_SCOPED_ORCHESTRATION.md) · [Remote Executor Plan](docs/REMOTE_EXECUTOR_PLAN.md) · [Mutation Reversibility](docs/MUTATION_REVERSIBILITY.md)
   - [Workbench Sessions](docs/WORKBENCH_SESSIONS.md) · [Workbench Operator V1](docs/WORKBENCH_OPERATOR_V1.md) · [Workbench Comparison](docs/WORKBENCH_COMPARISON.md) · [Mobile Scope Operator](docs/mobile-scope-operator.md)
   - [Contributing](CONTRIBUTING.md) · [Release Notes](RELEASE_NOTES.md) · [Security](SECURITY.md)

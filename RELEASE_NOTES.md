@@ -2,7 +2,46 @@
 
 ## Unreleased
 
-- Multi-Agent Runtime System (MARS) ships the `mars` CLI. Configuration, environment variables, runtime paths, services, and protocol identifiers use the MARS names. Update scripts and configuration before switching binaries.
+- No unreleased user-visible changes yet.
+
+## 0.4.0
+
+Local-first CLI and multi-runtime orchestration release line under the `mars`
+CLI name.
+
+### Implemented Scope
+
+- Multi-Agent Runtime System (MARS) ships the `mars` CLI. Configuration,
+  environment variables, runtime paths, services, and protocol identifiers use
+  the MARS names. Update scripts and configuration before switching binaries.
+- Rebalanced multi-runtime model selection and quota accounting:
+  - Applied live quota pressure when evaluating loaded routing policies so
+    depleted providers shift traffic to healthier eligible runtimes.
+  - Replaced hand-coded per-task prior costs with factual API token pricing,
+    public benchmark quality scores, shared-subscription opportunity cost,
+    live quota reset deadlines, expiring subscription allowance discounts, and
+    risk-scaled quality weighting.
+- Added live model catalog scanning across active services (Codex, Claude Code,
+  Vibe including Mistral-hosted `deepseek-v4-1-flash-1017`, Antigravity,
+  Cursor, and Grok), plus CAM `claude_code` managed model-catalog cache
+  observation. Standalone `deepseek` (`dsh`) remains strictly opt-in via
+  `MARS_DSH_BIN` and `DEEPSEEK_API_KEY`.
+- Excluded `gemini-cli` from automatic secondary runtime discovery, live
+  catalog scanning, automatic selection, and active model priors while
+  retaining the underlying adapter code.
+- Reorganized repository scripts (`scripts/ci/`, `scripts/darwin-vm/`,
+  `scripts/macos/`, `scripts/wsl/`, `scripts/workbench/`, `scripts/operator/`)
+  and split reference documentation under `docs/reference/`.
+- Documented the Semantic Versioning policy and synchronized release-file
+  contract in `docs/VERSIONING.md`, enforced by
+  `scripts/tests/test_version_consistency.py`.
+
+### Verification Expectations
+
+This document does not authorize tagging, pushing, publishing a crate, or
+creating a GitHub release. Before any separate release-manager operation, run
+the pinned Nix checks documented in `CONTRIBUTING.md` from a clean working
+tree.
 
 ## 0.3.0
 

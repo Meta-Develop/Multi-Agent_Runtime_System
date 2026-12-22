@@ -24,7 +24,7 @@ import Virtualization
 //   file descriptors across attachment/validation, and post-attach fstatat/F_GETPATH
 //   revalidation under root-owned or owner-private directories.
 
-private let helperVersion = "0.3.0"
+private let helperVersion = "0.4.0"
 private let minMacOsVersion = "12.0"
 private let maxRootfsBytes: UInt64 = 5 * 1024 * 1024 * 1024
 private let maxConfigFileBytes: UInt64 = 256 * 1024
