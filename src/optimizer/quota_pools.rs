@@ -400,6 +400,10 @@ pub struct LedgerEntry {
     pub requests: u64,
     pub observation_revision: String,
     pub source: ConsumptionSource,
+    /// Remaining fraction of the current reset window in basis points (0 = imminent reset,
+    /// 10_000 = full window remaining), derived from the window boundary and observation clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_remaining_basis_points: Option<u16>,
 }
 
 impl LedgerEntry {
@@ -409,7 +413,16 @@ impl LedgerEntry {
             requests,
             observation_revision: observation_revision.into(),
             source: ConsumptionSource::LocalObserved,
+            reset_remaining_basis_points: None,
         }
+    }
+
+    pub fn with_reset_remaining_basis_points(
+        mut self,
+        reset_remaining_basis_points: Option<u16>,
+    ) -> Self {
+        self.reset_remaining_basis_points = reset_remaining_basis_points;
+        self
     }
 
     pub(crate) fn from_workspace_usage(tokens: u64, requests: u64, revision: String) -> Self {
@@ -432,6 +445,14 @@ impl LedgerEntry {
         if self.source != ConsumptionSource::LocalObserved {
             return Err(OptimizerError::invalid(
                 "quota selector input refuses provider-reported consumption; local ledger only",
+            ));
+        }
+        if self
+            .reset_remaining_basis_points
+            .is_some_and(|bp| bp > 10_000)
+        {
+            return Err(OptimizerError::invalid(
+                "ledger reset_remaining_basis_points exceeds 10000 basis points",
             ));
         }
         Ok(())
@@ -519,6 +540,8 @@ pub struct QuotaPoolSelectorState {
     pub capacity: NominalCapacity,
     pub remaining_units: Option<u64>,
     pub pool_pressure_basis_points: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_remaining_basis_points: Option<u16>,
     pub observed_consumption_units: u64,
     pub observed_requests: u64,
     pub marginal_cost_microunits: u64,
@@ -678,6 +701,7 @@ fn project_pool(
         capacity: entitlement.nominal_capacity,
         remaining_units,
         pool_pressure_basis_points: pressure,
+        reset_remaining_basis_points: entry.reset_remaining_basis_points,
         observed_consumption_units: entry.tokens,
         observed_requests: entry.requests,
         marginal_cost_microunits,
@@ -952,6 +976,7 @@ mod tests {
                     requests: 0,
                     observation_revision: "provider-header".to_string(),
                     source: ConsumptionSource::ProviderReported,
+                    reset_remaining_basis_points: None,
                 },
             )
             .expect_err("provider snapshot rejected");
@@ -963,6 +988,7 @@ mod tests {
                 requests: 0,
                 observation_revision: "provider-header".to_string(),
                 source: ConsumptionSource::ProviderReported,
+                reset_remaining_basis_points: None,
             },
         );
         let error = build_quota_selector_input(&[entitlement], &accepted).expect_err("provider");

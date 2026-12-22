@@ -1277,6 +1277,7 @@ fn evaluate_candidate(
                         &input.priors,
                         &candidate,
                         &input.task,
+                        pool,
                     )?;
                     let class_fit = &calibrated_fit;
                     if class_fit.sample_size < profile.minimum_class_fit_samples {
@@ -1551,7 +1552,9 @@ fn evaluate_loaded_policy_candidate(
                 .find(|fit| {
                     fit.task_class == input.task.task_class && fit.effort == candidate.effort
                 })
-                .map(|fit| effective_class_fit(fit, prior, &input.priors, &candidate, &input.task))
+                .map(|fit| {
+                    effective_class_fit(fit, prior, &input.priors, &candidate, &input.task, pool)
+                })
         })
         .transpose()?;
     let fit = fit.as_ref();
@@ -1645,10 +1648,10 @@ fn evaluate_loaded_policy_candidate(
     } else if let Some(cost) = public.and_then(|prior| prior.cost_per_task_microunits) {
         Some(cost)
     } else if let Some(pricing) = prior.and_then(|prior| prior.api_pricing) {
-        Some(estimated_api_cost_microunits(
-            pricing,
-            &input.task,
-            candidate.effort,
+        let raw_api_cost = estimated_api_cost_microunits(pricing, &input.task, candidate.effort)?;
+        Some(effective_pool_execution_cost_microunits(
+            raw_api_cost,
+            pool,
         )?)
     } else {
         None
@@ -2850,12 +2853,53 @@ fn estimated_api_cost_microunits(
     )
 }
 
+fn is_windowed_subscription_pool(pool: &RuntimePoolState) -> bool {
+    !matches!(
+        pool.pool_kind,
+        Some(crate::optimizer::quota_pools::PoolKind::Metered)
+    ) && (pool.entitlement_bounded || pool.reset_remaining_basis_points.is_some())
+}
+
+/// On an unexhausted windowed subscription pool with a known reset horizon, unused
+/// quota evaporates at reset for zero marginal cash cost. Discount the derived
+/// execution cost by `reset_remaining_basis_points` so imminent resets prefer the
+/// highest-quality model inside that expiring subscription rather than downgrading
+/// to a weaker sibling.
+fn effective_pool_execution_cost_microunits(
+    raw_api_cost: u64,
+    pool: Option<&RuntimePoolState>,
+) -> Result<u64, SelectionError> {
+    let Some(pool) = pool else {
+        return Ok(raw_api_cost);
+    };
+    if !is_windowed_subscription_pool(pool)
+        || pool.exhausted
+        || (pool.entitlement_bounded && pool.entitlement_remaining_units == 0)
+    {
+        return Ok(raw_api_cost);
+    }
+    match pool.reset_remaining_basis_points {
+        Some(reset_bp) => scale_basis_points(
+            raw_api_cost,
+            reset_bp.min(10_000),
+            "reset-discounted subscription execution cost",
+        ),
+        None => Ok(raw_api_cost),
+    }
+}
+
 fn task_review_baseline_microunits(task: &TaskProfile) -> u64 {
-    match task.boundedness {
+    let base = match task.boundedness {
         Boundedness::TightlyBounded => 10_000,
         Boundedness::Bounded | Boundedness::Unknown => 15_000,
         Boundedness::CrossCutting => 25_000,
-    }
+    };
+    let risk_percent = match task.risk {
+        RiskLevel::Low | RiskLevel::Medium | RiskLevel::Unknown => 100,
+        RiskLevel::High => 250,
+        RiskLevel::Critical => 900,
+    };
+    (base * risk_percent) / 100
 }
 
 fn effective_class_fit(
@@ -2864,6 +2908,7 @@ fn effective_class_fit(
     priors: &PriorDataset,
     candidate: &CandidateKey,
     task: &TaskProfile,
+    pool: Option<&RuntimePoolState>,
 ) -> Result<ClassFitPrior, SelectionError> {
     let mut calibrated = class_fit.clone();
     if calibrated.sample_size == 1 {
@@ -2877,7 +2922,8 @@ fn effective_class_fit(
         || calibrated.rereview_cost_microunits > 0;
     if !has_explicit_prior_costs {
         if let Some(pricing) = prior.api_pricing {
-            let execution_cost = estimated_api_cost_microunits(pricing, task, candidate.effort)?;
+            let raw_api_cost = estimated_api_cost_microunits(pricing, task, candidate.effort)?;
+            let execution_cost = effective_pool_execution_cost_microunits(raw_api_cost, pool)?;
             let failure_bp = 10_000u16.saturating_sub(calibrated.quality_basis_points);
             let rework_cost =
                 scale_basis_points(execution_cost, failure_bp, "API-derived rework cost")?;
@@ -2925,12 +2971,7 @@ fn shared_pool_opportunity_cost_microunits(
     candidate: &CandidateKey,
     quality_bp: u16,
 ) -> Result<u64, SelectionError> {
-    if !pool.entitlement_bounded
-        || matches!(
-            pool.pool_kind,
-            Some(crate::optimizer::quota_pools::PoolKind::Metered)
-        )
-    {
+    if !is_windowed_subscription_pool(pool) {
         return Ok(0);
     }
     let Some(candidate_prior) = prior else {
