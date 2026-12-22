@@ -53,6 +53,19 @@ immediately.
 Environment-gated or platform-gated tests must state the reason explicitly in
 their `#[ignore = "..."]`, skip message, or assertion context.
 
+## Versioning and Release Notes
+
+MARS follows Semantic Versioning as documented in
+[docs/VERSIONING.md](docs/VERSIONING.md).
+
+- Record user-visible changes under `## Unreleased` in
+  [RELEASE_NOTES.md](RELEASE_NOTES.md) on feature or fix branches.
+- Before integrating a release milestone onto `main` or rebuilding an updated
+  installed binary, bump `package_version` according to
+  [docs/VERSIONING.md](docs/VERSIONING.md) and update all synchronized files
+  (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `packaging/darwin-vm/Helper.swift`,
+  and `RELEASE_NOTES.md`) in the same change.
+
 ## Commits
 
 Write imperative, neutral, technical commit messages. Do not add tool,
