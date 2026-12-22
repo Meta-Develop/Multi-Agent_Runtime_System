@@ -243,9 +243,13 @@ source_revision={40-lowercase-hex-or-empty}
 source_state={clean|dirty|unknown}
 ```
 
-`package_version` is the crate version. `source_revision` is empty, or 40
-lowercase hexadecimal digits. `source_state` is `clean`, `dirty`, or
-`unknown`.
+`package_version` is the crate version defined in `Cargo.toml` and governed by
+the SemVer criteria in [docs/VERSIONING.md](VERSIONING.md). `source_revision`
+is empty, or 40 lowercase hexadecimal digits. `source_state` is `clean`,
+`dirty`, or `unknown`. Bump `package_version` (and its synchronized files listed
+in [docs/VERSIONING.md](VERSIONING.md)) whenever a release milestone changes
+user-visible behavior; `source_revision` tracks individual builds within that
+version.
 
 A Cargo install from a git checkout records that identity at compile time by
 probing git in `CARGO_MANIFEST_DIR`.
