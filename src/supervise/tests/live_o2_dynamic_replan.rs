@@ -224,15 +224,16 @@ fn e2e_run_supervisor_plan_live_o2_multi_wave_admits_dispatches_and_resolves() -
     // Durable messaging session recovery must replay AuthorityExtended revisions and re-derive
     // credentials for every dynamically admitted O1 assignment from the authenticated journal.
     let abs_run_dir = repo_path.join(&report.run_dir);
-    super::messaging_bridge::forget_supervisor_messaging_session_for_test(&abs_run_dir)?;
-    super::messaging_bridge::recover_supervisor_messaging_session(&abs_run_dir)?;
-    super::messaging_bridge::with_supervisor_messaging_session(&abs_run_dir, |factory| {
-        factory.capability_for("o1-initial")?;
-        for dynamic_id in &revision.added_o1_assignment_ids {
-            factory.capability_for(dynamic_id)?;
-        }
-        Ok(())
-    })?;
+    super::messaging_bridge::with_cold_recovered_supervisor_messaging_session_for_test(
+        &abs_run_dir,
+        |factory| {
+            factory.capability_for("o1-initial")?;
+            for dynamic_id in &revision.added_o1_assignment_ids {
+                factory.capability_for(dynamic_id)?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 

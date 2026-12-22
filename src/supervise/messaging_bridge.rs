@@ -674,6 +674,22 @@ pub(super) fn initialize_supervisor_messaging_session(
     Ok(())
 }
 
+fn recover_persistent_supervisor_messaging_factory(
+    run_directory: &Path,
+) -> Result<SupervisorMessagingSessionFactory> {
+    let binding = PersistentMessagingBinding::open(run_directory)
+        .context("failed to authenticate supervisor messaging session descriptor")?;
+    let mut factory =
+        SupervisorMessagingSessionFactory::from_persistent_binding(run_directory, binding)?;
+    factory.replay_persisted_dynamic_extensions()?;
+    drop(
+        factory
+            .open_existing_broker()
+            .context("failed to recover durable supervisor messaging journal")?,
+    );
+    Ok(factory)
+}
+
 /// Authenticates and replays an existing durable session, retaining legacy credential refusals.
 pub(super) fn recover_supervisor_messaging_session(run_directory: &Path) -> Result<()> {
     let mut sessions = run_sessions()
@@ -691,16 +707,7 @@ pub(super) fn recover_supervisor_messaging_session(run_directory: &Path) -> Resu
     }
 
     if has_descriptor {
-        let binding = PersistentMessagingBinding::open(run_directory)
-            .context("failed to authenticate supervisor messaging session descriptor")?;
-        let mut factory =
-            SupervisorMessagingSessionFactory::from_persistent_binding(run_directory, binding)?;
-        factory.replay_persisted_dynamic_extensions()?;
-        drop(
-            factory
-                .open_existing_broker()
-                .context("failed to recover durable supervisor messaging journal")?,
-        );
+        let factory = recover_persistent_supervisor_messaging_factory(run_directory)?;
         sessions.insert(run_directory.to_path_buf(), factory);
         return Ok(());
     }
@@ -731,6 +738,25 @@ pub(super) fn forget_supervisor_messaging_session_for_test(run_directory: &Path)
         .remove(run_directory)
         .context("supervisor messaging test session is not initialized")?;
     Ok(())
+}
+
+/// Drops any cached process-local session for `run_directory`, performs a fresh
+/// cold recovery from disk, and runs `operation` against the recovered factory
+/// without relying on the global cache to retain an already-finalized run while
+/// concurrent tests call `initialize_supervisor_messaging_session`.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn with_cold_recovered_supervisor_messaging_session_for_test<T>(
+    run_directory: &Path,
+    operation: impl FnOnce(&SupervisorMessagingSessionFactory) -> Result<T>,
+) -> Result<T> {
+    {
+        let mut sessions = run_sessions()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("supervisor messaging session registry is poisoned"))?;
+        sessions.remove(run_directory);
+    }
+    let factory = recover_persistent_supervisor_messaging_factory(run_directory)?;
+    operation(&factory)
 }
 
 #[cfg(test)]
