@@ -88,7 +88,6 @@ pub(super) struct AdvertisedCatalogSet {
     pub grok: Option<crate::runtime_adapter::grok::GrokAdvertisedCatalogObservation>,
     pub vibe: Option<crate::runtime_adapter::vibe::VibeAdvertisedCatalogObservation>,
     pub claude: Option<crate::runtime_adapter::claude::ClaudeAdvertisedCatalogObservation>,
-    pub gemini: Option<crate::runtime_adapter::gemini::GeminiAdvertisedCatalogObservation>,
     pub antigravity:
         Option<crate::runtime_adapter::antigravity::AntigravityAdvertisedCatalogObservation>,
     cursor_evidence_gap: Option<CursorCatalogEvidenceGap>,
@@ -418,19 +417,6 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
     } else {
         observe_optional_live_claude_catalog(observed_at_unix_millis)
     };
-    let gemini_binding =
-        super::runtime_executables::catalog_program(repo, SupervisorRuntime::GeminiCli)?;
-    let gemini = if gemini_binding.as_ref().is_some_and(Option::is_none) {
-        None
-    } else {
-        observe_optional_live_gemini_catalog(
-            repo,
-            observed_at_unix_millis,
-            gemini_binding
-                .as_ref()
-                .and_then(|program| program.as_deref()),
-        )
-    };
     let antigravity_binding =
         super::runtime_executables::catalog_program(repo, SupervisorRuntime::Antigravity)?;
     let antigravity = if antigravity_binding.as_ref().is_some_and(Option::is_none) {
@@ -449,7 +435,6 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
         grok,
         vibe,
         claude,
-        gemini,
         antigravity,
         cursor_evidence_gap,
     })
@@ -479,26 +464,6 @@ fn observe_optional_live_claude_catalog(
     )
     .ok()
     .flatten()
-}
-
-#[cfg(not(test))]
-fn observe_optional_live_gemini_catalog(
-    repo: &Path,
-    observed_at_unix_millis: u64,
-    explicit_program: Option<&Path>,
-) -> Option<crate::runtime_adapter::gemini::GeminiAdvertisedCatalogObservation> {
-    let mut spec = crate::runtime_adapter::gemini::GeminiCatalogCommandSpec::new(repo);
-    if let Some(program) = explicit_program {
-        spec = spec.with_program(program);
-    } else if let Some(program) = std::env::var_os("MARS_GEMINI_BIN") {
-        spec = spec.with_program(program);
-    }
-    crate::runtime_adapter::gemini::discover_gemini_model_catalog(
-        &ScreenedGeminiCatalogRunner { repo },
-        &spec,
-        Some(observed_at_unix_millis),
-    )
-    .ok()
 }
 
 #[cfg(not(test))]
@@ -734,68 +699,6 @@ fn optional_cli_catalog_environment(
     }
     env.extend(extra.clone());
     env
-}
-
-#[cfg(not(test))]
-struct ScreenedGeminiCatalogRunner<'a> {
-    repo: &'a Path,
-}
-
-#[cfg(not(test))]
-impl crate::runtime_adapter::gemini::GeminiCatalogCommandRunner
-    for ScreenedGeminiCatalogRunner<'_>
-{
-    fn run(
-        &self,
-        spec: &crate::runtime_adapter::gemini::GeminiCatalogCommandSpec,
-    ) -> Result<crate::runtime_adapter::gemini::GeminiCatalogCommandOutput> {
-        let search_path = std::env::var_os("PATH");
-        let program = resolve_cursor_catalog_program(spec.program(), search_path.as_deref())?;
-        let program_parent = program.parent().with_context(|| {
-            format!(
-                "Gemini catalog executable has no parent: {}",
-                program.display()
-            )
-        })?;
-        let environment = optional_cli_catalog_environment(
-            &program,
-            spec.environment(),
-            &[
-                "HOME",
-                "GEMINI_CLI_HOME",
-                "SSL_CERT_FILE",
-                "NODE_EXTRA_CA_CERTS",
-            ],
-        );
-        let process_spec = ProcessSpec::direct(
-            "Gemini runtime model catalog",
-            &program,
-            spec.args().iter().cloned(),
-            spec.current_dir(),
-            spec.capture_limit_bytes(),
-        )
-        .with_environment(EnvironmentMode::ClearAndSet(environment))
-        .with_stdin(StdinMode::Null)
-        .with_timeout(Some(spec.timeout()))
-        .with_absolute_deadline(std::time::Instant::now() + spec.timeout())
-        .with_private_runtime_home(false)
-        .with_side_effect_confinement(SideEffectConfinementProfile::TrustedFixedNetwork(
-            crate::process_runner::TrustedFixedNetworkProfile::read_write(self.repo)
-                .with_visible_read_only_root(program_parent),
-        ));
-        let output = run_process(process_spec)
-            .context("Gemini runtime model catalog process failed before verified evidence")?;
-        Ok(crate::runtime_adapter::gemini::GeminiCatalogCommandOutput {
-            status: output.status.and_then(|status| status.code()),
-            stdout: output.stdout.as_bytes().to_vec(),
-            stderr: output.stderr.as_bytes().to_vec(),
-            stdout_truncated: output.stdout.is_truncated(),
-            stderr_truncated: output.stderr.is_truncated(),
-            timed_out: output.timed_out,
-            process_tree: output.process_tree,
-            side_effects: output.side_effects,
-        })
-    }
 }
 
 #[cfg(not(test))]
@@ -5076,12 +4979,6 @@ fn constructed_selection_catalogs(
         } else {
             runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
         }
-    } else if runtime == SupervisorRuntime::GeminiCli {
-        if let Some(observation) = &advertised.gemini {
-            runtime_catalog_from_gemini_observation(observation, task, priors)?
-        } else {
-            runtime_catalog_from_priors(runtime_name(runtime), catalog, task, priors)?
-        }
     } else if runtime == SupervisorRuntime::Antigravity {
         if let Some(observation) = &advertised.antigravity {
             runtime_catalog_from_antigravity_observation(observation, task, priors)?
@@ -5127,14 +5024,6 @@ fn constructed_selection_catalogs(
     if runtime != SupervisorRuntime::ClaudeCode {
         if let Some(observation) = &advertised.claude {
             let scanned = runtime_catalog_from_claude_observation(observation, task, priors)?;
-            if !scanned.models.is_empty() {
-                catalogs.push(scanned);
-            }
-        }
-    }
-    if runtime != SupervisorRuntime::GeminiCli {
-        if let Some(observation) = &advertised.gemini {
-            let scanned = runtime_catalog_from_gemini_observation(observation, task, priors)?;
             if !scanned.models.is_empty() {
                 catalogs.push(scanned);
             }
@@ -6821,28 +6710,6 @@ fn runtime_catalog_from_claude_observation(
             ),
             None => format!("claude-cache-sha256:{}", observation.source_sha256()),
         },
-        observation.observed_at_unix_millis().to_string(),
-        task,
-        priors,
-    )
-}
-
-fn runtime_catalog_from_gemini_observation(
-    observation: &crate::runtime_adapter::gemini::GeminiAdvertisedCatalogObservation,
-    task: &TaskProfile,
-    priors: &selection::PriorDataset,
-) -> Result<RuntimeCatalog> {
-    const EMPTY_EFFORTS: &[String] = &[];
-    runtime_catalog_from_scanned_models(
-        "gemini-cli",
-        observation.models().iter().map(|model| ScannedModelEntry {
-            model_id: model.id.as_str(),
-            observed_efforts: EMPTY_EFFORTS,
-            long_context_hint: model
-                .max_input_tokens
-                .is_some_and(|tokens| tokens >= 500_000),
-        }),
-        format!("gemini-advertised-sha256:{}", observation.source_sha256()),
         observation.observed_at_unix_millis().to_string(),
         task,
         priors,
@@ -20611,10 +20478,6 @@ pub(super) mod tests {
             .as_slice(),
             1_797_889_999_000,
         )?;
-        let gemini_obs = crate::runtime_adapter::gemini::parse_gemini_model_catalog(
-            b"Available Gemini Models:\n\nauto (Auto)\n\ngemini-3.5-flash (gemini-3.5-flash)\n  Context limit: 1,048,576 input tokens / 65,536 output tokens\n\ngemini-3.1-flash-lite (gemini-3.1-flash-lite)\n  Context limit: 1,048,576 input tokens / 65,536 output tokens\n",
-            1_797_889_999_000,
-        )?;
         let agy_obs = crate::runtime_adapter::antigravity::parse_antigravity_model_catalog(
             b"Available models:\n  * gemini-4-carbon-medium\n",
             1_797_889_999_000,
@@ -20623,13 +20486,12 @@ pub(super) mod tests {
         let advertised = AdvertisedCatalogSet {
             vibe: Some(vibe_obs),
             claude: Some(claude_obs),
-            gemini: Some(gemini_obs),
             antigravity: Some(agy_obs),
             ..AdvertisedCatalogSet::default()
         };
 
-        // Constructed catalogs with Vibe primary + scanned Claude & Gemini secondaries:
-        // standalone `deepseek` (dsh) must NOT appear because no dsh executable is bound;
+        // Constructed catalogs with Vibe primary + scanned Claude secondary:
+        // standalone `deepseek` (dsh) and `gemini-cli` must NOT appear;
         // DeepSeek enters exclusively via Vibe's scanned catalog.
         let catalogs = constructed_selection_catalogs(
             AgentRole::Worker,
@@ -20641,8 +20503,10 @@ pub(super) mod tests {
             None,
         )?;
         assert!(
-            catalogs.iter().all(|c| c.runtime != "deepseek"),
-            "standalone deepseek (dsh) must not be injected without explicit dsh binding"
+            catalogs
+                .iter()
+                .all(|c| c.runtime != "deepseek" && c.runtime != "gemini-cli"),
+            "standalone deepseek (dsh) and gemini-cli must not be auto-injected"
         );
         let vibe_cat = catalogs
             .iter()
@@ -20659,15 +20523,6 @@ pub(super) mod tests {
             .context("scanned claude catalog")?;
         let claude_models: Vec<&str> = claude_cat.models.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(claude_models, vec!["claude-haiku-5-5", "claude-opus-5-6"]);
-        let gemini_cat = catalogs
-            .iter()
-            .find(|c| c.runtime == "gemini-cli")
-            .context("scanned gemini catalog")?;
-        let gemini_models: Vec<&str> = gemini_cat.models.iter().map(|m| m.model.as_str()).collect();
-        assert_eq!(
-            gemini_models,
-            vec!["gemini-3.1-flash-lite", "gemini-3.5-flash"]
-        );
 
         let agy_cat = runtime_catalog_from_antigravity_observation(
             advertised.antigravity.as_ref().unwrap(),

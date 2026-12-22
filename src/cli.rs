@@ -5181,7 +5181,6 @@ fn discover_installed_secondary_runtimes(
         SupervisorRuntime::Codex,
         SupervisorRuntime::Grok,
         SupervisorRuntime::Cursor,
-        SupervisorRuntime::GeminiCli,
     ];
     let mut discovered = Vec::new();
     for &runtime in CANDIDATES {

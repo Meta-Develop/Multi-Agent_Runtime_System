@@ -1456,7 +1456,7 @@ fn built_in_data_is_dated_and_keeps_policy_in_data() {
     assert_eq!(priors.revision, "2026-12-22.1");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 44);
+    assert_eq!(priors.models.len(), 41);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
