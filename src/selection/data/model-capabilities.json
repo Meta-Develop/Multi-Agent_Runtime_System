@@ -247,27 +247,6 @@
       "eligible": true,
       "evidence": "scanned Mistral Vibe free-tier GLM 5.3 Flash bounded model",
       "as_of": "2026-12-22"
-    },
-    {
-      "model": "gemini-2.5-pro",
-      "capability": "critical_judgment",
-      "eligible": true,
-      "evidence": "scanned Gemini CLI Gemini 2.5 Pro flagship model",
-      "as_of": "2026-12-22"
-    },
-    {
-      "model": "gemini-3.5-flash",
-      "capability": "general_judgment",
-      "eligible": true,
-      "evidence": "scanned Gemini CLI Gemini 3.5 Flash fast agentic model",
-      "as_of": "2026-12-22"
-    },
-    {
-      "model": "gemini-3.1-flash-lite",
-      "capability": "general_judgment",
-      "eligible": true,
-      "evidence": "scanned Gemini CLI Gemini 3.1 Flash-Lite low-cost model",
-      "as_of": "2026-12-22"
     }
   ]
 }
