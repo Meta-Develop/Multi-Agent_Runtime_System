@@ -657,8 +657,11 @@ pub(crate) fn verify_directory_ancestry_protected(
                     target_dir.display()
                 );
             }
-            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
-            Component::RootDir => cursor.push(Path::new("/")),
+            Component::Prefix(prefix) => {
+                cursor.push(prefix.as_os_str());
+                continue;
+            }
+            Component::RootDir => cursor.push(Component::RootDir.as_os_str()),
             Component::Normal(part) => cursor.push(part),
         }
         let meta = fs::symlink_metadata(&cursor)

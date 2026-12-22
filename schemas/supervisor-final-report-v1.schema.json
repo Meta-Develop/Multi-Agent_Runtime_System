@@ -16655,6 +16655,7 @@
         "properties": {
           "added_dependency_edges": {
             "items": {
+              "items": false,
               "maxItems": 2,
               "minItems": 2,
               "prefixItems": [

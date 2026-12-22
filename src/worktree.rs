@@ -2829,7 +2829,9 @@ impl WorktreeManager {
                 .with_context(|| format!("failed to open repository {}", path.display()))?
         } else {
             let mut options = RepositoryInitOptions::new();
-            options.initial_head(initial_branch);
+            options
+                .initial_head(initial_branch)
+                .with_context(|| format!("invalid initial branch name '{initial_branch}'"))?;
             Repository::init_opts(path, &options)
                 .with_context(|| format!("failed to initialize repository {}", path.display()))?
         };

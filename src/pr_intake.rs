@@ -3804,7 +3804,11 @@ mod tests {
         assert!(
             matches!(
                 selection.model.as_str(),
-                "claude-opus-4-6" | "claude-sonnet-4-6"
+                "claude-opus-4-6"
+                    | "claude-sonnet-4-6"
+                    | "claude-fable-5-2"
+                    | "claude-opus-5-6"
+                    | "claude-sonnet-5-6"
             ),
             "unexpected non-Codex model: {}",
             selection.model

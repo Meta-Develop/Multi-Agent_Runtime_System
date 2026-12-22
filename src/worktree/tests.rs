@@ -6225,6 +6225,16 @@ fn cross_process_create_lease_blocks_pending_recovery() {
         .expect("empty staging root");
     repo.branch("mars/gap-cross", &commit, false)
         .expect("owned branch");
+    let created_branch_ref_stamp =
+        capture_loose_branch_ref_stamp(&repo, "mars/gap-cross").expect("owned branch ref stamp");
+    let created_branch_reflog_first_line =
+        read_branch_reflog_lines_bounded(&repo, "mars/gap-cross")
+            .expect("owned branch reflog")
+            .and_then(|lines| lines.into_iter().last());
+    assert!(
+        created_branch_ref_stamp.is_some() && created_branch_reflog_first_line.is_some(),
+        "test repo must record creation-time branch proof for mars/gap-cross"
+    );
     let reservation_identity = reserved.identity().clone();
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("registry store");
     let lock = store.lock().expect("registry lock");
@@ -6250,8 +6260,8 @@ fn cross_process_create_lease_blocks_pending_recovery() {
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::CreatedByMars,
             owned_branch_oid: Some(oid.to_string()),
-            created_branch_ref_stamp: None,
-            created_branch_reflog_first_line: None,
+            created_branch_ref_stamp,
+            created_branch_reflog_first_line,
             binding: None,
             delete_branch: false,
             force: false,

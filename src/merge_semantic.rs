@@ -537,7 +537,9 @@ fn collect_primary_changes(
         .disable_pathspec_match(true)
         .max_size(SEMANTIC_CONFLICT_MAX_PRIMARY_BLOB_BYTES);
     for path in conflict_paths {
-        options.pathspec(path);
+        options
+            .pathspec(path)
+            .with_context(|| format!("invalid conflict pathspec {}", path.display()))?;
     }
     let diff = repo
         .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut options))

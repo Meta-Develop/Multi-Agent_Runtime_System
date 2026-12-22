@@ -1647,12 +1647,17 @@ fn evaluate_loaded_policy_candidate(
         Some(expected_cost_per_accepted(fit, &ledger)?)
     } else if let Some(cost) = public.and_then(|prior| prior.cost_per_task_microunits) {
         Some(cost)
-    } else if let Some(pricing) = prior.and_then(|prior| prior.api_pricing) {
-        let raw_api_cost = estimated_api_cost_microunits(pricing, &input.task, candidate.effort)?;
-        Some(effective_pool_execution_cost_microunits(
-            raw_api_cost,
-            pool,
-        )?)
+    } else if !evidence_unknown {
+        if let Some(pricing) = prior.and_then(|prior| prior.api_pricing) {
+            let raw_api_cost =
+                estimated_api_cost_microunits(pricing, &input.task, candidate.effort)?;
+            Some(effective_pool_execution_cost_microunits(
+                raw_api_cost,
+                pool,
+            )?)
+        } else {
+            None
+        }
     } else {
         None
     };

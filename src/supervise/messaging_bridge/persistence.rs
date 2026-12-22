@@ -119,9 +119,7 @@ pub(crate) fn migration_export(
         bail!("messaging migration exceeds its worktree bound");
     }
     for name in names.iter() {
-        let name = name
-            .context("invalid messaging worktree name")?
-            .context("messaging worktree name is missing")?;
+        let name = name.context("invalid messaging worktree name")?;
         workdirs.push(repo.find_worktree(name)?.path().to_path_buf());
     }
     let mut history = MessagingMigrationHistory::default();

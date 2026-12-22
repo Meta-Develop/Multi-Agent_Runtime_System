@@ -92,7 +92,9 @@ impl RepositoryFixture {
         fs::create_dir_all(&repo_path).expect("create benchmark repository directory");
 
         let mut options = RepositoryInitOptions::new();
-        options.initial_head("main");
+        options
+            .initial_head("main")
+            .expect("configure benchmark initial branch");
         let repo = Repository::init_opts(&repo_path, &options)
             .expect("initialize benchmark git repository");
         for (relative, contents) in files {

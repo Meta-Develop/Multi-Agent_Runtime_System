@@ -4155,6 +4155,7 @@ fn plan_revision_schema_value() -> serde_json::Value {
                         {"type": "string", "minLength": 1},
                         {"type": "string", "minLength": 1}
                     ],
+                    "items": false,
                     "minItems": 2,
                     "maxItems": 2
                 }
