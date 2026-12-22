@@ -946,7 +946,7 @@ mod tests {
 
     #[test]
     fn image_nix_firewall_policy_and_ruleset_match_rust_canonical_contract() -> Result<()> {
-        let image_nix = include_str!("../../packaging/darwin-vm/image.nix");
+        let image_nix = include_str!("../../packaging/darwin-vm/image.nix").replace("\r\n", "\n");
 
         // 1. Verify /etc/mars/firewall-policy.json is emitted without a trailing newline
         //    and matches GuestFirewallPolicyV1::for_offline_none() byte-for-byte & SHA-256.

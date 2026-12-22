@@ -1731,11 +1731,11 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_FILES: usize = 64;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const MAX_CLAUDE_MODEL_CATALOG_MODELS: usize = 512;
 
 #[cfg(unix)]
@@ -1820,7 +1820,7 @@ fn read_managed_claude_model_catalog_dir(
     Ok(freshest.map(|(_, obs)| obs))
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn is_valid_claude_cached_model_id(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= 128
@@ -1830,7 +1830,7 @@ fn is_valid_claude_cached_model_id(model: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b':'))
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn is_known_claude_observed_effort(effort: &str) -> bool {
     matches!(
         effort,
@@ -1838,7 +1838,7 @@ fn is_known_claude_observed_effort(effort: &str) -> bool {
     )
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn parse_managed_claude_model_catalog(
     bytes: &[u8],
 ) -> std::result::Result<(Option<i64>, crate::account_authority::ModelsObservation), ()> {

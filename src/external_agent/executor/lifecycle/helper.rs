@@ -561,7 +561,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             let repo = git2::Repository::open(&files)?;
             let mut options = git2::DiffOptions::new();
             options
-                .pathspec("workspace")
+                .pathspec("workspace")?
                 .include_untracked(true)
                 .recurse_untracked_dirs(true)
                 .show_untracked_content(true)

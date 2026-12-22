@@ -2131,7 +2131,7 @@ mod tests {
         // The original handle still names the direct child.
         assert!(verify_materialized(&repo, tree).is_err());
 
-        let separate_repo = Repository::open_bare(&separate_git_dir)?;
+        let mut separate_repo = Repository::open_bare(&separate_git_dir)?;
         separate_repo.set_workdir(&workdir, false)?;
         let error = verify_materialized(&separate_repo, tree).unwrap_err();
         assert_eq!(
