@@ -285,11 +285,19 @@ deleting remain blocked until the credential store and write path are
 
 The `macos-dmg-preview` CI job builds unsigned preview `.dmg` artifacts for
 `aarch64` and `x86_64` on `macos-latest`, with verified `SHA256SUMS.txt` manifests
-and 7-day workflow-artifact retention. The job's existence does not establish
-a successful CI run or real-Mac acceptance. Signed/notarized macOS releases,
-Windows NSIS and Linux installers, a published (multi-architecture) container
-image, and the release workflow remain open. Real-Mac installation, Keychain, and account-authority
-verification also remain open.
+and 7-day workflow-artifact retention. `scripts/ci/verify_workbench_release.py`
+verifies synchronized version parity across all MARS Workbench manifests,
+lockfiles, Tauri/deny configs, and Nix wrapper, enforces `account-manager/Dockerfile`
+and `Dockerfile.dockerignore` build-input and non-root/no-secret invariants, and
+generates/verifies fail-closed `SHA256SUMS.txt` manifests;
+`.github/workflows/account-manager-release.yml` provides a manual
+(`workflow_dispatch`, `contents: read`) unsigned staging workflow covering the
+`cam-relay` container image, macOS `.dmg`, Linux `.deb`/`.rpm`, and portable
+Windows staging artifacts. Neither job's existence establishes a successful CI
+run or real-Mac acceptance. Signed/notarized macOS releases, signed Windows NSIS
+and Linux AppImage installers, a published multi-architecture container image,
+and automated signed release publication remain open. Real-Mac installation,
+Keychain, and account-authority verification also remain open.
 
 **Exit criteria.** A user can install from a release artifact on each platform
 and complete a switch. Not met.

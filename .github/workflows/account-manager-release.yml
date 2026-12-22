@@ -1,0 +1,440 @@
+name: Account Manager Unsigned Release Staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional expected release tag (workbench-vX.Y.Z) to check against synchronized workbench versions
+        type: string
+        required: false
+        default: ""
+      require_changelog:
+        description: Require a dated, non-empty section in account-manager/CHANGELOG.md matching the current version
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: account-manager-release-staging-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  preflight:
+    name: Release preflight and version/container checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse signing credentials in preflight environment
+        run: |
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging job must not receive signing variables' >&2
+            exit 1
+          fi
+      - name: Verify workbench versions, Dockerfile, and workflow guards
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REQUIRE_CHANGELOG: ${{ inputs.require_changelog }}
+        run: |
+          args=(check-all)
+          if [[ -n "${RELEASE_TAG}" ]]; then
+            args+=(--tag "${RELEASE_TAG}")
+          fi
+          if [[ "${REQUIRE_CHANGELOG}" == "true" ]]; then
+            args+=(--require-changelog)
+          fi
+          python3 -I -B scripts/ci/verify_workbench_release.py "${args[@]}"
+      - name: Verify shared-core lockfile compatibility
+        run: python3 -I -B scripts/ci/check_desktop_lockfile.py --parse-only
+      - name: Verify repository portability
+        run: python3 -I -B scripts/ci/check_repository_portability.py
+      - name: Run release-verification unit tests
+        run: python3 -I -B -m unittest discover -s scripts/tests -p 'test_workbench_release.py' -v
+
+  relay-container:
+    name: Headless cam-relay container staging (linux/amd64)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse signing credentials in relay container staging
+        run: |
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging job must not receive signing variables' >&2
+            exit 1
+          fi
+      - name: Build cam-relay container image
+        run: |
+          docker build -f account-manager/Dockerfile -t mars-cam-relay:staging .
+      - name: Smoke-test non-root execution and fail-closed startup guards
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /usr/bin/id mars-cam-relay:staging -u | grep -qx '10001'
+          timeout 15 docker run --rm mars-cam-relay:staging --help >/dev/null
+          set +e
+          err1="$(timeout 15 docker run --rm mars-cam-relay:staging --bind 0.0.0.0 2>&1)"
+          rc1=$?
+          err2="$(timeout 15 docker run --rm mars-cam-relay:staging --bind 0.0.0.0 --allow-non-loopback 2>&1)"
+          rc2=$?
+          set -e
+          if [[ "${rc1}" -eq 0 || "${rc1}" -eq 124 ]] || ! grep -qF 'a non-loopback bind requires explicit --allow-non-loopback' <<<"${err1}"; then
+            echo "cam-relay failed expected --allow-non-loopback refusal (rc=${rc1}): ${err1}" >&2
+            exit 1
+          fi
+          if [[ "${rc2}" -eq 0 || "${rc2}" -eq 124 ]] || ! grep -qF 'a non-loopback bind requires a non-empty auth token' <<<"${err2}"; then
+            echo "cam-relay failed expected auth-token refusal (rc=${rc2}): ${err2}" >&2
+            exit 1
+          fi
+      - name: Stage unsigned container archive and SHA256SUMS
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/mars-workbench-relay-container"
+          mkdir -p "${stage}"
+          docker save mars-cam-relay:staging | gzip -n > "${stage}/mars-cam-relay-linux-amd64.oci.tar.gz"
+          cp account-manager/LICENSE account-manager/NOTICE "${stage}/"
+          cat > "${stage}/staging-receipt.json" <<EOF
+          {
+            "schema_version": 1,
+            "component": "cam-relay-container",
+            "source_commit": "${GITHUB_SHA}",
+            "signed": false,
+            "published": false,
+            "arch": "linux/amd64"
+          }
+          EOF
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
+      - name: Upload staged container archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-relay-container-linux-amd64
+          path: ${{ runner.temp }}/mars-workbench-relay-container
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  macos-unsigned-dmg:
+    name: macOS unsigned staging DMG (${{ matrix.arch }})
+    needs: preflight
+    runs-on: macos-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: account-manager/.nvmrc
+          cache: npm
+          cache-dependency-path: account-manager/package-lock.json
+      - name: Install pinned Rust toolchain and target
+        working-directory: account-manager
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install
+          rustup target add "${TARGET}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: account-manager/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: macos-workbench-staging-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Refuse signing or notarization credentials in unsigned staging
+        run: |
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging job must not receive signing or notarization variables' >&2
+            exit 1
+          fi
+      - name: Install locked frontend dependencies
+        working-directory: account-manager
+        run: npm ci
+      - name: Build unsigned macOS DMG
+        working-directory: account-manager
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging build step must not receive signing variables' >&2
+            exit 1
+          fi
+          npx tauri build --ci --no-sign --bundles dmg --target "${TARGET}" --features desktop -- --locked
+      - name: Verify and checksum unsigned DMG
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(account-manager/src-tauri/target/"${TARGET}"/release/bundle/dmg/*.dmg)
+          if [[ ${#images[@]} -ne 1 ]]; then
+            echo "Expected exactly one disk image, found ${#images[@]}" >&2
+            exit 1
+          fi
+          hdiutil verify "${images[0]}"
+          stage="${RUNNER_TEMP}/mars-workbench-macos-${ARCH}"
+          mkdir -p "${stage}"
+          cp "${images[0]}" "${stage}/"
+          cp account-manager/LICENSE account-manager/NOTICE "${stage}/"
+          cat > "${stage}/staging-receipt.json" <<EOF
+          {
+            "schema_version": 1,
+            "component": "mars-workbench-macos-${ARCH}",
+            "target": "${TARGET}",
+            "source_commit": "${GITHUB_SHA}",
+            "signed": false,
+            "notarized": false,
+            "published": false
+          }
+          EOF
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
+      - name: Upload staged macOS DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/mars-workbench-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  linux-unsigned-bundles:
+    name: Linux unsigned staging bundles (x86_64)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: account-manager/.nvmrc
+          cache: npm
+          cache-dependency-path: account-manager/package-lock.json
+      - name: Install Linux desktop prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libwebkit2gtk-4.1-dev \
+            libappindicator3-dev librsvg2-dev libsoup-3.0-dev libsecret-1-dev patchelf rpm
+      - name: Install pinned Rust toolchain
+        working-directory: account-manager
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: account-manager/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: linux-workbench-staging-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Refuse signing credentials in unsigned staging
+        run: |
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging job must not receive signing variables' >&2
+            exit 1
+          fi
+      - name: Install locked frontend dependencies
+        working-directory: account-manager
+        run: npm ci
+      - name: Build unsigned Linux deb and rpm bundles
+        working-directory: account-manager
+        run: |
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging build step must not receive signing variables' >&2
+            exit 1
+          fi
+          npx tauri build --ci --no-sign --bundles deb,rpm --features desktop -- --locked
+      - name: Verify and checksum unsigned Linux bundles
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(account-manager/src-tauri/target/release/bundle/deb/*.deb)
+          rpms=(account-manager/src-tauri/target/release/bundle/rpm/*.rpm)
+          if [[ ${#debs[@]} -ne 1 || ${#rpms[@]} -ne 1 ]]; then
+            echo "Expected one .deb and one .rpm bundle, found deb=${#debs[@]} rpm=${#rpms[@]}" >&2
+            exit 1
+          fi
+          stage="${RUNNER_TEMP}/mars-workbench-linux-x86_64"
+          mkdir -p "${stage}"
+          cp "${debs[0]}" "${rpms[0]}" account-manager/LICENSE account-manager/NOTICE "${stage}/"
+          cat > "${stage}/staging-receipt.json" <<EOF
+          {
+            "schema_version": 1,
+            "component": "mars-workbench-linux-x86_64",
+            "target": "x86_64-unknown-linux-gnu",
+            "source_commit": "${GITHUB_SHA}",
+            "signed": false,
+            "published": false
+          }
+          EOF
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${stage}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${stage}"
+      - name: Upload staged Linux bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-linux-x86_64
+          path: ${{ runner.temp }}/mars-workbench-linux-x86_64
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  windows-unsigned-preview:
+    name: Windows unsigned staging portable build (x86_64)
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: account-manager/.nvmrc
+          cache: npm
+          cache-dependency-path: account-manager/package-lock.json
+      - name: Install pinned Rust toolchain
+        working-directory: account-manager
+        shell: pwsh
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: account-manager/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: windows-workbench-staging-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Refuse signing credentials in unsigned staging
+        shell: pwsh
+        run: |
+          $forbidden = Get-ChildItem Env: | Where-Object { $_.Name -match '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)' }
+          if ($forbidden) {
+            throw 'Unsigned staging job must not receive signing variables'
+          }
+      - name: Install locked frontend dependencies and build
+        working-directory: account-manager
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+      - name: Build unsigned Windows release executable
+        shell: pwsh
+        run: |
+          $forbidden = Get-ChildItem Env: | Where-Object { $_.Name -match '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)' }
+          if ($forbidden) {
+            throw 'Unsigned staging build step must not receive signing variables'
+          }
+          cargo build --manifest-path account-manager/src-tauri/Cargo.toml --locked --release --target x86_64-pc-windows-msvc --features desktop,tauri/custom-protocol --bin mars-workbench
+      - name: Stage and checksum unsigned Windows artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'mars-workbench-windows-x86_64'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe' -Destination $stage
+          Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
+          python scripts/workbench/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $receipt = [ordered]@{
+            schema_version = 1
+            component = 'mars-workbench-windows-x86_64'
+            target = 'x86_64-pc-windows-msvc'
+            source_commit = $env:GITHUB_SHA
+            signed = $false
+            published = $false
+          }
+          $receipt | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $stage 'staging-receipt.json') -Encoding utf8NoBOM
+          python -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload staged Windows artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-windows-x86_64
+          path: ${{ runner.temp }}/mars-workbench-windows-x86_64
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  assemble-checksums:
+    name: Assemble and verify aggregate unsigned staging manifest
+    needs:
+      - relay-container
+      - macos-unsigned-dmg
+      - linux-unsigned-bundles
+      - windows-unsigned-preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download all staged artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/assembled-staging
+          pattern: staging-*
+      - name: Verify per-platform manifests and generate aggregate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          if compgen -e | LC_ALL=C grep -Eq '^(APPLE_|TAURI_SIGNING_|WINDOWS_SIGNING_|GPG_)'; then
+            echo 'Unsigned staging assembly must not receive signing variables' >&2
+            exit 1
+          fi
+          root="${RUNNER_TEMP}/assembled-staging"
+          expected_dirs=(
+            staging-relay-container-linux-amd64
+            staging-macos-aarch64
+            staging-macos-x86_64
+            staging-linux-x86_64
+            staging-windows-x86_64
+          )
+          for name in "${expected_dirs[@]}"; do
+            if [[ ! -d "${root}/${name}" ]]; then
+              echo "Missing expected staging artifact directory: ${name}" >&2
+              exit 1
+            fi
+            python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${root}/${name}"
+          done
+          python3 -I -B scripts/ci/verify_workbench_release.py generate-checksums --dir "${root}"
+          python3 -I -B scripts/ci/verify_workbench_release.py verify-checksums --dir "${root}"
+          cat > "${GITHUB_STEP_SUMMARY}" <<EOF
+          ### MARS Workbench Unsigned Release Staging
+
+          - Source commit: \`${GITHUB_SHA}\`
+          - Signed: \`false\`
+          - Notarized: \`false\`
+          - Published to GitHub Releases or GHCR: \`false\`
+
+          All per-platform and aggregate \`SHA256SUMS.txt\` manifests verified.
+          EOF
+      - name: Upload verified unsigned staging bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mars-workbench-unsigned-staging-${{ github.sha }}
+          path: ${{ runner.temp }}/assembled-staging
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
