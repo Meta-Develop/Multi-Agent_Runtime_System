@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 
 SPEC = importlib.util.spec_from_file_location('mars_wsl_bootstrap',
-    Path(__file__).resolve().parents[1] / 'mars-wsl-bootstrap.py')
+    Path(__file__).resolve().parents[1] / 'wsl' / 'mars-wsl-bootstrap.py')
 BOOT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BOOT)
 
@@ -887,7 +887,7 @@ class PowerShellTests(unittest.TestCase):
     def run_ps(self, code, stdin=None):
         if not self.shell:
             self.skipTest('PowerShell unavailable')
-        path = str(Path(__file__).resolve().parents[1] / 'mars-wsl-setup.ps1').replace("'", "''")
+        path = str(Path(__file__).resolve().parents[1] / 'wsl' / 'mars-wsl-setup.ps1').replace("'", "''")
         # Load function ASTs only: never execute the script's host setup body.
         setup = r"""
 $ErrorActionPreference = 'Stop'

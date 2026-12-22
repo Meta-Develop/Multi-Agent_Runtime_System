@@ -18,7 +18,7 @@ fn inbox_detail_paths(details: &[InboxLockRefusalDetail]) -> Vec<PathBuf> {
 fn dirty_primary_paths(repo_path: &Path) -> Result<Vec<PathBuf>> {
     let repo = crate::git_repository::open(repo_path)
         .with_context(|| format!("failed to open repository {}", repo_path.display()))?;
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repo
         .statuses(Some(&mut options))

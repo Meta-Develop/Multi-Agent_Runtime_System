@@ -64,9 +64,9 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
       {
         id: 'macos-lima-setup',
         title: 'Inspect and provision the mount-free VM',
-        command: 'python3 scripts/mars-macos-setup.py --plan',
+        command: 'python3 scripts/macos/mars-macos-setup.py --plan',
         detail:
-          'Review the plan, then run `python3 scripts/mars-macos-setup.py --apply` to provision the mount-free VM. Note: `--check` reports VM and provisioning state only, not runtime readiness.',
+          'Review the plan, then run `python3 scripts/macos/mars-macos-setup.py --apply` to provision the mount-free VM. Note: `--check` reports VM and provisioning state only, not runtime readiness.',
       },
       {
         id: 'macos-guest-repo',
@@ -79,7 +79,7 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
         id: 'macos-doctor',
         title: 'Verify runtime readiness with doctor',
         command:
-          'python3 scripts/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
+          'python3 scripts/macos/mars-macos-run.py --execute --repo /home/<linux-user>/repo -- doctor --repo .',
         detail:
           'Runs the runtime readiness check against your guest-private repository.',
       },
@@ -101,7 +101,7 @@ export const HOST_SETUP_GUIDES: Record<HostPlatform, HostSetupGuide> = {
       {
         id: 'windows-wsl-setup',
         title: 'Prepare prerequisites in an existing WSL2 Ubuntu distro',
-        command: String.raw`.\scripts\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
+        command: String.raw`.\scripts\wsl\mars-wsl-setup.ps1 -Apply -Distro Ubuntu`,
         detail:
           'Requires an existing WSL2 Ubuntu distribution. Run from the repository root; this prepares WSL prerequisites and may restart the distro, but does not install MARS itself.',
       },

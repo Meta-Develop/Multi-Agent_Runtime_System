@@ -1,9 +1,16 @@
 # Gemini managed bootstrap
 
-The managed route pins Gemini CLI 0.41.2 and Node 22.22.2. The supervisor launches
-Node directly, verifies the imported package closure and its in-memory guard
-transformations, and authenticates a private Unix socket to the contained PID,
-process start identity and guardian cgroup. Nonce, sequence and acknowledged
+The managed route pins Gemini CLI 0.41.2 and Node 22.22.2 via operator-supplied
+environment variables (`MARS_GEMINI_PINNED_NODE`, optional
+`MARS_GEMINI_PINNED_NODE_RESOLVED`, `MARS_GEMINI_PINNED_NODE_SHA256`,
+`MARS_GEMINI_PINNED_BIN`, and `MARS_GEMINI_PINNED_VENDOR_ROOT`). Both the
+resolved Node target and `MARS_GEMINI_PINNED_VENDOR_ROOT` must be canonical
+immutable paths under `/nix/store`, matching the read-only `/nix/store` mount
+exposed to the confined Gemini bridge profile. The supervisor verifies the
+resolved Node executable's ownership, immutability, and SHA-256 and launches
+that verified `/nix/store` executable directly, verifies the imported package
+closure and its in-memory guard transformations, and authenticates a private
+Unix socket to the contained PID, process start identity and guardian cgroup. Nonce, sequence and acknowledged
 messages bind the closure, physical requests, native tools and final result.
 Serialized reports and worker-written logs cannot restore this live custody.
 Static adapter capabilities and terminal JSON observation grant no authority.
@@ -80,8 +87,10 @@ and cleanup checks remain applicable.
 Run `node --test src/runtime_adapter/gemini_code_assist_wire.test.mjs` with Node
 22.22.2. The source-binding case requires `MARS_CODE_ASSIST_PUBLIC_SOURCE`
 pointing to the installed pinned bundle; it reads/hashes text without executing
-vendor code. Installed-module bootstrap tests require their documented isolated
-namespace prerequisites. No synthetic test establishes real provider acceptance.
+vendor code. Installed-module and source-transformer bootstrap tests require
+`MARS_GEMINI_PINNED_VENDOR_ROOT` pointing to the installed Gemini CLI 0.41.2
+closure (and, for offline namespace tests, their documented isolated namespace
+prerequisites). No synthetic test establishes real provider acceptance.
 
 Real route qualification still requires the exact selected account, compatible
 model catalog/prior, complete provider metadata, substantive confined edits,

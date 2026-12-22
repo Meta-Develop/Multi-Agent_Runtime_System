@@ -164,6 +164,7 @@ fn injected_named_terminal_worker_assignment(id: &str, path: &str) -> Orchestrat
 
 fn injected_direct_worker_report(assignment: &OrchestratorAssignment) -> WorkerReport {
     WorkerReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::Ordinary,

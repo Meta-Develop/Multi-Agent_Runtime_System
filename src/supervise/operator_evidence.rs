@@ -255,7 +255,7 @@ mod tests {
         // Shared with the Python decoder fixtures. Do not guess a larger token
         // bound: exercise the actual producer and native lifecycle consumer.
         let fixtures: serde_json::Value = serde_json::from_str(include_str!(
-            "../../fixtures/operator-evidence/auditor-id-bounds.json"
+            "../../tests/fixtures/operator-evidence/auditor-id-bounds.json"
         ))
         .unwrap();
         let temp = tempfile::tempdir().unwrap();

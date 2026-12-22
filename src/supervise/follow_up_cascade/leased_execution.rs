@@ -137,6 +137,7 @@ fn follow_up_terminal_succeeded(report: &SupervisorFinalReport) -> bool {
         && report.publishable
         && !report.rejected
         && report.generated_follow_up_tasks.is_empty()
+        && !crate::supervise::has_unresolved_escalations(&report.escalation_records)
 }
 
 fn authenticated_final_report_ref(report: &SupervisorFinalReport) -> Result<String> {

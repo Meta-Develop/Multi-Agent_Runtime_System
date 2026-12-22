@@ -90,15 +90,13 @@ use crate::{
     sync::{normalize_repo_relative_path, paths_overlap, ClaimToken, PathClaim},
     sync_store::SyncStore,
     worktree::{
-        ManagedWorktreeWriteLease, RepositoryCleanlinessCapability, WorktreeCreateOptions,
+        ManagedWorktreeIncarnationBinding, ManagedWorktreeWriteLease,
+        RepositoryCleanlinessCapability, RunLaneRetirementRequest, WorktreeCreateOptions,
         WorktreeManager, WorktreeRecord,
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
-use git2::{
-    Delta, DiffFindOptions, DiffFormat, DiffOptions, ErrorCode, ObjectType, Oid, Repository,
-    Status, StatusOptions,
-};
+use git2::{Delta, DiffFindOptions, DiffFormat, ErrorCode, ObjectType, Oid, Repository, Status};
 use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -461,9 +459,22 @@ mod vibe_worker_tests;
 
 pub mod account_quota;
 mod dispatch;
+pub mod dynamic_replan;
+pub mod escalation;
 pub(crate) mod operator_pricing;
 mod pricing_provenance;
 use dispatch::*;
+pub use dynamic_replan::{
+    plan_revision_artifact_relative_path, DynamicO1AdmissionOutcome, DynamicO1ExpansionController,
+    DynamicO1ExpansionPolicy, PlanRevision, PlanRevisionArtifact, DEFAULT_MAX_REPLAN_ROUNDS,
+    MAX_RUN_SCOPED_HIERARCHY_DEPTH, PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+};
+pub use escalation::{
+    awaiting_human_proposal_ids, has_awaiting_human, has_unresolved_escalations,
+    unresolved_escalation_ids, EscalationDecisionReceipt, EscalationDispositionState,
+    EscalationProposal, EscalationProposalKind, EscalationRecord, OperatorEscalationAction,
+    OperatorEscalationDecision, RunEscalationLedger, OPERATOR_ESCALATION_DECISION_SCHEMA_VERSION,
+};
 pub(crate) use pricing_provenance::outcome_charge_schema_value;
 pub use pricing_provenance::{
     ChargePricing, ChargePricingBasis, OutcomeChargePricing, OutcomeCostPhase,
@@ -556,6 +567,96 @@ pub fn resume_supervisor_run(
         }
     }
     plan_api::resume_supervisor_run(&repo, run_id)
+}
+
+/// Returns the authenticated `AwaitingHuman` escalation records from a paused
+/// supervisor Run's checkpoint journal (read-only, no mutation).
+pub fn inspect_supervisor_awaiting_human(
+    repo: impl AsRef<Path>,
+    run_id: RunId,
+) -> Result<Vec<EscalationRecord>> {
+    let repo = discover_repo_root(repo.as_ref())?;
+    let snapshot = checkpoint::read_supervisor_checkpoint(&repo, &run_id)?;
+    let pause = snapshot.awaiting_human_pause.with_context(|| {
+        format!(
+            "run '{}' is not currently paused in AwaitingHuman",
+            run_id.as_str()
+        )
+    })?;
+    Ok(pause
+        .escalation_records
+        .into_iter()
+        .filter(|record| record.state.is_awaiting_human())
+        .collect())
+}
+
+/// Durably records an authenticated operator decision (`ApproveReplan` or
+/// `Reject`) for one `AwaitingHuman` escalation proposal inside the target Run's
+/// HMAC-chained checkpoint journal.
+pub fn record_supervisor_escalation_decision(
+    repo: impl AsRef<Path>,
+    decision: OperatorEscalationDecision,
+) -> Result<EscalationDecisionReceipt> {
+    let repo = discover_repo_root(repo.as_ref())?;
+    let run_id = RunId::new(&decision.run_id)?;
+    let (mut checkpoint, snapshot) =
+        checkpoint::open_supervisor_checkpoint_for_resume(&repo, &run_id)?;
+    let already_recorded = checkpoint.record_escalation_decision(&run_id, &decision)?;
+    let pause = snapshot.awaiting_human_pause.as_ref().with_context(|| {
+        format!(
+            "run '{}' is not currently paused in AwaitingHuman",
+            run_id.as_str()
+        )
+    })?;
+    let mut decided = pause.recorded_decisions.clone();
+    decided.insert(decision.proposal_id.clone(), decision.clone());
+    let remaining_awaiting_human_ids = awaiting_human_proposal_ids(&pause.escalation_records)
+        .into_iter()
+        .filter(|id| !decided.contains_key(id))
+        .collect();
+    Ok(EscalationDecisionReceipt {
+        run_id: decision.run_id.clone(),
+        proposal_id: decision.proposal_id.clone(),
+        proposal_sha256: decision.proposal_sha256.clone(),
+        action: decision.action_kind().to_string(),
+        decided_by: decision.decided_by.clone(),
+        already_recorded,
+        remaining_awaiting_human_ids,
+    })
+}
+
+/// Returns the authenticated `SupervisorRuntime` recorded by a paused
+/// `AwaitingHuman` Run so CLI continuation can bind matching options.
+pub fn inspect_supervisor_awaiting_human_runtime(
+    repo: impl AsRef<Path>,
+    run_id: RunId,
+) -> Result<SupervisorRuntime> {
+    let repo = discover_repo_root(repo.as_ref())?;
+    scheduler::inspect_paused_awaiting_human_runtime(&repo, &run_id)
+}
+
+/// Resumes a paused `AwaitingHuman` Run in the same Run after authenticated
+/// operator decisions have been recorded for every awaiting-human escalation
+/// proposal, executing only newly approved dynamic O1 department(s) through the
+/// production reviewed runner and finalizing the same Run.
+pub fn resume_supervisor_awaiting_human_run(
+    options: SupervisorRunOptions,
+) -> Result<SupervisorFinalReport> {
+    let repo = discover_repo_root(&options.repo)?;
+    let manager = WorktreeManager::new(&repo);
+    let cleanliness = manager.acquire_repository_cleanliness()?;
+    let runtime_model_catalog =
+        admit_production_supervisor_catalog_preflight_grant(&options, &repo)
+            .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
+    scheduler::resume_supervisor_run_with_runner_and_creation(
+        &repo,
+        options.run_id.clone(),
+        options,
+        SupervisorExecutionRuntime::Verified,
+        SupervisorWorktreeCreation::Bound(&cleanliness),
+        runtime_model_catalog,
+        &run_external_agent_cancellable_reviewed,
+    )
 }
 
 mod primary_integrity;
@@ -980,7 +1081,8 @@ pub enum SupervisorExecutionTargetOptInError {
     MissingPlanDeclaration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum SupervisorExecutionRuntime {
     Verified,
     NonpublishableSimulation,
@@ -2313,6 +2415,7 @@ struct SupervisorPlanMetadata {
     execution_target: Option<SupervisorExecutionTarget>,
     path_proposal: planning::TaskPathProposalDiagnostics,
     router: SupervisorRouterConfig,
+    dynamic_o1_expansion: Option<DynamicO1ExpansionPolicy>,
 }
 
 #[derive(Debug, Clone)]
@@ -3044,6 +3147,8 @@ pub struct WorkerReport {
     #[serde(default)]
     pub findings: Vec<Finding>,
     #[serde(default)]
+    pub escalation_proposals: Vec<EscalationProposal>,
+    #[serde(default)]
     pub field_guide_entries: Vec<FieldGuideEntrySuggestion>,
     #[serde(default)]
     pub bloated_file_flags: Vec<BloatedFileFlag>,
@@ -3076,6 +3181,8 @@ pub struct AuditorReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub rejection_kind: Option<AuditorRejectionKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3115,6 +3222,8 @@ pub struct OrchestratorReviewReport {
     pub validation_results: Vec<ValidationResult>,
     #[serde(default)]
     pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub escalation_proposals: Vec<EscalationProposal>,
     #[serde(default)]
     pub field_guide_entries: Vec<FieldGuideEntrySuggestion>,
     #[serde(default)]
@@ -3225,6 +3334,10 @@ pub struct SupervisorFinalReport {
     pub decomposition_candidates: Vec<DecompositionCompletion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_follow_up_tasks: Vec<GeneratedFollowUpTaskRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalation_records: Vec<EscalationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_revisions: Vec<PlanRevision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignment_traceability: Vec<AssignmentTraceability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4226,6 +4339,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         journal_record: None,
     };
     let worker = WorkerReport {
+        escalation_proposals: Vec::new(),
         id: worker_id.to_string(),
         role: AgentRole::Worker,
         assignment_kind: AssignmentKind::MegafileDecomposition,
@@ -4251,6 +4365,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         next_safe_action: "merge preview".to_string(),
     };
     let audit = AuditorReport {
+        escalation_proposals: Vec::new(),
         id: format!("{orchestrator_id}-review-auditor"),
         role: AgentRole::Auditor,
         reviewed_worker_ids: vec![worker_id.to_string()],
@@ -4269,6 +4384,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         next_safe_action: "merge preview".to_string(),
     };
     let child = OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: orchestrator_id.to_string(),
         role: AgentRole::ChildOrchestrator,
         assigned_paths: files_changed.clone(),
@@ -4297,6 +4413,8 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         next_safe_action: "merge preview".to_string(),
     };
     let report = SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: SUPERVISOR_SCHEMA_VERSION,
         run_id: run_id.clone(),
         role: AgentRole::Supervisor,
@@ -4886,6 +5004,8 @@ struct AssignmentExecutionOutcome {
     claimed_paths: Vec<PathBuf>,
     semantic_tokens: Vec<crate::semantic_coord::SemanticIntentToken>,
     quarantined_authority: QuarantinedAssignmentAuthority,
+    created_worktree_incarnations: Vec<ManagedWorktreeIncarnationBinding>,
+    escalation_proposals: Vec<EscalationProposal>,
     released_claims: Vec<PathClaim>,
     release_errors: Vec<String>,
     released_semantic_intents: Vec<SemanticIntent>,

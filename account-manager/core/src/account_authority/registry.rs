@@ -919,6 +919,41 @@ impl StoredAccountRegistry {
         self.acquire_selected_use_snapshot_impl(expected, Some(deadline))
     }
 
+    /// Atomically read the currently selected complete account for `provider_id`
+    /// and acquire a shared [`SelectedUseLease`] under a single absolute
+    /// `deadline` covering the in-process guard, registry file lock, and use
+    /// lease. Returns [`Error::AccountAuthorityBusy`] if any lock/lease cannot
+    /// be acquired before `deadline`.
+    pub(crate) fn acquire_current_selected_use_snapshot_with_deadline(
+        &self,
+        provider_id: &str,
+        deadline: std::time::Instant,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let _process = in_process_guard_until(deadline)?;
+        let _registry = RegistryFileLock::acquire_until(&self.path, deadline)?;
+        let document = self.read_document_under_lock()?;
+        let binding = selected_binding_from_document(&document, provider_id)
+            .ok_or_else(|| Error::NoSelectedAccount(provider_id.to_owned()))?;
+        let account = document
+            .accounts
+            .iter()
+            .find(|account| {
+                account.provider_id == binding.provider_id && account.id == binding.account_id
+            })
+            .ok_or_else(|| Error::UnknownAccount(binding.account_id.clone()))?;
+        if account.state != StoredAccountState::Complete {
+            return Err(Error::UnknownAccount(binding.account_id.clone()));
+        }
+        if account.account_incarnation != binding.account_incarnation {
+            return Err(Error::StaleAccount {
+                account_id: binding.account_id.clone(),
+            });
+        }
+        let lease =
+            SelectedUseLease::acquire_while_registry_held_until(&self.path, &binding, deadline)?;
+        Ok((lease, account.clone()))
+    }
+
     fn acquire_selected_use_snapshot_impl(
         &self,
         expected: &SelectedAccountBinding,
@@ -1642,6 +1677,51 @@ mod pending_login_tests {
         assert!(
             directories_share_identity_checked(&symlink_loop, &missing).is_err(),
             "(symlink_loop, missing) must fail closed"
+        );
+    }
+
+    #[test]
+    fn acquire_current_selected_use_snapshot_with_deadline_respects_registry_lock_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("stored-accounts.json");
+        let registry = StoredAccountRegistry::new(path.clone());
+        let (_pending, lease) = registry
+            .begin_add_with_lease(
+                "gemini-cli",
+                "work",
+                "Work",
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+            )
+            .expect("begin add");
+        let row = registry.account("gemini-cli", "work").expect("pending row");
+        registry
+            .complete_pending_with_commit(
+                "gemini-cli",
+                "work",
+                &row.account_incarnation,
+                AuthKind::ApiKey,
+                StoredAccountMaterial::CredentialStore,
+                |_| Ok(()),
+            )
+            .expect("complete");
+        drop(lease);
+        registry
+            .select_complete("gemini-cli", "work")
+            .expect("select");
+
+        // Hold the registry file lock across the entire lookup deadline to prove
+        // the lookup itself (not just the later use-lease step) fails closed with
+        // AccountAuthorityBusy once the deadline elapses.
+        let _held_registry_lock = RegistryFileLock::acquire(&path).expect("acquire registry lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
+        let err = registry
+            .acquire_current_selected_use_snapshot_with_deadline("gemini-cli", deadline)
+            .err()
+            .expect("held registry lock must time out");
+        assert!(
+            matches!(err, Error::AccountAuthorityBusy { .. }),
+            "expected AccountAuthorityBusy, got: {err:?}"
         );
     }
 }

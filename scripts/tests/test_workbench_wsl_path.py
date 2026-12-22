@@ -8,7 +8,7 @@ import types
 import unittest
 
 
-SOURCE = Path(__file__).absolute().parents[1] / "workbench-wsl-path.py"
+SOURCE = Path(__file__).absolute().parents[1] / "workbench" / "workbench-wsl-path.py"
 SPEC = importlib.util.spec_from_file_location("workbench_wsl_path", SOURCE)
 PROBE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PROBE)

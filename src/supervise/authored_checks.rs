@@ -303,7 +303,7 @@ fn acquire_unix(
         );
         ensure!(index.iter().all(|entry| entry.flags & 0xf000 == 0 && entry.flags_extended == 0 && entry.mode != 0o040000),
             "authored check snapshot cannot use hidden, extended, conflicted or sparse index entries");
-        let mut options = git2::StatusOptions::new();
+        let mut options = crate::git_repository::read_only_status_options();
         options
             .include_untracked(true)
             .recurse_untracked_dirs(true)

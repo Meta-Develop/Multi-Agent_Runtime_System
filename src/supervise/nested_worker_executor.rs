@@ -837,6 +837,11 @@ fn execute_nested_worker_dispatch(
             bail!("nested worker report differs from observed per-attempt changes");
         }
         require_complete_nested_worker_journals(&journals)?;
+        // Preserve validated nested-worker escalation proposals BEFORE returning
+        // so a subsequent parent retry, rejection, or stop cannot discard them.
+        outcome
+            .escalation_proposals
+            .extend(report.escalation_proposals.iter().cloned());
         vibe_worker::resolve_capacity_retry_for_worker_report(outcome, &run, &command, &report);
         Ok(Some(NestedWorkerAttemptEvidence {
             report,

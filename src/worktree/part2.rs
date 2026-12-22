@@ -1919,6 +1919,7 @@ enum WorktreeGcRemovalOutcome {
 struct WorktreeGcRemovalChecks<'a> {
     allowed_untracked_paths: &'a BTreeSet<PathBuf>,
     target_liveness: &'a dyn Fn(&WorktreeGcTarget) -> WorktreeTargetLiveness,
+    held_claims: Option<&'a LockedClaimsSnapshot>,
 }
 
 fn remove_gc_candidate(
@@ -2010,6 +2011,8 @@ fn remove_gc_candidate(
         owned_branch_oid: binding
             .branch_created_by_mars
             .then(|| binding.created_branch_oid.clone()),
+        created_branch_ref_stamp: binding.created_branch_ref_stamp.clone(),
+        created_branch_reflog_first_line: binding.created_branch_reflog_first_line.clone(),
         binding: Some(binding.clone()),
         delete_branch: false,
         force: true,
@@ -2028,18 +2031,28 @@ fn remove_gc_candidate(
         .operations
         .insert(binding.name.clone(), operation.clone());
     registry_store.save(registry_lock, registry)?;
-    recover_remove_operation_with_lease_using_target_liveness(
+    match recover_remove_operation_with_lease_and_claims_inner(
         repo,
         registry_store,
         registry_lock,
         registry,
         operation,
         Some(removal_lease),
+        checks.held_claims,
         checks.target_liveness,
-    )?;
-    Ok(WorktreeGcRemovalOutcome::Removed {
-        untracked_paths: final_untracked_paths,
-    })
+        true,
+    )? {
+        RemoveRecoveryOutcome::Completed => Ok(WorktreeGcRemovalOutcome::Removed {
+            untracked_paths: final_untracked_paths,
+        }),
+        RemoveRecoveryOutcome::AbortedPreserved { .. }
+        | RemoveRecoveryOutcome::DeferredPreserved { .. } => {
+            Ok(WorktreeGcRemovalOutcome::DirtinessChanged {
+                reason: WorktreeGcReason::ActiveClaim,
+                untracked_paths: final_untracked_paths,
+            })
+        }
+    }
 }
 
 fn resolve_worktree_root(repo: &Repository, requested_root: Option<PathBuf>) -> Result<PathBuf> {
@@ -2187,7 +2200,7 @@ fn preview_registered_worktree_dirtiness(path: &Path) -> Result<WorktreeGcDirtin
                     path.display()
                 )
             })?;
-            let mut options = StatusOptions::new();
+            let mut options = crate::git_repository::read_only_status_options();
             options
                 .include_untracked(true)
                 .recurse_untracked_dirs(true)

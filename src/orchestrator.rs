@@ -29,7 +29,7 @@ use crate::{
     },
 };
 use anyhow::{bail, Context, Result};
-use git2::{Delta, DiffOptions, Oid, Repository, ResetType};
+use git2::{Delta, Oid, Repository, ResetType};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

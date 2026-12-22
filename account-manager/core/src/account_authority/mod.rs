@@ -25,6 +25,7 @@ pub mod test_worker;
 pub use binding::SelectedAccountBinding;
 pub use catalog_lease::ModelCatalogLease;
 pub use incarnation::new_account_incarnation;
+pub(crate) use incarnation::validate_account_incarnation;
 pub use launch_operation::{LaunchOperationState, LaunchOperationStatus};
 pub(crate) use observe::model_has_selectable_efforts;
 pub use observe::{

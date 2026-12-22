@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 
 SPEC = importlib.util.spec_from_file_location('mars_wsl_scratch_vhd',
-    Path(__file__).resolve().parents[1] / 'mars-wsl-scratch-vhd.py')
+    Path(__file__).resolve().parents[1] / 'wsl' / 'mars-wsl-scratch-vhd.py')
 SCRATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SCRATCH)
 
@@ -33,7 +33,7 @@ class ScratchTests(unittest.TestCase):
             self.addCleanup(stub.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(temporary.name).resolve()
         self.path = self.base / 'cargo-scratch.vhdx'
         self.config = SCRATCH.configuration(str(self.path), 'ExampleLinux', 4)
         self.paths = SCRATCH.sidecars(self.config)

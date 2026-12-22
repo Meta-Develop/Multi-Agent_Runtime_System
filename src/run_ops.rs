@@ -19,7 +19,7 @@ use crate::{
     sync_store::SyncStore,
 };
 use anyhow::{bail, Context, Result};
-use git2::{Repository, Status, StatusOptions};
+use git2::{Repository, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -488,7 +488,7 @@ fn format_git_status(repo: &Repository) -> Result<String> {
         .and_then(|head| head.shorthand().ok())
         .unwrap_or("HEAD");
     let mut lines = vec![format!("## {branch}")];
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repo
         .statuses(Some(&mut options))

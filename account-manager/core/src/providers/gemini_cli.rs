@@ -1191,7 +1191,7 @@ fn same_location(left: &Path, right: &Path) -> bool {
 /// first. Unless `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` is explicitly present, its
 /// sibling `system-defaults.json` is the defaults source. Relative overrides
 /// are interpreted from the exact child cwd, as Node file I/O would do.
-fn resolve_system_settings_paths(
+pub(crate) fn resolve_system_settings_paths(
     cwd: &Path,
     settings_override: Option<&std::ffi::OsStr>,
     defaults_override: Option<&std::ffi::OsStr>,

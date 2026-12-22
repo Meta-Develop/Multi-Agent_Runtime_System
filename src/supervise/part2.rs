@@ -1149,7 +1149,7 @@ struct ChildReportCollectionContext<'a> {
     observed_changed_paths: Option<&'a [PathBuf]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct SupervisorCandidateInspection {
     binding: CandidateValidationBinding,
     changed_paths: Vec<PathBuf>,
@@ -1357,7 +1357,7 @@ impl ReportStatus for AuditorReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 struct RoleUsageSample {
     role: AgentRole,
     lens_id: Option<String>,

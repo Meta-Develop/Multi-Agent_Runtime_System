@@ -341,6 +341,7 @@ pub struct PoolConsumptionUsage {
     pub requests: u64,
     pub cost_usd: Option<f64>,
     pub observation_revision: String,
+    pub earliest_event_unix_seconds: Option<u64>,
 }
 
 /// One aggregate admission persisted before the caller may invoke a provider.
@@ -1100,6 +1101,7 @@ impl WorkspaceBudgetLedger {
         let mut cost_usd = 0.0_f64;
         let mut cost_complete = true;
         let mut observation_revision = "authenticated-workspace-ledger-empty".to_string();
+        let mut earliest_event_unix_seconds: Option<u64> = None;
         for event in &self.events {
             let (completion_id, event_pool, event_tokens, event_requests, event_cost, unix_seconds) =
                 match event {
@@ -1153,12 +1155,17 @@ impl WorkspaceBudgetLedger {
             }
             observation_revision.clear();
             observation_revision.push_str(completion_id);
+            earliest_event_unix_seconds = Some(match earliest_event_unix_seconds {
+                Some(existing) => existing.min(unix_seconds),
+                None => unix_seconds,
+            });
         }
         Ok(PoolConsumptionUsage {
             tokens,
             requests,
             cost_usd: cost_complete.then_some(cost_usd),
             observation_revision,
+            earliest_event_unix_seconds,
         })
     }
 
@@ -1175,6 +1182,11 @@ impl WorkspaceBudgetLedger {
         let mut projection = ConsumptionLedger::new();
         for entitlement in &config.pools {
             let usage = self.pool_usage(&entitlement.key(), now_unix_seconds)?;
+            let reset_remaining_basis_points = pool_reset_remaining_basis_points(
+                entitlement.window,
+                now_unix_seconds,
+                usage.earliest_event_unix_seconds,
+            )?;
             projection
                 .insert_snapshot(
                     entitlement.key(),
@@ -1182,7 +1194,8 @@ impl WorkspaceBudgetLedger {
                         usage.tokens,
                         usage.requests,
                         usage.observation_revision,
-                    ),
+                    )
+                    .with_reset_remaining_basis_points(reset_remaining_basis_points),
                 )
                 .map_err(|error| {
                     anyhow::anyhow!("failed to project authenticated quota consumption: {error}")
@@ -1630,6 +1643,58 @@ fn calendar_month_start(now_unix_seconds: u64) -> Result<u64> {
         .context("calendar quota month starts before the unix epoch")?
         .checked_mul(86_400)
         .context("calendar quota month start overflowed")
+}
+
+fn calendar_month_end(now_unix_seconds: u64) -> Result<u64> {
+    let days = i64::try_from(now_unix_seconds / 86_400)
+        .context("calendar quota timestamp is outside the supported range")?;
+    let (year, month) = civil_year_month_from_days(days);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_first_day = days_from_civil(next_year, next_month, 1);
+    u64::try_from(next_first_day)
+        .context("calendar quota month end precedes the unix epoch")?
+        .checked_mul(86_400)
+        .context("calendar quota month end overflowed")
+}
+
+fn pool_reset_remaining_basis_points(
+    window: ResetWindow,
+    now_unix_seconds: u64,
+    earliest_active_event_unix_seconds: Option<u64>,
+) -> Result<Option<u16>> {
+    match window {
+        ResetWindow::None => Ok(None),
+        ResetWindow::RollingHours { hours: 0 } => {
+            bail!("rolling quota window hours must be greater than zero")
+        }
+        ResetWindow::RollingHours { hours } => {
+            let Some(earliest) = earliest_active_event_unix_seconds else {
+                return Ok(None);
+            };
+            let duration = u64::from(hours)
+                .checked_mul(60 * 60)
+                .context("rolling quota window overflowed")?;
+            let reset_at = earliest.saturating_add(duration);
+            let remaining = reset_at.saturating_sub(now_unix_seconds);
+            let bp = ((u128::from(remaining) * 10_000) / u128::from(duration)).min(10_000) as u16;
+            Ok(Some(bp))
+        }
+        ResetWindow::CalendarMonth => {
+            let start = calendar_month_start(now_unix_seconds)?;
+            let end = calendar_month_end(now_unix_seconds)?;
+            let duration = end.saturating_sub(start);
+            if duration == 0 {
+                return Ok(None);
+            }
+            let remaining = end.saturating_sub(now_unix_seconds);
+            let bp = ((u128::from(remaining) * 10_000) / u128::from(duration)).min(10_000) as u16;
+            Ok(Some(bp))
+        }
+    }
 }
 
 // Gregorian civil-date conversions adapted from the public-domain algorithms
@@ -2831,5 +2896,40 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn pool_reset_remaining_basis_points_tracks_calendar_month_and_rolling_windows() {
+        // 2026-12-01T00:00:00Z -> full 31-day December remaining (~10000 bp)
+        let dec1 = days_from_civil(2026, 12, 1) as u64 * 86_400;
+        let dec31_midday = days_from_civil(2026, 12, 31) as u64 * 86_400 + 43_200;
+        let bp_start = pool_reset_remaining_basis_points(ResetWindow::CalendarMonth, dec1, None)
+            .expect("dec1");
+        let bp_end =
+            pool_reset_remaining_basis_points(ResetWindow::CalendarMonth, dec31_midday, None)
+                .expect("dec31");
+        assert_eq!(bp_start, Some(10_000));
+        assert!(
+            bp_end.is_some_and(|bp| bp < 200),
+            "last 12 hours of 31-day month must be < 200 bp, got {bp_end:?}"
+        );
+
+        // Rolling 5h window: earliest active spend 4h45m ago -> 15m left (500 bp)
+        let now = dec1 + 20_000;
+        let earliest = now - (4 * 3_600 + 45 * 60);
+        let rolling = pool_reset_remaining_basis_points(
+            ResetWindow::RollingHours { hours: 5 },
+            now,
+            Some(earliest),
+        )
+        .expect("rolling");
+        assert_eq!(rolling, Some(500));
+
+        // Metered / no-window pool has no reset horizon
+        assert_eq!(
+            pool_reset_remaining_basis_points(ResetWindow::None, now, Some(earliest))
+                .expect("none"),
+            None
+        );
     }
 }

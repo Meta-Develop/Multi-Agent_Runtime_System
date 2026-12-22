@@ -405,6 +405,7 @@ fn licensed_auditor_report(
         });
     }
     AuditorReport {
+        escalation_proposals: Vec::new(),
         id: review_lens_auditor_id(assignment, 0),
         role: AgentRole::Auditor,
         reviewed_worker_ids: if assignment.worker_assignments.is_empty() {

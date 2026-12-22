@@ -48,7 +48,7 @@ fi
 # repository so staging them does not dirty its primary worktree. Grok 4.6/xhigh
 # uses the bundled prior; no --prior-data file or credentials need copying.
 plan_dir=$(mktemp -d "$base/mixed-codex-grok-input.XXXXXXXX")
-install -m 0600 -- "$script_dir/../examples/supervise/mixed-codex-grok-plan.json" "$plan_dir/plan.json"
+install -m 0600 -- "$script_dir/../../examples/supervise/mixed-codex-grok-plan.json" "$plan_dir/plan.json"
 
 # A plan parser alone can accept opaque notes from a newer checkout. Probe the
 # same executable's goal lowering as well, before launching any native runtime.

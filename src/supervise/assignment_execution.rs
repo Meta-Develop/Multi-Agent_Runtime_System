@@ -1800,6 +1800,7 @@ fn stopped_isolated_worker_batch_report(
         return Err(error);
     }
     Ok(OrchestratorReviewReport {
+        escalation_proposals: Vec::new(),
         id: assignment.id.clone(),
         role: assignment.role,
         assigned_paths: assignment.assigned_paths.clone(),
@@ -2016,6 +2017,14 @@ fn merge_isolated_worker_outcome(
     }
     outcome.budget_dispatch_stopped |= child.budget_dispatch_stopped;
     outcome.external_containment_failed |= child.external_containment_failed;
+    outcome
+        .escalation_proposals
+        .append(&mut child.escalation_proposals);
+    if !child.assignment_failed && !child.authority_requires_quarantine() {
+        outcome
+            .created_worktree_incarnations
+            .append(&mut child.created_worktree_incarnations);
+    }
 }
 
 fn refuse_stopped_isolated_worker(
@@ -2224,6 +2233,11 @@ fn execute_isolated_worker_capture(
         capture.external_run.output_last_message(),
         &capture.attempt_artifacts.raw_report_relative,
     )?;
+    // Capture escalation proposals from validated worker output BEFORE sealing
+    // so a subsequent budget-stopped batch cannot discard an emitted escalation.
+    outcome
+        .escalation_proposals
+        .extend(parsed.report.escalation_proposals.iter().cloned());
     let changes = primary_integrity_changes(&candidate_before, &candidate_after);
     let lease = preflight
         .worktree_write_lease
@@ -2511,7 +2525,7 @@ fn prepare_assignment_execution_with_claim<'a>(
         let create_result = match worktree_creation {
             SupervisorWorktreeCreation::Bound(cleanliness)
             | SupervisorWorktreeCreation::BoundSourceHead(cleanliness, _) => manager
-                .create_with_repository_cleanliness(create_options, cleanliness)
+                .create_with_repository_cleanliness_and_incarnation(create_options, cleanliness)
                 .with_context(|| {
                     format!(
                         "failed to create capability-bound child worktree '{}'",
@@ -2525,21 +2539,27 @@ fn prepare_assignment_execution_with_claim<'a>(
                 bail!("primary-worktree execution does not create a managed child worktree")
             }
             SupervisorWorktreeCreation::NonpublishableSimulation => {
-                manager.create_for_nonpublishable_simulation(create_options)
+                manager.create_for_nonpublishable_simulation_with_incarnation(create_options)
             }
             #[cfg(test)]
             SupervisorWorktreeCreation::TestOnly | SupervisorWorktreeCreation::VerifiedTestOnly => {
-                manager.create_for_test(create_options)
+                manager.create_for_test_with_incarnation(create_options)
             }
         };
-        if let Err(error) = create_result {
-            record_isolated_assignment_failure(
-                outcome,
-                &effective_assignment,
-                "worktree creation",
-                &error,
-            );
-            return Ok(AssignmentExecutionDisposition::Complete);
+        match create_result {
+            Ok((_record, mut incarnation)) => {
+                incarnation.claim_owner_agent_id = Some(effective_assignment.id.clone());
+                outcome.created_worktree_incarnations.push(incarnation);
+            }
+            Err(error) => {
+                record_isolated_assignment_failure(
+                    outcome,
+                    &effective_assignment,
+                    "worktree creation",
+                    &error,
+                );
+                return Ok(AssignmentExecutionDisposition::Complete);
+            }
         }
     }
     let worktree_write_lease = if matches!(
@@ -7655,6 +7675,27 @@ fn child_gate_terminal_reason(
     }
 }
 
+fn preserve_attempt_report_escalations(
+    outcome: &mut AssignmentExecutionOutcome,
+    report: &OrchestratorReviewReport,
+) {
+    outcome
+        .escalation_proposals
+        .extend(report.escalation_proposals.iter().cloned());
+    outcome.escalation_proposals.extend(
+        report
+            .worker_reports
+            .iter()
+            .flat_map(|w| w.escalation_proposals.iter().cloned()),
+    );
+    outcome.escalation_proposals.extend(
+        report
+            .audit_reports
+            .iter()
+            .flat_map(|a| a.escalation_proposals.iter().cloned()),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decide_child_attempt(
     context: &AssignmentExecutionContext<'_, '_>,
@@ -7868,6 +7909,7 @@ fn decide_child_attempt(
             corrective_retry_used,
         });
         if capacity_retry {
+            preserve_attempt_report_escalations(outcome, &attempt_report);
             return Ok(ChildAttemptDisposition::Retry);
         }
         return Ok(ChildAttemptDisposition::Finish {
@@ -7939,6 +7981,9 @@ fn decide_child_attempt(
             gate_terminal: true,
         });
     }
+    // Capture escalation proposals emitted on this child attempt BEFORE any
+    // structural or validation-repair retry can discard `attempt_report`.
+    preserve_attempt_report_escalations(outcome, &attempt_report);
     let weekly_exhaustion = external_run
         .observed_weekly_allowance_exhaustion()
         .is_some();
@@ -11027,6 +11072,29 @@ fn execute_supervisor_assignment_inner(
                     &mut completed_parent_review_cycles,
                 )?;
             }
+            // Preserve any escalation proposals emitted on this attempt BEFORE
+            // evaluating corrective retries so a subsequent passing retry can
+            // never silently erase an unresolved upward escalation.
+            outcome
+                .escalation_proposals
+                .extend(child_report.escalation_proposals.iter().cloned());
+            outcome.escalation_proposals.extend(
+                child_report
+                    .worker_reports
+                    .iter()
+                    .flat_map(|w| w.escalation_proposals.iter().cloned()),
+            );
+            outcome.escalation_proposals.extend(
+                child_report
+                    .audit_reports
+                    .iter()
+                    .flat_map(|a| a.escalation_proposals.iter().cloned()),
+            );
+            outcome.escalation_proposals.extend(
+                parent_auditor_reports
+                    .iter()
+                    .flat_map(|a| a.escalation_proposals.iter().cloned()),
+            );
             match decide_parent_auditor_gate(
                 context,
                 outcome,
@@ -13782,6 +13850,7 @@ mod decomposition_tests {
         });
         let assignment_for_runner = assignment.clone();
         let child_report_for_runner = Mutex::new(OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -14427,6 +14496,7 @@ mod decomposition_tests {
             checkpoint: None,
         });
         let child_report_for_runner = Mutex::new(OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -14801,6 +14871,7 @@ mod decomposition_tests {
             checkpoint: None,
         });
         let child_report_for_runner = Mutex::new(OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: AgentRole::ChildOrchestrator,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -15550,6 +15621,7 @@ mod decomposition_tests {
                 discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
             })?;
             let mut child_report = OrchestratorReviewReport {
+                escalation_proposals: Vec::new(),
                 id: assignment.id.clone(),
                 role: assignment.role,
                 assigned_paths: assignment.assigned_paths.clone(),
@@ -15811,6 +15883,7 @@ mod decomposition_tests {
         .expect("release attempt-2 invocation scratches before parent auditor");
 
         let mut child_report = OrchestratorReviewReport {
+            escalation_proposals: Vec::new(),
             id: assignment.id.clone(),
             role: assignment.role,
             assigned_paths: assignment.assigned_paths.clone(),
@@ -16388,6 +16461,7 @@ mod decomposition_tests {
         let final_report_relative = PathBuf::from("reports").join("phase-child.json");
         let final_report_path = dirs.reports.join("phase-child.json");
         child_report.audit_reports.push(AuditorReport {
+            escalation_proposals: Vec::new(),
             id: review_lens_auditor_id(&assignment, 0),
             role: AgentRole::Auditor,
             reviewed_worker_ids: Vec::new(),
@@ -24125,3 +24199,37 @@ mod managed_parent_process_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod worker_dispatch_limits_tests;
+
+#[cfg(test)]
+#[test]
+fn merge_isolated_worker_outcome_propagates_only_eligible_incarnations() {
+    let eligible_binding = crate::worktree::ManagedWorktreeIncarnationBinding {
+        name: "isolated-worker-ok".to_string(),
+        generation: 1,
+        nonce: "nonce-ok".to_string(),
+        created_branch_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        branch_created_by_mars: true,
+        claim_owner_agent_id: Some("isolated-worker".to_string()),
+    };
+    let failed_binding = crate::worktree::ManagedWorktreeIncarnationBinding {
+        name: "isolated-worker-failed".to_string(),
+        generation: 1,
+        nonce: "nonce-fail".to_string(),
+        created_branch_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        branch_created_by_mars: true,
+        claim_owner_agent_id: Some("isolated-worker".to_string()),
+    };
+    let mut parent = AssignmentExecutionOutcome::default();
+    let child_ok = AssignmentExecutionOutcome {
+        created_worktree_incarnations: vec![eligible_binding.clone()],
+        ..AssignmentExecutionOutcome::default()
+    };
+    let child_failed = AssignmentExecutionOutcome {
+        assignment_failed: true,
+        created_worktree_incarnations: vec![failed_binding],
+        ..AssignmentExecutionOutcome::default()
+    };
+    merge_isolated_worker_outcome(&mut parent, child_ok);
+    merge_isolated_worker_outcome(&mut parent, child_failed);
+    assert_eq!(parent.created_worktree_incarnations, vec![eligible_binding]);
+}

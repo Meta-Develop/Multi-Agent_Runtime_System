@@ -489,6 +489,7 @@ describe('Analytics page', () => {
         <Analytics />
       </MemoryRouter>,
     )
+
     await act(async () => {
       await Promise.resolve()
       await Promise.resolve()
@@ -521,5 +522,254 @@ describe('Analytics page', () => {
     ).toHaveAttribute('aria-valuenow', '10')
     // Incarnation-bearing observation without explicit plan owner must not display unowned plan.
     expect(screen.queryByText(/UnownedPlan/i)).not.toBeInTheDocument()
+  })
+
+  it('renders model selection share donut and cost/token breakdown when telemetry is present', async () => {
+    const withTelemetry: SessionRun = {
+      ...sampleRun('tel-1', 'codex'),
+      mars: {
+        ...sampleRun('tel-1', 'codex').mars,
+        lifecycle: 'finalized',
+        final_report_exists: true,
+        telemetry: {
+          models: ['gpt-5.4-mini', 'gpt-6.3-astra'],
+          roles: {
+            worker: {
+              models: ['gpt-6.3-astra', 'gpt-5.4-mini'],
+              cost_usd: 0.3,
+              total_tokens: '900',
+            },
+            auditor: {
+              models: ['gpt-6.3-astra'],
+              cost_usd: 0.12,
+              total_tokens: '350',
+            },
+          },
+          total_cost_usd: 0.42,
+          total_tokens: '1250',
+          input_tokens: '1000',
+          output_tokens: '250',
+          usage_complete: true,
+        },
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [withTelemetry, sampleRun('no-tel-2', 'codex')],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('img', { name: 'Model selection share donut chart' }),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getByText('3 role-model occurrences')).toBeInTheDocument()
+    expect(
+      screen.getByText(/1 of 2 run\(s\) had no observed model telemetry/i),
+    ).toBeInTheDocument()
+    expect(screen.getByText('$0.42')).toBeInTheDocument()
+    expect(screen.getByText('1,250')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Usage completeness: 1 complete, 0 incomplete, 1 unknown\./i,
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByText('worker')).toBeInTheDocument()
+    expect(screen.getByText('auditor')).toBeInTheDocument()
+  })
+
+  it('shows Unavailable instead of $0.00 when tokens are observed but aggregate cost is withheld', async () => {
+    const withheld: SessionRun = {
+      ...sampleRun('withheld-1', 'codex'),
+      mars: {
+        ...sampleRun('withheld-1', 'codex').mars,
+        lifecycle: 'finalized',
+        final_report_exists: true,
+        telemetry: {
+          models: ['gpt-6.3-astra'],
+          roles: {
+            worker: {
+              models: ['gpt-6.3-astra'],
+              cost_usd: 0.25,
+              total_tokens: '800',
+            },
+          },
+          total_cost_usd: null,
+          total_tokens: '800',
+          input_tokens: '500',
+          output_tokens: '300',
+          usage_complete: false,
+        },
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [withheld],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('800')).toBeInTheDocument()
+    })
+    expect(screen.getByText('Unavailable')).toBeInTheDocument()
+    expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i,
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('renders completeness-only telemetry instead of hiding known incomplete usage', async () => {
+    const completenessOnly: SessionRun = {
+      ...sampleRun('comp-only-1', 'codex'),
+      mars: {
+        ...sampleRun('comp-only-1', 'codex').mars,
+        lifecycle: 'finalized',
+        final_report_exists: true,
+        telemetry: {
+          models: [],
+          roles: {},
+          total_cost_usd: null,
+          total_tokens: null,
+          input_tokens: null,
+          output_tokens: null,
+          usage_complete: false,
+        },
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [completenessOnly],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /Usage completeness: 0 complete, 1 incomplete, 0 unknown\./i,
+        ),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getAllByText('Unavailable')).toHaveLength(2)
+    expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
+  })
+
+  it('formats sub-precision positive costs, exact large token counts, and overflowing sums safely', async () => {
+    const subPrecision: SessionRun = {
+      ...sampleRun('tiny-1', 'codex'),
+      mars: {
+        ...sampleRun('tiny-1', 'codex').mars,
+        lifecycle: 'finalized',
+        final_report_exists: true,
+        telemetry: {
+          models: ['gpt-6.3-astra'],
+          roles: {
+            worker: {
+              models: ['gpt-6.3-astra'],
+              cost_usd: 0.0000004,
+              total_tokens: '9007199254740993',
+            },
+          },
+          total_cost_usd: 0.0000004,
+          total_tokens: '9007199254740993',
+          input_tokens: '9007199254740993',
+          output_tokens: '0',
+          usage_complete: true,
+        },
+      },
+    }
+    vi.mocked(sessions.discoverSessionRoutes).mockResolvedValue({
+      routes: [{ route: { handle: 'local-1' }, label: 'Local Linux' }],
+      selected: { handle: 'local-1' },
+      local: 'available',
+      remote: 'not_configured',
+    })
+    vi.mocked(sessions.sessionRequest).mockResolvedValue({
+      runs: [subPrecision],
+      capabilities: {
+        start: true,
+        cancel: true,
+        correction: true,
+        retry: true,
+        review: true,
+        publication: false,
+      },
+      next_after: null,
+    })
+    vi.mocked(tauri.listQuota).mockResolvedValue([])
+
+    render(
+      <MemoryRouter>
+        <Analytics />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('<$0.0001')).toBeInTheDocument()
+    })
+    expect(screen.getByText('9,007,199,254,740,993')).toBeInTheDocument()
+    expect(screen.queryByText('$0.00')).not.toBeInTheDocument()
   })
 })

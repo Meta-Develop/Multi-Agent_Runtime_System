@@ -398,7 +398,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             "platform",
             if blocked { Status::Fail } else { Status::Warn },
             &format!("Windows WSL2 route: {platform_reason}; observations do not qualify supervised launches"),
-            "resolve storage.observations.wsl_route diagnostics with scripts/mars-wsl-setup.ps1 -Check -Distro <name>; run matching Linux mars doctor and qualify containment inside a delegated systemd user service",
+            "resolve storage.observations.wsl_route diagnostics with scripts/wsl/mars-wsl-setup.ps1 -Check -Distro <name>; run matching Linux mars doctor and qualify containment inside a delegated systemd user service",
         );
         for (index, id) in [
             (2, "wsl_runtime_executable"),
@@ -998,6 +998,44 @@ pub(crate) mod tests {
         assert_eq!(
             before, after,
             "doctor must not create locks, initialize state, recover journals or prune worktrees"
+        );
+    }
+
+    #[test]
+    fn macos_embedded_vm_observation_keeps_schema_v2_and_text_layout_intact() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.linux = false;
+        snapshot.macos_route = Some(crate::host_storage::MacOsRoute {
+            arch: "aarch64".to_owned(),
+            trusted_git: check("trusted_git", Status::Pass, "/usr/bin/git", "remedy"),
+            trusted_gh: check("trusted_gh", Status::Pass, "/opt/homebrew/bin/gh", "remedy"),
+            trusted_helpers: vec![check("sh", Status::Pass, "/bin/sh", "remedy")],
+            containment_status: check(
+                "containment_status",
+                Status::Fail,
+                "MacOsHasNoReviewedProfile",
+                "remedy",
+            ),
+            interim_routes: vec![check("linux_vm", Status::Warn, "unqualified", "remedy")],
+            embedded_vm: Some(crate::host_storage::EmbeddedVmObservation {
+                route_state: "not_provisioned",
+                native_arch: "aarch64".to_owned(),
+                translation: "native",
+                hv_support: "supported",
+                install_root: "absent",
+                helper_identity: "absent",
+                production_policy: "absent_denied",
+                source_parity: "unknown",
+                detail: "embedded VM root absent; offline inspection only".to_owned(),
+            }),
+        });
+        let report = evaluate(&snapshot);
+        assert_report_contract(&report);
+        assert!(report.has_failures);
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            encoded["storage"]["observations"]["macos_route"]["embedded_vm"]["route_state"],
+            "not_provisioned"
         );
     }
 }

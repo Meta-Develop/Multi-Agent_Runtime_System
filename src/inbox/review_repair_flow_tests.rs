@@ -592,6 +592,8 @@ fn accepted_auditor_output(
 #[cfg(unix)]
 fn supervisor_report(run_id: &RunId, repo: &Path) -> SupervisorFinalReport {
     SupervisorFinalReport {
+        escalation_records: Vec::new(),
+        plan_revisions: Vec::new(),
         version: 1,
         run_id: run_id.clone(),
         role: AgentRole::Supervisor,

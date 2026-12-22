@@ -525,7 +525,7 @@ impl CursorManagedAssignmentAuthority {
         if fs::canonicalize(workdir)? != self.workspace {
             bail!("managed Cursor Git workdir does not equal its contained workspace");
         }
-        let mut options = git2::StatusOptions::new();
+        let mut options = crate::git_repository::read_only_status_options();
         options
             .include_untracked(true)
             .recurse_untracked_dirs(true)

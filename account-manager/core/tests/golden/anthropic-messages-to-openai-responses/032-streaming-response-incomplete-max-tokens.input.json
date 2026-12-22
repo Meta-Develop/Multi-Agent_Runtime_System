@@ -1,0 +1,54 @@
+{
+  "$stream": {
+    "from": "openai-responses",
+    "to": "anthropic-messages"
+  },
+  "$events": [
+    {
+      "event_name": "response.created",
+      "data": {
+        "type": "response.created",
+        "response": {
+          "id": "FAKE-stream-responses-incomplete",
+          "model": "FAKE-responses-model",
+          "created_at": 1,
+          "usage": { "input_tokens": 4, "output_tokens": 0, "total_tokens": 4 }
+        }
+      }
+    },
+    {
+      "event_name": "response.in_progress",
+      "data": {
+        "type": "response.in_progress",
+        "response": {
+          "id": "FAKE-stream-responses-incomplete",
+          "status": "in_progress"
+        }
+      }
+    },
+    {
+      "event_name": "response.output_text.delta",
+      "data": {
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "delta": "Truncated"
+      }
+    },
+    {
+      "event_name": "response.incomplete",
+      "data": {
+        "type": "response.incomplete",
+        "response": {
+          "id": "FAKE-stream-responses-incomplete",
+          "status": "incomplete",
+          "incomplete_details": { "reason": "max_output_tokens" },
+          "usage": {
+            "input_tokens": 4,
+            "output_tokens": 16,
+            "total_tokens": 20
+          }
+        }
+      }
+    }
+  ]
+}

@@ -78,13 +78,21 @@ fn bind_custom_prior_models(
     repo: &Path,
     models: Vec<selection::ModelPrior>,
 ) -> Result<crate::supervise::prior_input::OperatorPriorDataGuard> {
+    let published_on = models
+        .iter()
+        .map(|model| model.observed_on.clone())
+        .chain(std::iter::once(
+            selection::built_in_prior_dataset()?.published_on,
+        ))
+        .max()
+        .unwrap_or_else(|| "2026-12-22".to_string());
     std::fs::write(
         repo.join("multi-runtime-priors.json"),
         serde_json::to_vec(&json!({
             "schema_version": 1,
             "dataset_id": "multi-runtime-controlled-fixture",
             "revision": "synthetic-v1",
-            "published_on": "2026-12-19",
+            "published_on": published_on,
             "models": models,
             "capability_policy": default_model_capability_policy(),
         }))?,
@@ -115,7 +123,7 @@ fn worker_selects_exact_cheapest_winner_across_vibe_claude_and_codex() -> Result
         let worker = decision_for(&resolution, AgentRole::Worker)?;
         let choice = worker.choice.as_ref().context("Worker choice")?;
         assert_eq!(choice.candidate.runtime, "vibe");
-        assert_eq!(choice.candidate.model, "mistral-large-4-0");
+        assert_eq!(choice.candidate.model, "zai-glm-5-3");
         assert!(worker
             .candidate_set
             .iter()
@@ -222,7 +230,8 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
         ],
     )?;
 
-    // With built-in provisional priors and bound Antigravity, Researcher selects gemini-4-carbon-medium.
+    // With built-in priors and bound Vibe + Antigravity, Researcher selects the best
+    // benchmark-to-cost Vibe lane (`zai-glm-5-3`).
     let mut plan = bounded_researcher_plan()?;
     let resolution = resolve_for_plan(&mut plan)?;
     assert!(
@@ -232,8 +241,8 @@ fn researcher_selects_antigravity_automatically_while_authority_roles_stay_codex
     );
     let researcher = decision_for(&resolution, AgentRole::Researcher)?;
     let choice = researcher.choice.as_ref().context("Researcher choice")?;
-    assert_eq!(choice.candidate.runtime, "antigravity");
-    assert_eq!(choice.candidate.model, "gemini-4-carbon-medium");
+    assert_eq!(choice.candidate.runtime, "vibe");
+    assert_eq!(choice.candidate.model, "zai-glm-5-3");
 
     // Authority roles evaluate both Codex and Antigravity freely under the
     // objective function rather than hardcoding a single runtime.
@@ -656,7 +665,14 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         models: Vec::new(),
     };
     let mut catalogs = vec![existing];
-    append_antigravity_catalog(&mut catalogs, AgentRole::Researcher, None, &task, &priors)?;
+    append_antigravity_catalog(
+        &mut catalogs,
+        AgentRole::Researcher,
+        None,
+        &task,
+        &priors,
+        None,
+    )?;
     assert_eq!(catalogs.len(), 1);
     assert_eq!(catalogs[0].revision, "existing-fixture");
 
@@ -669,6 +685,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         None,
         &supervisor_task,
         &priors,
+        None,
     )?;
     assert_eq!(supervisor_catalogs.len(), 1);
     assert_eq!(supervisor_catalogs[0].runtime, "antigravity");
@@ -681,6 +698,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         None,
         &child_orch_task,
         &priors,
+        None,
     )?;
     assert_eq!(child_orch_catalogs.len(), 1);
     assert_eq!(child_orch_catalogs[0].runtime, "antigravity");
@@ -702,6 +720,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         Some(&override_codex),
         &task,
         &priors,
+        None,
     )?;
     assert!(overridden.is_empty());
 

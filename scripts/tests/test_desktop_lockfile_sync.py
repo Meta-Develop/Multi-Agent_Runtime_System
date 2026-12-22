@@ -6,13 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import check_desktop_lockfile as lockcheck
+from scripts.ci import check_desktop_lockfile as lockcheck
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPENDABOT = ROOT / ".github" / "dependabot.yml"
 WORKFLOW = ROOT / ".github" / "workflows" / "account-manager.yml"
-SCRIPT = ROOT / "scripts" / "check_desktop_lockfile.py"
+SCRIPT = ROOT / "scripts" / "ci" / "check_desktop_lockfile.py"
 
 
 def active_text(source: str) -> str:
@@ -83,10 +83,10 @@ class DesktopLockWorkflowTests(unittest.TestCase):
         self.assertIn("needs: desktop-lock", rust_job)
         self.assertNotIn("needs: desktop-lock", job_text(source, "frontend"))
         self.assertIn(
-            "python3 scripts/check_desktop_lockfile.py --parse-only", lock_job
+            "python3 scripts/ci/check_desktop_lockfile.py --parse-only", lock_job
         )
         self.assertIn(
-            "python3 scripts/check_desktop_lockfile.py --cargo-only", lock_job
+            "python3 scripts/ci/check_desktop_lockfile.py --cargo-only", lock_job
         )
         parse_at = lock_job.index("--parse-only")
         rustup_at = lock_job.index("rustup toolchain install")
