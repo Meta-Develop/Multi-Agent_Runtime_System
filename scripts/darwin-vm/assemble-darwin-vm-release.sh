@@ -959,10 +959,9 @@ try:
             manifest["helper"]["designated_requirement"] = helper_receipt["designated_requirement"]
         for fw_key in ("firewall_source_sha256", "firewall_policy_sha256"):
             fw_val = image_receipt.get(fw_key)
-            if fw_val is not None:
-                if not isinstance(fw_val, str) or len(fw_val) != 64 or any(c not in "0123456789abcdef" for c in fw_val):
-                    raise SystemExit(f"error: image_receipt.{fw_key} must be 64 lowercase hex chars")
-                manifest["guest_image"][fw_key] = fw_val
+            if not isinstance(fw_val, str) or len(fw_val) != 64 or any(c not in "0123456789abcdef" for c in fw_val):
+                raise SystemExit(f"error: image_receipt.{fw_key} is required and must be 64 lowercase hex chars")
+            manifest["guest_image"][fw_key] = fw_val
         if manifest["toolchain"]["nix_version"] is None:
             del manifest["toolchain"]["nix_version"]
 

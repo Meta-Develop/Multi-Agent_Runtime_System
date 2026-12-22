@@ -42,11 +42,18 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
         nix_text = IMAGE_NIX.read_text(encoding="utf-8")
         for token in (
             "pkgs.nftables",
+            "CONFIG_NF_TABLES",
+            "CONFIG_NF_CONNTRACK",
+            "CONFIG_NFT_CT",
             "/usr/sbin/nft",
             "/etc/mars/firewall.nft",
             "/etc/mars/firewall-policy.json",
+            "printf '%s'",
             "mars-guest-firewall.service",
-            "mars-guest-agent.service",
+            "mars-guest-preflight.service",
+            "CapabilityBoundingSet=CAP_NET_ADMIN",
+            "ProtectKernelModules=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_VSOCK",
             '"firewall_source_sha256"',
             '"firewall_policy_sha256"',
             "10.0.0.0/8",
@@ -54,8 +61,11 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
             "169.254.0.0/16",
             "172.16.0.0/12",
             "192.168.0.0/16",
+            "224.0.0.0/4",
+            "::ffff:0:0/96",
             "fc00::/7",
             "fe80::/10",
+            "ff00::/8",
         ):
             self.assertIn(token, nix_text, f"missing Phase 5v-c/5v-d token {token} in image.nix")
 
@@ -71,6 +81,9 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
             '"guest_crash"',
             '"helper_lost"',
             '"freeze_abandoned"',
+            '"freeze_failed"',
+            "case .pausing, .resuming, .stopping, .starting:",
+            "guard vm.canStop else",
             "SIGUSR1",
             "SIGUSR2",
             "vm.pause",

@@ -289,6 +289,9 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         ("CONFIG_VIRTIO_VSOCKETS", "vmw_vsock_virtio_transport", True),
         ("CONFIG_HW_RANDOM_VIRTIO", "virtio_rng", True),
         ("CONFIG_EXT4_FS", "ext4", True),
+        ("CONFIG_NF_TABLES", "nf_tables", True),
+        ("CONFIG_NF_CONNTRACK", "nf_conntrack", True),
+        ("CONFIG_NFT_CT", "nft_ct", True),
     ]
     required_modules: list[str] = []
     for opt, mod_name, mandatory in driver_specs:
@@ -393,6 +396,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/root" \
       "$rootfs_dir/home/mars" \
       "$rootfs_dir/workspace" \
+      "$rootfs_dir/lib/modules" \
       "$rootfs_dir/nix/store" \
       "$rootfs_dir/proc" \
       "$rootfs_dir/sys" \
@@ -403,6 +407,10 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
 
     ${pkgs.coreutils}/bin/chmod 1777 "$rootfs_dir/tmp" "$rootfs_dir/var/tmp"
     ${pkgs.coreutils}/bin/chmod 0700 "$rootfs_dir/root" "$rootfs_dir/home/mars"
+    ${pkgs.coreutils}/bin/chmod 0555 "$rootfs_dir/workspace"
+    if [ -d "${kernel.modules or kernel}/lib/modules" ]; then
+      ${pkgs.coreutils}/bin/cp -a "${kernel.modules or kernel}/lib/modules/." "$rootfs_dir/lib/modules/"
+    fi
 
     while IFS= read -r store_path; do
       ${pkgs.coreutils}/bin/cp -a "$store_path" "$rootfs_dir/nix/store/"
@@ -486,19 +494,21 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     EOF
 
     # Fail-closed default guest nftables ruleset & canonical policy JSON
-    # (Phase 5v-c: default drop input/forward/output, host/LAN CIDRs blocked).
+    # (Phase 5v-c: default drop input/forward/output; RFC1918, CGNAT,
+    # link-local, multicast, IPv4-mapped IPv6, and IPv6 ULA/link-local blocked).
+    # Must match Rust `GuestFirewallPolicyV1::for_offline_none()` byte-for-byte.
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/mars/firewall.nft" <<'EOF'
     flush ruleset
     table inet mars_guest {
       set blocked_ipv4 {
         type ipv4_addr
         flags interval
-        elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }
+        elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 }
       }
       set blocked_ipv6 {
         type ipv6_addr
         flags interval
-        elements = { fc00::/7, fe80::/10 }
+        elements = { ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 }
       }
       chain input {
         type filter hook input priority 0; policy drop;
@@ -519,9 +529,9 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     EOF
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/mars/firewall.nft"
 
-    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/mars/firewall-policy.json" <<'EOF'
-    {"allow_established_related":true,"allow_loopback":true,"allowed_egress_tcp_ports":[],"blocked_egress_cidrs":["10.0.0.0/8","100.64.0.0/10","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16","fc00::/7","fe80::/10"],"default_forward":"drop","default_input":"drop","default_output":"drop","forbid_dns_except_nat_resolver":true,"network_profile":"none","schema_version":1}
-    EOF
+    # Emit exact canonical UTF-8 JSON with ZERO trailing newline so SHA-256 matches
+    # Rust `GuestFirewallPolicyV1::for_offline_none().canonical_sha256()` identically.
+    ${pkgs.coreutils}/bin/printf '%s' '{"allow_established_related":true,"allow_loopback":true,"allow_nat_resolver_dns":false,"allowed_egress_tcp_ports":[],"blocked_egress_cidrs":["10.0.0.0/8","100.64.0.0/10","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16","224.0.0.0/4","::ffff:0:0/96","fc00::/7","fe80::/10","ff00::/8"],"default_forward":"drop","default_input":"drop","default_output":"drop","network_profile":"none","schema_version":1}' > "$rootfs_dir/etc/mars/firewall-policy.json"
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/mars/firewall-policy.json"
 
     ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service" <<'EOF'
@@ -534,6 +544,17 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     [Service]
     Type=oneshot
     RemainAfterExit=yes
+    CapabilityBoundingSet=CAP_NET_ADMIN
+    AmbientCapabilities=
+    NoNewPrivileges=yes
+    PrivateTmp=yes
+    PrivateDevices=yes
+    ProtectSystem=strict
+    ProtectHome=yes
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectControlGroups=yes
+    RestrictAddressFamilies=AF_NETLINK
     ExecStart=/usr/sbin/nft -f /etc/mars/firewall.nft
 
     [Install]
@@ -541,33 +562,43 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     EOF
     ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service"
 
-    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" <<'EOF'
+    # Hardened boot-readiness preflight unit. The live AF_VSOCK guest control
+    # daemon and dynamic seed-disk reader land alongside Phase 5v-e live VM
+    # qualification. `/workspace` stays a 0555 mountpoint for the per-run scratch disk.
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service" <<'EOF'
     [Unit]
-    Description=MARS Embedded Linux Guest Control Service
+    Description=MARS Embedded Linux Guest Boot Preflight Probe
     After=mars-guest-firewall.service dbus.service
     Requires=mars-guest-firewall.service
 
     [Service]
-    Type=simple
+    Type=oneshot
+    RemainAfterExit=yes
     User=mars
     Group=mars
-    Delegate=yes
+    CapabilityBoundingSet=
+    AmbientCapabilities=
     NoNewPrivileges=yes
     PrivateTmp=yes
+    PrivateDevices=yes
     ProtectSystem=strict
     ProtectHome=read-only
-    ReadWritePaths=/workspace /run
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectControlGroups=yes
+    RestrictAddressFamilies=AF_UNIX AF_VSOCK
+    SystemCallFilter=@system-service
     ExecStart=/usr/bin/mars doctor --json
 
     [Install]
     WantedBy=multi-user.target
     EOF
-    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-agent.service"
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service"
 
     ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-firewall.service \
       "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-firewall.service"
-    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-agent.service \
-      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-preflight.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-preflight.service"
 
     ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall.nft" "$out/firewall.nft"
     ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall.nft"
@@ -587,7 +618,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/etc/mars/firewall.nft" \
       "$rootfs_dir/etc/mars/firewall-policy.json" \
       "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service" \
-      "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-preflight.service" \
       "$rootfs_dir/etc/systemd/system.conf" \
       "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" \
       "$rootfs_dir/etc/systemd/user.conf" \

@@ -1,21 +1,26 @@
-//! Guest firewall policy, ephemeral seed disk materialization, and verified
-//! post-exit destruction proofs for the macOS Embedded Linux micro-VM
-//! (`Slice 5-VM Phase 5v-c`).
+//! Guest firewall policy, sector-aligned ephemeral seed disk materialization,
+//! and verified post-exit destruction proofs for the macOS Embedded Linux
+//! micro-VM (`Slice 5-VM Phase 5v-c`).
 //!
 //! Security invariants:
 //! - Guest firewall policies are strictly default-deny (`input`, `forward`, and
-//!   `output` all `drop`) and always block RFC1918, link-local, CGNAT, and
-//!   IPv6 private/link-local host-LAN CIDRs.
-//! - Offline `DarwinVmNetworkProfile::None` strictly forbids any egress ports
-//!   and forbids `credential_disk_expected = true`.
-//! - Ephemeral seed disks are materialized strictly inside an owner-private
-//!   `ephemeral_shred_root` via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`),
-//!   pinned by `(size, dev, ino)`, attached `read_only = true`, and bounded to
-//!   [`DARWIN_VM_MAX_SEED_DISK_BYTES`] (1 MiB).
-//! - Post-exit destruction verification requires BOTH helper lifecycle
-//!   confirmation (`event == "stopped"` with `shredded_files >= expected`) AND
-//!   independent host-side `lstat` absence checks for every registered ephemeral
-//!   artifact under `ephemeral_shred_root`.
+//!   `output` all `drop`) and always block RFC1918, CGNAT, link-local,
+//!   multicast, IPv4-mapped IPv6, and IPv6 ULA/link-local/multicast CIDRs.
+//! - Offline `DarwinVmNetworkProfile::None` strictly forbids any egress ports,
+//!   forbids NAT resolver DNS, and forbids `credential_disk_expected = true`.
+//! - Controlled `DarwinVmNetworkProfile::AppleNat` renders an explicit
+//!   `nftables` ruleset allowing DNS (UDP/TCP 53) strictly to the single
+//!   configured Apple NAT gateway IPv4 address *before* the private-CIDR drop
+//!   rules, plus only the allowlisted public TCP ports.
+//! - Ephemeral seed disk images are encoded with a self-describing 48-byte
+//!   binary framing header (`MARSSEED` magic, version, length, SHA-256) padded
+//!   with zero bytes to an exact 4 KiB (`virtio-blk` sector-aligned) multiple
+//!   (`<= 1 MiB`), materialized exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`,
+//!   `0o600`) inside `ephemeral_shred_root`, and attached `read_only = true`.
+//! - [`SeedDestructionProof`] has private fields and no public `Deserialize`
+//!   or public constructor outside [`verify_ephemeral_seed_destruction`], so
+//!   callers cannot fabricate a proof without running host-side `lstat` absence
+//!   verification reconciled against the helper's `stopped` lifecycle event.
 
 use crate::darwin_vm::lifecycle::{
     BlockAttachmentInput, DarwinVmLifecycleEvent, DarwinVmNetworkProfile,
@@ -28,6 +33,7 @@ use crate::darwin_vm::{
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 #[cfg(unix)]
 use std::path::Component;
 use std::path::Path;
@@ -36,22 +42,31 @@ use std::path::Path;
 pub const DARWIN_VM_MAX_SEED_DISK_BYTES: u64 = 1024 * 1024;
 /// Strict maximum byte size of the serialized canonical JSON seed payload (256 KiB).
 pub const DARWIN_VM_MAX_SEED_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Sector alignment of ephemeral seed disk images (4 KiB, multiple of 512 B virtio-blk sectors).
+pub const DARWIN_VM_SEED_BLOCK_ALIGN: usize = 4096;
+/// Fixed 8-byte magic prefix for framed ephemeral seed disk images.
+pub const DARWIN_VM_SEED_IMAGE_MAGIC: &[u8; 8] = b"MARSSEED";
+/// Framing header size: 8-byte magic + 4-byte version + 4-byte payload_len + 32-byte SHA-256.
+pub const DARWIN_VM_SEED_HEADER_BYTES: usize = 48;
 /// Maximum allowed outbound TCP ports in an `apple_nat` guest firewall policy.
 pub const DARWIN_VM_MAX_FIREWALL_EGRESS_PORTS: usize = 8;
 
 #[cfg(test)]
 const SHA256_HEX_LEN: usize = 64;
 
-/// Mandatory host/LAN isolation CIDRs that MUST remain blocked from guest egress
-/// under every network profile (including `apple_nat`).
+/// Mandatory host/LAN/multicast/IPv4-mapped isolation CIDRs that MUST remain
+/// blocked from guest egress under every network profile (sorted lexicographically).
 pub const MANDATORY_BLOCKED_EGRESS_CIDRS: &[&str] = &[
     "10.0.0.0/8",
     "100.64.0.0/10",
     "169.254.0.0/16",
     "172.16.0.0/12",
     "192.168.0.0/16",
+    "224.0.0.0/4",
+    "::ffff:0:0/96",
     "fc00::/7",
     "fe80::/10",
+    "ff00::/8",
 ];
 
 /// TCP ports that may NEVER be opened for guest egress even under `apple_nat`.
@@ -85,13 +100,18 @@ pub struct GuestFirewallPolicyV1 {
     pub default_output: GuestFirewallChainPolicy,
     pub allow_loopback: bool,
     pub allow_established_related: bool,
+    /// Explicitly permits UDP/TCP port 53 ONLY to the Apple NAT gateway
+    /// resolver (ordered strictly before private-CIDR egress drops). Must be
+    /// `false` for offline `DarwinVmNetworkProfile::None`.
+    pub allow_nat_resolver_dns: bool,
     pub allowed_egress_tcp_ports: Vec<u16>,
     pub blocked_egress_cidrs: Vec<String>,
-    pub forbid_dns_except_nat_resolver: bool,
 }
 
 impl GuestFirewallPolicyV1 {
-    /// Strict offline policy for `DarwinVmNetworkProfile::None` (zero egress).
+    /// Strict offline policy for `DarwinVmNetworkProfile::None` (zero egress,
+    /// zero DNS). Matches `packaging/darwin-vm/image.nix`'s
+    /// `/etc/mars/firewall-policy.json` byte-for-byte.
     pub fn for_offline_none() -> Self {
         Self {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
@@ -101,18 +121,18 @@ impl GuestFirewallPolicyV1 {
             default_output: GuestFirewallChainPolicy::Drop,
             allow_loopback: true,
             allow_established_related: true,
+            allow_nat_resolver_dns: false,
             allowed_egress_tcp_ports: Vec::new(),
             blocked_egress_cidrs: MANDATORY_BLOCKED_EGRESS_CIDRS
                 .iter()
                 .map(|cidr| (*cidr).to_owned())
                 .collect(),
-            forbid_dns_except_nat_resolver: true,
         }
     }
 
     /// Bounded controlled-NAT policy for `DarwinVmNetworkProfile::AppleNat`
-    /// (default-deny egress with explicit sorted TCP ports and all host-LAN
-    /// private CIDRs blocked).
+    /// (default-deny egress, DNS permitted strictly to the NAT resolver before
+    /// private-CIDR drops, explicit sorted TCP allowlist).
     pub fn for_apple_nat(allowed_tcp_ports: &[u16]) -> Result<Self> {
         let mut ports: Vec<u16> = allowed_tcp_ports.to_vec();
         ports.sort_unstable();
@@ -125,12 +145,12 @@ impl GuestFirewallPolicyV1 {
             default_output: GuestFirewallChainPolicy::Drop,
             allow_loopback: true,
             allow_established_related: true,
+            allow_nat_resolver_dns: true,
             allowed_egress_tcp_ports: ports,
             blocked_egress_cidrs: MANDATORY_BLOCKED_EGRESS_CIDRS
                 .iter()
                 .map(|cidr| (*cidr).to_owned())
                 .collect(),
-            forbid_dns_except_nat_resolver: true,
         };
         policy.validate()?;
         Ok(policy)
@@ -147,10 +167,6 @@ impl GuestFirewallPolicyV1 {
                 && self.default_forward == GuestFirewallChainPolicy::Drop
                 && self.default_output == GuestFirewallChainPolicy::Drop,
             "guest firewall policy must keep input/forward/output default drop"
-        );
-        ensure!(
-            self.forbid_dns_except_nat_resolver,
-            "guest firewall policy must restrict DNS strictly to the NAT resolver"
         );
         let blocked_set: BTreeSet<&str> = self
             .blocked_egress_cidrs
@@ -169,6 +185,10 @@ impl GuestFirewallPolicyV1 {
         }
         match self.network_profile {
             DarwinVmNetworkProfile::None => {
+                ensure!(
+                    !self.allow_nat_resolver_dns,
+                    "offline network_profile='none' must have allow_nat_resolver_dns=false"
+                );
                 ensure!(
                     self.allowed_egress_tcp_ports.is_empty(),
                     "offline network_profile='none' must have empty allowed_egress_tcp_ports"
@@ -199,14 +219,130 @@ impl GuestFirewallPolicyV1 {
         Ok(())
     }
 
+    pub fn canonical_json(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        canonical_json_bytes(self)
+    }
+
     pub fn canonical_sha256(&self) -> Result<String> {
         self.validate()?;
         canonical_json_sha256(self)
     }
+
+    /// Deterministically renders a complete fail-closed `nftables` ruleset for
+    /// this policy.
+    ///
+    /// For `DarwinVmNetworkProfile::None`, `nat_resolver_ipv4` must be `None`
+    /// and the output matches `packaging/darwin-vm/image.nix`'s
+    /// `/etc/mars/firewall.nft` byte-for-byte.
+    ///
+    /// For `DarwinVmNetworkProfile::AppleNat`, `nat_resolver_ipv4` is required
+    /// when `allow_nat_resolver_dns == true` and its port-53 allow rule is
+    /// emitted strictly BEFORE the `@blocked_ipv4` drop rule so Apple's
+    /// `192.168.64.1` NAT DNS resolver works while all other RFC1918/host
+    /// traffic remains dropped.
+    pub fn render_nftables_ruleset(&self, nat_resolver_ipv4: Option<Ipv4Addr>) -> Result<String> {
+        self.validate()?;
+        let mut ipv4_cidrs: Vec<&str> = Vec::new();
+        let mut ipv6_cidrs: Vec<&str> = Vec::new();
+        for cidr in &self.blocked_egress_cidrs {
+            if cidr.contains(':') {
+                ipv6_cidrs.push(cidr.as_str());
+            } else {
+                ipv4_cidrs.push(cidr.as_str());
+            }
+        }
+        let mut output_rules = Vec::new();
+        if self.allow_loopback {
+            output_rules.push("    oifname \"lo\" accept".to_owned());
+        }
+        if self.network_profile == DarwinVmNetworkProfile::None {
+            ensure!(
+                nat_resolver_ipv4.is_none(),
+                "offline firewall ruleset forbids nat_resolver_ipv4"
+            );
+        } else if self.allow_nat_resolver_dns {
+            let resolver = nat_resolver_ipv4.context(
+                "apple_nat firewall ruleset with allow_nat_resolver_dns=true requires nat_resolver_ipv4",
+            )?;
+            ensure!(
+                !resolver.is_unspecified() && !resolver.is_broadcast() && !resolver.is_multicast(),
+                "invalid nat_resolver_ipv4 '{resolver}'"
+            );
+            output_rules.push(format!("    ip daddr {resolver} udp dport 53 accept"));
+            output_rules.push(format!("    ip daddr {resolver} tcp dport 53 accept"));
+        }
+        output_rules.push("    ip daddr @blocked_ipv4 drop".to_owned());
+        output_rules.push("    ip6 daddr @blocked_ipv6 drop".to_owned());
+        if self.allow_established_related {
+            output_rules.push("    ct state established,related accept".to_owned());
+        }
+        if !self.allowed_egress_tcp_ports.is_empty() {
+            let ports = self
+                .allowed_egress_tcp_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            output_rules.push(format!("    tcp dport {{ {ports} }} accept"));
+        }
+
+        let mut input_rules = Vec::new();
+        if self.allow_loopback {
+            input_rules.push("    iifname \"lo\" accept".to_owned());
+        }
+        if self.allow_established_related {
+            input_rules.push("    ct state established,related accept".to_owned());
+        }
+
+        let input_body = if input_rules.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", input_rules.join("\n"))
+        };
+        let output_body = if output_rules.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", output_rules.join("\n"))
+        };
+
+        Ok(format!(
+            concat!(
+                "flush ruleset\n",
+                "table inet mars_guest {{\n",
+                "  set blocked_ipv4 {{\n",
+                "    type ipv4_addr\n",
+                "    flags interval\n",
+                "    elements = {{ {ipv4} }}\n",
+                "  }}\n",
+                "  set blocked_ipv6 {{\n",
+                "    type ipv6_addr\n",
+                "    flags interval\n",
+                "    elements = {{ {ipv6} }}\n",
+                "  }}\n",
+                "  chain input {{\n",
+                "    type filter hook input priority 0; policy drop;\n",
+                "{input_body}",
+                "  }}\n",
+                "  chain forward {{\n",
+                "    type filter hook forward priority 0; policy drop;\n",
+                "  }}\n",
+                "  chain output {{\n",
+                "    type filter hook output priority 0; policy drop;\n",
+                "{output_body}",
+                "  }}\n",
+                "}}\n",
+            ),
+            ipv4 = ipv4_cidrs.join(", "),
+            ipv6 = ipv6_cidrs.join(", "),
+            input_body = input_body,
+            output_body = output_body,
+        ))
+    }
 }
 
-/// Deterministic ephemeral seed payload written to a single-use read-only seed
-/// disk attached to one VM incarnation and shredded on helper exit.
+/// Deterministic ephemeral seed payload written into a sector-aligned
+/// read-only seed disk attached to one VM incarnation and shredded on exit.
 ///
 /// Contains zero raw provider API keys or OAuth tokens; carries only the
 /// session binding nonce, vsock port, firewall policy, and cgroup defaults.
@@ -276,17 +412,117 @@ impl DarwinVmSeedPayloadV1 {
     }
 }
 
+/// Encodes a validated seed payload into a 4 KiB sector-aligned binary block
+/// device image (`MARSSEED` magic + version + length + SHA-256 + canonical
+/// JSON + zero padding) suitable for direct `virtio-blk` attachment.
+pub fn encode_seed_disk_image(payload: &DarwinVmSeedPayloadV1) -> Result<Vec<u8>> {
+    let json_bytes = payload.canonical_json()?;
+    let digest_hex = crate::artifacts::state_auth::sha256_hex(&json_bytes);
+    let digest_bytes = decode_sha256_bytes(&digest_hex)?;
+    let raw_len = DARWIN_VM_SEED_HEADER_BYTES
+        .checked_add(json_bytes.len())
+        .context("seed disk image length overflow")?;
+    let aligned_len = raw_len.div_ceil(DARWIN_VM_SEED_BLOCK_ALIGN) * DARWIN_VM_SEED_BLOCK_ALIGN;
+    ensure!(
+        (aligned_len as u64) <= DARWIN_VM_MAX_SEED_DISK_BYTES,
+        "aligned seed disk image size {aligned_len} exceeds {DARWIN_VM_MAX_SEED_DISK_BYTES} bytes"
+    );
+    let payload_len_u32 =
+        u32::try_from(json_bytes.len()).context("seed payload length overflow")?;
+
+    let mut image = vec![0u8; aligned_len];
+    image[0..8].copy_from_slice(DARWIN_VM_SEED_IMAGE_MAGIC);
+    image[8..12].copy_from_slice(&DARWIN_VM_SCHEMA_VERSION.to_be_bytes());
+    image[12..16].copy_from_slice(&payload_len_u32.to_be_bytes());
+    image[16..48].copy_from_slice(&digest_bytes);
+    image[48..48 + json_bytes.len()].copy_from_slice(&json_bytes);
+    Ok(image)
+}
+
+/// Decodes and verifies a 4 KiB sector-aligned seed disk image, checking
+/// alignment, magic, schema version, length bounds, SHA-256 integrity,
+/// zero-filled trailing padding, and strict payload schema validation.
+pub fn decode_seed_disk_image(image: &[u8]) -> Result<DarwinVmSeedPayloadV1> {
+    ensure!(
+        !image.is_empty()
+            && image.len().is_multiple_of(DARWIN_VM_SEED_BLOCK_ALIGN)
+            && (image.len() as u64) <= DARWIN_VM_MAX_SEED_DISK_BYTES,
+        "seed disk image size {} must be a positive multiple of {DARWIN_VM_SEED_BLOCK_ALIGN} <= {DARWIN_VM_MAX_SEED_DISK_BYTES}",
+        image.len()
+    );
+    ensure!(
+        &image[0..8] == DARWIN_VM_SEED_IMAGE_MAGIC,
+        "seed disk image magic header mismatch"
+    );
+    let version = u32::from_be_bytes([image[8], image[9], image[10], image[11]]);
+    ensure!(
+        version == DARWIN_VM_SCHEMA_VERSION,
+        "unsupported seed disk image format version {version}"
+    );
+    let payload_len = u32::from_be_bytes([image[12], image[13], image[14], image[15]]) as usize;
+    ensure!(
+        (1..=DARWIN_VM_MAX_SEED_PAYLOAD_BYTES).contains(&payload_len),
+        "seed disk payload length {payload_len} outside bounds (1..={DARWIN_VM_MAX_SEED_PAYLOAD_BYTES})"
+    );
+    let end = DARWIN_VM_SEED_HEADER_BYTES
+        .checked_add(payload_len)
+        .context("seed payload offset overflow")?;
+    ensure!(
+        end <= image.len(),
+        "seed disk payload end {end} exceeds image length {}",
+        image.len()
+    );
+    let expected_padding = &image[end..];
+    ensure!(
+        expected_padding.iter().all(|&b| b == 0),
+        "seed disk trailing sector padding contains non-zero bytes"
+    );
+    let json_bytes = &image[DARWIN_VM_SEED_HEADER_BYTES..end];
+    let expected_digest = &image[16..48];
+    let actual_digest = decode_sha256_bytes(&crate::artifacts::state_auth::sha256_hex(json_bytes))?;
+    ensure!(
+        actual_digest.as_slice() == expected_digest,
+        "seed disk payload SHA-256 does not match framing header digest"
+    );
+    let payload: DarwinVmSeedPayloadV1 =
+        serde_json::from_slice(json_bytes).context("seed disk payload JSON failed strict parse")?;
+    payload.validate()?;
+    Ok(payload)
+}
+
+fn decode_sha256_bytes(hex_str: &str) -> Result<[u8; 32]> {
+    validate_sha256_hex(hex_str, "sha256")?;
+    let mut out = [0u8; 32];
+    let bytes = hex_str.as_bytes();
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => bail!("invalid lowercase hex nibble byte {b}"),
+    }
+}
+
 /// Pinned ephemeral seed disk artifact ready to attach as `seed_disk` and
 /// register in `ephemeral_files_to_shred`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaterializedSeedDisk {
     pub attachment: BlockAttachmentInput,
     pub payload_sha256: String,
+    pub image_sha256: String,
     pub firewall_policy_sha256: String,
 }
 
-/// Materializes an owner-private (`0o600`), non-symlink, incarnation-pinned
-/// seed disk file strictly inside `shred_root` via `O_CREAT | O_EXCL | O_NOFOLLOW`.
+/// Materializes an owner-private (`0o600`), non-symlink, 4 KiB sector-aligned,
+/// incarnation-pinned seed disk image strictly inside `shred_root` via
+/// `O_CREAT | O_EXCL | O_NOFOLLOW`.
 #[cfg(unix)]
 pub fn materialize_ephemeral_seed_file(
     shred_root: &Path,
@@ -298,9 +534,10 @@ pub fn materialize_ephemeral_seed_file(
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     validate_single_segment_filename(filename)?;
-    let bytes = payload.canonical_json()?;
-    let payload_sha256 = crate::artifacts::state_auth::sha256_hex(&bytes);
+    let payload_sha256 = payload.canonical_sha256()?;
     let firewall_policy_sha256 = payload.firewall_policy.canonical_sha256()?;
+    let image_bytes = encode_seed_disk_image(payload)?;
+    let image_sha256 = crate::artifacts::state_auth::sha256_hex(&image_bytes);
 
     let root_meta = std::fs::symlink_metadata(shred_root).with_context(|| {
         format!(
@@ -346,8 +583,8 @@ pub fn materialize_ephemeral_seed_file(
                 seed_path.display()
             )
         })?;
-    file.write_all(&bytes)
-        .context("failed to write canonical seed payload bytes")?;
+    file.write_all(&image_bytes)
+        .context("failed to write sector-aligned seed disk image bytes")?;
     file.sync_all()
         .context("failed to fsync ephemeral seed file")?;
     let st = file.metadata().context("fstat materialized seed file")?;
@@ -357,8 +594,10 @@ pub fn materialize_ephemeral_seed_file(
         seed_path.display()
     );
     ensure!(
-        st.len() == bytes.len() as u64 && st.len() <= DARWIN_VM_MAX_SEED_DISK_BYTES,
-        "materialized seed file size {} exceeds limit",
+        st.len() == image_bytes.len() as u64
+            && st.len().is_multiple_of(DARWIN_VM_SEED_BLOCK_ALIGN as u64)
+            && st.len() <= DARWIN_VM_MAX_SEED_DISK_BYTES,
+        "materialized seed file size {} failed sector-alignment/size bounds",
         st.len()
     );
     let path_str = seed_path
@@ -374,18 +613,42 @@ pub fn materialize_ephemeral_seed_file(
             expected_ino: st.ino(),
         },
         payload_sha256,
+        image_sha256,
         firewall_policy_sha256,
     })
 }
 
-/// Verified host-side receipt proving all ephemeral seed / credential files
-/// scheduled for a VM incarnation have been shredded and are absent on disk.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Sealed host-side proof constructed ONLY by [`verify_ephemeral_seed_destruction`]
+/// confirming all ephemeral seed/credential files scheduled for a VM incarnation
+/// were reported shredded by the helper AND verified absent on disk via `lstat`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SeedDestructionProof {
-    pub expected_count: usize,
-    pub reported_shredded_count: usize,
-    pub verified_absent_paths: Vec<String>,
+    expected_count: usize,
+    reported_shredded_count: usize,
+    verified_absent_paths: Vec<String>,
+}
+
+impl SeedDestructionProof {
+    pub fn expected_count(&self) -> usize {
+        self.expected_count
+    }
+
+    pub fn reported_shredded_count(&self) -> usize {
+        self.reported_shredded_count
+    }
+
+    pub fn verified_absent_paths(&self) -> &[String] {
+        &self.verified_absent_paths
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(paths: Vec<String>, reported: usize) -> Self {
+        Self {
+            expected_count: paths.len(),
+            reported_shredded_count: reported,
+            verified_absent_paths: paths,
+        }
+    }
 }
 
 /// Verifies BOTH the helper's `stopped` lifecycle event (`shredded_files >=
@@ -425,7 +688,6 @@ pub fn verify_ephemeral_seed_destruction(
     );
     let root_prefix = format!("{normalized_root}/");
 
-    // If shred_root still exists, verify it was not swapped for a symlink.
     match std::fs::symlink_metadata(shred_root) {
         Ok(meta) => {
             ensure!(
@@ -527,28 +789,118 @@ mod tests {
     }
 
     #[test]
-    fn firewall_policy_enforces_default_drop_private_cidr_blocks_and_port_rules() -> Result<()> {
+    fn firewall_policy_enforces_default_drop_private_multicast_cidrs_and_nft_order() -> Result<()> {
         let offline = GuestFirewallPolicyV1::for_offline_none();
         offline.validate()?;
         assert_eq!(offline.canonical_sha256()?.len(), 64);
+        assert!(offline
+            .render_nftables_ruleset(Some(Ipv4Addr::new(192, 168, 64, 1)))
+            .is_err());
 
         let nat = GuestFirewallPolicyV1::for_apple_nat(&[443])?;
         nat.validate()?;
+        assert!(nat.render_nftables_ruleset(None).is_err());
+        let nat_nft = nat.render_nftables_ruleset(Some(Ipv4Addr::new(192, 168, 64, 1)))?;
+        let dns_pos = nat_nft
+            .find("ip daddr 192.168.64.1 udp dport 53 accept")
+            .expect("NAT DNS allow rule must be rendered");
+        let drop_pos = nat_nft
+            .find("ip daddr @blocked_ipv4 drop")
+            .expect("blocked_ipv4 drop rule must be rendered");
+        assert!(
+            dns_pos < drop_pos,
+            "Apple NAT resolver DNS rule must appear strictly before @blocked_ipv4 drop"
+        );
+        assert!(nat_nft.contains("tcp dport { 443 } accept"));
 
         // Forbidden SSH/SMB ports fail closed under apple_nat.
         assert!(GuestFirewallPolicyV1::for_apple_nat(&[22]).is_err());
         assert!(GuestFirewallPolicyV1::for_apple_nat(&[445]).is_err());
         assert!(GuestFirewallPolicyV1::for_apple_nat(&[]).is_err());
 
-        // Removing any mandatory RFC1918 / link-local / CGNAT CIDR fails closed.
-        let mut weakened = nat.clone();
-        weakened.blocked_egress_cidrs.retain(|c| c != "10.0.0.0/8");
-        assert!(weakened.validate().is_err());
+        // Removing any mandatory private, multicast, or IPv4-mapped IPv6 CIDR fails closed.
+        for required in ["10.0.0.0/8", "224.0.0.0/4", "::ffff:0:0/96", "ff00::/8"] {
+            let mut weakened = nat.clone();
+            weakened.blocked_egress_cidrs.retain(|c| c != required);
+            assert!(
+                weakened.validate().is_err(),
+                "removing mandatory CIDR {required} must fail closed"
+            );
+        }
 
-        // Offline policy with egress ports fails closed.
-        let mut leaky_offline = offline;
+        // Offline policy with egress ports or NAT DNS fails closed.
+        let mut leaky_offline = offline.clone();
         leaky_offline.allowed_egress_tcp_ports = vec![443];
         assert!(leaky_offline.validate().is_err());
+        let mut dns_offline = offline;
+        dns_offline.allow_nat_resolver_dns = true;
+        assert!(dns_offline.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn image_nix_firewall_policy_and_ruleset_match_rust_canonical_contract() -> Result<()> {
+        let image_nix = include_str!("../../packaging/darwin-vm/image.nix");
+
+        // 1. Verify /etc/mars/firewall-policy.json is emitted without a trailing newline
+        //    and matches GuestFirewallPolicyV1::for_offline_none() byte-for-byte & SHA-256.
+        let expected_json =
+            String::from_utf8(GuestFirewallPolicyV1::for_offline_none().canonical_json()?)?;
+        let needle = format!(
+            "printf '%s' '{expected_json}' > \"$rootfs_dir/etc/mars/firewall-policy.json\""
+        );
+        assert!(
+            image_nix.contains(&needle),
+            "packaging/darwin-vm/image.nix firewall-policy.json must match canonical Rust JSON with zero trailing newline.\nExpected snippet:\n{needle}"
+        );
+
+        // 2. Verify /etc/mars/firewall.nft matches render_nftables_ruleset(None) byte-for-byte.
+        let start_marker = "cat > \"$rootfs_dir/etc/mars/firewall.nft\" <<'EOF'\n";
+        let start_idx = image_nix
+            .find(start_marker)
+            .context("firewall.nft heredoc not found in image.nix")?
+            + start_marker.len();
+        let tail = &image_nix[start_idx..];
+        let end_idx = tail
+            .find("\n    EOF\n")
+            .context("firewall.nft heredoc terminator not found")?;
+        let raw_block = &tail[..end_idx];
+        let dedented: String = raw_block
+            .lines()
+            .map(|line| line.strip_prefix("    ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let expected_nft =
+            GuestFirewallPolicyV1::for_offline_none().render_nftables_ruleset(None)?;
+        assert_eq!(
+            dedented, expected_nft,
+            "packaging/darwin-vm/image.nix firewall.nft drifted from GuestFirewallPolicyV1::for_offline_none()"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seed_disk_image_codec_enforces_4k_alignment_digest_and_zero_padding() -> Result<()> {
+        let seed = sample_seed(DarwinVmNetworkProfile::None)?;
+        let image = encode_seed_disk_image(&seed)?;
+        assert_eq!(image.len() % DARWIN_VM_SEED_BLOCK_ALIGN, 0);
+        assert!(image.len() >= DARWIN_VM_SEED_BLOCK_ALIGN);
+        let decoded = decode_seed_disk_image(&image)?;
+        assert_eq!(decoded, seed);
+
+        // Unaligned truncation, bad magic, tampered payload byte, and non-zero padding all fail closed.
+        assert!(decode_seed_disk_image(&image[..image.len() - 1]).is_err());
+        let mut bad_magic = image.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_seed_disk_image(&bad_magic).is_err());
+        let mut tampered_body = image.clone();
+        tampered_body[DARWIN_VM_SEED_HEADER_BYTES + 2] ^= 0x01;
+        assert!(decode_seed_disk_image(&tampered_body).is_err());
+        let mut dirty_padding = image;
+        let last = dirty_padding.len() - 1;
+        dirty_padding[last] = 0xFF;
+        assert!(decode_seed_disk_image(&dirty_padding).is_err());
         Ok(())
     }
 
@@ -572,8 +924,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn materialize_seed_and_verify_destruction_enforce_ownership_absence_and_counts() -> Result<()>
-    {
+    fn materialize_seed_and_verify_destruction_enforce_4k_alignment_absence_and_counts(
+    ) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir()?;
@@ -583,11 +935,17 @@ mod tests {
         let canonical_root = std::fs::canonicalize(&shred_root)?;
 
         let seed = sample_seed(DarwinVmNetworkProfile::None)?;
-        let materialized = materialize_ephemeral_seed_file(&canonical_root, "seed.json", &seed)?;
+        let materialized = materialize_ephemeral_seed_file(&canonical_root, "seed.img", &seed)?;
         assert!(materialized.attachment.read_only);
-        assert!(materialized.attachment.expected_size_bytes > 0);
+        assert_eq!(
+            materialized.attachment.expected_size_bytes % (DARWIN_VM_SEED_BLOCK_ALIGN as u64),
+            0
+        );
+        // On-disk image decodes back to the exact seed payload.
+        let disk_bytes = std::fs::read(&materialized.attachment.path)?;
+        assert_eq!(decode_seed_disk_image(&disk_bytes)?, seed);
         // Exclusive creation refuses overwriting an existing seed file.
-        assert!(materialize_ephemeral_seed_file(&canonical_root, "seed.json", &seed).is_err());
+        assert!(materialize_ephemeral_seed_file(&canonical_root, "seed.img", &seed).is_err());
 
         let stopped_ok = DarwinVmLifecycleEvent {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
@@ -622,9 +980,9 @@ mod tests {
         // Matching helper report + verified host absence succeeds.
         let proof =
             verify_ephemeral_seed_destruction(&canonical_root, &expected_paths, &stopped_ok)?;
-        assert_eq!(proof.expected_count, 1);
-        assert_eq!(proof.reported_shredded_count, 1);
-        assert_eq!(proof.verified_absent_paths, expected_paths);
+        assert_eq!(proof.expected_count(), 1);
+        assert_eq!(proof.reported_shredded_count(), 1);
+        assert_eq!(proof.verified_absent_paths(), expected_paths.as_slice());
         Ok(())
     }
 }
