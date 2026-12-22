@@ -4466,7 +4466,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Medium);
 
     // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier
-    //    where neutral priors pick the lowest expected total cost per accepted task (Vibe Mistral Large 4.0).
+    //    where Critical risk weights defect avoidance so highest-quality frontier (gpt-6.3-astra) wins when idle.
     let mut input_hard = input_5rt.clone();
     input_hard.task.boundedness = Boundedness::CrossCutting;
     input_hard.task.risk = RiskLevel::Critical;
@@ -4474,14 +4474,14 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     input_hard.task.horizon = TaskHorizon::Long;
     let d_hard = select(&input_hard).expect("critical task selection");
     let c_hard = d_hard.choice.expect("critical choice");
-    assert_eq!(c_hard.candidate.runtime, "vibe");
-    assert_eq!(c_hard.candidate.model, "mistral-large-4-0");
+    assert_eq!(c_hard.candidate.runtime, "codex");
+    assert_eq!(c_hard.candidate.model, "gpt-6.3-astra");
 
-    // 4. Critical task when Vibe + Codex are under heavy Usage pressure (85% used, 90% window remaining)
-    //    and Claude/Antigravity are abundant -> shifts automatically to Claude Code (Sonnet 4.6)!
+    // 4. Critical task when Codex + Antigravity are under heavy Usage pressure (85% used, 90% window remaining)
+    //    and Claude is abundant -> shifts automatically to Claude Code (Sonnet 4.6)!
     let mut input_pressure = input_hard.clone();
     for pool in &mut input_pressure.pools {
-        if matches!(pool.runtime.as_str(), "vibe" | "codex") {
+        if matches!(pool.runtime.as_str(), "codex" | "antigravity" | "vibe") {
             pool.pool_pressure_basis_points = 8_500;
             pool.reset_remaining_basis_points = Some(9_000);
         }
@@ -4491,9 +4491,10 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     assert_eq!(c_pressure.candidate.runtime, "claude-code");
     assert_eq!(c_pressure.candidate.model, "claude-sonnet-4-6");
 
-    // 5. Varying ONLY reset_remaining_basis_points on unbounded pools at identical pressure (85%):
-    //    when Vibe's window resets very soon (5% remaining) while Codex/Claude/Antigravity are far from reset (95% remaining),
-    //    the discounted pool pressure makes Vibe win again!
+    // 5. Varying ONLY reset_remaining_basis_points at identical pressure (85%):
+    //    when Vibe's window resets very soon (5% remaining) while others are far from reset (95% remaining),
+    //    the discounted pool pressure + expiring subscription discount makes Vibe win;
+    //    flipping reset timing so Claude resets soon (5%) switches winner to Claude!
     let mut input_reset = input_hard.clone();
     for pool in &mut input_reset.pools {
         pool.entitlement_bounded = false;
@@ -4508,7 +4509,10 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     let c_reset = d_reset.choice.expect("reset-timing choice");
     assert_eq!(c_reset.candidate.runtime, "vibe");
     assert_eq!(c_reset.candidate.model, "mistral-large-4-0");
-    // Flipping reset timing so Claude resets soon (5%) while Vibe is far from reset (95%) switches winner to Claude!
+    // Flipping reset timing so Claude resets soon (5%) while others are far from reset (95%) switches
+    // winner to Claude — and because the expiring Claude subscription resets imminently on a Critical
+    // task, it uses the flagship model inside that expiring subscription (claude-opus-4-6) instead of
+    // downgrading to a weaker sibling.
     let mut input_reset_flipped = input_reset.clone();
     for pool in &mut input_reset_flipped.pools {
         pool.reset_remaining_basis_points = if pool.runtime == "claude-code" {
@@ -4520,7 +4524,7 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     let d_reset_flipped = select(&input_reset_flipped).expect("flipped reset-timing selection");
     let c_reset_flipped = d_reset_flipped.choice.expect("flipped reset-timing choice");
     assert_eq!(c_reset_flipped.candidate.runtime, "claude-code");
-    assert_eq!(c_reset_flipped.candidate.model, "claude-sonnet-4-6");
+    assert_eq!(c_reset_flipped.candidate.model, "claude-opus-4-6");
 }
 
 #[test]
@@ -5420,7 +5424,9 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
         "6. precision_implementation (vibe+codex 85% used, 90% window left)",
         &d6,
     );
-    assert_eq!(d6.choice.as_ref().unwrap().candidate.runtime, "claude-code");
+    // On Critical precision_implementation, when vibe + codex are pressured, selection steers to
+    // the highest-benchmark idle frontier runtime (antigravity/gemini-4-neon-high, 9687 bp > 9525 bp).
+    assert_eq!(d6.choice.as_ref().unwrap().candidate.runtime, "antigravity");
 
     // 7. Reset-imminent vs distant reset (both 85% used, codex resets in 5% window, claude has 90% left)
     let mut reset_in = build(
@@ -6583,6 +6589,76 @@ fn shared_subscription_pool_opportunity_cost_prevents_wasting_flagship_pool_on_w
     assert_eq!(
         luna_imminent.pool_opportunity_cost_microunits, 0,
         "imminent quota reset must drop opportunity cost to zero"
+    );
+    Ok(())
+}
+
+#[test]
+fn imminent_reset_subscription_prefers_flagship_over_weaker_sibling() -> anyhow::Result<()> {
+    let mut receipt = loaded_policy_test_receipt()?;
+    receipt.role = "worker".to_string();
+    receipt.features.complexity = 3_500;
+
+    let mut input = base_input();
+    input.task.task_class = "localized_code_change".to_string();
+    input.task.authority_role = AuthorityRole::TerminalLeaf;
+    input.task.boundedness = Boundedness::Bounded;
+    input.task.risk = RiskLevel::Medium;
+    input.task.context = ContextSize::Medium;
+    input.task.horizon = TaskHorizon::Medium;
+    input.catalogs = vec![
+        catalog(
+            "codex",
+            "codex-0.179.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[
+                (
+                    "gpt-6.3-astra",
+                    &[
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                        ReasoningEffort::Xhigh,
+                    ],
+                    true,
+                ),
+                ("gpt-5.6-luna", &[ReasoningEffort::High], false),
+            ],
+        ),
+        catalog(
+            "claude-code",
+            "claude-2.0.0",
+            "localized_code_change",
+            AuthorityRole::TerminalLeaf,
+            &[(
+                "claude-sonnet-4-6",
+                &[ReasoningEffort::High, ReasoningEffort::Xhigh],
+                true,
+            )],
+        ),
+    ];
+
+    // Codex is 80% used but resets very soon (5% remaining): expiring subscription quota
+    // should be consumed by its flagship model (gpt-6.3-astra), NOT downgraded to Luna.
+    let mut expiring_codex = pool("codex", 8_000);
+    expiring_codex.entitlement_bounded = true;
+    expiring_codex.entitlement_capacity_units = 100;
+    expiring_codex.entitlement_remaining_units = 20;
+    expiring_codex.reset_remaining_basis_points = Some(500);
+
+    let mut fresh_claude = pool("claude-code", 0);
+    fresh_claude.entitlement_bounded = true;
+    fresh_claude.reset_remaining_basis_points = Some(10_000);
+
+    input.pools = vec![expiring_codex, fresh_claude];
+
+    let decision = select_with_loaded_routing_policy(&input, &[], Some(&receipt))?;
+    let chosen = decision.choice.as_ref().expect("choice");
+    assert_eq!(chosen.candidate.runtime, "codex");
+    assert_eq!(
+        chosen.candidate.model, "gpt-6.3-astra",
+        "imminent-reset subscription should spend expiring quota on its flagship model instead of Luna"
     );
     Ok(())
 }

@@ -6033,10 +6033,11 @@ fn observed_quota_pressure_and_reset_basis_points_at(
             } else {
                 0
             };
-            let reset_bp = snapshot_reset_remaining_basis_points(
+            let reset_bp = snapshot_reset_remaining_basis_points_at(
                 snapshot.resets_at.as_deref(),
                 &snapshot.captured_at,
                 snapshot.window_label.as_deref(),
+                now_unix_secs,
             );
             (raw_bp, reset_bp)
         })
@@ -6057,13 +6058,25 @@ fn snapshot_reset_remaining_basis_points(
     captured_at: &str,
     window_label: Option<&str>,
 ) -> Option<u16> {
+    let captured_secs = parse_quota_rfc3339_seconds(captured_at)?;
+    snapshot_reset_remaining_basis_points_at(resets_at, captured_at, window_label, captured_secs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn snapshot_reset_remaining_basis_points_at(
+    resets_at: Option<&str>,
+    captured_at: &str,
+    window_label: Option<&str>,
+    now_unix_secs: i64,
+) -> Option<u16> {
     let resets_at = parse_quota_rfc3339_seconds(resets_at?)?;
     let captured_at = parse_quota_rfc3339_seconds(captured_at)?;
     let window_seconds = parse_quota_window_seconds(window_label?)?;
     if window_seconds <= 0 {
         return None;
     }
-    let remaining = resets_at.saturating_sub(captured_at).max(0);
+    let effective_now = now_unix_secs.max(captured_at);
+    let remaining = resets_at.saturating_sub(effective_now).max(0);
     let ratio = (remaining as f64 / window_seconds as f64) * 10_000.0;
     ratio
         .is_finite()
@@ -16220,6 +16233,18 @@ pub(super) mod tests {
         assert_eq!(parse_quota_window_seconds("codex:30m"), Some(1_800));
         assert_eq!(parse_quota_window_seconds(":5h"), None);
         assert_eq!(parse_quota_window_seconds("codex:abc"), None);
+
+        // Advancing wall-clock time (`now_unix_secs`) past `captured_at` decays
+        // remaining time toward `resets_at` instead of staying frozen at capture time.
+        let captured_secs = parse_quota_rfc3339_seconds("2026-12-19T00:00:00Z").unwrap();
+        let four_hours_later = captured_secs + 4 * 3_600;
+        let decayed = snapshot_reset_remaining_basis_points_at(
+            Some("2026-12-19T05:00:00Z"),
+            "2026-12-19T00:00:00Z",
+            Some("codex:5h"),
+            four_hours_later,
+        );
+        assert_eq!(decayed, Some(2_000));
         assert_eq!(
             snapshot_reset_remaining_basis_points(
                 Some("2026-12-19T00:15:00Z"),
