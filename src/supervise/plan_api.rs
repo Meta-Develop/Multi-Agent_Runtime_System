@@ -8061,6 +8061,47 @@ fn source_auditor_repair_denial(
         .context("source assignment has no typed parent-auditor rejection")
 }
 
+fn load_authenticated_source_plan_and_assignment(
+    reader: &ArtifactRunReader,
+    repo: &Path,
+    source_report: &SupervisorFinalReport,
+    assignment_id: &str,
+) -> Result<(LoadedSupervisorPlan, OrchestratorAssignment)> {
+    let source_plan_bytes = reader
+        .read("assignments/supervisor-plan.json")
+        .context("authenticated source run has no normalized supervisor plan")?;
+    let source_plan_text = String::from_utf8(source_plan_bytes)
+        .context("authenticated source supervisor plan is not UTF-8")?;
+    let source_loaded =
+        parse_supervisor_plan_with_consultant_in_repo(&source_plan_text, Some(repo))?;
+    let initial_ids: BTreeSet<String> = source_loaded
+        .plan
+        .assignments
+        .iter()
+        .map(|assignment| assignment.id.clone())
+        .collect();
+    let dynamic_assignments = super::dynamic_replan::load_authenticated_plan_revision_assignments(
+        reader,
+        &initial_ids,
+        Some(&source_report.plan_revisions),
+    )
+    .context("authenticated source run dynamic plan revisions failed verification")?;
+    let source_assignment = source_loaded
+        .plan
+        .assignments
+        .iter()
+        .chain(dynamic_assignments.iter())
+        .find(|assignment| assignment.id == assignment_id)
+        .cloned()
+        .with_context(|| {
+            format!(
+                "authenticated source plan has no assignment '{}'",
+                assignment_id
+            )
+        })?;
+    Ok((source_loaded, source_assignment))
+}
+
 pub(super) fn evidence_only_reaudit_plan_from_source(
     repo: &Path,
     source_run_id: &RunId,
@@ -8071,25 +8112,12 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
     let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, source_run_id)
         .context("evidence-only re-audit source is not an authenticated finalized run")?;
     let source_report = read_supervisor_final_report(&reader)?;
-    let source_plan_bytes = reader
-        .read("assignments/supervisor-plan.json")
-        .context("authenticated source run has no normalized supervisor plan")?;
-    let source_plan_text = String::from_utf8(source_plan_bytes)
-        .context("authenticated source supervisor plan is not UTF-8")?;
-    let source_loaded =
-        parse_supervisor_plan_with_consultant_in_repo(&source_plan_text, Some(repo))?;
-    let source_assignment = source_loaded
-        .plan
-        .assignments
-        .iter()
-        .find(|assignment| assignment.id == assignment_id)
-        .cloned()
-        .with_context(|| {
-            format!(
-                "authenticated source plan has no assignment '{}'",
-                assignment_id
-            )
-        })?;
+    let (source_loaded, source_assignment) = load_authenticated_source_plan_and_assignment(
+        &reader,
+        repo,
+        &source_report,
+        &assignment_id,
+    )?;
     let attempt = source_report
         .evidence_only_reaudit
         .as_ref()
@@ -8189,20 +8217,14 @@ pub(super) fn verify_evidence_only_reaudit_source(
         ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, &operation.source_run_id)
             .context("evidence-only re-audit source is not an authenticated finalized run")?;
     let source_report = read_supervisor_final_report(&reader)?;
-    let source_plan_bytes = reader
-        .read("assignments/supervisor-plan.json")
-        .context("authenticated source run has no normalized supervisor plan")?;
-    let source_plan_text = String::from_utf8(source_plan_bytes)
-        .context("authenticated source supervisor plan is not UTF-8")?;
-    let source_loaded =
-        parse_supervisor_plan_with_consultant_in_repo(&source_plan_text, Some(repo))?;
-    let source_assignment = source_loaded
-        .plan
-        .assignments
-        .iter()
-        .find(|assignment| assignment.id == operation.assignment_id)
-        .context("authenticated source plan does not contain the re-audit assignment")?;
-    if source_assignment != expected_assignment {
+    let (source_loaded, source_assignment) = load_authenticated_source_plan_and_assignment(
+        &reader,
+        repo,
+        &source_report,
+        &operation.assignment_id,
+    )
+    .context("authenticated source plan does not contain the re-audit assignment")?;
+    if &source_assignment != expected_assignment {
         bail!("evidence-only re-audit assignment differs from its authenticated source plan");
     }
     if source_loaded.plan_metadata.task_routing_assessment.as_ref() != expected_assessment {
@@ -11779,6 +11801,216 @@ mod generated_design_decision_lifecycle_tests {
                 "budgeted autonomous dynamic O1 expansion requires child_orchestrator reservation",
             );
         assert!(format!("{err:#}").contains("role_token_reservations.child_orchestrator"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evidence_only_reaudit_indexes_authenticated_dynamic_o1_plan_revision_and_fails_closed(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let repo = temp.path().to_path_buf();
+        let initial_plan_json = json!({
+            "version": 1,
+            "task": "Initial run before dynamic O1 admission",
+            "max_depth": 2,
+            "max_child_assignments": 4,
+            "assignments": [
+                {
+                    "id": "o1-initial",
+                    "phase": "execution",
+                    "role": "child_orchestrator",
+                    "role_category": "delegating_coordinator",
+                    "task": "Initial module",
+                    "assigned_paths": ["README.md"]
+                }
+            ]
+        })
+        .to_string();
+        let dynamic_id = "o1-replan-r1-1-esc-auth";
+        let dynamic_assignment = OrchestratorAssignment {
+            id: dynamic_id.to_string(),
+            assignment_shape: None,
+            phase: AssignmentPhase::Execution,
+            runtime: None,
+            role: AgentRole::ChildOrchestrator,
+            role_category: Some(RoleCategory::DelegatingCoordinator),
+            selection_source: None,
+            assigned_paths: vec![PathBuf::from("src/auth.rs")],
+            semantic_symbols: Vec::new(),
+            semantic_modules: Vec::new(),
+            task: Some("Resolve run-scoped auth escalation".to_string()),
+            worker_assignments: Vec::new(),
+            environment_requirements: Vec::new(),
+            licensed_breakage: None,
+            notes: Some("Dynamically admitted in revision 1".to_string()),
+            decision_refs: Vec::new(),
+        };
+        let revision = PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-auth".to_string()],
+            added_o1_assignment_ids: vec![dynamic_id.to_string()],
+            added_dependency_edges: vec![(dynamic_id.to_string(), "o1-initial".to_string())],
+            rationale: "Admit auth department".to_string(),
+        };
+        let rev_artifact = PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: revision.clone(),
+            admitted_assignments: vec![dynamic_assignment.clone()],
+        };
+
+        let run_id = RunId::new("reaudit-dynamic-source")?;
+        let binding = CandidateValidationBinding {
+            version: 1,
+            agent_id: dynamic_id.to_string(),
+            primary_head: Some("1".repeat(40)),
+            agent_head: Some("2".repeat(40)),
+            merge_base: Some("1".repeat(40)),
+            diff_oid: "3".repeat(40),
+        };
+        let denial = GateDenial::new(
+            run_id.as_str(),
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            },
+            VerifiedGateContext::new(
+                dynamic_id,
+                GateCheckSource::Auditor,
+                std::iter::empty::<&Path>(),
+            )?,
+        )?;
+        let report: SupervisorFinalReport = serde_json::from_value(json!({
+            "version": 1,
+            "run_id": run_id,
+            "role": "supervisor",
+            "repo": ".",
+            "plan_file": "plan.json",
+            "run_dir": ".",
+            "publishable": false,
+            "success": false,
+            "accepted": false,
+            "rejected": true,
+            "status": "rejected",
+            "run_lifecycle": "finalized",
+            "remaining_risk": "evidence gap on dynamic O1",
+            "next_safe_action": "re-audit",
+            "plan_revisions": [revision],
+            "orchestrator_reports": [{
+                "id": dynamic_id,
+                "role": "child_orchestrator",
+                "accepted": false,
+                "rejected": true,
+                "status": "rejected",
+                "gate_denials": [denial]
+            }],
+            "assignment_traceability": [{
+                "assignment_id": dynamic_id,
+                "depth": 1,
+                "flattened_index": 1,
+                "produced_diff_binding": binding
+            }]
+        }))?;
+
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "dynamic-reaudit-fixture",
+        )?;
+        writer.write_bytes(
+            "assignments/supervisor-plan.json",
+            initial_plan_json.as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md",
+            b"# prompt\n",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md.measurements.json",
+            br#"{"chars":9}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            plan_revision_artifact_relative_path(1)?,
+            &serde_json::to_vec(&rev_artifact)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            &serde_json::to_vec(&report)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+
+        // Authenticated dynamic O1 assignment succeeds for plan construction and source verification.
+        let reaudit = evidence_only_reaudit_plan_from_source(&repo, &run_id, dynamic_id)?;
+        assert_eq!(reaudit.plan.assignments.len(), 1);
+        assert_eq!(reaudit.plan.assignments[0], dynamic_assignment);
+        let operation = reaudit
+            .plan_metadata
+            .evidence_only_reaudit
+            .as_ref()
+            .context("expected evidence_only_reaudit metadata")?;
+        verify_evidence_only_reaudit_source(
+            &repo,
+            operation,
+            &reaudit.plan.assignments[0],
+            reaudit.plan_metadata.task_routing_assessment.as_ref(),
+        )?;
+
+        // Mutating expected dynamic assignment fails closed.
+        let mut tampered = reaudit.plan.assignments[0].clone();
+        tampered.notes = Some("Tampered note".to_string());
+        let err = verify_evidence_only_reaudit_source(
+            &repo,
+            operation,
+            &tampered,
+            reaudit.plan_metadata.task_routing_assessment.as_ref(),
+        )
+        .expect_err("mutating dynamic re-audit assignment must fail closed");
+        assert!(format!("{err:#}").contains("differs from its authenticated source plan"));
+
+        // Unknown dynamic ID fails closed.
+        assert!(
+            evidence_only_reaudit_plan_from_source(&repo, &run_id, "o1-replan-r9-9-ghost").is_err()
+        );
+
+        // Missing assignments/plan-revision-1.json fails closed when report claims plan_revisions.
+        let missing_run_id = RunId::new("reaudit-dynamic-missing-rev")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            missing_run_id.clone(),
+            "dynamic-reaudit-missing-rev",
+        )?;
+        writer.write_bytes(
+            "assignments/supervisor-plan.json",
+            initial_plan_json.as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            &serde_json::to_vec(&report)?,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+        let missing_err =
+            evidence_only_reaudit_plan_from_source(&repo, &missing_run_id, dynamic_id)
+                .expect_err("missing revision artifact must fail closed");
+        assert!(
+            format!("{missing_err:#}")
+                .contains("authenticated source run dynamic plan revisions failed verification"),
+            "unexpected error: {missing_err:#}"
+        );
         Ok(())
     }
 }
