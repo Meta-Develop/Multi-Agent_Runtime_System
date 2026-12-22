@@ -1385,7 +1385,7 @@ pub(super) fn canonical_environment_requirements(
     Ok(requirements)
 }
 
-pub(super) fn validate_worker_assignments(assignment: &mut OrchestratorAssignment) -> Result<()> {
+fn validate_worker_assignments(assignment: &mut OrchestratorAssignment) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut path_owners = Vec::<PathOwner>::new();
     for worker in &mut assignment.worker_assignments {

@@ -102,34 +102,48 @@ pub fn plan_revision_artifact_relative_path(revision: u32) -> Result<String> {
 }
 
 fn parse_plan_revision_artifact_path(path: &Path) -> Result<Option<u32>> {
-    let mut components = path.components();
-    let Some(Component::Normal(first)) = components.next() else {
+    let components: Vec<Component<'_>> = path.components().collect();
+    let Some(Component::Normal(first)) = components.first() else {
         return Ok(None);
     };
-    if first != PLAN_REVISION_ARTIFACT_DIR {
+    let Some(first_str) = first.to_str() else {
+        return Ok(None);
+    };
+    if !first_str.eq_ignore_ascii_case(PLAN_REVISION_ARTIFACT_DIR) {
         return Ok(None);
     }
-    let Some(Component::Normal(second)) = components.next() else {
+    let Some(Component::Normal(last)) = components.last() else {
         return Ok(None);
     };
-    if components.next().is_some() {
-        let rendered = path.to_string_lossy().to_ascii_lowercase();
-        if rendered.contains(PLAN_REVISION_ARTIFACT_PREFIX) {
-            bail!(
-                "nested plan revision artifact path '{}' is malformed",
-                path.display()
-            );
-        }
-        return Ok(None);
-    }
-    let Some(file_name) = second.to_str() else {
+    let Some(file_name) = last.to_str() else {
         return Ok(None);
     };
-    if !file_name
-        .to_ascii_lowercase()
-        .starts_with(PLAN_REVISION_ARTIFACT_PREFIX)
+    let lower_name = file_name.to_ascii_lowercase();
+    if !lower_name.starts_with(PLAN_REVISION_ARTIFACT_PREFIX)
+        || !lower_name.ends_with(PLAN_REVISION_ARTIFACT_SUFFIX)
     {
         return Ok(None);
+    }
+    let stem = &lower_name[PLAN_REVISION_ARTIFACT_PREFIX.len()
+        ..lower_name.len() - PLAN_REVISION_ARTIFACT_SUFFIX.len()];
+    // Ordinary per-assignment artifacts (e.g. `<id>.prompt.md.measurements.json`,
+    // `<id>.raw.json`, `<id>.attempt-1.worktree-writable-admission.json`) always
+    // carry an extra dot segment before `.json`, even if an assignment ID itself
+    // begins with `plan-revision-`. Ignore those rather than falsely refusing the run.
+    if stem.contains('.') {
+        return Ok(None);
+    }
+    if components.len() != 2 {
+        bail!(
+            "nested plan revision artifact path '{}' is malformed",
+            path.display()
+        );
+    }
+    if first_str != PLAN_REVISION_ARTIFACT_DIR {
+        bail!(
+            "plan revision artifact path '{}' must use lowercase '{PLAN_REVISION_ARTIFACT_DIR}/' directory",
+            path.display()
+        );
     }
     let Some(rest) = file_name.strip_prefix(PLAN_REVISION_ARTIFACT_PREFIX) else {
         bail!(
@@ -139,7 +153,7 @@ fn parse_plan_revision_artifact_path(path: &Path) -> Result<Option<u32>> {
     };
     let Some(raw_number) = rest.strip_suffix(PLAN_REVISION_ARTIFACT_SUFFIX) else {
         bail!(
-            "plan revision artifact path '{}' must end with '{PLAN_REVISION_ARTIFACT_SUFFIX}'",
+            "plan revision artifact path '{}' must use lowercase '{PLAN_REVISION_ARTIFACT_SUFFIX}' suffix",
             path.display()
         );
     };
@@ -180,6 +194,40 @@ fn validate_canonical_dynamic_o1_assignment(assignment: &OrchestratorAssignment)
             assignment.role
         );
     }
+    if assignment.phase != AssignmentPhase::Execution {
+        bail!(
+            "dynamic O1 assignment '{}' must have phase Execution (got {:?})",
+            assignment.id,
+            assignment.phase
+        );
+    }
+    if assignment.role_category != Some(RoleCategory::DelegatingCoordinator) {
+        bail!(
+            "dynamic O1 assignment '{}' must declare role_category DelegatingCoordinator",
+            assignment.id
+        );
+    }
+    if assignment.assignment_shape.is_some()
+        || assignment.runtime.is_some()
+        || assignment.selection_source.is_some()
+        || assignment.licensed_breakage.is_some()
+        || !assignment.worker_assignments.is_empty()
+        || !assignment.semantic_symbols.is_empty()
+        || !assignment.semantic_modules.is_empty()
+        || !assignment.environment_requirements.is_empty()
+        || !assignment.decision_refs.is_empty()
+    {
+        bail!(
+            "dynamic O1 assignment '{}' exceeds synthesized O1 assignment shape contract",
+            assignment.id
+        );
+    }
+    if assignment.assigned_paths.is_empty() {
+        bail!(
+            "dynamic O1 assignment '{}' must declare at least one assigned path",
+            assignment.id
+        );
+    }
     let normalized_paths = super::util::normalize_paths(assignment.assigned_paths.clone())
         .with_context(|| {
             format!(
@@ -195,43 +243,6 @@ fn validate_canonical_dynamic_o1_assignment(assignment: &OrchestratorAssignment)
     }
     for path in &assignment.assigned_paths {
         ensure_dynamic_o1_path_allowed(path)?;
-    }
-    for worker in &assignment.worker_assignments {
-        for path in &worker.assigned_paths {
-            let normalized = normalize_repo_relative_path(path)?;
-            ensure_dynamic_o1_path_allowed(&normalized)?;
-        }
-    }
-    let normalized_symbols = super::util::normalize_semantic_symbols(&assignment.semantic_symbols);
-    if normalized_symbols != assignment.semantic_symbols {
-        bail!(
-            "dynamic O1 assignment '{}' semantic_symbols are not canonically normalized",
-            assignment.id
-        );
-    }
-    let normalized_modules = super::util::normalize_semantic_modules(&assignment.semantic_modules);
-    if normalized_modules != assignment.semantic_modules {
-        bail!(
-            "dynamic O1 assignment '{}' semantic_modules are not canonically normalized",
-            assignment.id
-        );
-    }
-    super::validate_environment_requirements(&assignment.environment_requirements).with_context(
-        || {
-            format!(
-                "dynamic O1 assignment '{}' has invalid environment requirements",
-                assignment.id
-            )
-        },
-    )?;
-    super::plan_validation::canonical_environment_requirements(assignment)?;
-    let mut worker_check = assignment.clone();
-    super::plan_validation::validate_worker_assignments(&mut worker_check)?;
-    if worker_check != *assignment {
-        bail!(
-            "dynamic O1 assignment '{}' worker_assignments are not canonically normalized",
-            assignment.id
-        );
     }
     Ok(())
 }
@@ -1280,6 +1291,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": id,
             "phase": "execution",
+            "role_category": "delegating_coordinator",
             "task": format!("Execute {id}"),
             "assigned_paths": paths,
         }))
@@ -1635,19 +1647,32 @@ mod tests {
             parse_plan_revision_artifact_path(Path::new("assignments/plan-revision-12.json"))?,
             Some(12)
         );
-        assert_eq!(
-            parse_plan_revision_artifact_path(Path::new("assignments/supervisor-plan.json"))?,
-            None
-        );
-        assert_eq!(
-            parse_plan_revision_artifact_path(Path::new("reports/supervisor-final.json"))?,
-            None
-        );
+        // Non-revision artifacts—including ordinary prompt/raw/measurement files for an
+        // assignment whose ID starts with `plan-revision-`—must be ignored without failing closed.
+        for ignored_path in [
+            "assignments/supervisor-plan.json",
+            "reports/supervisor-final.json",
+            "assignments/plan-revision-cleanup.prompt.md",
+            "assignments/plan-revision-cleanup.prompt.md.measurements.json",
+            "assignments/plan-revision-cleanup.raw.json",
+            "assignments/plan-revision-1.prompt.md",
+            "assignments/plan-revision-1.prompt.md.measurements.json",
+            "assignments/plan-revision-1.raw.json",
+            "assignments/plan-revision-1.attempt-1.worktree-writable-admission.json",
+        ] {
+            assert_eq!(
+                parse_plan_revision_artifact_path(Path::new(ignored_path))?,
+                None,
+                "ordinary artifact '{ignored_path}' must not be rejected as a malformed revision file"
+            );
+        }
+        // Malformed or spoofed revision filenames and case-variant directories must fail closed.
         for bad_path in [
             "assignments/plan-revision-0.json",
             "assignments/plan-revision-01.json",
             "assignments/Plan-Revision-1.json",
             "assignments/plan-revision-1.JSON",
+            "Assignments/plan-revision-1.json",
             "assignments/plan-revision-abc.json",
             "assignments/sub/plan-revision-1.json",
         ] {
@@ -1659,6 +1684,7 @@ mod tests {
 
         let initial_ids = BTreeSet::from(["o1-initial".to_string()]);
         let dyn1 = make_assignment("o1-replan-r1-1-auth", &["src/auth.rs"]);
+        let dyn2 = make_assignment("o1-replan-r1-2-audit", &["src/audit.rs"]);
         let rev1 = PlanRevision {
             revision: 1,
             trigger_proposal_ids: vec!["esc-auth".to_string()],
@@ -1680,7 +1706,94 @@ mod tests {
         )?;
         assert!(seen.contains(&dyn1.id));
 
-        // Colliding ID, protected path, non-canonical paths, and invalid dependency edges fail closed.
+        // Schema version mismatch and unknown JSON fields fail closed.
+        for bad_schema in [0u32, 2u32] {
+            let mut seen = initial_ids.clone();
+            assert!(validate_plan_revision_artifact(
+                &PlanRevisionArtifact {
+                    schema_version: bad_schema,
+                    revision: rev1.clone(),
+                    admitted_assignments: vec![dyn1.clone()],
+                },
+                1,
+                &mut seen,
+            )
+            .is_err());
+        }
+        let mut with_unknown = serde_json::to_value(PlanRevisionArtifact {
+            schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+            revision: rev1.clone(),
+            admitted_assignments: vec![dyn1.clone()],
+        })?;
+        with_unknown["unexpected_extra_field"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<PlanRevisionArtifact>(with_unknown).is_err());
+
+        // Duplicate trigger proposal IDs, duplicate edges, count mismatch, and forward prereq fail closed.
+        let mut dup_triggers = rev1.clone();
+        dup_triggers.trigger_proposal_ids = vec!["esc-auth".to_string(), "esc-auth".to_string()];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: dup_triggers,
+                admitted_assignments: vec![dyn1.clone()],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut dup_edges = rev1.clone();
+        dup_edges.added_dependency_edges = vec![
+            (dyn1.id.clone(), "o1-initial".to_string()),
+            (dyn1.id.clone(), "o1-initial".to_string()),
+        ];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: dup_edges,
+                admitted_assignments: vec![dyn1.clone()],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let mut count_mismatch = rev1.clone();
+        count_mismatch.added_o1_assignment_ids = vec![dyn1.id.clone(), dyn2.id.clone()];
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: count_mismatch,
+                admitted_assignments: vec![dyn1.clone()],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        let forward_prereq = PlanRevision {
+            revision: 1,
+            trigger_proposal_ids: vec!["esc-auth".to_string(), "esc-audit".to_string()],
+            added_o1_assignment_ids: vec![dyn1.id.clone(), dyn2.id.clone()],
+            added_dependency_edges: vec![(dyn1.id.clone(), dyn2.id.clone())],
+            rationale: "Invalid forward prerequisite".to_string(),
+        };
+        let mut seen = initial_ids.clone();
+        assert!(validate_plan_revision_artifact(
+            &PlanRevisionArtifact {
+                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                revision: forward_prereq,
+                admitted_assignments: vec![dyn1.clone(), dyn2],
+            },
+            1,
+            &mut seen,
+        )
+        .is_err());
+
+        // Colliding ID, protected path, non-canonical paths, self-loop, and generator-shape violations fail closed.
         let mut colliding_rev = rev1.clone();
         colliding_rev.added_o1_assignment_ids = vec!["o1-initial".to_string()];
         let mut seen = initial_ids.clone();
@@ -1723,19 +1836,52 @@ mod tests {
         )
         .is_err());
 
-        let mut self_loop_rev = rev1;
+        let mut self_loop_rev = rev1.clone();
         self_loop_rev.added_dependency_edges = vec![(dyn1.id.clone(), dyn1.id.clone())];
-        let mut seen = initial_ids;
+        let mut seen = initial_ids.clone();
         assert!(validate_plan_revision_artifact(
             &PlanRevisionArtifact {
                 schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
                 revision: self_loop_rev,
-                admitted_assignments: vec![dyn1],
+                admitted_assignments: vec![dyn1.clone()],
             },
             1,
             &mut seen,
         )
         .is_err());
+
+        // Generator shape pinning: non-Execution phase, wrong role_category, empty paths,
+        // non-empty decision_refs, and runtime overrides must all fail closed.
+        let mut bad_shapes = Vec::new();
+        let mut planning_phase = dyn1.clone();
+        planning_phase.phase = AssignmentPhase::Planning;
+        bad_shapes.push(planning_phase);
+        let mut missing_role_cat = dyn1.clone();
+        missing_role_cat.role_category = None;
+        bad_shapes.push(missing_role_cat);
+        let mut empty_paths = dyn1.clone();
+        empty_paths.assigned_paths.clear();
+        bad_shapes.push(empty_paths);
+        let mut with_decision_ref = dyn1.clone();
+        with_decision_ref.decision_refs =
+            vec![crate::decision_ref::DecisionRef::new("auth.session")?];
+        bad_shapes.push(with_decision_ref);
+        let mut with_runtime = dyn1;
+        with_runtime.runtime = Some(super::super::SupervisorRuntime::Fake);
+        bad_shapes.push(with_runtime);
+        for bad_assignment in bad_shapes {
+            let mut seen = initial_ids.clone();
+            assert!(validate_plan_revision_artifact(
+                &PlanRevisionArtifact {
+                    schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+                    revision: rev1.clone(),
+                    admitted_assignments: vec![bad_assignment],
+                },
+                1,
+                &mut seen,
+            )
+            .is_err());
+        }
         Ok(())
     }
 
@@ -1862,11 +2008,13 @@ mod tests {
             .expect_err("revision gap must fail closed");
         assert!(format!("{gap_err:#}").contains("gap"));
 
-        // 3. Malformed filenames (leading zero, zero, uppercase, nested) fail closed.
+        // 3. Malformed filenames (leading zero, zero, uppercase, nested, uppercase dir) fail closed.
         for (idx, bad_path) in [
             "assignments/plan-revision-0.json",
             "assignments/plan-revision-01.json",
             "assignments/Plan-Revision-1.json",
+            "assignments/plan-revision-1.JSON",
+            "Assignments/plan-revision-1.json",
             "assignments/plan-revision-abc.json",
             "assignments/sub/plan-revision-1.json",
         ]
@@ -1898,62 +2046,41 @@ mod tests {
             );
         }
 
-        // 4. Colliding ID, protected path, non-canonical paths, and invalid dependency edges fail closed.
-        let mut colliding_rev = rev1.clone();
-        colliding_rev.added_o1_assignment_ids = vec!["o1-initial".to_string()];
-        let mut seen = initial_ids.clone();
-        assert!(validate_plan_revision_artifact(
-            &PlanRevisionArtifact {
-                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
-                revision: colliding_rev,
-                admitted_assignments: vec![make_assignment("o1-initial", &["src/auth.rs"])],
-            },
-            1,
-            &mut seen,
-        )
-        .is_err());
-
-        let mut protected_assignment = dyn1.clone();
-        protected_assignment.assigned_paths = vec![PathBuf::from(".github/workflows/ci.yml")];
-        let mut seen = initial_ids.clone();
-        assert!(validate_plan_revision_artifact(
-            &PlanRevisionArtifact {
-                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
-                revision: rev1.clone(),
-                admitted_assignments: vec![protected_assignment],
-            },
-            1,
-            &mut seen,
-        )
-        .is_err());
-
-        let mut uncollapsed = dyn1.clone();
-        uncollapsed.assigned_paths = vec![PathBuf::from("src"), PathBuf::from("src/auth.rs")];
-        let mut seen = initial_ids.clone();
-        assert!(validate_plan_revision_artifact(
-            &PlanRevisionArtifact {
-                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
-                revision: rev1.clone(),
-                admitted_assignments: vec![uncollapsed],
-            },
-            1,
-            &mut seen,
-        )
-        .is_err());
-
-        let mut self_loop_rev = rev1.clone();
-        self_loop_rev.added_dependency_edges = vec![(dyn1.id.clone(), dyn1.id.clone())];
-        let mut seen = initial_ids.clone();
-        assert!(validate_plan_revision_artifact(
-            &PlanRevisionArtifact {
-                schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
-                revision: self_loop_rev,
-                admitted_assignments: vec![dyn1],
-            },
-            1,
-            &mut seen,
-        )
-        .is_err());
+        // 4. Ordinary assignment artifacts for an ID starting with `plan-revision-`
+        //    must NOT trigger false fail-closed refusal.
+        let run_prompt_collision = RunId::new("plan-rev-prompt-name")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            temp.path(),
+            RunArtifactFamily::Supervise,
+            run_prompt_collision.clone(),
+            "plan-revision-prompt-name-test",
+        )?;
+        for benign in [
+            "assignments/plan-revision-cleanup.prompt.md",
+            "assignments/plan-revision-cleanup.prompt.md.measurements.json",
+            "assignments/plan-revision-cleanup.raw.json",
+            "assignments/plan-revision-1.attempt-1.worktree-writable-admission.json",
+        ] {
+            writer.write_bytes(benign, br#"{}"#, ArtifactFileDisposition::PrivateEvidence)?;
+        }
+        writer.write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            br#"{"ok":true}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )?;
+        let reader = ArtifactRunReader::open(
+            temp.path(),
+            RunArtifactFamily::Supervise,
+            &run_prompt_collision,
+        )?;
+        let prompt_ids = BTreeSet::from(["plan-revision-cleanup".to_string()]);
+        let loaded_empty =
+            load_authenticated_plan_revision_assignments(&reader, &prompt_ids, Some(&[]))?;
+        assert!(loaded_empty.is_empty());
         Ok(())
     }
 }
