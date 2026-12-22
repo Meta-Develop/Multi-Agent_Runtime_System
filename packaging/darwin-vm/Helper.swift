@@ -1146,6 +1146,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     var runtimeDeadlineTimer: DispatchSourceTimer? = nil
     var freezeDeadlineTimer: DispatchSourceTimer? = nil
     var hardExitWatchdog: DispatchSourceTimer? = nil
+    var hardExitWatchdogDeadline: DispatchTime? = nil
     let supervisionQueue = DispatchQueue(label: "dev.meta-develop.mars.darwin-vm.supervision")
 
     // Ignore SIGPIPE so a dead parent custodian's closed stdout pipe never kills
@@ -1171,6 +1172,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         freezeDeadlineTimer = nil
         hardExitWatchdog?.cancel()
         hardExitWatchdog = nil
+        hardExitWatchdogDeadline = nil
         prepared.releaseResources()
         // Always shred ephemeral files BEFORE writing any stdout event so EPIPE
         // or a stalled parent pipe can never prevent cleanup.
@@ -1218,9 +1220,15 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     }
 
     func armHardExitWatchdog(code: Int32, delaySecs: Int) {
+        let candidate = DispatchTime.now() + .seconds(delaySecs)
+        if let existing = hardExitWatchdogDeadline, candidate >= existing {
+            // Never postpone an already-armed watchdog deadline; repeated stop retries
+            // must remain strictly bounded by the earliest deadline.
+            return
+        }
         hardExitWatchdog?.cancel()
         let wd = DispatchSource.makeTimerSource(queue: supervisionQueue)
-        wd.schedule(deadline: .now() + .seconds(delaySecs))
+        wd.schedule(deadline: candidate)
         wd.setEventHandler {
             // Destructive vm.stop hung past bounded deadline; shred ephemeral
             // files and exit unconditionally without blocking.
@@ -1233,6 +1241,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             _exit(code)
         }
         hardExitWatchdog = wd
+        hardExitWatchdogDeadline = candidate
         wd.resume()
     }
 
@@ -1413,7 +1422,20 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
 
     func initiateFreeze() {
         vzLifecycleQueue.async {
-            if finished || stopRequested || vm.state != .running || !vm.canPause { return }
+            if finished || stopRequested { return }
+            guard vm.state == .running, vm.canPause else {
+                let ev = LifecycleEvent(
+                    schema_version: 1,
+                    event: "freeze_failed",
+                    architecture: arch,
+                    network_profile: netProfile,
+                    reason: "vm_not_pausable_state",
+                    shredded_files: nil,
+                    teardown_class: nil
+                )
+                try? writeJSON(ev)
+                return
+            }
             pendingThawRequested = false
             vm.pause { result in
                 if finished { return }

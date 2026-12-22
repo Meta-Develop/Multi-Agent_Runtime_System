@@ -131,6 +131,38 @@ impl DarwinVmTeardownClass {
         }
         Ok(Self::GuestCrash)
     }
+
+    /// Reconciles the teardown class originally requested by the host against
+    /// the class actually observed from the helper's `stopped` event / exit
+    /// code, preventing wedged teardowns on legitimate escalations while still
+    /// refusing contradictory claims fail-closed.
+    ///
+    /// Precedence & reconciliation rules:
+    /// - Exact match (`requested == observed`) -> `requested`.
+    /// - Observed `HelperLost` (watchdog `_exit`, `SIGKILL`, or parent-loss)
+    ///   or `GuestCrash` always escalates and wins over the requested class.
+    /// - Host-initiated `FreezeAbandoned` or `RuntimeTimeout` accepts helper
+    ///   `OperatorCancellation` (because the host stops a hung/timed-out helper
+    ///   via `SIGTERM`/`SIGINT`) while preserving the host's root class.
+    /// - Contradictory downgrades or unrelated mismatches (e.g. helper claiming
+    ///   `NormalExit` when the host requested `FreezeAbandoned`, `RuntimeTimeout`,
+    ///   `OperatorCancellation`, `GuestCrash`, or `HelperLost`) fail closed.
+    pub fn reconcile(requested: Self, observed: Self) -> Result<Self> {
+        if requested == observed {
+            return Ok(requested);
+        }
+        match (requested, observed) {
+            (_, Self::HelperLost) => Ok(Self::HelperLost),
+            (_, Self::GuestCrash) => Ok(Self::GuestCrash),
+            (Self::FreezeAbandoned, Self::OperatorCancellation) => Ok(Self::FreezeAbandoned),
+            (Self::RuntimeTimeout, Self::OperatorCancellation) => Ok(Self::RuntimeTimeout),
+            _ => bail!(
+                "helper teardown outcome '{}' contradicts active teardown class '{}'",
+                observed.as_str(),
+                requested.as_str()
+            ),
+        }
+    }
 }
 
 /// Bounded policy governing protected-session freeze/thaw behavior.
@@ -179,6 +211,8 @@ impl DarwinVmFreezePolicy {
 pub struct DarwinVmTeardownReceipt {
     pub schema_version: u32,
     pub incarnation_id: String,
+    pub requested_teardown_class: DarwinVmTeardownClass,
+    pub observed_helper_class: DarwinVmTeardownClass,
     pub teardown_class: DarwinVmTeardownClass,
     pub helper_pid: u32,
     pub exit_code: i32,
@@ -190,6 +224,8 @@ pub struct DarwinVmTeardownReceipt {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TeardownProgress {
+    requested_class: DarwinVmTeardownClass,
+    observed_helper_class: Option<DarwinVmTeardownClass>,
     class: DarwinVmTeardownClass,
     vm_stopped: bool,
     exit_code: Option<i32>,
@@ -230,6 +266,7 @@ pub enum DarwinVmSessionState {
 pub struct DarwinVmSessionMachine {
     incarnation_id: String,
     firewall_policy_sha256: String,
+    ephemeral_shred_root: String,
     freeze_policy: DarwinVmFreezePolicy,
     state: DarwinVmSessionState,
     freeze_cycles_completed: u32,
@@ -242,14 +279,21 @@ impl DarwinVmSessionMachine {
     pub fn new(
         incarnation_id: String,
         firewall_policy_sha256: String,
+        ephemeral_shred_root: String,
         freeze_policy: DarwinVmFreezePolicy,
     ) -> Result<Self> {
         validate_non_empty_token(&incarnation_id, "session.incarnation_id")?;
         validate_sha256_hex(&firewall_policy_sha256, "session.firewall_policy_sha256")?;
+        let normalized_shred_root = ephemeral_shred_root.trim_end_matches('/').to_owned();
+        ensure!(
+            normalized_shred_root.starts_with('/') && normalized_shred_root.len() > 1,
+            "session.ephemeral_shred_root must be a canonical non-root absolute path"
+        );
         freeze_policy.validate()?;
         Ok(Self {
             incarnation_id,
             firewall_policy_sha256,
+            ephemeral_shred_root: normalized_shred_root,
             freeze_policy,
             state: DarwinVmSessionState::Initialized,
             freeze_cycles_completed: 0,
@@ -473,6 +517,8 @@ impl DarwinVmSessionMachine {
             _ => {}
         }
         self.teardown = Some(TeardownProgress {
+            requested_class: class,
+            observed_helper_class: None,
             class,
             vm_stopped: false,
             exit_code: None,
@@ -483,14 +529,14 @@ impl DarwinVmSessionMachine {
         Ok(())
     }
 
-    /// Barrier 1: records that the guest VM stopped and verifies that the
-    /// helper's reported lifecycle outcome (`stopped_event`, `exit_code`)
-    /// agrees with the teardown class entered at `begin_teardown`.
+    /// Barrier 1: records that the guest VM stopped and reconciles the helper's
+    /// reported lifecycle outcome (`stopped_event`, `exit_code`) against the
+    /// teardown class entered at `begin_teardown`.
     pub fn record_vm_stopped(
         &mut self,
         stopped_event: Option<&DarwinVmLifecycleEvent>,
         exit_code: i32,
-    ) -> Result<()> {
+    ) -> Result<DarwinVmTeardownClass> {
         ensure!(
             matches!(self.state, DarwinVmSessionState::TearingDown { .. }),
             "record_vm_stopped requires active TearingDown state (got {:?})",
@@ -506,15 +552,16 @@ impl DarwinVmSessionMachine {
             !progress.vm_stopped,
             "vm_stopped teardown barrier already recorded"
         );
-        ensure!(
-            observed_class == progress.class,
-            "helper teardown outcome '{}' contradicts active teardown class '{}'",
-            observed_class.as_str(),
-            progress.class.as_str()
-        );
+        let effective_class =
+            DarwinVmTeardownClass::reconcile(progress.requested_class, observed_class)?;
+        progress.observed_helper_class = Some(observed_class);
+        progress.class = effective_class;
         progress.vm_stopped = true;
         progress.exit_code = Some(exit_code);
-        Ok(())
+        self.state = DarwinVmSessionState::TearingDown {
+            class: effective_class,
+        };
+        Ok(effective_class)
     }
 
     /// Barrier 2: records that the helper process PID has been reaped.
@@ -541,15 +588,28 @@ impl DarwinVmSessionMachine {
     }
 
     /// Barrier 3: records a sealed [`SeedDestructionProof`] produced by
-    /// `verify_ephemeral_seed_destruction` after helper exit.
+    /// `verify_ephemeral_seed_destruction` (or `verify_ephemeral_seed_destruction_after_helper_loss`
+    /// strictly when the observed helper outcome was `HelperLost`) and enforces
+    /// exact binding to this session's `incarnation_id` and `ephemeral_shred_root`.
     pub fn record_seed_destroyed(&mut self, proof: SeedDestructionProof) -> Result<()> {
         ensure!(
             matches!(self.state, DarwinVmSessionState::TearingDown { .. }),
             "record_seed_destroyed requires active TearingDown state"
         );
         ensure!(
+            proof.incarnation_id() == self.incarnation_id,
+            "seed destruction proof incarnation '{}' does not match session '{}'",
+            proof.incarnation_id(),
+            self.incarnation_id
+        );
+        ensure!(
+            proof.shred_root() == self.ephemeral_shred_root,
+            "seed destruction proof shred_root '{}' does not match session '{}'",
+            proof.shred_root(),
+            self.ephemeral_shred_root
+        );
+        ensure!(
             proof.expected_count() > 0
-                && proof.reported_shredded_count() >= proof.expected_count()
                 && proof.verified_absent_paths().len() == proof.expected_count(),
             "seed destruction proof failed completeness invariants"
         );
@@ -565,6 +625,17 @@ impl DarwinVmSessionMachine {
             progress.seed_destruction.is_none(),
             "seed_destroyed teardown barrier already recorded"
         );
+        if proof.helper_confirmed_shred() {
+            ensure!(
+                proof.reported_shredded_count() >= proof.expected_count(),
+                "seed destruction proof reported fewer shredded files than expected"
+            );
+        } else {
+            ensure!(
+                progress.observed_helper_class == Some(DarwinVmTeardownClass::HelperLost),
+                "host-only seed destruction proof without helper confirmation is only permitted for helper_lost teardowns"
+            );
+        }
         progress.seed_destruction = Some(proof);
         Ok(())
     }
@@ -604,9 +675,14 @@ impl DarwinVmSessionMachine {
             .seed_destruction
             .clone()
             .context("cannot seal teardown receipt before seed_destroyed barrier")?;
+        let observed_helper_class = progress
+            .observed_helper_class
+            .context("missing observed_helper_class in teardown progress")?;
         let receipt = DarwinVmTeardownReceipt {
             schema_version: DARWIN_VM_SCHEMA_VERSION,
             incarnation_id: self.incarnation_id.clone(),
+            requested_teardown_class: progress.requested_class,
+            observed_helper_class,
             teardown_class: progress.class,
             helper_pid,
             exit_code,
@@ -627,10 +703,25 @@ impl DarwinVmSessionMachine {
 mod tests {
     use super::*;
 
-    fn sample_proof() -> SeedDestructionProof {
+    const SAMPLE_SHRED_ROOT: &str = "/private/var/tmp/mars-vm/run-1";
+
+    fn sample_proof(incarnation_id: &str) -> SeedDestructionProof {
         SeedDestructionProof::for_test(
-            vec!["/private/var/tmp/mars-vm/run-1/seed.img".to_owned()],
+            incarnation_id,
+            SAMPLE_SHRED_ROOT,
+            vec![format!("{SAMPLE_SHRED_ROOT}/seed.img")],
             1,
+            true,
+        )
+    }
+
+    fn helper_loss_proof(incarnation_id: &str) -> SeedDestructionProof {
+        SeedDestructionProof::for_test(
+            incarnation_id,
+            SAMPLE_SHRED_ROOT,
+            vec![format!("{SAMPLE_SHRED_ROOT}/seed.img")],
+            0,
+            false,
         )
     }
 
@@ -705,6 +796,7 @@ mod tests {
         let mut machine = DarwinVmSessionMachine::new(
             "inc-session-1".to_owned(),
             "c".repeat(SHA256_HEX_LEN),
+            SAMPLE_SHRED_ROOT.to_owned(),
             DarwinVmFreezePolicy {
                 max_freeze_duration_secs: 60,
                 max_freeze_transition_secs: 15,
@@ -753,17 +845,47 @@ mod tests {
             .is_err());
         // Out-of-order barriers fail closed.
         assert!(machine.record_helper_reaped(4242).is_err());
-        assert!(machine.record_seed_destroyed(sample_proof()).is_err());
+        assert!(machine
+            .record_seed_destroyed(sample_proof("inc-session-1"))
+            .is_err());
         assert!(machine.seal_teardown_receipt(305).is_err());
 
         // Matching helper outcome + strict ordered barriers succeed.
         let freeze_ev = stopped_event("freeze_deadline_exceeded", "freeze_abandoned");
-        machine.record_vm_stopped(Some(&freeze_ev), 125)?;
+        assert_eq!(
+            machine.record_vm_stopped(Some(&freeze_ev), 125)?,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
         assert!(machine.seal_teardown_receipt(305).is_err());
         machine.record_helper_reaped(4242)?;
         assert!(machine.seal_teardown_receipt(305).is_err());
-        machine.record_seed_destroyed(sample_proof())?;
+        // Proof bound to a different incarnation or shred_root fails closed.
+        assert!(machine
+            .record_seed_destroyed(sample_proof("inc-other-session"))
+            .is_err());
+        assert!(machine
+            .record_seed_destroyed(SeedDestructionProof::for_test(
+                "inc-session-1",
+                "/private/var/tmp/mars-vm/other-run",
+                vec!["/private/var/tmp/mars-vm/other-run/seed.img".to_owned()],
+                1,
+                true,
+            ))
+            .is_err());
+        // Helper-loss fallback proof is rejected when helper was not HelperLost.
+        assert!(machine
+            .record_seed_destroyed(helper_loss_proof("inc-session-1"))
+            .is_err());
+        machine.record_seed_destroyed(sample_proof("inc-session-1"))?;
         let receipt = machine.seal_teardown_receipt(305)?;
+        assert_eq!(
+            receipt.requested_teardown_class,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
+        assert_eq!(
+            receipt.observed_helper_class,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
         assert_eq!(
             receipt.teardown_class,
             DarwinVmTeardownClass::FreezeAbandoned
@@ -781,10 +903,12 @@ mod tests {
         assert!(machine.seal_teardown_receipt(999).is_err());
         assert_eq!(machine.teardown_receipt().unwrap().sealed_at_unix_secs, 305);
 
-        // Transition timeout on hung Freezing escalates to FreezeAbandoned.
+        // Transition timeout on hung Freezing escalates to FreezeAbandoned AND reconciles
+        // cleanly when the host sends SIGTERM (helper reports operator_cancellation/143).
         let mut hung_freeze = DarwinVmSessionMachine::new(
             "inc-hung-freeze".to_owned(),
             "c".repeat(SHA256_HEX_LEN),
+            SAMPLE_SHRED_ROOT.to_owned(),
             DarwinVmFreezePolicy {
                 max_freeze_duration_secs: 60,
                 max_freeze_transition_secs: 10,
@@ -795,11 +919,75 @@ mod tests {
         hung_freeze.mark_running()?;
         hung_freeze.request_freeze("3".repeat(64), 100)?;
         assert!(hung_freeze.enforce_freeze_deadline(110)?);
+        let sigterm_ev = stopped_event("sigterm", "operator_cancellation");
         assert_eq!(
-            *hung_freeze.state(),
+            hung_freeze.record_vm_stopped(Some(&sigterm_ev), 143)?,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
+        hung_freeze.record_helper_reaped(5001)?;
+        hung_freeze.record_seed_destroyed(sample_proof("inc-hung-freeze"))?;
+        let hung_receipt = hung_freeze.seal_teardown_receipt(115)?;
+        assert_eq!(
+            hung_receipt.requested_teardown_class,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
+        assert_eq!(
+            hung_receipt.observed_helper_class,
+            DarwinVmTeardownClass::OperatorCancellation
+        );
+        assert_eq!(
+            hung_receipt.teardown_class,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
+
+        // Watchdog _exit (no stopped event -> HelperLost) during OperatorCancellation escalates
+        // cleanly to HelperLost and accepts host-only lstat seed destruction proof.
+        let mut watchdog_cancel = DarwinVmSessionMachine::new(
+            "inc-watchdog".to_owned(),
+            "c".repeat(SHA256_HEX_LEN),
+            SAMPLE_SHRED_ROOT.to_owned(),
+            DarwinVmFreezePolicy::default(),
+        )?;
+        watchdog_cancel.mark_booting()?;
+        watchdog_cancel.mark_running()?;
+        watchdog_cancel.begin_teardown(DarwinVmTeardownClass::OperatorCancellation)?;
+        assert_eq!(
+            watchdog_cancel.record_vm_stopped(None, 143)?,
+            DarwinVmTeardownClass::HelperLost
+        );
+        assert_eq!(
+            *watchdog_cancel.state(),
             DarwinVmSessionState::TearingDown {
-                class: DarwinVmTeardownClass::FreezeAbandoned
+                class: DarwinVmTeardownClass::HelperLost
             }
+        );
+        watchdog_cancel.record_helper_reaped(5002)?;
+        watchdog_cancel.record_seed_destroyed(helper_loss_proof("inc-watchdog"))?;
+        let wd_receipt = watchdog_cancel.seal_teardown_receipt(120)?;
+        assert_eq!(
+            wd_receipt.requested_teardown_class,
+            DarwinVmTeardownClass::OperatorCancellation
+        );
+        assert_eq!(
+            wd_receipt.observed_helper_class,
+            DarwinVmTeardownClass::HelperLost
+        );
+        assert_eq!(wd_receipt.teardown_class, DarwinVmTeardownClass::HelperLost);
+
+        // GuestCrash racing with OperatorCancellation escalates to GuestCrash.
+        let mut crash_race = DarwinVmSessionMachine::new(
+            "inc-crash-race".to_owned(),
+            "c".repeat(SHA256_HEX_LEN),
+            SAMPLE_SHRED_ROOT.to_owned(),
+            DarwinVmFreezePolicy::default(),
+        )?;
+        crash_race.mark_booting()?;
+        crash_race.mark_running()?;
+        crash_race.begin_teardown(DarwinVmTeardownClass::OperatorCancellation)?;
+        let crash_ev = stopped_event("vm stopped with error", "guest_crash");
+        assert_eq!(
+            crash_race.record_vm_stopped(Some(&crash_ev), 1)?,
+            DarwinVmTeardownClass::GuestCrash
         );
         Ok(())
     }
