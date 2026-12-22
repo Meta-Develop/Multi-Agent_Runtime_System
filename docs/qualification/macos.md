@@ -1010,9 +1010,9 @@ State as of 2026-12-22:
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
-| Embedded Darwin VM Phase 5v-a through 5v-d contracts (reproducible `mkfs.ext4` + `debugfs` image derivation with guest `nftables` firewall and systemd units, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, versioned `AF_VSOCK` protocol + guest cgroup v2 limits, ephemeral seed disk materialization & destruction proof, six-class teardown + protected freeze/thaw state machine, `Helper.swift` `0.5.0` `--boot-config` + `seed_disk` + `SIGUSR1`/`SIGUSR2` freeze/thaw + `SIGPIPE`-safe scoped shredding) | Implemented in 5v-a through 5v-d; portable Rust tests, cross-language Python/Rust signature verification, reproducible ext4 tests, and physical Apple Silicon Swift helper ad-hoc compile/preflight/`--validate-config` tests pass; Phase 5v-e production Developer ID signing, notarization, and live signed guest VM qualification remain open |
+| Embedded Darwin VM Phase 5v-a through 5v-d host contracts, image firewall wiring, and Swift helper (`0.4.0`) | Host-side Rust contracts implemented (reproducible `mkfs.ext4` + `debugfs` image derivation with `nftables` + `/etc/mars/firewall.nft` + `/etc/mars/firewall-policy.json` + hardened `mars-guest-firewall.service`/`mars-guest-preflight.service`, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, host-side `AF_VSOCK` frame codec/session tracker, 4 KiB sector-aligned ephemeral seed disk builder & destruction proof, six-class teardown + bounded freeze/thaw state machine, `Helper.swift` `seed_disk` + `max_freeze_secs` + transitional-state-safe stop + `SIGUSR1`/`SIGUSR2` pause/resume + `SIGPIPE`-safe scoped shredding). Still open: live guest `AF_VSOCK` agent daemon, guest seed-disk reader & dynamic `apple_nat` nftables loader, guest-side `GuestCgroupLimits` enforcement, host-side `AF_VSOCK` socket bridge in `Helper.swift`, and Phase 5v-e production Developer ID signing/notarization and signed physical Mac live VM qualification |
 | VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open (Phase 5v-e live signed guest VM qualification and offline production release policy activation required) |
+| Linux guest containment on a Mac (arm64 or x86_64) | Open (guest `AF_VSOCK` agent + seed reader + cgroup/firewall runtime enforcement, host vsock bridge, and Phase 5v-e live signed guest VM qualification + offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
 
@@ -1052,11 +1052,13 @@ State as of 2026-12-22:
 - GitHub-hosted `macos-latest` (arm64) runners do not support nested
   virtualization, so CI validates portable Rust compilation, signature/policy
   fixtures, offline doctor contracts, and `Helper.swift` compilation/no-boot
-  preflight only. Phases 5v-b through 5v-d implement the portable runtime,
-  `AF_VSOCK` control protocol, ephemeral seed/firewall contracts, six-class
-  teardown, protected freeze/thaw state machine, and `Helper.swift` `0.5.0`
-  lifecycle plumbing; live signed guest VM boot and production release
-  activation remain gated on physical Mac qualification in Phase 5v-e.
+  preflight only. Phases 5v-b through 5v-d implement the host-side Rust
+  `AF_VSOCK` framing/session contracts, 4 KiB sector-aligned seed/firewall
+  contracts, six-class teardown + freeze/thaw state machine, `image.nix`
+  default-deny `nftables`/preflight systemd units, and `Helper.swift` (`0.4.0`)
+  lifecycle/pause/stop controls; the guest `AF_VSOCK` daemon, guest seed-disk
+  reader/cgroup executor, host vsock socket bridge, live signed guest VM boot,
+  and production release activation remain open for Phase 5v-e.
 
 On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
 no live MARS containment run on it is recorded here. Distribution restrictions

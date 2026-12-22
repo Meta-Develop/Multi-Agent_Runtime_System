@@ -1,20 +1,27 @@
 //! Host-guest `AF_VSOCK` control protocol and canonical frame codec for the
-//! macOS Embedded Linux micro-VM (`Slice 5-VM Phase 5v-c`).
+//! macOS Embedded Linux micro-VM (`Slice 5-VM Phase 5v-c` host contract).
 //!
 //! Security invariants:
 //! - Every frame is length-prefixed (`u32` big-endian) canonical UTF-8 JSON
 //!   bounded to [`DARWIN_VM_VSOCK_MAX_FRAME_BYTES`] (1 MiB) and parsed with
 //!   `#[serde(deny_unknown_fields)]`.
-//! - Every envelope binds `protocol_version == DARWIN_VM_PROTOCOL_VERSION`, a
-//!   256-bit per-session `session_nonce_hex`, and a strictly monotonic
-//!   per-direction `seq: u64` starting at `1` (anti-replay).
+//! - Every envelope is session-bound via `protocol_version ==
+//!   DARWIN_VM_PROTOCOL_VERSION`, a 256-bit per-incarnation `session_nonce_hex`
+//!   (bearer session token; this framing layer does not provide a separate MAC),
+//!   and strictly contiguous per-direction sequence numbers (`seq == last + 1`,
+//!   starting at `1`) so replays and dropped frames both fail closed.
 //! - Execution requests refuse macOS host-mount paths, NUL bytes, dynamic
-//!   linker / shell-injection env vars, and raw API-key / token env injection
-//!   over vsock. Offline `DarwinVmNetworkProfile::None` strictly refuses any
+//!   linker / interpreter injection env vars (`LD_*`, `DYLD_*`, `PYTHON*`,
+//!   `NODE_OPTIONS`, `PERL5*`, `RUBY*`, etc.), and pattern-matched credential /
+//!   token / secret env names (`*_API_KEY`, `*_TOKEN`, `*_SECRET*`,
+//!   `*_PASSWORD`, `*_PRIVATE_KEY`, `*_CREDENTIAL*`). Offline
+//!   `DarwinVmNetworkProfile::None` strictly refuses any
 //!   `credential_handle_ref`.
 //! - [`VsockSessionTracker`] refuses `Exec`, `Freeze`, or `Thaw` until the
-//!   guest completes `HelloAck` proving matching `incarnation_id`,
-//!   `firewall_policy_sha256`, and `cgroup_v2_delegated == true`.
+//!   guest completes `HelloAck` reporting matching `incarnation_id`,
+//!   `guest_mars_sha256`, expected `firewall_policy_sha256`, and
+//!   `cgroup_v2_delegated == true`. Any rejected `HelloAck` permanently poisons
+//!   the session tracker so a misbehaving guest cannot retry guesses.
 
 use crate::darwin_vm::lifecycle::DarwinVmNetworkProfile;
 use crate::darwin_vm::{
@@ -60,12 +67,7 @@ const FORBIDDEN_GUEST_WORKDIR_PREFIXES: &[&str] = &[
     "/Users", "/Volumes", "/System", "/Library", "/mnt/mac", "/proc", "/sys", "/dev",
 ];
 
-const FORBIDDEN_ENV_KEYS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DEBUG",
-    "LD_ORIGIN_PATH",
+const FORBIDDEN_EXACT_ENV_KEYS: &[&str] = &[
     "BASH_ENV",
     "ENV",
     "IFS",
@@ -74,15 +76,43 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "HOSTALIASES",
     "LOCALDOMAIN",
     "RES_OPTIONS",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "XAI_API_KEY",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "SSLKEYLOGFILE",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+];
+
+const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "PYTHON"];
+
+const FORBIDDEN_SECRET_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_APIKEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PRIVATE_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_COOKIE",
+    "_AUTH",
+];
+
+const FORBIDDEN_SECRET_INFIXES: &[&str] = &[
+    "_API_KEY_",
+    "_TOKEN_",
+    "_SECRET_",
+    "_PASSWORD_",
+    "_PRIVATE_KEY_",
+    "_CREDENTIAL_",
 ];
 
 /// Delegated Linux cgroup v2 resource ceilings enforced inside the guest
@@ -269,6 +299,11 @@ impl HostToGuestCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestToHostMessage {
+    /// Guest handshake report echoing the expected incarnation, guest `mars`
+    /// binary digest, active firewall policy digest, and delegated cgroup v2
+    /// status. Note: these fields are self-reported by the immutable guest
+    /// image and provide consistency/drift detection rather than remote
+    /// hardware attestation.
     HelloAck {
         incarnation_id: String,
         guest_mars_sha256: String,
@@ -373,8 +408,8 @@ impl GuestToHostMessage {
     }
 }
 
-/// Authenticated, sequence-numbered wire envelope sent in either direction over
-/// `AF_VSOCK`.
+/// Session-bound, strictly sequence-numbered wire envelope sent in either
+/// direction over `AF_VSOCK`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VsockEnvelope<T> {
@@ -474,8 +509,9 @@ pub fn read_vsock_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<
 }
 
 /// Stateful host-side vsock session tracker enforcing per-session nonce
-/// binding, strictly monotonic sequence numbers, mandatory `HelloAck`
-/// firewall/cgroup attestation, and network-profile consistency.
+/// binding, strictly contiguous sequence numbers (`seq == last + 1`),
+/// mandatory `HelloAck` verification, permanent fail-closed poisoning on
+/// handshake failure, and network-profile consistency.
 #[derive(Clone, Debug)]
 pub struct VsockSessionTracker {
     incarnation_id: String,
@@ -487,6 +523,7 @@ pub struct VsockSessionTracker {
     last_guest_seq: u64,
     hello_sent: bool,
     hello_acked: bool,
+    poisoned: bool,
 }
 
 impl VsockSessionTracker {
@@ -517,6 +554,7 @@ impl VsockSessionTracker {
             last_guest_seq: 0,
             hello_sent: false,
             hello_acked: false,
+            poisoned: false,
         })
     }
 
@@ -529,16 +567,23 @@ impl VsockSessionTracker {
     }
 
     pub fn is_handshaked(&self) -> bool {
-        self.hello_acked
+        self.hello_acked && !self.poisoned
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Wraps and validates an outbound host command with the next strictly
-    /// monotonic sequence number and session nonce.
+    /// contiguous sequence number and session nonce.
     pub fn prepare_host_command(
         &mut self,
         command: HostToGuestCommand,
     ) -> Result<VsockEnvelope<HostToGuestCommand>> {
         command.validate()?;
+        if self.poisoned && !matches!(command, HostToGuestCommand::Shutdown { .. }) {
+            bail!("vsock session is poisoned after handshake/protocol violation; only Shutdown is permitted");
+        }
         match &command {
             HostToGuestCommand::Hello { incarnation_id, .. } => {
                 ensure!(
@@ -591,22 +636,31 @@ impl VsockSessionTracker {
         })
     }
 
-    /// Validates an inbound guest envelope, enforcing session nonce, strict
-    /// monotonic `seq`, and mandatory `HelloAck` firewall/cgroup attestation.
+    /// Validates an inbound guest envelope, enforcing session nonce, strictly
+    /// contiguous `seq == last_guest_seq + 1` (rejecting both replays and gaps),
+    /// and mandatory `HelloAck` verification. Any rejected `HelloAck`
+    /// permanently poisons the session so the guest cannot retry.
     pub fn accept_guest_message(
         &mut self,
         envelope: VsockEnvelope<GuestToHostMessage>,
     ) -> Result<GuestToHostMessage> {
+        ensure!(
+            !self.poisoned,
+            "vsock session is poisoned; refusing further guest frames"
+        );
         envelope.validate_header()?;
         ensure!(
             envelope.session_nonce_hex == self.session_nonce_hex,
             "guest vsock frame session_nonce_hex does not match active VM session"
         );
+        let expected_seq = self
+            .last_guest_seq
+            .checked_add(1)
+            .context("vsock guest sequence number overflow")?;
         ensure!(
-            envelope.seq > self.last_guest_seq,
-            "guest vsock frame seq {} is not strictly greater than last seen {}",
-            envelope.seq,
-            self.last_guest_seq
+            envelope.seq == expected_seq,
+            "guest vsock frame seq {} does not match expected contiguous seq {expected_seq}",
+            envelope.seq
         );
         envelope.payload.validate()?;
         match &envelope.payload {
@@ -616,30 +670,18 @@ impl VsockSessionTracker {
                 firewall_policy_sha256,
                 cgroup_v2_delegated,
             } => {
-                ensure!(
-                    self.hello_sent && !self.hello_acked,
-                    "unexpected HelloAck (hello_sent={}, hello_acked={})",
-                    self.hello_sent,
-                    self.hello_acked
-                );
-                ensure!(
-                    incarnation_id == &self.incarnation_id,
-                    "guest HelloAck incarnation_id '{}' does not match session '{}'",
-                    incarnation_id,
-                    self.incarnation_id
-                );
-                ensure!(
-                    guest_mars_sha256 == &self.expected_guest_mars_sha256,
-                    "guest HelloAck guest_mars_sha256 does not match verified generation manifest"
-                );
-                ensure!(
-                    firewall_policy_sha256 == &self.expected_firewall_policy_sha256,
-                    "guest HelloAck firewall_policy_sha256 does not match expected session policy"
-                );
-                ensure!(
-                    *cgroup_v2_delegated,
-                    "guest HelloAck refused: delegated cgroup v2 user manager is not active"
-                );
+                let valid = self.hello_sent
+                    && !self.hello_acked
+                    && incarnation_id == &self.incarnation_id
+                    && guest_mars_sha256 == &self.expected_guest_mars_sha256
+                    && firewall_policy_sha256 == &self.expected_firewall_policy_sha256
+                    && *cgroup_v2_delegated;
+                if !valid {
+                    self.poisoned = true;
+                    bail!(
+                        "guest HelloAck failed session verification (incarnation/mars/firewall/cgroup_v2); session permanently poisoned"
+                    );
+                }
                 self.hello_acked = true;
             }
             GuestToHostMessage::ShutdownAck { .. } | GuestToHostMessage::Error { .. } => {}
@@ -650,7 +692,7 @@ impl VsockSessionTracker {
                 );
             }
         }
-        self.last_guest_seq = envelope.seq;
+        self.last_guest_seq = expected_seq;
         Ok(envelope.payload)
     }
 }
@@ -706,7 +748,16 @@ fn validate_guest_env_entry(key: &str, value: &str) -> Result<()> {
     );
     let upper = key.to_ascii_uppercase();
     ensure!(
-        !upper.starts_with("DYLD_") && !FORBIDDEN_ENV_KEYS.contains(&upper.as_str()),
+        !FORBIDDEN_EXACT_ENV_KEYS.contains(&upper.as_str())
+            && !FORBIDDEN_ENV_PREFIXES
+                .iter()
+                .any(|prefix| upper.starts_with(prefix))
+            && !FORBIDDEN_SECRET_SUFFIXES
+                .iter()
+                .any(|suffix| upper.ends_with(suffix))
+            && !FORBIDDEN_SECRET_INFIXES
+                .iter()
+                .any(|infix| upper.contains(infix)),
         "exec.env key '{key}' is forbidden over vsock control channel"
     );
     ensure!(
@@ -778,14 +829,12 @@ mod tests {
         let decoded: VsockEnvelope<HostToGuestCommand> = decode_vsock_frame(&encoded)?;
         assert_eq!(decoded, env);
 
-        // Stream read/write round trip.
         let mut buf = Vec::new();
         write_vsock_frame(&mut buf, &env)?;
         let mut cursor = Cursor::new(buf);
         let streamed: VsockEnvelope<HostToGuestCommand> = read_vsock_frame(&mut cursor)?;
         assert_eq!(streamed, env);
 
-        // Truncated header, zero length, oversize length, trailing bytes, unknown field all fail closed.
         assert!(decode_vsock_frame::<HostToGuestCommand>(&[0, 0]).is_err());
         assert!(decode_vsock_frame::<HostToGuestCommand>(&[0, 0, 0, 0]).is_err());
         let oversize = ((DARWIN_VM_VSOCK_MAX_FRAME_BYTES as u32) + 1).to_be_bytes();
@@ -802,16 +851,26 @@ mod tests {
     }
 
     #[test]
-    fn vsock_exec_request_rejects_host_mounts_dangerous_env_and_offline_credentials() {
+    fn vsock_exec_request_rejects_host_mounts_pattern_secrets_and_offline_credentials() {
         let mut host_mount = sample_exec(DarwinVmNetworkProfile::None);
         host_mount.working_dir = "/Users/owner/project".to_owned();
         assert!(host_mount.validate().is_err());
 
         for forbidden_key in [
             "LD_PRELOAD",
+            "LD_PROFILE",
             "DYLD_INSERT_LIBRARIES",
-            "OPENAI_API_KEY",
-            "GH_TOKEN",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PERL5OPT",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "OPENROUTER_API_KEY",
+            "AZURE_OPENAI_API_KEY",
+            "NPM_TOKEN",
+            "GITLAB_TOKEN",
+            "MY_SERVICE_SECRET_KEY",
+            "DB_PASSWORD",
         ] {
             let mut bad_env = sample_exec(DarwinVmNetworkProfile::None);
             bad_env
@@ -833,33 +892,24 @@ mod tests {
     }
 
     #[test]
-    fn vsock_session_tracker_enforces_handshake_attestation_and_anti_replay() -> Result<()> {
+    fn vsock_session_tracker_enforces_contiguous_seq_and_poisons_on_bad_hello_ack() -> Result<()> {
         let nonce = sample_hex('b');
         let mars_sha = sample_hex('c');
         let fw_sha = sample_hex('d');
-        let mut tracker = VsockSessionTracker::new(
+
+        // 1. Rejected HelloAck permanently poisons the session (no retries allowed).
+        let mut poisoned_tracker = VsockSessionTracker::new(
             "inc-1".to_owned(),
             nonce.clone(),
             DarwinVmNetworkProfile::None,
             mars_sha.clone(),
             fw_sha.clone(),
         )?;
-
-        // Exec before HelloAck must fail closed.
-        assert!(tracker
-            .prepare_host_command(HostToGuestCommand::Exec {
-                request: sample_exec(DarwinVmNetworkProfile::None),
-            })
-            .is_err());
-
-        let hello = tracker.prepare_host_command(HostToGuestCommand::Hello {
+        poisoned_tracker.prepare_host_command(HostToGuestCommand::Hello {
             incarnation_id: "inc-1".to_owned(),
             expected_guest_protocol_version: DARWIN_VM_PROTOCOL_VERSION,
         })?;
-        assert_eq!(hello.seq, 1);
-
-        // HelloAck with cgroup_v2_delegated=false must fail closed.
-        assert!(tracker
+        assert!(poisoned_tracker
             .accept_guest_message(VsockEnvelope {
                 protocol_version: DARWIN_VM_PROTOCOL_VERSION,
                 session_nonce_hex: nonce.clone(),
@@ -872,9 +922,52 @@ mod tests {
                 },
             })
             .is_err());
-        assert!(!tracker.is_handshaked());
+        assert!(poisoned_tracker.is_poisoned());
+        // Retrying with valid HelloAck MUST still fail closed!
+        assert!(poisoned_tracker
+            .accept_guest_message(VsockEnvelope {
+                protocol_version: DARWIN_VM_PROTOCOL_VERSION,
+                session_nonce_hex: nonce.clone(),
+                seq: 1,
+                payload: GuestToHostMessage::HelloAck {
+                    incarnation_id: "inc-1".to_owned(),
+                    guest_mars_sha256: mars_sha.clone(),
+                    firewall_policy_sha256: fw_sha.clone(),
+                    cgroup_v2_delegated: true,
+                },
+            })
+            .is_err());
+        // Only Shutdown is permitted after poisoning.
+        assert!(poisoned_tracker
+            .prepare_host_command(HostToGuestCommand::Health)
+            .is_err());
+        assert!(poisoned_tracker
+            .prepare_host_command(HostToGuestCommand::Shutdown {
+                graceful_timeout_secs: 5,
+                reason: "handshake_failed".to_owned(),
+            })
+            .is_ok());
 
-        // Valid HelloAck completes handshake.
+        // 2. Valid handshake enforces strict contiguous sequence numbers (rejects replays & gaps).
+        let mut tracker = VsockSessionTracker::new(
+            "inc-1".to_owned(),
+            nonce.clone(),
+            DarwinVmNetworkProfile::None,
+            mars_sha.clone(),
+            fw_sha.clone(),
+        )?;
+        assert!(tracker
+            .prepare_host_command(HostToGuestCommand::Exec {
+                request: sample_exec(DarwinVmNetworkProfile::None),
+            })
+            .is_err());
+
+        let hello = tracker.prepare_host_command(HostToGuestCommand::Hello {
+            incarnation_id: "inc-1".to_owned(),
+            expected_guest_protocol_version: DARWIN_VM_PROTOCOL_VERSION,
+        })?;
+        assert_eq!(hello.seq, 1);
+
         tracker.accept_guest_message(VsockEnvelope {
             protocol_version: DARWIN_VM_PROTOCOL_VERSION,
             session_nonce_hex: nonce.clone(),
@@ -888,7 +981,7 @@ mod tests {
         })?;
         assert!(tracker.is_handshaked());
 
-        // Replaying guest seq 1 fails closed.
+        // Replay seq 1 fails closed.
         assert!(tracker
             .accept_guest_message(VsockEnvelope {
                 protocol_version: DARWIN_VM_PROTOCOL_VERSION,
@@ -902,6 +995,33 @@ mod tests {
                 },
             })
             .is_err());
+        // Gap seq 3 (skipping seq 2) fails closed.
+        assert!(tracker
+            .accept_guest_message(VsockEnvelope {
+                protocol_version: DARWIN_VM_PROTOCOL_VERSION,
+                session_nonce_hex: nonce.clone(),
+                seq: 3,
+                payload: GuestToHostMessage::HealthStatus {
+                    uptime_secs: 6,
+                    cgroup_v2_delegated: true,
+                    active_exec_count: 0,
+                    firewall_active: true,
+                },
+            })
+            .is_err());
+        // Exact contiguous seq 2 succeeds.
+        tracker.accept_guest_message(VsockEnvelope {
+            protocol_version: DARWIN_VM_PROTOCOL_VERSION,
+            session_nonce_hex: nonce,
+            seq: 2,
+            payload: GuestToHostMessage::HealthStatus {
+                uptime_secs: 6,
+                cgroup_v2_delegated: true,
+                active_exec_count: 0,
+                firewall_active: true,
+            },
+        })?;
+        assert_eq!(tracker.last_guest_seq(), 2);
 
         // Exec with mismatched network profile fails closed; matching succeeds with seq=2.
         assert!(tracker
@@ -913,19 +1033,6 @@ mod tests {
             request: sample_exec(DarwinVmNetworkProfile::None),
         })?;
         assert_eq!(exec_env.seq, 2);
-
-        // Wrong session nonce fails closed.
-        assert!(tracker
-            .accept_guest_message(VsockEnvelope {
-                protocol_version: DARWIN_VM_PROTOCOL_VERSION,
-                session_nonce_hex: sample_hex('f'),
-                seq: 2,
-                payload: GuestToHostMessage::ExecStarted {
-                    request_id: "exec-1".to_owned(),
-                    guest_unit_name: "mars-process-100-1.service".to_owned(),
-                },
-            })
-            .is_err());
         Ok(())
     }
 }

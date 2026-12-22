@@ -26,7 +26,7 @@ import Virtualization
 //   parent and file descriptors across attachment/validation, and post-attach
 //   fstatat/F_GETPATH revalidation under root-owned or owner-private directories.
 
-private let helperVersion = "0.5.0"
+private let helperVersion = "0.4.0"
 private let minMacOsVersion = "12.0"
 private let maxRootfsBytes: UInt64 = 5 * 1024 * 1024 * 1024
 private let maxSeedDiskBytes: UInt64 = 1024 * 1024
@@ -1136,10 +1136,13 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     var exitCode: Int32 = 0
     var finished = false
     var stopRequested = false
+    var vmStopIssued = false
+    var pendingThawRequested = false
     var pendingStopCode: Int32? = nil
     var pendingStopReason: String? = nil
     var pendingTeardownClass: String? = nil
     var stopFallbackTimer: DispatchSourceTimer? = nil
+    var stopRetryTimer: DispatchSourceTimer? = nil
     var runtimeDeadlineTimer: DispatchSourceTimer? = nil
     var freezeDeadlineTimer: DispatchSourceTimer? = nil
     var hardExitWatchdog: DispatchSourceTimer? = nil
@@ -1160,6 +1163,8 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         exitCode = code
         stopFallbackTimer?.cancel()
         stopFallbackTimer = nil
+        stopRetryTimer?.cancel()
+        stopRetryTimer = nil
         runtimeDeadlineTimer?.cancel()
         runtimeDeadlineTimer = nil
         freezeDeadlineTimer?.cancel()
@@ -1213,11 +1218,12 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     }
 
     func armHardExitWatchdog(code: Int32, delaySecs: Int) {
+        hardExitWatchdog?.cancel()
         let wd = DispatchSource.makeTimerSource(queue: supervisionQueue)
         wd.schedule(deadline: .now() + .seconds(delaySecs))
         wd.setEventHandler {
-            // Destructive vm.stop completion handler hung past deadline; shred
-            // ephemeral files and terminate unconditionally without blocking.
+            // Destructive vm.stop hung past bounded deadline; shred ephemeral
+            // files and exit unconditionally without blocking.
             _ = shredEphemeralFiles(
                 shredPaths,
                 shredRoot: shredRoot,
@@ -1230,10 +1236,115 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         wd.resume()
     }
 
+    func scheduleStopRetryOnQueue() {
+        if finished || stopRetryTimer != nil { return }
+        let retry = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
+        retry.schedule(deadline: .now() + .milliseconds(50))
+        retry.setEventHandler {
+            stopRetryTimer?.cancel()
+            stopRetryTimer = nil
+            advanceStopOnQueue()
+        }
+        stopRetryTimer = retry
+        retry.resume()
+    }
+
+    func issueDestructiveStopOnQueue(reason: String, code: Int32, teardownClass: String) {
+        if finished { return }
+        if vm.state == .stopped || vm.state == .error {
+            finishOnce(code: code, reason: reason, teardownClass: teardownClass)
+            return
+        }
+        guard vm.canStop else {
+            // VM is in a transitional state (.pausing/.resuming/.stopping); wait and re-check
+            // rather than shredding ephemeral seed files while the VM is still alive.
+            scheduleStopRetryOnQueue()
+            return
+        }
+        if vmStopIssued { return }
+        vmStopIssued = true
+        vm.stop { stopErr in
+            vmStopIssued = false
+            if finished { return }
+            if let stopErr {
+                if vm.state == .stopped || vm.state == .error {
+                    finishOnce(
+                        code: 1,
+                        reason: "\(reason); destructive stop error: \(stopErr)",
+                        teardownClass: teardownClass
+                    )
+                } else {
+                    // Never shred ephemeral files while VM has not actually stopped; retry until
+                    // stopped or hardExitWatchdog expires.
+                    scheduleStopRetryOnQueue()
+                }
+            } else {
+                finishOnce(
+                    code: code,
+                    reason: "\(reason); destructive stop completed",
+                    teardownClass: teardownClass
+                )
+            }
+        }
+    }
+
+    func advanceStopOnQueue() {
+        guard !finished, stopRequested else { return }
+        let reason = pendingStopReason ?? "stop"
+        let code = pendingStopCode ?? 1
+        let teardownClass = pendingTeardownClass ?? "operator_cancellation"
+
+        switch vm.state {
+        case .stopped, .error:
+            finishOnce(code: code, reason: reason, teardownClass: teardownClass)
+        case .pausing, .resuming, .stopping, .starting:
+            // Transitional VZ state: never shred seed files early; poll until state settles.
+            scheduleStopRetryOnQueue()
+        case .paused:
+            // Paused VMs cannot process ACPI power requests; invoke destructive stop directly.
+            stopFallbackTimer?.cancel()
+            stopFallbackTimer = nil
+            issueDestructiveStopOnQueue(reason: reason, code: code, teardownClass: teardownClass)
+        case .running:
+            if stopFallbackTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
+                timer.schedule(deadline: .now() + .seconds(Int(rawGrace)))
+                timer.setEventHandler {
+                    stopFallbackTimer?.cancel()
+                    stopFallbackTimer = nil
+                    issueDestructiveStopOnQueue(reason: reason, code: code, teardownClass: teardownClass)
+                }
+                stopFallbackTimer = timer
+                timer.resume()
+
+                if vm.canRequestStop {
+                    do {
+                        try vm.requestStop()
+                    } catch {
+                        timer.cancel()
+                        stopFallbackTimer = nil
+                        armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
+                        issueDestructiveStopOnQueue(reason: reason, code: code, teardownClass: teardownClass)
+                    }
+                } else {
+                    timer.cancel()
+                    stopFallbackTimer = nil
+                    armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
+                    issueDestructiveStopOnQueue(reason: reason, code: code, teardownClass: teardownClass)
+                }
+            }
+        default:
+            // Covers newer transitional states (e.g. .saving/.restoring on macOS 14+) without
+            // assuming the VM has stopped or shredding ephemeral seed files early.
+            scheduleStopRetryOnQueue()
+        }
+    }
+
     func initiateStop(reason: String, code: Int32, teardownClass: String) {
         vzLifecycleQueue.async {
             if finished || stopRequested { return }
             stopRequested = true
+            pendingThawRequested = false
             pendingStopCode = code
             pendingStopReason = reason
             pendingTeardownClass = teardownClass
@@ -1250,84 +1361,52 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             )
             try? writeJSON(ev)
 
-            if vm.state != .running && vm.state != .starting && vm.state != .paused && vm.state != .pausing {
-                finishOnce(code: code, reason: reason, teardownClass: teardownClass)
-                return
-            }
-
             armHardExitWatchdog(
                 code: code,
                 delaySecs: Int(rawGrace) + destructiveStopWatchdogMarginSecs
             )
+            advanceStopOnQueue()
+        }
+    }
 
-            // Paused VMs cannot process ACPI graceful stop requests; invoke destructive stop directly.
-            if vm.state == .paused || vm.state == .pausing {
-                hardExitWatchdog?.cancel()
-                armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
-                vm.stop { stopErr in
-                    if let stopErr {
-                        finishOnce(
-                            code: 1,
-                            reason: "\(reason); destructive stop error: \(stopErr)",
-                            teardownClass: teardownClass
-                        )
-                    } else {
-                        finishOnce(
-                            code: code,
-                            reason: "\(reason); destructive stop completed",
-                            teardownClass: teardownClass
-                        )
-                    }
-                }
+    func initiateThawOnQueue() {
+        if finished || stopRequested { return }
+        if vm.state == .pausing {
+            // Remember thaw request arriving mid-pause rather than dropping it silently.
+            pendingThawRequested = true
+            return
+        }
+        guard vm.state == .paused, vm.canResume else { return }
+        pendingThawRequested = false
+        // Keep freezeDeadlineTimer armed until vm.resume succeeds so a hung resume
+        // still escalates cleanly to freeze_abandoned.
+        vm.resume { result in
+            if finished { return }
+            if stopRequested {
+                advanceStopOnQueue()
                 return
             }
-
-            let timer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
-            timer.schedule(deadline: .now() + .seconds(Int(rawGrace)))
-            timer.setEventHandler {
-                if finished { return }
-                vm.stop { stopErr in
-                    if let stopErr {
-                        finishOnce(
-                            code: 1,
-                            reason: "\(reason); destructive stop error: \(stopErr)",
-                            teardownClass: teardownClass
-                        )
-                    } else {
-                        finishOnce(
-                            code: code,
-                            reason: "\(reason); destructive stop completed",
-                            teardownClass: teardownClass
-                        )
-                    }
-                }
-            }
-            stopFallbackTimer = timer
-            timer.resume()
-
-            do {
-                try vm.requestStop()
-            } catch {
-                // Guest cannot handle graceful ACPI/power request; immediately invoke destructive stop.
-                timer.cancel()
-                stopFallbackTimer = nil
-                hardExitWatchdog?.cancel()
-                armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
-                vm.stop { stopErr in
-                    if let stopErr {
-                        finishOnce(
-                            code: 1,
-                            reason: "\(reason); destructive stop error: \(stopErr)",
-                            teardownClass: teardownClass
-                        )
-                    } else {
-                        finishOnce(
-                            code: code,
-                            reason: "\(reason); destructive stop completed",
-                            teardownClass: teardownClass
-                        )
-                    }
-                }
+            switch result {
+            case .success:
+                freezeDeadlineTimer?.cancel()
+                freezeDeadlineTimer = nil
+                let ev = LifecycleEvent(
+                    schema_version: 1,
+                    event: "thawed",
+                    architecture: arch,
+                    network_profile: netProfile,
+                    reason: "sigusr2_thaw",
+                    shredded_files: nil,
+                    teardown_class: nil
+                )
+                try? writeJSON(ev)
+            case .failure(let resumeErr):
+                fputs("mars-darwin-vm failed to resume VM: \(resumeErr)\n", stderr)
+                initiateStop(
+                    reason: "thaw_failed: \(resumeErr)",
+                    code: 1,
+                    teardownClass: "freeze_abandoned"
+                )
             }
         }
     }
@@ -1335,10 +1414,15 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     func initiateFreeze() {
         vzLifecycleQueue.async {
             if finished || stopRequested || vm.state != .running || !vm.canPause { return }
+            pendingThawRequested = false
             vm.pause { result in
+                if finished { return }
+                if stopRequested {
+                    advanceStopOnQueue()
+                    return
+                }
                 switch result {
                 case .success:
-                    if finished || stopRequested { return }
                     let fTimer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
                     fTimer.schedule(deadline: .now() + .seconds(Int(maxFreezeSecs)))
                     fTimer.setEventHandler {
@@ -1361,8 +1445,21 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                         teardown_class: nil
                     )
                     try? writeJSON(ev)
+                    if pendingThawRequested {
+                        initiateThawOnQueue()
+                    }
                 case .failure(let pauseErr):
                     fputs("mars-darwin-vm failed to pause VM: \(pauseErr)\n", stderr)
+                    let ev = LifecycleEvent(
+                        schema_version: 1,
+                        event: "freeze_failed",
+                        architecture: arch,
+                        network_profile: netProfile,
+                        reason: "pause_failed: \(pauseErr)",
+                        shredded_files: nil,
+                        teardown_class: nil
+                    )
+                    try? writeJSON(ev)
                 }
             }
         }
@@ -1370,32 +1467,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
 
     func initiateThaw() {
         vzLifecycleQueue.async {
-            if finished || stopRequested || vm.state != .paused || !vm.canResume { return }
-            freezeDeadlineTimer?.cancel()
-            freezeDeadlineTimer = nil
-            vm.resume { result in
-                switch result {
-                case .success:
-                    if finished || stopRequested { return }
-                    let ev = LifecycleEvent(
-                        schema_version: 1,
-                        event: "thawed",
-                        architecture: arch,
-                        network_profile: netProfile,
-                        reason: "sigusr2_thaw",
-                        shredded_files: nil,
-                        teardown_class: nil
-                    )
-                    try? writeJSON(ev)
-                case .failure(let resumeErr):
-                    fputs("mars-darwin-vm failed to resume VM: \(resumeErr)\n", stderr)
-                    initiateStop(
-                        reason: "thaw_failed: \(resumeErr)",
-                        code: 1,
-                        teardownClass: "freeze_abandoned"
-                    )
-                }
-            }
+            initiateThawOnQueue()
         }
     }
 
@@ -1457,6 +1529,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             rtTimer.resume()
         }
         vm.start { result in
+            if finished { return }
             switch result {
             case .success:
                 let ev = LifecycleEvent(
@@ -1469,6 +1542,9 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                     teardown_class: nil
                 )
                 try? writeJSON(ev)
+                if stopRequested {
+                    advanceStopOnQueue()
+                }
             case .failure(let startErr):
                 fputs("mars-darwin-vm failed to start VM: \(startErr)\n", stderr)
                 finishOnce(
