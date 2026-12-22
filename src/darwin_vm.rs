@@ -1,15 +1,27 @@
 //! Embedded Linux micro-VM contracts for macOS (`Virtualization.framework`).
 //!
-//! Phase 5v-a establishes the portable build, provenance, permit, helper
-//! identity, release-policy, and offline preflight contracts without booting a
-//! VM, adding Cargo binary targets, or relaxing `MacOsHasNoReviewedProfile` on
-//! native Darwin paths.
+//! Covers Phases 5v-a through 5v-d:
+//! - 5v-a: portable build, provenance, permit, helper identity, release-policy,
+//!   and offline preflight contracts.
+//! - 5v-b: host custodian boot configuration, `(dev, ino)` incarnation binding,
+//!   bounded stop lifecycle, and scoped ephemeral exit shredding.
+//! - 5v-c: versioned length-prefixed `AF_VSOCK` control protocol, guest cgroup
+//!   v2 limits, default-deny guest `nftables` firewall policy, and ephemeral
+//!   seed disk materialization + destruction proofs.
+//! - 5v-d: six-class teardown taxonomy, protected-session freeze/thaw state
+//!   machine, and strictly ordered teardown receipt sealing.
+//!
+//! Native Darwin paths continue to refuse writable containment with
+//! `MacOsHasNoReviewedProfile` until Phase 5v-e signed physical qualification.
 
 pub mod lifecycle;
 pub mod manifest;
 pub mod permit;
 pub mod preflight;
 pub mod release_policy;
+pub mod seed;
+pub mod session;
+pub mod vsock_protocol;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ed25519_compact::{PublicKey, Signature};

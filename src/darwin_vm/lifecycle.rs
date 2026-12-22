@@ -219,6 +219,11 @@ pub struct DarwinVmBootConfigV1 {
     pub scratch: Option<BlockAttachmentInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_disk: Option<BlockAttachmentInput>,
+    /// Optional single-use read-only ephemeral seed disk (`<= 1 MiB`) carrying
+    /// session nonce, vsock port, firewall policy, and cgroup defaults. Must be
+    /// registered in `ephemeral_files_to_shred` under `ephemeral_shred_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_disk: Option<BlockAttachmentInput>,
     pub network_profile: DarwinVmNetworkProfile,
     pub require_root_owned_immutable: bool,
     pub directory_sharing_devices: u32,
@@ -230,6 +235,10 @@ pub struct DarwinVmBootConfigV1 {
     pub graceful_shutdown_timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runtime_secs: Option<u64>,
+    /// Optional bounded freeze deadline (`1..=3600` seconds) before automatic
+    /// `freeze_abandoned` teardown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_freeze_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_output_path: Option<String>,
     /// Dedicated per-run owner-private directory scoping `ephemeral_files_to_shred`.
@@ -333,6 +342,28 @@ impl DarwinVmBootConfigV1 {
                 cred.path
             );
         }
+        if let Some(seed) = &self.seed_disk {
+            seed.validate(
+                "seed_disk",
+                Some(crate::darwin_vm::seed::DARWIN_VM_MAX_SEED_DISK_BYTES + 1),
+            )?;
+            ensure!(
+                seed.read_only,
+                "ephemeral seed_disk attachment must be read_only=true"
+            );
+            ensure!(
+                attached_paths.insert(seed.path.as_str()),
+                "seed_disk path '{}' collides with another VM attachment",
+                seed.path
+            );
+            ensure!(
+                self.ephemeral_files_to_shred
+                    .iter()
+                    .any(|p| p == &seed.path),
+                "seed_disk '{}' must be registered in ephemeral_files_to_shred",
+                seed.path
+            );
+        }
         if let Some(port) = self.vsock_port {
             ensure!(port > 0, "vsock_port must be positive when configured");
         }
@@ -346,6 +377,14 @@ impl DarwinVmBootConfigV1 {
             ensure!(
                 (1..=DARWIN_VM_MAX_RUNTIME_SECS).contains(&max_rt),
                 "max_runtime_secs {max_rt} outside bounds (1..={DARWIN_VM_MAX_RUNTIME_SECS})"
+            );
+        }
+        if let Some(max_freeze) = self.max_freeze_secs {
+            ensure!(
+                (1..=crate::darwin_vm::session::DARWIN_VM_MAX_FREEZE_DURATION_SECS)
+                    .contains(&max_freeze),
+                "max_freeze_secs {max_freeze} outside bounds (1..={})",
+                crate::darwin_vm::session::DARWIN_VM_MAX_FREEZE_DURATION_SECS
             );
         }
         if let Some(serial_path) = &self.serial_output_path {
@@ -427,6 +466,8 @@ pub struct DarwinVmLifecycleEvent {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shredded_files: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown_class: Option<String>,
 }
 
 /// Sealed launch authorization proving the helper binary passed either a
@@ -715,6 +756,12 @@ impl DarwinVmHelperLaunchPlan {
                     .saturating_add(
                         boot_config
                             .credential_disk
+                            .as_ref()
+                            .map_or(0, |d| d.expected_size_bytes),
+                    )
+                    .saturating_add(
+                        boot_config
+                            .seed_disk
                             .as_ref()
                             .map_or(0, |d| d.expected_size_bytes),
                     );
@@ -1063,6 +1110,7 @@ mod tests {
                 expected_ino: 201,
             }),
             credential_disk: None,
+            seed_disk: None,
             network_profile: DarwinVmNetworkProfile::None,
             require_root_owned_immutable: true,
             directory_sharing_devices: 0,
@@ -1072,6 +1120,7 @@ mod tests {
             vsock_port: Some(5000),
             graceful_shutdown_timeout_secs: 10,
             max_runtime_secs: Some(300),
+            max_freeze_secs: Some(300),
             serial_output_path: None,
             ephemeral_shred_root: Some("/private/var/tmp/mars-vm/run-1".to_owned()),
             ephemeral_files_to_shred: vec!["/private/var/tmp/mars-vm/run-1/seed.bin".to_owned()],
@@ -1624,5 +1673,43 @@ mod tests {
         )
         .expect("cross-language verified launch plan");
         assert_eq!(plan.helper_path(), verified_layout.helper.path.as_path());
+    }
+
+    #[test]
+    fn boot_config_enforces_seed_disk_readonly_shred_registration_and_freeze_bounds() {
+        let verified = sample_verified_manifest(HelperSigningMode::AdHoc);
+        let layout = sample_verified_layout(&verified);
+        let mut cfg = sample_boot_config(&layout);
+        cfg.seed_disk = Some(BlockAttachmentInput {
+            path: "/private/var/tmp/mars-vm/run-1/seed.bin".to_owned(),
+            read_only: true,
+            expected_size_bytes: 4096,
+            expected_dev: 1,
+            expected_ino: 209,
+        });
+        assert!(cfg.validate().is_ok());
+
+        // Writable seed_disk must fail closed.
+        let mut writable_seed = cfg.clone();
+        writable_seed.seed_disk.as_mut().unwrap().read_only = false;
+        assert!(writable_seed.validate().is_err());
+
+        // Oversize seed_disk (> 1 MiB) must fail closed.
+        let mut huge_seed = cfg.clone();
+        huge_seed.seed_disk.as_mut().unwrap().expected_size_bytes =
+            crate::darwin_vm::seed::DARWIN_VM_MAX_SEED_DISK_BYTES + 1;
+        assert!(huge_seed.validate().is_err());
+
+        // Unregistered seed_disk (missing from ephemeral_files_to_shred) must fail closed.
+        let mut unshredded_seed = cfg.clone();
+        unshredded_seed.ephemeral_files_to_shred.clear();
+        assert!(unshredded_seed.validate().is_err());
+
+        // Out-of-range max_freeze_secs must fail closed.
+        let mut bad_freeze = cfg;
+        bad_freeze.max_freeze_secs = Some(0);
+        assert!(bad_freeze.validate().is_err());
+        bad_freeze.max_freeze_secs = Some(3601);
+        assert!(bad_freeze.validate().is_err());
     }
 }

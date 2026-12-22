@@ -30,13 +30,14 @@ let
   initrdBusybox = pkgs.pkgsStatic.busybox;
   initrdKmodClosure = pkgs.closureInfo { rootPaths = [ pkgs.kmod ]; };
 
-  # Phase 5v-a guest package set: Linux mars closure + systemd (delegated user
-  # manager + cgroup v2), D-Bus, namespaces, Git, ripgrep, and bubblewrap.
-  # Guest service wiring, firewall rules, Codex CLI, and gh land in 5v-b..5v-d.
+  # Phase 5v-a..5v-d guest package set: Linux mars closure + systemd (delegated
+  # user manager + cgroup v2), D-Bus, nftables firewall, namespaces, Git,
+  # ripgrep, and bubblewrap.
   guestPackages = [
     marsPackage
     pkgs.systemd
     pkgs.dbus
+    pkgs.nftables
     pkgs.git
     pkgs.ripgrep
     pkgs.bubblewrap
@@ -384,10 +385,14 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "$rootfs_dir/bin" \
       "$rootfs_dir/sbin" \
       "$rootfs_dir/usr/bin" \
+      "$rootfs_dir/usr/sbin" \
+      "$rootfs_dir/etc/mars" \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants" \
       "$rootfs_dir/etc/systemd/system/user@.service.d" \
       "$rootfs_dir/etc/dbus-1" \
       "$rootfs_dir/root" \
       "$rootfs_dir/home/mars" \
+      "$rootfs_dir/workspace" \
       "$rootfs_dir/nix/store" \
       "$rootfs_dir/proc" \
       "$rootfs_dir/sys" \
@@ -412,6 +417,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     ${pkgs.coreutils}/bin/ln -s "${pkgs.systemd}/bin/systemd-run" "$rootfs_dir/usr/bin/systemd-run"
     ${pkgs.coreutils}/bin/ln -s "${pkgs.systemd}/bin/systemctl" "$rootfs_dir/usr/bin/systemctl"
     ${pkgs.coreutils}/bin/ln -s "${pkgs.dbus}/bin/dbus-daemon" "$rootfs_dir/usr/bin/dbus-daemon"
+    ${pkgs.coreutils}/bin/ln -s "${pkgs.nftables}/bin/nft" "$rootfs_dir/usr/sbin/nft"
     ${pkgs.coreutils}/bin/ln -s "${marsPackage}/bin/mars" "$rootfs_dir/usr/bin/mars"
     ${pkgs.coreutils}/bin/ln -s "${pkgs.git}/bin/git" "$rootfs_dir/usr/bin/git"
     ${pkgs.coreutils}/bin/ln -s "${pkgs.ripgrep}/bin/rg" "$rootfs_dir/usr/bin/rg"
@@ -479,15 +485,109 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     RuntimeDirectorySize=20%
     EOF
 
+    # Fail-closed default guest nftables ruleset & canonical policy JSON
+    # (Phase 5v-c: default drop input/forward/output, host/LAN CIDRs blocked).
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/mars/firewall.nft" <<'EOF'
+    flush ruleset
+    table inet mars_guest {
+      set blocked_ipv4 {
+        type ipv4_addr
+        flags interval
+        elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }
+      }
+      set blocked_ipv6 {
+        type ipv6_addr
+        flags interval
+        elements = { fc00::/7, fe80::/10 }
+      }
+      chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+      }
+      chain forward {
+        type filter hook forward priority 0; policy drop;
+      }
+      chain output {
+        type filter hook output priority 0; policy drop;
+        oifname "lo" accept
+        ip daddr @blocked_ipv4 drop
+        ip6 daddr @blocked_ipv6 drop
+        ct state established,related accept
+      }
+    }
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/mars/firewall.nft"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/mars/firewall-policy.json" <<'EOF'
+    {"allow_established_related":true,"allow_loopback":true,"allowed_egress_tcp_ports":[],"blocked_egress_cidrs":["10.0.0.0/8","100.64.0.0/10","169.254.0.0/16","172.16.0.0/12","192.168.0.0/16","fc00::/7","fe80::/10"],"default_forward":"drop","default_input":"drop","default_output":"drop","forbid_dns_except_nat_resolver":true,"network_profile":"none","schema_version":1}
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/mars/firewall-policy.json"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service" <<'EOF'
+    [Unit]
+    Description=MARS Embedded Linux Guest Fail-Closed Firewall
+    DefaultDependencies=no
+    Before=network-pre.target multi-user.target
+    Wants=network-pre.target
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/usr/sbin/nft -f /etc/mars/firewall.nft
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service"
+
+    ${pkgs.coreutils}/bin/cat > "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" <<'EOF'
+    [Unit]
+    Description=MARS Embedded Linux Guest Control Service
+    After=mars-guest-firewall.service dbus.service
+    Requires=mars-guest-firewall.service
+
+    [Service]
+    Type=simple
+    User=mars
+    Group=mars
+    Delegate=yes
+    NoNewPrivileges=yes
+    PrivateTmp=yes
+    ProtectSystem=strict
+    ProtectHome=read-only
+    ReadWritePaths=/workspace /run
+    ExecStart=/usr/bin/mars doctor --json
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    ${pkgs.coreutils}/bin/chmod 0444 "$rootfs_dir/etc/systemd/system/mars-guest-agent.service"
+
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-firewall.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-firewall.service"
+    ${pkgs.coreutils}/bin/ln -s /etc/systemd/system/mars-guest-agent.service \
+      "$rootfs_dir/etc/systemd/system/multi-user.target.wants/mars-guest-agent.service"
+
+    ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall.nft" "$out/firewall.nft"
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall.nft"
+    ${pkgs.coreutils}/bin/cp "$rootfs_dir/etc/mars/firewall-policy.json" "$out/firewall-policy.json"
+    ${pkgs.coreutils}/bin/chmod 0444 "$out/firewall-policy.json"
+
     # Verify required guest prerequisites and concrete systemd target exist inside rootfs
     # before formatting rootfs.ext4.
     test -x "$rootfs_dir${pkgs.systemd}/lib/systemd/systemd"
     for req in \
       "$rootfs_dir/sbin/init" \
       "$rootfs_dir/usr/bin/mars" \
+      "$rootfs_dir/usr/sbin/nft" \
       "$rootfs_dir/usr/bin/systemd-run" \
       "$rootfs_dir/usr/bin/systemctl" \
       "$rootfs_dir/usr/bin/dbus-daemon" \
+      "$rootfs_dir/etc/mars/firewall.nft" \
+      "$rootfs_dir/etc/mars/firewall-policy.json" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-firewall.service" \
+      "$rootfs_dir/etc/systemd/system/mars-guest-agent.service" \
       "$rootfs_dir/etc/systemd/system.conf" \
       "$rootfs_dir/etc/systemd/system/user@.service.d/delegate.conf" \
       "$rootfs_dir/etc/systemd/user.conf" \
@@ -629,7 +729,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
       "${pkgs.bubblewrap}/bin/bwrap" \
       "${pkgs.systemd}/bin/systemd-run" \
       "${pkgs.systemd}/bin/systemctl" \
-      "${pkgs.dbus}/bin/dbus-daemon" <<'PY'
+      "${pkgs.dbus}/bin/dbus-daemon" \
+      "${pkgs.nftables}/bin/nft" <<'PY'
     import hashlib
     import json
     import pathlib
@@ -655,6 +756,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         systemd_run_s,
         systemctl_s,
         dbus_daemon_s,
+        nft_bin_s,
     ) = sys.argv[1:]
 
     if source_state != "clean" or not re.fullmatch(r"[0-9a-f]{40}", source_revision):
@@ -701,6 +803,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
     closure_sha, _ = digest_and_size(out / "closure-paths.txt")
     kernel_config_sha, _ = digest_and_size(out / "kernel-config.txt")
     licenses_sha, _ = digest_and_size(out / "licenses.json")
+    firewall_source_sha, _ = digest_and_size(out / "firewall.nft")
+    firewall_policy_sha, _ = digest_and_size(out / "firewall-policy.json")
     flake_lock_sha, _ = digest_and_size(pathlib.Path(flake_lock_s))
     cargo_lock_sha, _ = digest_and_size(pathlib.Path(cargo_lock_s))
 
@@ -714,6 +818,7 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         ("usr/bin/systemd-run", pathlib.Path(systemd_run_s)),
         ("usr/bin/systemctl", pathlib.Path(systemctl_s)),
         ("usr/bin/dbus-daemon", pathlib.Path(dbus_daemon_s)),
+        ("usr/sbin/nft", pathlib.Path(nft_bin_s)),
     ]:
         sha, sz = digest_and_size(bin_path)
         inventory.append({"relative_path": rel, "sha256": sha, "size_bytes": sz})
@@ -751,6 +856,8 @@ pkgs.runCommand "mars-darwin-vm-image-${nixSystem}-${marsPackage.version}"
         "guest_source_manifest_sha256": source_manifest_sha,
         "nix_closure_sha256": closure_sha,
         "kernel_config_sha256": kernel_config_sha,
+        "firewall_source_sha256": firewall_source_sha,
+        "firewall_policy_sha256": firewall_policy_sha,
         "executable_inventory": inventory,
         "license_provenance_sha256": licenses_sha,
     }

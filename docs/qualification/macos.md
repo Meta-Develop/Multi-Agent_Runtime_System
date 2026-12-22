@@ -1010,9 +1010,9 @@ State as of 2026-12-22:
 | --- | --- |
 | Darwin build, doctor, pre-spawn refusal | Configured in `macos-latest` CI; counts only when it passes on the submitted revision |
 | Trusted tool and state primitives | Unit tests configured for `macos-latest` (same condition); no physical-Mac account evidence |
-| Embedded Darwin VM Phase 5v-a & 5v-b contracts (reproducible `mkfs.ext4` + `debugfs` image derivation, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, `Helper.swift` `--boot-config` + `SIGPIPE`-safe scoped shredding) | Implemented in 5v-a and 5v-b; portable Rust tests, cross-language Python/Rust signature verification, reproducible ext4 tests, and physical Apple Silicon Swift helper ad-hoc compile/preflight/shredding tests pass; live guest VM boot, vsock/guest confinement, and signed physical Mac qualification remain open |
+| Embedded Darwin VM Phase 5v-a through 5v-d contracts (reproducible `mkfs.ext4` + `debugfs` image derivation with guest `nftables` firewall and systemd units, isolated Ed25519 manifest signer, separated trust roots, monotonic revocation floor, `(dev, ino)` layout-bound launch plan, versioned `AF_VSOCK` protocol + guest cgroup v2 limits, ephemeral seed disk materialization & destruction proof, six-class teardown + protected freeze/thaw state machine, `Helper.swift` `0.5.0` `--boot-config` + `seed_disk` + `SIGUSR1`/`SIGUSR2` freeze/thaw + `SIGPIPE`-safe scoped shredding) | Implemented in 5v-a through 5v-d; portable Rust tests, cross-language Python/Rust signature verification, reproducible ext4 tests, and physical Apple Silicon Swift helper ad-hoc compile/preflight/`--validate-config` tests pass; Phase 5v-e production Developer ID signing, notarization, and live signed guest VM qualification remain open |
 | VM and SSH runbooks | Documented, not executed |
-| Linux guest containment on a Mac (arm64 or x86_64) | Open (5v-c through 5v-e guest runtime and physical signed qualification required) |
+| Linux guest containment on a Mac (arm64 or x86_64) | Open (Phase 5v-e live signed guest VM qualification and offline production release policy activation required) |
 | Supervised SSH executor | Candidate-only, not qualified |
 | Native Darwin writable containment | Refused (`MacOsHasNoReviewedProfile`; XNU lacks unprivileged aggregate ceilings and a race-free hold barrier) |
 
@@ -1052,9 +1052,11 @@ State as of 2026-12-22:
 - GitHub-hosted `macos-latest` (arm64) runners do not support nested
   virtualization, so CI validates portable Rust compilation, signature/policy
   fixtures, offline doctor contracts, and `Helper.swift` compilation/no-boot
-  preflight only. Live VM boot, seed destruction, six-class teardown, Linux
-  cgroup v2 enforcement, protected-session freeze/thaw, and signed release
-  activation require physical Mac qualification in Phases 5v-b through 5v-e.
+  preflight only. Phases 5v-b through 5v-d implement the portable runtime,
+  `AF_VSOCK` control protocol, ephemeral seed/firewall contracts, six-class
+  teardown, protected freeze/thaw state machine, and `Helper.swift` `0.5.0`
+  lifecycle plumbing; live signed guest VM boot and production release
+  activation remain gated on physical Mac qualification in Phase 5v-e.
 
 On Apple Silicon the guest is `aarch64-linux`. The flake lists that system, but
 no live MARS containment run on it is recorded here. Distribution restrictions

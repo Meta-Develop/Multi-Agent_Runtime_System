@@ -11,6 +11,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SIGN_SCRIPT = REPO_ROOT / "scripts" / "darwin-vm" / "sign-darwin-vm-manifest.sh"
 IMAGE_NIX = REPO_ROOT / "packaging" / "darwin-vm" / "image.nix"
+HELPER_SWIFT = REPO_ROOT / "packaging" / "darwin-vm" / "Helper.swift"
 
 
 def _canonical(obj: object) -> bytes:
@@ -36,6 +37,48 @@ class DarwinVmReleaseToolsTests(unittest.TestCase):
         self.assertIn("debugfs -w -f", text)
         self.assertIn("osd2.linux2.l_i_uid_high 0", text)
         self.assertIn("osd2.linux2.l_i_gid_high 0", text)
+
+    def test_darwin_vm_phase5vc_5vd_firewall_services_and_helper_contracts(self) -> None:
+        nix_text = IMAGE_NIX.read_text(encoding="utf-8")
+        for token in (
+            "pkgs.nftables",
+            "/usr/sbin/nft",
+            "/etc/mars/firewall.nft",
+            "/etc/mars/firewall-policy.json",
+            "mars-guest-firewall.service",
+            "mars-guest-agent.service",
+            '"firewall_source_sha256"',
+            '"firewall_policy_sha256"',
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+            "fe80::/10",
+        ):
+            self.assertIn(token, nix_text, f"missing Phase 5v-c/5v-d token {token} in image.nix")
+
+        swift_text = HELPER_SWIFT.read_text(encoding="utf-8")
+        for token in (
+            "let seed_disk: AttachmentInput?",
+            "let max_freeze_secs: UInt64?",
+            "let teardown_class: String?",
+            "let seed_disk_attached: Bool",
+            '"normal_exit"',
+            '"operator_cancellation"',
+            '"runtime_timeout"',
+            '"guest_crash"',
+            '"helper_lost"',
+            '"freeze_abandoned"',
+            "SIGUSR1",
+            "SIGUSR2",
+            "vm.pause",
+            "vm.resume",
+        ):
+            self.assertIn(
+                token, swift_text, f"missing Phase 5v-c/5v-d token {token} in Helper.swift"
+            )
 
     @unittest.skipIf(os.name != "posix", "POSIX descriptor checks require Unix")
     @unittest.skipIf(

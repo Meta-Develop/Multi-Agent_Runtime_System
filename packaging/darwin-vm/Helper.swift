@@ -3,12 +3,14 @@ import Foundation
 import Security
 import Virtualization
 
-// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-b).
+// Dedicated macOS Virtualization.framework helper for MARS (Slice 5-VM Phase 5v-b..5v-d).
 //
 // Authority boundary:
-// - Owns VZVirtualMachine configuration validation (5v-a) and headless VM boot,
+// - Owns VZVirtualMachine configuration validation (5v-a), headless VM boot,
 //   bounded graceful/destructive stop lifecycle, parent-loss supervision, and
-//   ephemeral seed shredding (5v-b).
+//   ephemeral seed shredding (5v-b), read-only ephemeral seed disk attachment
+//   and vsock port validation (5v-c), and six-class teardown tagging plus
+//   bounded pause/resume (freeze/thaw) deadline enforcement (5v-d).
 // - Holds zero repository, provider, credential, or publication authority.
 // - Deployment floor: macOS 12.0 (VZGenericPlatformConfiguration + destructive stop).
 // - Strictly excludes VirtioFS/directory sharing, shared clipboard, USB, consoles,
@@ -20,13 +22,15 @@ import Virtualization
 //   against symlink redirection and substitution, the helper enforces full protected
 //   root-to-parent directory traversal (O_DIRECTORY | O_NOFOLLOW + F_GETPATH +
 //   ownership/mode checks), mandatory (size, dev, ino) incarnation pinning on EVERY
-//   artifact (kernel, initrd, rootfs, scratch, credential disk), retained parent and
-//   file descriptors across attachment/validation, and post-attach fstatat/F_GETPATH
-//   revalidation under root-owned or owner-private directories.
+//   artifact (kernel, initrd, rootfs, scratch, credential disk, seed disk), retained
+//   parent and file descriptors across attachment/validation, and post-attach
+//   fstatat/F_GETPATH revalidation under root-owned or owner-private directories.
 
-private let helperVersion = "0.4.0"
+private let helperVersion = "0.5.0"
 private let minMacOsVersion = "12.0"
 private let maxRootfsBytes: UInt64 = 5 * 1024 * 1024 * 1024
+private let maxSeedDiskBytes: UInt64 = 1024 * 1024
+private let maxFreezeSecsLimit: UInt64 = 3600
 private let maxConfigFileBytes: UInt64 = 256 * 1024
 private let virtualizationEntitlement = "com.apple.security.virtualization"
 private let forbiddenNetworkingEntitlement = "com.apple.vm.networking"
@@ -72,6 +76,7 @@ private struct DeviceGraphConfigInput: Codable {
     let rootfs: AttachmentInput
     let scratch: AttachmentInput?
     let credential_disk: AttachmentInput?
+    let seed_disk: AttachmentInput?
     let network_profile: String
     let require_root_owned_immutable: Bool?
     let directory_sharing_devices: Int?
@@ -81,6 +86,7 @@ private struct DeviceGraphConfigInput: Codable {
     let vsock_port: UInt32?
     let graceful_shutdown_timeout_secs: UInt64?
     let max_runtime_secs: UInt64?
+    let max_freeze_secs: UInt64?
     let serial_output_path: String?
     let ephemeral_shred_root: String?
     let ephemeral_files_to_shred: [String]?
@@ -93,6 +99,7 @@ private struct LifecycleEvent: Codable {
     let network_profile: String
     let reason: String?
     let shredded_files: Int?
+    let teardown_class: String?
 }
 
 private struct ValidationReport: Codable {
@@ -105,6 +112,8 @@ private struct ValidationReport: Codable {
     let console_devices: Int
     let vsock_devices: Int
     let entropy_devices: Int
+    let vsock_port: UInt32?
+    let seed_disk_attached: Bool
 }
 
 private enum HelperError: Error, CustomStringConvertible {
@@ -633,6 +642,9 @@ private func buildAndValidateConfiguration(
     if input.network_profile == "none", input.credential_disk != nil {
         throw HelperError.message("offline network_profile='none' must attach zero credential disks")
     }
+    if let port = input.vsock_port, port == 0 {
+        throw HelperError.message("vsock_port must be positive when configured")
+    }
     let rawGrace = input.graceful_shutdown_timeout_secs ?? 10
     guard rawGrace >= 1 && rawGrace <= 30 else {
         throw HelperError.message("graceful_shutdown_timeout_secs must be 1..=30")
@@ -640,16 +652,38 @@ private func buildAndValidateConfiguration(
     if let maxRt = input.max_runtime_secs, maxRt < 1 || maxRt > 86_400 {
         throw HelperError.message("max_runtime_secs must be 1..=86400")
     }
+    if let maxFreeze = input.max_freeze_secs, maxFreeze < 1 || maxFreeze > maxFreezeSecsLimit {
+        throw HelperError.message("max_freeze_secs must be 1..=\(maxFreezeSecsLimit)")
+    }
     var attachedPaths: Set<String> = [
         input.kernel.path,
         input.initrd.path,
         input.rootfs.path,
     ]
     if let scratchPath = input.scratch?.path {
-        attachedPaths.insert(scratchPath)
+        guard attachedPaths.insert(scratchPath).inserted else {
+            throw HelperError.message("scratch path collides with another VM attachment")
+        }
     }
     if let credPath = input.credential_disk?.path {
-        attachedPaths.insert(credPath)
+        guard attachedPaths.insert(credPath).inserted else {
+            throw HelperError.message("credential_disk path collides with another VM attachment")
+        }
+    }
+    if let seed = input.seed_disk {
+        guard seed.read_only else {
+            throw HelperError.message("seed_disk attachment must be read_only=true")
+        }
+        guard seed.expected_size_bytes > 0 && seed.expected_size_bytes <= maxSeedDiskBytes else {
+            throw HelperError.message("seed_disk expected_size_bytes must be 1..=\(maxSeedDiskBytes)")
+        }
+        guard attachedPaths.insert(seed.path).inserted else {
+            throw HelperError.message("seed_disk path collides with another VM attachment")
+        }
+        let configuredShred = input.ephemeral_files_to_shred ?? []
+        guard configuredShred.contains(seed.path) else {
+            throw HelperError.message("seed_disk '\(seed.path)' must be registered in ephemeral_files_to_shred")
+        }
     }
     if let serialPath = input.serial_output_path {
         guard serialPath.hasPrefix("/"),
@@ -808,6 +842,25 @@ private func buildAndValidateConfiguration(
             storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: credAttachment))
         }
 
+        if let seed = input.seed_disk {
+            let pinnedSeed = try pinRequiredArtifact(
+                path: seed.path,
+                label: "seed_disk",
+                requireRootOwned: false,
+                expectedSize: seed.expected_size_bytes,
+                expectedDev: seed.expected_dev,
+                expectedIno: seed.expected_ino,
+                strictUpperBoundBytes: maxSeedDiskBytes + 1
+            )
+            pinnedFiles.append(pinnedSeed)
+            let seedAttachment = try VZDiskImageStorageDeviceAttachment(
+                url: pinnedSeed.url,
+                readOnly: true
+            )
+            try pinnedSeed.verifyUnchangedAtPath(label: "seed_disk")
+            storageDevices.append(VZVirtioBlockDeviceConfiguration(attachment: seedAttachment))
+        }
+
         config.storageDevices = storageDevices
         config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
@@ -914,7 +967,9 @@ private func validateConfigurationFixture(at configPath: String) throws -> Valid
         directory_sharing_devices: prepared.vzConfig.directorySharingDevices.count,
         console_devices: prepared.consoleCount,
         vsock_devices: prepared.vzConfig.socketDevices.count,
-        entropy_devices: prepared.vzConfig.entropyDevices.count
+        entropy_devices: prepared.vzConfig.entropyDevices.count,
+        vsock_port: prepared.input.vsock_port,
+        seed_disk_attached: prepared.input.seed_disk != nil
     )
 }
 
@@ -1072,6 +1127,7 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     let shredPaths = prepared.input.ephemeral_files_to_shred ?? []
     let shredRoot = prepared.input.ephemeral_shred_root
     let rawGrace = prepared.input.graceful_shutdown_timeout_secs ?? 10
+    let maxFreezeSecs = prepared.input.max_freeze_secs ?? 300
     let destructiveStopWatchdogMarginSecs: Int = 5
 
     let arch = prepared.hostArch
@@ -1082,19 +1138,23 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     var stopRequested = false
     var pendingStopCode: Int32? = nil
     var pendingStopReason: String? = nil
+    var pendingTeardownClass: String? = nil
     var stopFallbackTimer: DispatchSourceTimer? = nil
     var runtimeDeadlineTimer: DispatchSourceTimer? = nil
+    var freezeDeadlineTimer: DispatchSourceTimer? = nil
     var hardExitWatchdog: DispatchSourceTimer? = nil
     let supervisionQueue = DispatchQueue(label: "dev.meta-develop.mars.darwin-vm.supervision")
 
     // Ignore SIGPIPE so a dead parent custodian's closed stdout pipe never kills
     // the helper before bounded stop and ephemeral shredding complete.
     signal(SIGPIPE, SIG_IGN)
-    // Ignore default SIGTERM/SIGINT so DispatchSource drives bounded graceful/destructive stop.
+    // Ignore default SIGTERM/SIGINT/SIGUSR1/SIGUSR2 so DispatchSource drives bounded lifecycle transitions.
     signal(SIGTERM, SIG_IGN)
     signal(SIGINT, SIG_IGN)
+    signal(SIGUSR1, SIG_IGN)
+    signal(SIGUSR2, SIG_IGN)
 
-    func finishOnce(code: Int32, reason: String) {
+    func finishOnce(code: Int32, reason: String, teardownClass: String) {
         if finished { return }
         finished = true
         exitCode = code
@@ -1102,6 +1162,8 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         stopFallbackTimer = nil
         runtimeDeadlineTimer?.cancel()
         runtimeDeadlineTimer = nil
+        freezeDeadlineTimer?.cancel()
+        freezeDeadlineTimer = nil
         hardExitWatchdog?.cancel()
         hardExitWatchdog = nil
         prepared.releaseResources()
@@ -1119,7 +1181,8 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
             architecture: arch,
             network_profile: netProfile,
             reason: reason,
-            shredded_files: shreddedCount
+            shredded_files: shreddedCount,
+            teardown_class: teardownClass
         )
         try? writeJSON(ev)
         doneSem.signal()
@@ -1128,11 +1191,19 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     // Construct VZVirtualMachine and bind delegate strictly on vzLifecycleQueue.
     let delegate = HelperVmDelegate { err in
         if let err {
-            finishOnce(code: 1, reason: "vm stopped with error: \(err)")
+            finishOnce(
+                code: 1,
+                reason: "vm stopped with error: \(err)",
+                teardownClass: pendingTeardownClass ?? "guest_crash"
+            )
         } else if let stopReason = pendingStopReason {
-            finishOnce(code: pendingStopCode ?? 0, reason: "\(stopReason); guest_stopped")
+            finishOnce(
+                code: pendingStopCode ?? 0,
+                reason: "\(stopReason); guest_stopped",
+                teardownClass: pendingTeardownClass ?? "operator_cancellation"
+            )
         } else {
-            finishOnce(code: 0, reason: "guest_stopped")
+            finishOnce(code: 0, reason: "guest_stopped", teardownClass: "normal_exit")
         }
     }
     let vm: VZVirtualMachine = vzLifecycleQueue.sync {
@@ -1159,24 +1230,28 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         wd.resume()
     }
 
-    func initiateStop(reason: String, code: Int32) {
+    func initiateStop(reason: String, code: Int32, teardownClass: String) {
         vzLifecycleQueue.async {
             if finished || stopRequested { return }
             stopRequested = true
             pendingStopCode = code
             pendingStopReason = reason
+            pendingTeardownClass = teardownClass
+            freezeDeadlineTimer?.cancel()
+            freezeDeadlineTimer = nil
             let ev = LifecycleEvent(
                 schema_version: 1,
                 event: "stopping",
                 architecture: arch,
                 network_profile: netProfile,
                 reason: reason,
-                shredded_files: nil
+                shredded_files: nil,
+                teardown_class: teardownClass
             )
             try? writeJSON(ev)
 
-            if vm.state != .running && vm.state != .starting {
-                finishOnce(code: code, reason: reason)
+            if vm.state != .running && vm.state != .starting && vm.state != .paused && vm.state != .pausing {
+                finishOnce(code: code, reason: reason, teardownClass: teardownClass)
                 return
             }
 
@@ -1185,15 +1260,45 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                 delaySecs: Int(rawGrace) + destructiveStopWatchdogMarginSecs
             )
 
+            // Paused VMs cannot process ACPI graceful stop requests; invoke destructive stop directly.
+            if vm.state == .paused || vm.state == .pausing {
+                hardExitWatchdog?.cancel()
+                armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
+                vm.stop { stopErr in
+                    if let stopErr {
+                        finishOnce(
+                            code: 1,
+                            reason: "\(reason); destructive stop error: \(stopErr)",
+                            teardownClass: teardownClass
+                        )
+                    } else {
+                        finishOnce(
+                            code: code,
+                            reason: "\(reason); destructive stop completed",
+                            teardownClass: teardownClass
+                        )
+                    }
+                }
+                return
+            }
+
             let timer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
             timer.schedule(deadline: .now() + .seconds(Int(rawGrace)))
             timer.setEventHandler {
                 if finished { return }
                 vm.stop { stopErr in
                     if let stopErr {
-                        finishOnce(code: 1, reason: "\(reason); destructive stop error: \(stopErr)")
+                        finishOnce(
+                            code: 1,
+                            reason: "\(reason); destructive stop error: \(stopErr)",
+                            teardownClass: teardownClass
+                        )
                     } else {
-                        finishOnce(code: code, reason: "\(reason); destructive stop completed")
+                        finishOnce(
+                            code: code,
+                            reason: "\(reason); destructive stop completed",
+                            teardownClass: teardownClass
+                        )
                     }
                 }
             }
@@ -1210,38 +1315,127 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                 armHardExitWatchdog(code: code, delaySecs: destructiveStopWatchdogMarginSecs)
                 vm.stop { stopErr in
                     if let stopErr {
-                        finishOnce(code: 1, reason: "\(reason); destructive stop error: \(stopErr)")
+                        finishOnce(
+                            code: 1,
+                            reason: "\(reason); destructive stop error: \(stopErr)",
+                            teardownClass: teardownClass
+                        )
                     } else {
-                        finishOnce(code: code, reason: "\(reason); destructive stop completed")
+                        finishOnce(
+                            code: code,
+                            reason: "\(reason); destructive stop completed",
+                            teardownClass: teardownClass
+                        )
                     }
                 }
             }
         }
     }
 
+    func initiateFreeze() {
+        vzLifecycleQueue.async {
+            if finished || stopRequested || vm.state != .running || !vm.canPause { return }
+            vm.pause { result in
+                switch result {
+                case .success:
+                    if finished || stopRequested { return }
+                    let fTimer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
+                    fTimer.schedule(deadline: .now() + .seconds(Int(maxFreezeSecs)))
+                    fTimer.setEventHandler {
+                        initiateStop(
+                            reason: "freeze_deadline_exceeded",
+                            code: 125,
+                            teardownClass: "freeze_abandoned"
+                        )
+                    }
+                    freezeDeadlineTimer?.cancel()
+                    freezeDeadlineTimer = fTimer
+                    fTimer.resume()
+                    let ev = LifecycleEvent(
+                        schema_version: 1,
+                        event: "frozen",
+                        architecture: arch,
+                        network_profile: netProfile,
+                        reason: "sigusr1_freeze",
+                        shredded_files: nil,
+                        teardown_class: nil
+                    )
+                    try? writeJSON(ev)
+                case .failure(let pauseErr):
+                    fputs("mars-darwin-vm failed to pause VM: \(pauseErr)\n", stderr)
+                }
+            }
+        }
+    }
+
+    func initiateThaw() {
+        vzLifecycleQueue.async {
+            if finished || stopRequested || vm.state != .paused || !vm.canResume { return }
+            freezeDeadlineTimer?.cancel()
+            freezeDeadlineTimer = nil
+            vm.resume { result in
+                switch result {
+                case .success:
+                    if finished || stopRequested { return }
+                    let ev = LifecycleEvent(
+                        schema_version: 1,
+                        event: "thawed",
+                        architecture: arch,
+                        network_profile: netProfile,
+                        reason: "sigusr2_thaw",
+                        shredded_files: nil,
+                        teardown_class: nil
+                    )
+                    try? writeJSON(ev)
+                case .failure(let resumeErr):
+                    fputs("mars-darwin-vm failed to resume VM: \(resumeErr)\n", stderr)
+                    initiateStop(
+                        reason: "thaw_failed: \(resumeErr)",
+                        code: 1,
+                        teardownClass: "freeze_abandoned"
+                    )
+                }
+            }
+        }
+    }
+
     let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: supervisionQueue)
-    sigTermSrc.setEventHandler { initiateStop(reason: "sigterm", code: 143) }
+    sigTermSrc.setEventHandler {
+        initiateStop(reason: "sigterm", code: 143, teardownClass: "operator_cancellation")
+    }
     sigTermSrc.resume()
 
     let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: supervisionQueue)
-    sigIntSrc.setEventHandler { initiateStop(reason: "sigint", code: 130) }
+    sigIntSrc.setEventHandler {
+        initiateStop(reason: "sigint", code: 130, teardownClass: "operator_cancellation")
+    }
     sigIntSrc.resume()
+
+    let sigUsr1Src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: supervisionQueue)
+    sigUsr1Src.setEventHandler { initiateFreeze() }
+    sigUsr1Src.resume()
+
+    let sigUsr2Src = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: supervisionQueue)
+    sigUsr2Src.setEventHandler { initiateThaw() }
+    sigUsr2Src.resume()
 
     let parentPid = getppid()
     var parentWatchSrc: DispatchSourceProcess? = nil
     if parentPid <= 1 {
-        initiateStop(reason: "parent_already_exited", code: 1)
+        initiateStop(reason: "parent_already_exited", code: 1, teardownClass: "helper_lost")
     } else {
         let pSrc = DispatchSource.makeProcessSource(
             identifier: parentPid,
             eventMask: .exit,
             queue: supervisionQueue
         )
-        pSrc.setEventHandler { initiateStop(reason: "parent_exited", code: 1) }
+        pSrc.setEventHandler {
+            initiateStop(reason: "parent_exited", code: 1, teardownClass: "helper_lost")
+        }
         parentWatchSrc = pSrc
         pSrc.resume()
         if getppid() != parentPid {
-            initiateStop(reason: "parent_exited", code: 1)
+            initiateStop(reason: "parent_exited", code: 1, teardownClass: "helper_lost")
         }
     }
 
@@ -1252,7 +1446,13 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
         if let maxRt = prepared.input.max_runtime_secs {
             let rtTimer = DispatchSource.makeTimerSource(queue: vzLifecycleQueue)
             rtTimer.schedule(deadline: .now() + .seconds(Int(maxRt)))
-            rtTimer.setEventHandler { initiateStop(reason: "max_runtime_exceeded", code: 124) }
+            rtTimer.setEventHandler {
+                initiateStop(
+                    reason: "max_runtime_exceeded",
+                    code: 124,
+                    teardownClass: "runtime_timeout"
+                )
+            }
             runtimeDeadlineTimer = rtTimer
             rtTimer.resume()
         }
@@ -1265,12 +1465,17 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
                     architecture: arch,
                     network_profile: netProfile,
                     reason: nil,
-                    shredded_files: nil
+                    shredded_files: nil,
+                    teardown_class: nil
                 )
                 try? writeJSON(ev)
             case .failure(let startErr):
                 fputs("mars-darwin-vm failed to start VM: \(startErr)\n", stderr)
-                finishOnce(code: 1, reason: "start_failed: \(startErr)")
+                finishOnce(
+                    code: 1,
+                    reason: "start_failed: \(startErr)",
+                    teardownClass: "guest_crash"
+                )
             }
         }
     }
@@ -1280,6 +1485,8 @@ private func runBootLifecycle(at configPath: String) -> Int32 {
     }
     sigTermSrc.cancel()
     sigIntSrc.cancel()
+    sigUsr1Src.cancel()
+    sigUsr2Src.cancel()
     parentWatchSrc?.cancel()
     return exitCode
 }
