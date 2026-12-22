@@ -20118,6 +20118,10 @@
                                       "minimum": 0,
                                       "type": "integer"
                                     },
+                                    "pool_opportunity_cost_microunits": {
+                                      "minimum": 0,
+                                      "type": "integer"
+                                    },
                                     "pool_pressure_cost_microunits": {
                                       "minimum": 0,
                                       "type": "integer"
@@ -22469,6 +22473,36 @@
                                 "items": {
                                   "additionalProperties": false,
                                   "properties": {
+                                    "api_pricing": {
+                                      "oneOf": [
+                                        {
+                                          "additionalProperties": false,
+                                          "properties": {
+                                            "cached_input_microusd_per_mtok": {
+                                              "minimum": 0,
+                                              "type": "integer"
+                                            },
+                                            "input_microusd_per_mtok": {
+                                              "minimum": 0,
+                                              "type": "integer"
+                                            },
+                                            "output_microusd_per_mtok": {
+                                              "minimum": 0,
+                                              "type": "integer"
+                                            }
+                                          },
+                                          "required": [
+                                            "input_microusd_per_mtok",
+                                            "cached_input_microusd_per_mtok",
+                                            "output_microusd_per_mtok"
+                                          ],
+                                          "type": "object"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
                                     "authority_evidence": {
                                       "items": {
                                         "additionalProperties": false,
