@@ -22,7 +22,6 @@ use crate::{
 use anyhow::{bail, Context, Result};
 #[cfg(test)]
 use git2::Repository;
-use git2::StatusOptions;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -746,7 +745,7 @@ fn ensure_clean_worktree(record: &WorktreeRecord) -> Result<()> {
             record.path.display()
         )
     })?;
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repo
         .statuses(Some(&mut options))

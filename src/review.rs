@@ -3246,7 +3246,7 @@ fn collect_sanitized_view_selection(
             bail!("sanitized reviewer view exceeds its entry limit");
         }
     }
-    let mut status_options = git2::StatusOptions::new();
+    let mut status_options = crate::git_repository::read_only_status_options();
     status_options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -4212,7 +4212,7 @@ impl ReviewRepositoryBinding {
             }
         }
 
-        let mut status_options = git2::StatusOptions::new();
+        let mut status_options = crate::git_repository::read_only_status_options();
         status_options
             .include_untracked(true)
             .recurse_untracked_dirs(true)

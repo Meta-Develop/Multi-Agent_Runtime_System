@@ -270,7 +270,7 @@ fn fail_summary(summary: &mut AgentRunSummary, message: impl Into<String>) {
 }
 
 fn collect_status_paths(repo: &Repository) -> Result<Vec<PathBuf>> {
-    let mut options = git2::StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -296,7 +296,7 @@ fn collect_paths_changed_since_base(repo: &Repository, base_oid: &Oid) -> Result
     let base_tree = base_commit
         .tree()
         .with_context(|| format!("failed to read tree for base commit {base_oid}"))?;
-    let mut options = DiffOptions::new();
+    let mut options = crate::git_repository::read_only_diff_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -448,7 +448,7 @@ fn fixed_git_stdout(output: Result<std::process::Output>, label: &str) -> Result
 }
 
 fn capture_candidate_status(repo: &Repository) -> Result<Vec<u8>> {
-    let mut options = git2::StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)

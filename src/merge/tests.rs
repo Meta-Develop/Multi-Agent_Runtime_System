@@ -1851,8 +1851,9 @@ fn public_programmatic_apply_wrappers_fail_closed_without_repository_access() {
     let observe_primary = || {
         let head = repo.head().ok().and_then(|head| head.target());
         let index = fs::read(repo.path().join("index")).expect("read primary index");
+        let mut status_options = crate::git_repository::read_only_status_options();
         let status = repo
-            .statuses(None)
+            .statuses(Some(&mut status_options))
             .expect("read primary status")
             .iter()
             .map(|entry| (entry.path_bytes().to_vec(), entry.status().bits()))

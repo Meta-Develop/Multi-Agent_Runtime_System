@@ -508,7 +508,7 @@ fn snapshot(
         .as_ref()
         .map(|oid| repository.find_commit(Oid::from_str(oid)?)?.tree())
         .transpose()?;
-    let mut options = DiffOptions::new();
+    let mut options = crate::git_repository::read_only_diff_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)

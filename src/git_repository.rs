@@ -71,6 +71,22 @@ pub(crate) fn discover(path: impl AsRef<Path>) -> Result<Repository, Error> {
     Repository::discover(path)
 }
 
+/// Returns read-only `StatusOptions` with libgit2's best-effort index stat-cache
+/// rewrite disabled (`GIT_INDEX_UPDATE_NONE`), matching `git --no-optional-locks`.
+pub(crate) fn read_only_status_options() -> git2::StatusOptions {
+    let mut options = git2::StatusOptions::new();
+    options.update_index(false);
+    options
+}
+
+/// Returns read-only `DiffOptions` with libgit2's best-effort index stat-cache
+/// rewrite disabled (`GIT_INDEX_UPDATE_NONE`), matching `git --no-optional-locks`.
+pub(crate) fn read_only_diff_options() -> git2::DiffOptions {
+    let mut options = git2::DiffOptions::new();
+    options.update_index(false);
+    options
+}
+
 /// Parses the numeric release from `git --version`, including vendor suffixes.
 pub(crate) fn parse_git_version(output: &str) -> Option<(u32, u32, u32)> {
     let output = output.trim();
@@ -468,6 +484,49 @@ mod tests {
         assert!(repository_has_relative_worktrees_enabled(&repo)?);
         assert!(local_repository_config(&repo)?.get_bool("extensions.relativeworktrees")?);
         assert_eq!(std::fs::read(global_path)?, global_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_status_and_diff_options_do_not_rewrite_stale_index() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = Repository::init(temp.path())?;
+        let tracked = temp.path().join("tracked.txt");
+        std::fs::write(&tracked, b"initial\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("tracked.txt"))?;
+        let tree_id = index.write_tree()?;
+        index.write()?;
+        let signature = git2::Signature::now("Test", "test@example.com")?;
+        let tree = repo.find_tree(tree_id)?;
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])?;
+
+        // Make the index stat cache stale relative to the unchanged working tree file.
+        let mut index = repo.index()?;
+        let mut entry = index
+            .get_path(Path::new("tracked.txt"), 0)
+            .context("tracked.txt missing from index")?;
+        entry.mtime = git2::IndexTime::new(entry.mtime.seconds().saturating_sub(60), 0);
+        index.add(&entry)?;
+        index.write()?;
+
+        let index_path = repo.path().join("index");
+        let index_before = std::fs::read(&index_path)?;
+
+        let mut status_options = read_only_status_options();
+        status_options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true);
+        assert!(repo.statuses(Some(&mut status_options))?.is_empty());
+        assert_eq!(std::fs::read(&index_path)?, index_before);
+
+        let mut diff_options = read_only_diff_options();
+        diff_options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true);
+        let diff = repo.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut diff_options))?;
+        assert_eq!(diff.deltas().len(), 0);
+        assert_eq!(std::fs::read(&index_path)?, index_before);
         Ok(())
     }
 }

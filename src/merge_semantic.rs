@@ -5,7 +5,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result};
-use git2::{Diff, DiffFormat, DiffOptions, Oid};
+use git2::{Diff, DiffFormat, Oid};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -528,7 +528,7 @@ fn collect_primary_changes(
         .with_context(|| format!("failed to find merge base commit {base}"))?
         .tree()
         .context("failed to read merge base tree")?;
-    let mut options = DiffOptions::new();
+    let mut options = crate::git_repository::read_only_diff_options();
     options
         .context_lines(0)
         .include_typechange(true)
