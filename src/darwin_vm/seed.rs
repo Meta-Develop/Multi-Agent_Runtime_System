@@ -261,16 +261,37 @@ impl GuestFirewallPolicyV1 {
                 nat_resolver_ipv4.is_none(),
                 "offline firewall ruleset forbids nat_resolver_ipv4"
             );
-        } else if self.allow_nat_resolver_dns {
-            let resolver = nat_resolver_ipv4.context(
-                "apple_nat firewall ruleset with allow_nat_resolver_dns=true requires nat_resolver_ipv4",
-            )?;
-            ensure!(
-                !resolver.is_unspecified() && !resolver.is_broadcast() && !resolver.is_multicast(),
-                "invalid nat_resolver_ipv4 '{resolver}'"
+        } else {
+            // Apple NAT guests require DHCPv4 lease acquisition/renewal (scoped strictly
+            // to broadcast and the NAT gateway) and ICMPv6 neighbor discovery before the
+            // private-range drop rules.
+            if let Some(resolver) = nat_resolver_ipv4 {
+                ensure!(
+                    !resolver.is_unspecified()
+                        && !resolver.is_broadcast()
+                        && !resolver.is_multicast(),
+                    "invalid nat_resolver_ipv4 '{resolver}'"
+                );
+                output_rules.push(format!(
+                    "    ip daddr {{ 255.255.255.255, {resolver} }} udp sport 68 udp dport 67 accept"
+                ));
+                if self.allow_nat_resolver_dns {
+                    output_rules.push(format!("    ip daddr {resolver} udp dport 53 accept"));
+                    output_rules.push(format!("    ip daddr {resolver} tcp dport 53 accept"));
+                }
+            } else {
+                ensure!(
+                    !self.allow_nat_resolver_dns,
+                    "apple_nat firewall ruleset with allow_nat_resolver_dns=true requires nat_resolver_ipv4"
+                );
+                output_rules.push(
+                    "    ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept".to_owned(),
+                );
+            }
+            output_rules.push(
+                "    icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept"
+                    .to_owned(),
             );
-            output_rules.push(format!("    ip daddr {resolver} udp dport 53 accept"));
-            output_rules.push(format!("    ip daddr {resolver} tcp dport 53 accept"));
         }
         output_rules.push("    ip daddr @blocked_ipv4 drop".to_owned());
         output_rules.push("    ip6 daddr @blocked_ipv6 drop".to_owned());
@@ -290,6 +311,13 @@ impl GuestFirewallPolicyV1 {
         let mut input_rules = Vec::new();
         if self.allow_loopback {
             input_rules.push("    iifname \"lo\" accept".to_owned());
+        }
+        if self.network_profile == DarwinVmNetworkProfile::AppleNat {
+            input_rules.push("    udp sport 67 udp dport 68 accept".to_owned());
+            input_rules.push(
+                "    icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept"
+                    .to_owned(),
+            );
         }
         if self.allow_established_related {
             input_rules.push("    ct state established,related accept".to_owned());
@@ -487,6 +515,11 @@ pub fn decode_seed_disk_image(image: &[u8]) -> Result<DarwinVmSeedPayloadV1> {
     let payload: DarwinVmSeedPayloadV1 =
         serde_json::from_slice(json_bytes).context("seed disk payload JSON failed strict parse")?;
     payload.validate()?;
+    let canonical = payload.canonical_json()?;
+    ensure!(
+        json_bytes == canonical.as_slice(),
+        "seed disk payload JSON must be encoded in canonical form"
+    );
     Ok(payload)
 }
 
@@ -619,16 +652,29 @@ pub fn materialize_ephemeral_seed_file(
 }
 
 /// Sealed host-side proof constructed ONLY by [`verify_ephemeral_seed_destruction`]
-/// confirming all ephemeral seed/credential files scheduled for a VM incarnation
-/// were reported shredded by the helper AND verified absent on disk via `lstat`.
+/// or [`verify_ephemeral_seed_destruction_after_helper_loss`] confirming all
+/// ephemeral seed/credential files scheduled for a specific VM incarnation and
+/// shred root are verified absent on disk via `lstat` (and confirmed shredded by
+/// the helper when a `stopped` event was received).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SeedDestructionProof {
+    incarnation_id: String,
+    shred_root: String,
     expected_count: usize,
     reported_shredded_count: usize,
+    helper_confirmed_shred: bool,
     verified_absent_paths: Vec<String>,
 }
 
 impl SeedDestructionProof {
+    pub fn incarnation_id(&self) -> &str {
+        &self.incarnation_id
+    }
+
+    pub fn shred_root(&self) -> &str {
+        &self.shred_root
+    }
+
     pub fn expected_count(&self) -> usize {
         self.expected_count
     }
@@ -637,15 +683,28 @@ impl SeedDestructionProof {
         self.reported_shredded_count
     }
 
+    pub fn helper_confirmed_shred(&self) -> bool {
+        self.helper_confirmed_shred
+    }
+
     pub fn verified_absent_paths(&self) -> &[String] {
         &self.verified_absent_paths
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(paths: Vec<String>, reported: usize) -> Self {
+    pub(crate) fn for_test(
+        incarnation_id: &str,
+        shred_root: &str,
+        paths: Vec<String>,
+        reported: usize,
+        helper_confirmed_shred: bool,
+    ) -> Self {
         Self {
+            incarnation_id: incarnation_id.to_owned(),
+            shred_root: shred_root.trim_end_matches('/').to_owned(),
             expected_count: paths.len(),
             reported_shredded_count: reported,
+            helper_confirmed_shred,
             verified_absent_paths: paths,
         }
     }
@@ -653,12 +712,15 @@ impl SeedDestructionProof {
 
 /// Verifies BOTH the helper's `stopped` lifecycle event (`shredded_files >=
 /// expected_shred_paths.len()`) AND independent host-side `lstat` absence for
-/// every expected ephemeral path strictly scoped under `shred_root`.
+/// every expected ephemeral path strictly scoped under `shred_root` for
+/// `incarnation_id`.
 pub fn verify_ephemeral_seed_destruction(
+    incarnation_id: &str,
     shred_root: &Path,
     expected_shred_paths: &[String],
     stopped_event: &DarwinVmLifecycleEvent,
 ) -> Result<SeedDestructionProof> {
+    validate_non_empty_token(incarnation_id, "seed_destruction.incarnation_id")?;
     ensure!(
         !expected_shred_paths.is_empty(),
         "ephemeral seed destruction verification requires at least one expected path"
@@ -678,6 +740,49 @@ pub fn verify_ephemeral_seed_destruction(
         expected_shred_paths.len()
     );
 
+    let (normalized_root, verified_absent_paths) =
+        verify_absent_paths_under_shred_root(shred_root, expected_shred_paths)?;
+
+    Ok(SeedDestructionProof {
+        incarnation_id: incarnation_id.to_owned(),
+        shred_root: normalized_root,
+        expected_count: expected_shred_paths.len(),
+        reported_shredded_count: reported,
+        helper_confirmed_shred: true,
+        verified_absent_paths,
+    })
+}
+
+/// Host-side fallback verification used ONLY when the helper terminated without
+/// emitting a `stopped` lifecycle event (e.g., hard-exit watchdog `_exit` or
+/// `SIGKILL`, classified as `HelperLost`). Independently verifies via `lstat`
+/// that every expected ephemeral path under `shred_root` is absent on disk.
+pub fn verify_ephemeral_seed_destruction_after_helper_loss(
+    incarnation_id: &str,
+    shred_root: &Path,
+    expected_shred_paths: &[String],
+) -> Result<SeedDestructionProof> {
+    validate_non_empty_token(incarnation_id, "seed_destruction.incarnation_id")?;
+    ensure!(
+        !expected_shred_paths.is_empty(),
+        "ephemeral seed destruction verification requires at least one expected path"
+    );
+    let (normalized_root, verified_absent_paths) =
+        verify_absent_paths_under_shred_root(shred_root, expected_shred_paths)?;
+    Ok(SeedDestructionProof {
+        incarnation_id: incarnation_id.to_owned(),
+        shred_root: normalized_root,
+        expected_count: expected_shred_paths.len(),
+        reported_shredded_count: 0,
+        helper_confirmed_shred: false,
+        verified_absent_paths,
+    })
+}
+
+fn verify_absent_paths_under_shred_root(
+    shred_root: &Path,
+    expected_shred_paths: &[String],
+) -> Result<(String, Vec<String>)> {
     let normalized_root = shred_root
         .to_str()
         .context("shred_root must be valid UTF-8")?
@@ -730,11 +835,7 @@ pub fn verify_ephemeral_seed_destruction(
         }
     }
 
-    Ok(SeedDestructionProof {
-        expected_count: expected_shred_paths.len(),
-        reported_shredded_count: reported,
-        verified_absent_paths,
-    })
+    Ok((normalized_root.to_owned(), verified_absent_paths))
 }
 
 #[cfg(unix)]
@@ -801,6 +902,9 @@ mod tests {
         nat.validate()?;
         assert!(nat.render_nftables_ruleset(None).is_err());
         let nat_nft = nat.render_nftables_ruleset(Some(Ipv4Addr::new(192, 168, 64, 1)))?;
+        let dhcp_pos = nat_nft
+            .find("ip daddr { 255.255.255.255, 192.168.64.1 } udp sport 68 udp dport 67 accept")
+            .expect("Apple NAT scoped DHCPv4 client rule must be rendered");
         let dns_pos = nat_nft
             .find("ip daddr 192.168.64.1 udp dport 53 accept")
             .expect("NAT DNS allow rule must be rendered");
@@ -808,9 +912,11 @@ mod tests {
             .find("ip daddr @blocked_ipv4 drop")
             .expect("blocked_ipv4 drop rule must be rendered");
         assert!(
-            dns_pos < drop_pos,
-            "Apple NAT resolver DNS rule must appear strictly before @blocked_ipv4 drop"
+            dhcp_pos < drop_pos && dns_pos < drop_pos,
+            "Apple NAT DHCP and DNS rules must appear strictly before @blocked_ipv4 drop"
         );
+        assert!(nat_nft.contains("udp sport 67 udp dport 68 accept"));
+        assert!(nat_nft.contains("nd-router-solicit"));
         assert!(nat_nft.contains("tcp dport { 443 } accept"));
 
         // Forbidden SSH/SMB ports fail closed under apple_nat.
@@ -897,10 +1003,25 @@ mod tests {
         let mut tampered_body = image.clone();
         tampered_body[DARWIN_VM_SEED_HEADER_BYTES + 2] ^= 0x01;
         assert!(decode_seed_disk_image(&tampered_body).is_err());
-        let mut dirty_padding = image;
+        let mut dirty_padding = image.clone();
         let last = dirty_padding.len() - 1;
         dirty_padding[last] = 0xFF;
         assert!(decode_seed_disk_image(&dirty_padding).is_err());
+
+        // Non-canonical JSON (even with matching SHA-256 header) fails closed.
+        let pretty_json = serde_json::to_vec_pretty(&seed)?;
+        let pretty_digest =
+            decode_sha256_bytes(&crate::artifacts::state_auth::sha256_hex(&pretty_json))?;
+        let pretty_aligned = (DARWIN_VM_SEED_HEADER_BYTES + pretty_json.len())
+            .div_ceil(DARWIN_VM_SEED_BLOCK_ALIGN)
+            * DARWIN_VM_SEED_BLOCK_ALIGN;
+        let mut non_canonical = vec![0u8; pretty_aligned];
+        non_canonical[0..8].copy_from_slice(DARWIN_VM_SEED_IMAGE_MAGIC);
+        non_canonical[8..12].copy_from_slice(&DARWIN_VM_SCHEMA_VERSION.to_be_bytes());
+        non_canonical[12..16].copy_from_slice(&(pretty_json.len() as u32).to_be_bytes());
+        non_canonical[16..48].copy_from_slice(&pretty_digest);
+        non_canonical[48..48 + pretty_json.len()].copy_from_slice(&pretty_json);
+        assert!(decode_seed_disk_image(&non_canonical).is_err());
         Ok(())
     }
 
@@ -959,10 +1080,19 @@ mod tests {
         let expected_paths = vec![materialized.attachment.path.clone()];
 
         // While seed file still exists on disk, verification MUST fail closed.
-        assert!(
-            verify_ephemeral_seed_destruction(&canonical_root, &expected_paths, &stopped_ok)
-                .is_err()
-        );
+        assert!(verify_ephemeral_seed_destruction(
+            "inc-seed-1",
+            &canonical_root,
+            &expected_paths,
+            &stopped_ok
+        )
+        .is_err());
+        assert!(verify_ephemeral_seed_destruction_after_helper_loss(
+            "inc-seed-1",
+            &canonical_root,
+            &expected_paths,
+        )
+        .is_err());
 
         // Remove the seed file to simulate helper exit shredding.
         std::fs::remove_file(&materialized.attachment.path)?;
@@ -971,18 +1101,39 @@ mod tests {
         let mut under_reported = stopped_ok.clone();
         under_reported.shredded_files = Some(0);
         assert!(verify_ephemeral_seed_destruction(
+            "inc-seed-1",
             &canonical_root,
             &expected_paths,
             &under_reported
         )
         .is_err());
 
-        // Matching helper report + verified host absence succeeds.
-        let proof =
-            verify_ephemeral_seed_destruction(&canonical_root, &expected_paths, &stopped_ok)?;
+        // Matching helper report + verified host absence succeeds and binds incarnation & shred_root.
+        let proof = verify_ephemeral_seed_destruction(
+            "inc-seed-1",
+            &canonical_root,
+            &expected_paths,
+            &stopped_ok,
+        )?;
+        assert_eq!(proof.incarnation_id(), "inc-seed-1");
+        assert_eq!(proof.shred_root(), canonical_root.to_str().unwrap());
         assert_eq!(proof.expected_count(), 1);
         assert_eq!(proof.reported_shredded_count(), 1);
+        assert!(proof.helper_confirmed_shred());
         assert_eq!(proof.verified_absent_paths(), expected_paths.as_slice());
+
+        // Helper-loss fallback proof verifies on-disk absence without a stopped event.
+        let loss_proof = verify_ephemeral_seed_destruction_after_helper_loss(
+            "inc-seed-1",
+            &canonical_root,
+            &expected_paths,
+        )?;
+        assert!(!loss_proof.helper_confirmed_shred());
+        assert_eq!(loss_proof.reported_shredded_count(), 0);
+        assert_eq!(
+            loss_proof.verified_absent_paths(),
+            expected_paths.as_slice()
+        );
         Ok(())
     }
 }

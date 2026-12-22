@@ -77,7 +77,11 @@ const FORBIDDEN_EXACT_ENV_KEYS: &[&str] = &[
     "LOCALDOMAIN",
     "RES_OPTIONS",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "NODE_EXTRA_CA_CERTS",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GIT_SSH_COMMAND",
     "SSLKEYLOGFILE",
     "PERL5OPT",
     "PERL5LIB",
@@ -90,7 +94,7 @@ const FORBIDDEN_EXACT_ENV_KEYS: &[&str] = &[
     "PYTHONUSERBASE",
 ];
 
-const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "PYTHON"];
+const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "PYTHON", "GIT_CONFIG_"];
 
 const FORBIDDEN_SECRET_SUFFIXES: &[&str] = &[
     "_API_KEY",
@@ -861,6 +865,12 @@ mod tests {
             "LD_PROFILE",
             "DYLD_INSERT_LIBRARIES",
             "NODE_OPTIONS",
+            "NODE_PATH",
+            "GCONV_PATH",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
             "PYTHONPATH",
             "PERL5OPT",
             "ANTHROPIC_AUTH_TOKEN",
