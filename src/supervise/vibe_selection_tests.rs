@@ -10,6 +10,7 @@ fn vibe_selection_prior(
     let mut prior = codex_prior_for(|_| true)?;
     prior.runtime = "vibe".into();
     prior.model = VIBE_MODEL.into();
+    prior.observed_on = "2026-12-22".into();
     prior.source_id = "synthetic-vibe-automatic-selection-regression".into();
     prior.prohibited_authority_roles = [
         AuthorityRole::Delegating,
@@ -43,7 +44,7 @@ fn vibe_selection_prior(
         repo.join("prior.json"),
         serde_json::to_vec(&json!({
             "schema_version": 1, "dataset_id": "vibe-automatic-selection-fixture",
-            "revision": "synthetic-v1", "published_on": "2026-11-04",
+            "revision": "synthetic-v1", "published_on": "2026-12-22",
             "models": [prior], "capability_policy": default_model_capability_policy(),
         }))?,
     )?;
