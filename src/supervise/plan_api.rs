@@ -11924,6 +11924,16 @@ mod generated_design_decision_lifecycle_tests {
             ArtifactFileDisposition::PrivateEvidence,
         )?;
         writer.write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md",
+            b"# prompt\n",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md.measurements.json",
+            br#"{"chars":9}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.write_bytes(
             plan_revision_artifact_relative_path(1)?,
             &serde_json::to_vec(&rev_artifact)?,
             ArtifactFileDisposition::PrivateEvidence,

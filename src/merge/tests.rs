@@ -516,11 +516,8 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
     let temp = tempfile::tempdir().expect("tempdir");
     git2::Repository::init(temp.path()).expect("init repo");
 
+    // Realistic synthesized dynamic O1 shape: Execution, DelegatingCoordinator, empty decision_refs.
     let dynamic_id = "o1-replan-r1-1-esc-auth";
-    let dynamic_ref = DecisionRef::new("auth.session")
-        .expect("decision ref key")
-        .with_expected_resolution("Use opaque tokens")
-        .expect("decision ref resolution");
     let dynamic_assignment = OrchestratorAssignment {
         id: dynamic_id.to_string(),
         assignment_shape: None,
@@ -537,7 +534,7 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
         environment_requirements: Vec::new(),
         licensed_breakage: None,
         notes: None,
-        decision_refs: vec![dynamic_ref.clone()],
+        decision_refs: Vec::new(),
     };
     let revision = PlanRevision {
         revision: 1,
@@ -549,10 +546,12 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
     let rev_artifact = PlanRevisionArtifact {
         schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
         revision: revision.clone(),
-        admitted_assignments: vec![dynamic_assignment],
+        admitted_assignments: vec![dynamic_assignment.clone()],
     };
 
-    // 1. Authenticated plan-revision-1.json enables merge --source-run-id lookup for dynamic O1 IDs.
+    // 1. Authenticated plan-revision-1.json enables merge --source-run-id lookup for dynamic O1 IDs
+    //    (both solo dynamic side and mixed initial + dynamic sides), while ignoring ordinary
+    //    prompt/raw/measurement files for an assignment ID prefixed with `plan-revision-`.
     let run_id = RunId::new("source-supervise-dynamic").expect("source run id");
     let mut writer = ArtifactRunWriter::reserve(
         temp.path(),
@@ -572,13 +571,27 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
         .expect("write initial supervisor plan");
     writer
         .write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md",
+            b"# prompt\n",
+            ArtifactFileDisposition::PrivateEvidence,
+        )
+        .expect("write benign prompt artifact");
+    writer
+        .write_bytes(
+            "assignments/plan-revision-cleanup.prompt.md.measurements.json",
+            br#"{"chars":9}"#,
+            ArtifactFileDisposition::PrivateEvidence,
+        )
+        .expect("write benign measurements artifact");
+    writer
+        .write_bytes(
             plan_revision_artifact_relative_path(1).expect("rev path"),
             &serde_json::to_vec(&rev_artifact).expect("serialize rev artifact"),
             ArtifactFileDisposition::PrivateEvidence,
         )
         .expect("write plan revision artifact");
     let report_json = serde_json::json!({
-        "plan_revisions": [revision]
+        "plan_revisions": [revision.clone()]
     });
     writer
         .write_bytes(
@@ -594,18 +607,36 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
         )
         .expect("finalize source supervise run");
 
-    let mut options = fake_arbitration_options(temp.path(), "fresh-merge-dynamic");
-    options.source_run_id = Some(run_id);
-    options.sides = [
+    let mut solo_dynamic_opts = fake_arbitration_options(temp.path(), "fresh-merge-dynamic-solo");
+    solo_dynamic_opts.source_run_id = Some(run_id.clone());
+    solo_dynamic_opts.sides = [
         ArbitrationSideSpec::Agent {
             agent_id: dynamic_id.to_string(),
             claimed_paths: vec![PathBuf::from("src/auth.rs")],
         },
         ArbitrationSideSpec::Primary,
     ];
-    let references = collect_merge_arbitration_decision_refs(&options)
-        .expect("dynamic O1 decision_refs must be collected from authenticated revision artifact");
-    assert_eq!(references, vec![dynamic_ref]);
+    let solo_refs = collect_merge_arbitration_decision_refs(&solo_dynamic_opts)
+        .expect("dynamic O1 side must be indexed from authenticated revision artifact");
+    assert!(solo_refs.is_empty());
+
+    let mut mixed_opts = fake_arbitration_options(temp.path(), "fresh-merge-dynamic-mixed");
+    mixed_opts.source_run_id = Some(run_id);
+    mixed_opts.sides = [
+        ArbitrationSideSpec::Agent {
+            agent_id: "agent-a".to_string(),
+            claimed_paths: vec![PathBuf::from("src/a.rs")],
+        },
+        ArbitrationSideSpec::Agent {
+            agent_id: dynamic_id.to_string(),
+            claimed_paths: vec![PathBuf::from("src/auth.rs")],
+        },
+    ];
+    let mixed_refs = collect_merge_arbitration_decision_refs(&mixed_opts)
+        .expect("mixed initial + dynamic merge must collect initial decision_refs");
+    assert_eq!(mixed_refs.len(), 1);
+    assert_eq!(mixed_refs[0].question_key(), "api.transport");
+    assert_eq!(mixed_refs[0].expected_resolution(), Some("Use HTTP"));
 
     // 2. Final report naming plan_revisions without assignments/plan-revision-1.json fails closed.
     let missing_rev_run = RunId::new("source-missing-rev").expect("run id");
@@ -641,7 +672,7 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
     let mut missing_opts = fake_arbitration_options(temp.path(), "fresh-merge-missing-rev");
     missing_opts.source_run_id = Some(missing_rev_run);
     let err = collect_merge_arbitration_decision_refs(&missing_opts)
-        .expect_err("missing revision artifact must fail closed even for initial side");
+        .expect_err("missing revision artifact must fail closed run-wide");
     assert!(
         format!("{err:#}").contains("dynamic plan revision artifacts could not be verified"),
         "unexpected error: {err:#}"
@@ -689,6 +720,63 @@ fn source_supervise_dynamic_o1_assignment_refs_are_collected_and_mismatches_fail
     unindexed_opts.source_run_id = Some(unindexed_run);
     let err = collect_merge_arbitration_decision_refs(&unindexed_opts)
         .expect_err("unindexed revision artifact must fail closed");
+    assert!(
+        format!("{err:#}").contains("dynamic plan revision artifacts could not be verified"),
+        "unexpected error: {err:#}"
+    );
+
+    // 4. Out-of-shape dynamic O1 assignment (carrying unvalidated decision_refs) fails closed.
+    let mut bad_shape_assignment = dynamic_assignment;
+    bad_shape_assignment.decision_refs = vec![DecisionRef::new("auth.session")
+        .expect("key")
+        .with_expected_resolution("Use opaque tokens")
+        .expect("resolution")];
+    let bad_shape_artifact = PlanRevisionArtifact {
+        schema_version: PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
+        revision,
+        admitted_assignments: vec![bad_shape_assignment],
+    };
+    let bad_shape_run = RunId::new("source-bad-shape-rev").expect("run id");
+    let mut writer = ArtifactRunWriter::reserve(
+        temp.path(),
+        RunArtifactFamily::Supervise,
+        bad_shape_run.clone(),
+        "merge-bad-shape-rev-test",
+    )
+    .expect("reserve run");
+    writer
+        .write_bytes(
+            "assignments/supervisor-plan.json",
+            matching_source_assignment_plan_json()
+                .to_string()
+                .as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )
+        .expect("write initial plan");
+    writer
+        .write_bytes(
+            plan_revision_artifact_relative_path(1).expect("rev path"),
+            &serde_json::to_vec(&bad_shape_artifact).expect("serialize bad shape artifact"),
+            ArtifactFileDisposition::PrivateEvidence,
+        )
+        .expect("write bad shape rev artifact");
+    writer
+        .write_bytes(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            report_json.to_string().as_bytes(),
+            ArtifactFileDisposition::PrivateEvidence,
+        )
+        .expect("write report");
+    writer
+        .finalize(
+            RunArtifactFamily::Supervise.final_report_relative_path(),
+            false,
+        )
+        .expect("finalize");
+    let mut bad_shape_opts = fake_arbitration_options(temp.path(), "fresh-merge-bad-shape");
+    bad_shape_opts.source_run_id = Some(bad_shape_run);
+    let err = collect_merge_arbitration_decision_refs(&bad_shape_opts)
+        .expect_err("out-of-shape dynamic assignment must fail closed");
     assert!(
         format!("{err:#}").contains("dynamic plan revision artifacts could not be verified"),
         "unexpected error: {err:#}"

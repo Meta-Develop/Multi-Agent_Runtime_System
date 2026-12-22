@@ -10194,6 +10194,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     .iter()
                     .map(|assignment| assignment.id.clone())
                     .collect();
+                let mut artifact_persisted = false;
                 let admitted_guard_result: Result<()> = (|| {
                     {
                         let mut guard = shared_artifacts
@@ -10205,6 +10206,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                             &plan.assignments[start_index..],
                             &prior_assignment_ids,
                         )?;
+                        artifact_persisted = true;
                         if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
                             checkpoint.plan_revision_admitted(
                                 &revision,
@@ -10285,6 +10287,15 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                     Ok(())
                 })();
                 if let Err(err) = admitted_guard_result {
+                    if !artifact_persisted {
+                        // Keep report `plan_revisions` and plan state consistent with the
+                        // persisted authenticated revision artifacts on write failure.
+                        progress.plan_revisions.pop();
+                        plan.assignments.truncate(start_index);
+                        requested_plan.assignments.truncate(start_index);
+                        assignment_schedule.truncate(start_index);
+                        progress.indexed_outcomes.truncate(start_index);
+                    }
                     scheduler_result = Err(err);
                     break;
                 }
@@ -11451,6 +11462,17 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
             });
         }
     }
+    let prior_assignment_ids: BTreeSet<String> = plan
+        .assignments
+        .iter()
+        .map(|assignment| assignment.id.clone())
+        .collect();
+    super::dynamic_replan::persist_plan_revision_artifact(
+        &mut artifact_writer,
+        &admitted_revision,
+        &admitted_assignments,
+        &prior_assignment_ids,
+    )?;
     let mut wave_pending = BTreeSet::new();
     let cloned_for_requested = admitted_assignments.clone();
     let applied_revision = apply_admitted_o1_plan_revision(
@@ -11466,16 +11488,6 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
     .context("admitted human-approved revision missing after apply")?;
     requested_plan.assignments.extend(cloned_for_requested);
 
-    let prior_assignment_ids: BTreeSet<String> = plan.assignments[..start_index]
-        .iter()
-        .map(|assignment| assignment.id.clone())
-        .collect();
-    super::dynamic_replan::persist_plan_revision_artifact(
-        &mut artifact_writer,
-        &applied_revision,
-        &plan.assignments[start_index..],
-        &prior_assignment_ids,
-    )?;
     checkpoint_writer.plan_revision_admitted(&applied_revision, &added_checkpoint_entries)?;
     super::messaging_bridge::admit_dynamic_o1_messaging_identities(
         &run_dir,
@@ -11701,40 +11713,58 @@ pub(super) fn resume_supervisor_run_with_runner_and_creation(
                 .iter()
                 .map(|assignment| assignment.id.clone())
                 .collect();
-            {
-                let mut guard = shared_artifacts
-                    .lock()
-                    .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
-                super::dynamic_replan::persist_plan_revision_artifact(
-                    guard.writer,
-                    &next_rev,
-                    &plan.assignments[next_start..],
-                    &prior_assignment_ids,
-                )?;
-                if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
-                    checkpoint
-                        .plan_revision_admitted(&next_rev, &wave_eval.added_checkpoint_entries)?;
+            let mut artifact_persisted = false;
+            let admitted_guard_result: Result<()> = (|| {
+                {
+                    let mut guard = shared_artifacts
+                        .lock()
+                        .map_err(|_| anyhow!("supervisor shared artifacts lock poisoned"))?;
+                    super::dynamic_replan::persist_plan_revision_artifact(
+                        guard.writer,
+                        &next_rev,
+                        &plan.assignments[next_start..],
+                        &prior_assignment_ids,
+                    )?;
+                    artifact_persisted = true;
+                    if let Some(checkpoint) = guard.checkpoint.as_deref_mut() {
+                        checkpoint.plan_revision_admitted(
+                            &next_rev,
+                            &wave_eval.added_checkpoint_entries,
+                        )?;
+                    }
                 }
+                super::messaging_bridge::admit_dynamic_o1_messaging_identities(
+                    &run_dir,
+                    next_rev.revision,
+                    &plan.assignments[next_start..],
+                )?;
+                record_shared_orchestration_event(
+                    &shared_artifacts,
+                    "supervisor",
+                    None,
+                    OrchestrationRole::Supervisor,
+                    OrchestrationEventKind::Status,
+                    json!({
+                        "status": "plan_revision_admitted",
+                        "revision": next_rev.revision,
+                        "trigger_proposal_ids": next_rev.trigger_proposal_ids,
+                        "added_o1_assignment_ids": next_rev.added_o1_assignment_ids,
+                        "added_dependency_edges": next_rev.added_dependency_edges,
+                    }),
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = admitted_guard_result {
+                if !artifact_persisted {
+                    progress.plan_revisions.pop();
+                    plan.assignments.truncate(next_start);
+                    requested_plan.assignments.truncate(next_start);
+                    assignment_schedule.truncate(next_start);
+                    progress.indexed_outcomes.truncate(next_start);
+                }
+                scheduler_result = Err(err);
+                break;
             }
-            super::messaging_bridge::admit_dynamic_o1_messaging_identities(
-                &run_dir,
-                next_rev.revision,
-                &plan.assignments[next_start..],
-            )?;
-            record_shared_orchestration_event(
-                &shared_artifacts,
-                "supervisor",
-                None,
-                OrchestrationRole::Supervisor,
-                OrchestrationEventKind::Status,
-                json!({
-                    "status": "plan_revision_admitted",
-                    "revision": next_rev.revision,
-                    "trigger_proposal_ids": next_rev.trigger_proposal_ids,
-                    "added_o1_assignment_ids": next_rev.added_o1_assignment_ids,
-                    "added_dependency_edges": next_rev.added_dependency_edges,
-                }),
-            )?;
             for _ in next_start..plan.assignments.len() {
                 prepared_semantic_assignments.push(PreparedSemanticAssignment::default());
             }
