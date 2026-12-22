@@ -54,7 +54,7 @@ use crate::{
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
-use git2::{ErrorCode, ObjectType, Oid, Repository, Status, StatusOptions};
+use git2::{ErrorCode, ObjectType, Oid, Repository, Status};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
@@ -4197,7 +4197,7 @@ fn capture_candidate_boundary(
 }
 
 fn capture_repository_status(repo: &Repository) -> Result<Vec<u8>> {
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -4299,7 +4299,7 @@ fn collection_base_oid(metadata: &WorktreeMergeMetadata) -> Result<Option<Oid>> 
 }
 
 fn collect_changed_paths(repo: &Repository) -> Result<Vec<ChangedPath>> {
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)

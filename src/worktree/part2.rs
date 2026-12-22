@@ -2200,7 +2200,7 @@ fn preview_registered_worktree_dirtiness(path: &Path) -> Result<WorktreeGcDirtin
                     path.display()
                 )
             })?;
-            let mut options = StatusOptions::new();
+            let mut options = crate::git_repository::read_only_status_options();
             options
                 .include_untracked(true)
                 .recurse_untracked_dirs(true)

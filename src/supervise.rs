@@ -96,10 +96,7 @@ use crate::{
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
-use git2::{
-    Delta, DiffFindOptions, DiffFormat, DiffOptions, ErrorCode, ObjectType, Oid, Repository,
-    Status, StatusOptions,
-};
+use git2::{Delta, DiffFindOptions, DiffFormat, ErrorCode, ObjectType, Oid, Repository, Status};
 use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 #[cfg(test)]

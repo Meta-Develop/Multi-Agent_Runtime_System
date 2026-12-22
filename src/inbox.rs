@@ -55,7 +55,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 #[cfg(test)]
 use git2::Repository;
-use git2::{Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, StatusOptions};
+use git2::{Delta, DiffFindOptions, DiffOptions, ObjectType, Oid};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(unix)]

@@ -37,7 +37,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use git2::{
     Branch, BranchType, ErrorCode, ObjectType, Oid, Repository, RepositoryInitOptions, Status,
-    StatusOptions, Transaction, WorktreeAddOptions, WorktreeLockStatus, WorktreePruneOptions,
+    Transaction, WorktreeAddOptions, WorktreeLockStatus, WorktreePruneOptions,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use std::{

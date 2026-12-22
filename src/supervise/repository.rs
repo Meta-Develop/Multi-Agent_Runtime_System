@@ -255,7 +255,7 @@ fn repository_status_snapshot(
     repo: &Repository,
     context: &'static str,
 ) -> Result<BTreeMap<Vec<u8>, Status>> {
-    let mut options = StatusOptions::new();
+    let mut options = crate::git_repository::read_only_status_options();
     options.include_untracked(true).recurse_untracked_dirs(true);
     let statuses = repo.statuses(Some(&mut options)).context(context)?;
     let mut paths = BTreeMap::new();
@@ -329,7 +329,7 @@ pub(super) fn collect_paths_changed_since_base(
     let base_tree = base_commit
         .tree()
         .with_context(|| format!("failed to read tree for child base commit {base_oid}"))?;
-    let mut options = DiffOptions::new();
+    let mut options = crate::git_repository::read_only_diff_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
@@ -370,7 +370,7 @@ pub(super) fn collect_diff_since_base(
     let base_tree = base_commit
         .tree()
         .with_context(|| format!("failed to read tree for child base commit {base_oid}"))?;
-    let mut options = DiffOptions::new();
+    let mut options = crate::git_repository::read_only_diff_options();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
