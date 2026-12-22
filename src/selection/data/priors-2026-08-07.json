@@ -1196,6 +1196,184 @@
       "one_shot_environment_fallbacks": []
     },
     {
+      "runtime": "vibe",
+      "model": "deepseek-v4-1-flash-1017",
+      "observed_on": "2026-12-19",
+      "source_id": "dated-pricing-proxy-vibe-deepseek-v4-1-flash-1017-prior-2026-12-19",
+      "prior_scope": "Mistral-hosted DeepSeek V4.1 Flash via Vibe runtime (writable managed Worker, read-only Researcher, and bounded review roles); factual API pricing + public benchmarks",
+      "limitations": [
+        "provisional operator proxy scaled to MARS microunit baseline (sample_size=1), not measured local accepted-task evidence",
+        "outcome ledger remains authoritative for local cost and acceptance",
+        "specialized task classes (architecture_planning, precision_implementation, bounded_mechanical_edit, research_synthesis, strict_audit_gate) start as neutral sample_size=1 copies of the model baseline until updated by public benchmarks or observed outcomes"
+      ],
+      "prohibited": false,
+      "prohibition_reason": null,
+      "prohibited_authority_roles": [],
+      "long_context_eligible": true,
+      "task_shape_ceiling": {
+        "boundedness": [
+          "tightly_bounded",
+          "bounded"
+        ],
+        "maximum_risk": "medium",
+        "maximum_context": "large",
+        "maximum_horizon": "medium"
+      },
+      "strong_gate_fallback_efforts": [
+        "high"
+      ],
+      "strength_rank": 32,
+      "api_pricing": {
+        "input_microusd_per_mtok": 140000,
+        "cached_input_microusd_per_mtok": 30000,
+        "output_microusd_per_mtok": 280000
+      },
+      "class_fit": [
+        {
+          "task_class": "localized_code_change",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "localized_code_change",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "review_gate",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "architecture_planning",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "precision_implementation",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "bounded_mechanical_edit",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "low",
+          "quality_basis_points": 8900,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "research_synthesis",
+          "effort": "high",
+          "quality_basis_points": 9100,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "low",
+          "quality_basis_points": 8800,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        },
+        {
+          "task_class": "strict_audit_gate",
+          "effort": "high",
+          "quality_basis_points": 9050,
+          "sample_size": 1,
+          "execution_cost_microunits": 0,
+          "review_cost_microunits": 0,
+          "rework_cost_microunits": 0,
+          "rereview_cost_microunits": 0
+        }
+      ],
+      "authority_evidence": [],
+      "one_shot_environment_fallbacks": []
+    },
+    {
       "runtime": "claude-code",
       "model": "claude-sonnet-4-6",
       "observed_on": "2026-12-18",
@@ -2521,6 +2699,22 @@
           "published_on": "2026-12-15",
           "read_on": "2026-12-19",
           "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "gpqa-diamond",
+          "benchmark_version": "v2026",
+          "metric": "accuracy",
+          "score": {
+            "numerator": 909,
+            "denominator": 1000
+          },
+          "runtime": "vibe",
+          "model": "deepseek-v4-1-flash-1017",
+          "requested_effort": null,
+          "source_url": "https://artificialanalysis.ai/evaluations/gpqa-diamond",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
         }
       ],
       "calibration_only": true
@@ -2581,6 +2775,22 @@
             "denominator": 1000
           },
           "runtime": "deepseek",
+          "model": "deepseek-v4-1-flash-1017",
+          "requested_effort": null,
+          "source_url": "https://www.tbench.ai/leaderboard",
+          "published_on": "2026-12-15",
+          "read_on": "2026-12-19",
+          "cost_per_task_microunits": null
+        },
+        {
+          "benchmark_id": "terminal-bench-4-1",
+          "benchmark_version": "v4.1",
+          "metric": "resolved",
+          "score": {
+            "numerator": 611,
+            "denominator": 1000
+          },
+          "runtime": "vibe",
           "model": "deepseek-v4-1-flash-1017",
           "requested_effort": null,
           "source_url": "https://www.tbench.ai/leaderboard",

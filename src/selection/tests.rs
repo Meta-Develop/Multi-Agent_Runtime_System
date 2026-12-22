@@ -1456,7 +1456,7 @@ fn built_in_data_is_dated_and_keeps_policy_in_data() {
     assert_eq!(priors.revision, "2026-12-19.3");
     assert_eq!(priors.published_on, "2026-10-29");
     assert_eq!(priors.schema_version, 2);
-    assert_eq!(priors.models.len(), 21);
+    assert_eq!(priors.models.len(), 22);
     assert_eq!(priors.objective_profiles[0].version, 3);
     assert_eq!(priors.objective_profiles[0].effective_date, "2026-08-26");
     assert!(priors.models.iter().any(|prior| prior.prohibited));
@@ -4454,16 +4454,28 @@ fn multi_runtime_cost_quality_and_usage_pressure_switch_selection() {
     assert_eq!(c_5rt.candidate.model, "deepseek-v4-1-flash-1017");
     assert_eq!(c_5rt.candidate.effort, ReasoningEffort::Low);
 
-    // 2. Bounded simple Worker task without DeepSeek (4 runtimes) -> Antigravity Gemini 4 Carbon wins.
+    // 2. Bounded simple Worker task without standalone DeepSeek (4 runtimes) ->
+    //    Mistral-hosted DeepSeek V4.1 Flash via Vibe wins automatically for writable Workers.
     let mut input_4rt = input_5rt.clone();
     input_4rt.catalogs.retain(|c| c.runtime != "deepseek");
     input_4rt.pools.retain(|p| p.runtime != "deepseek");
     input_4rt.constraints.allowed_runtimes.remove("deepseek");
     let d_4rt = select(&input_4rt).expect("4-runtime simple worker selection");
     let c_4rt = d_4rt.choice.expect("4-runtime choice");
-    assert_eq!(c_4rt.candidate.runtime, "antigravity");
-    assert_eq!(c_4rt.candidate.model, "gemini-4-carbon-medium");
-    assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Medium);
+    assert_eq!(c_4rt.candidate.runtime, "vibe");
+    assert_eq!(c_4rt.candidate.model, "deepseek-v4-1-flash-1017");
+    assert_eq!(c_4rt.candidate.effort, ReasoningEffort::Low);
+
+    // 2b. Without standalone DeepSeek or Vibe (3 runtimes) -> Antigravity Gemini 4 Carbon wins.
+    let mut input_3rt = input_4rt.clone();
+    input_3rt.catalogs.retain(|c| c.runtime != "vibe");
+    input_3rt.pools.retain(|p| p.runtime != "vibe");
+    input_3rt.constraints.allowed_runtimes.remove("vibe");
+    let d_3rt = select(&input_3rt).expect("3-runtime simple worker selection");
+    let c_3rt = d_3rt.choice.expect("3-runtime choice");
+    assert_eq!(c_3rt.candidate.runtime, "antigravity");
+    assert_eq!(c_3rt.candidate.model, "gemini-4-carbon-medium");
+    assert_eq!(c_3rt.candidate.effort, ReasoningEffort::Medium);
 
     // 3. High-risk cross-cutting Worker task -> exceeds Flash/Carbon ceiling, escalates to frontier tier
     //    where Critical risk weights defect avoidance so highest-quality frontier (gpt-6.3-astra) wins when idle.
@@ -5320,7 +5332,9 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
     print_top3("1. bounded_mechanical_edit (Low/Bounded, 5 runtimes)", &d1);
     assert_eq!(d1.choice.as_ref().unwrap().candidate.runtime, "deepseek");
 
-    // 2. research_synthesis (Medium/Large, 4 runtimes without DeepSeek)
+    // 2. research_synthesis (Medium/Large, 4 runtimes without standalone DeepSeek ->
+    //    Mistral-hosted vibe/deepseek-v4-1-flash-1017 wins on GPQA + API cost;
+    //    without Vibe, Antigravity Gemini 4 Carbon wins).
     let d2 = select(&build(
         "research_synthesis",
         RiskLevel::Medium,
@@ -5333,7 +5347,27 @@ fn verify_live_selection_matrix_with_embedded_benchmarks_and_self_learning() {
     ))
     .unwrap();
     print_top3("2. research_synthesis (Medium/Large, 4 runtimes)", &d2);
-    assert_eq!(d2.choice.as_ref().unwrap().candidate.runtime, "antigravity");
+    assert_eq!(d2.choice.as_ref().unwrap().candidate.runtime, "vibe");
+    assert_eq!(
+        d2.choice.as_ref().unwrap().candidate.model,
+        "deepseek-v4-1-flash-1017"
+    );
+
+    let d2_no_vibe = select(&build(
+        "research_synthesis",
+        RiskLevel::Medium,
+        Boundedness::Bounded,
+        ContextSize::Large,
+        TaskHorizon::Medium,
+        AuthorityRole::TerminalLeaf,
+        &["antigravity", "claude-code", "codex"],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(
+        d2_no_vibe.choice.as_ref().unwrap().candidate.runtime,
+        "antigravity"
+    );
 
     // 3. architecture_planning (High/CrossCutting/Long, 5 runtimes -> GPQA Diamond calibrated)
     let d3 = select(&build(
@@ -6387,6 +6421,14 @@ fn loaded_routing_policy_applies_pool_pressure_and_entitlement_scarcity_to_steer
 fn built_in_priors_carry_factual_api_pricing_and_no_hand_coded_task_costs() -> anyhow::Result<()> {
     let priors = built_in_prior_dataset()?;
     validate_prior_dataset(&priors)?;
+    assert!(
+        priors.models.iter().any(|model| {
+            model.runtime == "vibe"
+                && model.model == "deepseek-v4-1-flash-1017"
+                && !model.prohibited
+        }),
+        "built-in priors must expose Mistral-hosted deepseek-v4-1-flash-1017 under vibe"
+    );
     for model in &priors.models {
         assert!(
             model.api_pricing.is_some(),
