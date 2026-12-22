@@ -657,7 +657,14 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         models: Vec::new(),
     };
     let mut catalogs = vec![existing];
-    append_antigravity_catalog(&mut catalogs, AgentRole::Researcher, None, &task, &priors)?;
+    append_antigravity_catalog(
+        &mut catalogs,
+        AgentRole::Researcher,
+        None,
+        &task,
+        &priors,
+        None,
+    )?;
     assert_eq!(catalogs.len(), 1);
     assert_eq!(catalogs[0].revision, "existing-fixture");
 
@@ -670,6 +677,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         None,
         &supervisor_task,
         &priors,
+        None,
     )?;
     assert_eq!(supervisor_catalogs.len(), 1);
     assert_eq!(supervisor_catalogs[0].runtime, "antigravity");
@@ -682,6 +690,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         None,
         &child_orch_task,
         &priors,
+        None,
     )?;
     assert_eq!(child_orch_catalogs.len(), 1);
     assert_eq!(child_orch_catalogs[0].runtime, "antigravity");
@@ -703,6 +712,7 @@ fn antigravity_research_catalog_deduplicates_and_respects_debug_override() -> Re
         Some(&override_codex),
         &task,
         &priors,
+        None,
     )?;
     assert!(overridden.is_empty());
 
