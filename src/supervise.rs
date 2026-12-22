@@ -468,8 +468,9 @@ pub(crate) mod operator_pricing;
 mod pricing_provenance;
 use dispatch::*;
 pub use dynamic_replan::{
-    DynamicO1AdmissionOutcome, DynamicO1ExpansionController, DynamicO1ExpansionPolicy,
-    PlanRevision, DEFAULT_MAX_REPLAN_ROUNDS, MAX_RUN_SCOPED_HIERARCHY_DEPTH,
+    plan_revision_artifact_relative_path, DynamicO1AdmissionOutcome, DynamicO1ExpansionController,
+    DynamicO1ExpansionPolicy, PlanRevision, PlanRevisionArtifact, DEFAULT_MAX_REPLAN_ROUNDS,
+    MAX_RUN_SCOPED_HIERARCHY_DEPTH, PLAN_REVISION_ARTIFACT_SCHEMA_VERSION,
 };
 pub use escalation::{
     awaiting_human_proposal_ids, has_awaiting_human, has_unresolved_escalations,
