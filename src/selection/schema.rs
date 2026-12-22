@@ -355,6 +355,11 @@ fn model_prior() -> Value {
     );
     schema["properties"]["omission_risk_bp"] = basis_points();
     schema["properties"]["reward_hack_risk_bp"] = basis_points();
+    schema["properties"]["api_pricing"] = nullable(strict_object!(
+        "input_microusd_per_mtok" => nonnegative_integer(),
+        "cached_input_microusd_per_mtok" => nonnegative_integer(),
+        "output_microusd_per_mtok" => nonnegative_integer(),
+    ));
     schema
 }
 
@@ -678,6 +683,7 @@ fn score_breakdown() -> Value {
     );
     schema["properties"]["trait_risk_cost_microunits"] = nonnegative_integer();
     schema["properties"]["cross_family_audit_discount_microunits"] = nonnegative_integer();
+    schema["properties"]["pool_opportunity_cost_microunits"] = nonnegative_integer();
     schema
 }
 
@@ -1046,7 +1052,11 @@ mod tests {
                     } else if path == "$/properties/provenance/properties/candidate_set/items" {
                         &["loaded_policy_evidence"][..]
                     } else if path == "$/properties/provenance/properties/candidate_set/items/properties/score/oneOf/0" {
-                        &["trait_risk_cost_microunits", "cross_family_audit_discount_microunits"][..]
+                        &[
+                            "trait_risk_cost_microunits",
+                            "cross_family_audit_discount_microunits",
+                            "pool_opportunity_cost_microunits",
+                        ][..]
                     } else if path == "$/properties/provenance/properties/normalized_input/properties/signals" {
                         &["prior_failed_choices", "review_author_runtime"][..]
                     } else if path == priors_path {
@@ -1058,7 +1068,7 @@ mod tests {
                             "cross_family_audit_discount_microunits",
                         ][..]
                     } else if path == format!("{priors_path}/properties/models/items") {
-                        &["omission_risk_bp", "reward_hack_risk_bp"][..]
+                        &["omission_risk_bp", "reward_hack_risk_bp", "api_pricing"][..]
                     } else if path == benchmark_path {
                         &["dimension", "weight_bp", "calibration_only", "reference_lane", "max_age_days"][..]
                     } else if path == benchmark_row_path {

@@ -752,3 +752,84 @@ fn vibe_read_only_template_and_stream_verifier_admit_only_read_file() {
         ])
     );
 }
+
+#[test]
+fn vibe_model_catalog_cache_selects_newest_entry_and_rejects_symlinks_or_traversal(
+) -> anyhow::Result<()> {
+    use super::{discover_vibe_model_catalog_from_home, parse_vibe_model_catalog_cache};
+
+    let payload = serde_json::json!({
+        "oidc:v1:older-key": {
+            "stored_at_timestamp": 1_700_000_000i64,
+            "payload": {
+                "models": [
+                    {
+                        "id": "mistral-large-4-0",
+                        "publisher": "mistral",
+                        "max_context_length": 1_048_576u64,
+                        "parameters": {"reasoning": ["low", "medium", "high"]}
+                    }
+                ]
+            }
+        },
+        "oidc:v1:newer-key": {
+            "stored_at_timestamp": 1_797_809_898i64,
+            "payload": {
+                "models": [
+                    {
+                        "id": "deepseek-v4-1-flash-1017",
+                        "publisher": "deepseek",
+                        "max_context_length": 1_048_576u64,
+                        "parameters": {"reasoning": ["none", "low", "high", "max"]}
+                    },
+                    {
+                        "id": "zai-glm-5-3-flash-vibe-free",
+                        "publisher": "zai",
+                        "max_context_length": 262_144u64,
+                        "parameters": {"reasoning": ["low", "high", "max"]}
+                    }
+                ]
+            }
+        }
+    });
+    let bytes = serde_json::to_vec(&payload)?;
+    let parsed = parse_vibe_model_catalog_cache(&bytes, 1_797_889_999_000)?;
+    assert_eq!(parsed.stored_at_timestamp(), Some(1_797_809_898));
+    let slugs: Vec<&str> = parsed.slugs().collect();
+    assert_eq!(
+        slugs,
+        vec!["deepseek-v4-1-flash-1017", "zai-glm-5-3-flash-vibe-free"]
+    );
+    assert_eq!(
+        parsed.models()[0].supported_efforts,
+        vec!["none", "low", "high", "max"]
+    );
+    assert_eq!(parsed.models()[0].publisher.as_deref(), Some("deepseek"));
+
+    // Missing cache returns Ok(None).
+    let temp = tempfile::tempdir()?;
+    assert!(discover_vibe_model_catalog_from_home(temp.path(), 1_797_889_999_000)?.is_none());
+
+    // Regular file succeeds.
+    let cache_path = temp.path().join("model_catalog_cache.json");
+    std::fs::write(&cache_path, &bytes)?;
+    let discovered = discover_vibe_model_catalog_from_home(temp.path(), 1_797_889_999_000)?
+        .expect("discovered vibe catalog");
+    assert_eq!(discovered, parsed);
+
+    // Path traversal id is rejected.
+    let bad_id = serde_json::to_vec(&serde_json::json!({
+        "oidc:v1:k": {"stored_at_timestamp": 1, "payload": {"models": [{"id": "../escape"}]}}
+    }))?;
+    assert!(parse_vibe_model_catalog_cache(&bad_id, 1).is_err());
+
+    // Symlink cache file is rejected fail-closed on Unix.
+    #[cfg(unix)]
+    {
+        let symlink_home = temp.path().join("symlink-home");
+        std::fs::create_dir(&symlink_home)?;
+        std::os::unix::fs::symlink(&cache_path, symlink_home.join("model_catalog_cache.json"))?;
+        assert!(discover_vibe_model_catalog_from_home(&symlink_home, 1_797_889_999_000).is_err());
+    }
+    Ok(())
+}

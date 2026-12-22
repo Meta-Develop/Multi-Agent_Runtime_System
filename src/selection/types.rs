@@ -350,6 +350,20 @@ pub struct SelectorCalibration {
     pub cross_family_audit_discount_microunits: u64,
 }
 
+/// Factual API token pricing in micro-USD per million tokens (1 USD = 1_000_000).
+///
+/// Allows the selector to compute task API-equivalent cost from estimated task tokens
+/// and shared-subscription pool opportunity cost across sibling models, instead of
+/// relying on hand-coded per-task-class prior costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiTokenPricing {
+    pub input_microusd_per_mtok: u64,
+    #[serde(default)]
+    pub cached_input_microusd_per_mtok: u64,
+    pub output_microusd_per_mtok: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClassFitPrior {
@@ -357,9 +371,13 @@ pub struct ClassFitPrior {
     pub effort: ReasoningEffort,
     pub quality_basis_points: u16,
     pub sample_size: u32,
+    #[serde(default)]
     pub execution_cost_microunits: u64,
+    #[serde(default)]
     pub review_cost_microunits: u64,
+    #[serde(default)]
     pub rework_cost_microunits: u64,
+    #[serde(default)]
     pub rereview_cost_microunits: u64,
 }
 
@@ -407,6 +425,10 @@ pub struct ModelPrior {
     /// Prior reward-hacking / specification-gaming risk in basis points (0..=10_000).
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub reward_hack_risk_bp: u16,
+    /// Factual API token pricing (micro-USD per 1M tokens) used to derive task cost
+    /// and shared-subscription pool opportunity cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_pricing: Option<ApiTokenPricing>,
     pub class_fit: Vec<ClassFitPrior>,
     pub authority_evidence: Vec<AuthorityEvidencePrior>,
     pub one_shot_environment_fallbacks: Vec<OneShotEnvironmentFallback>,
@@ -841,6 +863,11 @@ pub struct ScoreBreakdown {
     pub pool_pressure_cost_microunits: u64,
     pub entitlement_scarcity_cost_microunits: u64,
     pub observed_consumption_cost_microunits: u64,
+    /// Shared-subscription opportunity cost normalized per accepted task: reflects
+    /// the forgone flagship capacity when spending an entitlement-bounded pool that
+    /// also carries stronger/higher-value sibling models, discounted as reset nears.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pool_opportunity_cost_microunits: u64,
     pub marginal_cost_microunits: u64,
     pub retry_cost_microunits: u64,
     pub degrade_cost_microunits: u64,
