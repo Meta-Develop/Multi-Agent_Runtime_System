@@ -1,0 +1,682 @@
+//! Six-class teardown classification, protected-session freeze/thaw state
+//! machine, and ordered teardown receipt sealing for the macOS Embedded Linux
+//! micro-VM (`Slice 5-VM Phase 5v-d`).
+//!
+//! Security invariants:
+//! - Every VM termination classifies into exactly one of six explicit
+//!   [`DarwinVmTeardownClass`] outcomes (`NormalExit`, `OperatorCancellation`,
+//!   `RuntimeTimeout`, `GuestCrash`, `HelperLost`, `FreezeAbandoned`).
+//! - Freeze/thaw transitions are strictly monotonic, bounded by
+//!   [`DarwinVmFreezePolicy`] (`max_freeze_duration_secs`, `max_freeze_cycles`),
+//!   bound to single-use 256-bit freeze nonces, and deterministically escalate
+//!   to `FreezeAbandoned` when a frozen session exceeds its freeze deadline.
+//! - Sealing [`DarwinVmTeardownReceipt`] enforces strict barrier ordering:
+//!   `VmStopped` -> `HelperReaped` -> `EphemeralSeedDestroyed` -> `Terminated`.
+//!   Skipping or reordering any teardown barrier fails closed.
+
+use crate::darwin_vm::lifecycle::DarwinVmLifecycleEvent;
+use crate::darwin_vm::seed::SeedDestructionProof;
+use crate::darwin_vm::{validate_non_empty_token, validate_sha256_hex, DARWIN_VM_SCHEMA_VERSION};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[cfg(test)]
+const SHA256_HEX_LEN: usize = 64;
+
+/// Maximum permitted freeze duration for a protected VM session (1 hour).
+pub const DARWIN_VM_MAX_FREEZE_DURATION_SECS: u64 = 3600;
+/// Maximum permitted freeze/thaw cycles within one VM incarnation.
+pub const DARWIN_VM_MAX_FREEZE_CYCLES: u32 = 16;
+
+/// Explicit 6-class teardown taxonomy for macOS Embedded Linux micro-VMs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DarwinVmTeardownClass {
+    /// Guest workload finished and shut down cleanly within graceful timeout.
+    NormalExit,
+    /// Operator or custodian cancellation (`SIGTERM`/`SIGINT` or vsock `Cancel`).
+    OperatorCancellation,
+    /// Bounded `max_runtime_secs` wall-clock ceiling expired (`exit_code == 124`).
+    RuntimeTimeout,
+    /// Guest stopped unexpectedly with a hypervisor/kernel error or failed start.
+    GuestCrash,
+    /// Helper process disappeared, crashed, or tripped parent-loss supervision.
+    HelperLost,
+    /// Frozen protected session exceeded `max_freeze_duration_secs` or was
+    /// abandoned without a verified thaw.
+    FreezeAbandoned,
+}
+
+impl DarwinVmTeardownClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NormalExit => "normal_exit",
+            Self::OperatorCancellation => "operator_cancellation",
+            Self::RuntimeTimeout => "runtime_timeout",
+            Self::GuestCrash => "guest_crash",
+            Self::HelperLost => "helper_lost",
+            Self::FreezeAbandoned => "freeze_abandoned",
+        }
+    }
+
+    pub fn from_wire_str(value: &str) -> Result<Self> {
+        match value {
+            "normal_exit" => Ok(Self::NormalExit),
+            "operator_cancellation" => Ok(Self::OperatorCancellation),
+            "runtime_timeout" => Ok(Self::RuntimeTimeout),
+            "guest_crash" => Ok(Self::GuestCrash),
+            "helper_lost" => Ok(Self::HelperLost),
+            "freeze_abandoned" => Ok(Self::FreezeAbandoned),
+            other => bail!("unsupported Darwin VM teardown_class '{other}'"),
+        }
+    }
+
+    /// Classifies a completed helper lifecycle event and exit status into one
+    /// of the six teardown classes, failing closed on contradictory claims
+    /// (such as claiming `normal_exit` alongside a non-zero exit status).
+    pub fn classify_helper_outcome(
+        stopped_event: Option<&DarwinVmLifecycleEvent>,
+        exit_code: i32,
+    ) -> Result<Self> {
+        let Some(event) = stopped_event else {
+            return Ok(Self::HelperLost);
+        };
+        ensure!(
+            event.schema_version == DARWIN_VM_SCHEMA_VERSION && event.event == "stopped",
+            "teardown classification requires a schema v1 'stopped' lifecycle event"
+        );
+        if let Some(raw_class) = event.teardown_class.as_deref() {
+            let parsed = Self::from_wire_str(raw_class)?;
+            if parsed == Self::NormalExit {
+                ensure!(
+                    exit_code == 0,
+                    "helper claimed teardown_class='normal_exit' with non-zero exit_code {exit_code}"
+                );
+            }
+            return Ok(parsed);
+        }
+        let reason = event.reason.as_deref().unwrap_or_default();
+        if reason.contains("freeze_deadline_exceeded") || reason.contains("freeze_abandoned") {
+            return Ok(Self::FreezeAbandoned);
+        }
+        if reason.contains("parent_exited") || reason.contains("parent_already_exited") {
+            return Ok(Self::HelperLost);
+        }
+        if reason.contains("max_runtime_exceeded") || exit_code == 124 {
+            return Ok(Self::RuntimeTimeout);
+        }
+        if reason.contains("sigterm")
+            || reason.contains("sigint")
+            || exit_code == 143
+            || exit_code == 130
+        {
+            return Ok(Self::OperatorCancellation);
+        }
+        if exit_code == 0 && reason == "guest_stopped" {
+            return Ok(Self::NormalExit);
+        }
+        Ok(Self::GuestCrash)
+    }
+}
+
+/// Bounded policy governing protected-session freeze/thaw behavior.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DarwinVmFreezePolicy {
+    pub max_freeze_duration_secs: u64,
+    pub max_freeze_cycles: u32,
+}
+
+impl Default for DarwinVmFreezePolicy {
+    fn default() -> Self {
+        Self {
+            max_freeze_duration_secs: 300,
+            max_freeze_cycles: 4,
+        }
+    }
+}
+
+impl DarwinVmFreezePolicy {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=DARWIN_VM_MAX_FREEZE_DURATION_SECS).contains(&self.max_freeze_duration_secs),
+            "max_freeze_duration_secs {} outside bounds (1..={DARWIN_VM_MAX_FREEZE_DURATION_SECS})",
+            self.max_freeze_duration_secs
+        );
+        ensure!(
+            (1..=DARWIN_VM_MAX_FREEZE_CYCLES).contains(&self.max_freeze_cycles),
+            "max_freeze_cycles {} outside bounds (1..={DARWIN_VM_MAX_FREEZE_CYCLES})",
+            self.max_freeze_cycles
+        );
+        Ok(())
+    }
+}
+
+/// Immutable receipt sealed only after every mandatory teardown barrier
+/// (`VmStopped` -> `HelperReaped` -> `EphemeralSeedDestroyed`) has succeeded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DarwinVmTeardownReceipt {
+    pub schema_version: u32,
+    pub incarnation_id: String,
+    pub teardown_class: DarwinVmTeardownClass,
+    pub helper_pid: u32,
+    pub exit_code: i32,
+    pub freeze_cycles_completed: u32,
+    pub firewall_policy_sha256: String,
+    pub seed_destruction: SeedDestructionProof,
+    pub sealed_at_unix_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TeardownProgress {
+    class: DarwinVmTeardownClass,
+    vm_stopped: bool,
+    exit_code: Option<i32>,
+    helper_reaped_pid: Option<u32>,
+    seed_destruction: Option<SeedDestructionProof>,
+}
+
+/// Monotonic session lifecycle state for a single Darwin VM incarnation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DarwinVmSessionState {
+    Initialized,
+    Booting,
+    Running,
+    Freezing {
+        freeze_nonce_hex: String,
+        requested_at_unix_secs: u64,
+    },
+    Frozen {
+        freeze_nonce_hex: String,
+        frozen_at_unix_secs: u64,
+        state_digest_hex: String,
+    },
+    Thawing {
+        freeze_nonce_hex: String,
+    },
+    TearingDown {
+        class: DarwinVmTeardownClass,
+    },
+    Terminated {
+        class: DarwinVmTeardownClass,
+    },
+}
+
+/// Strict host custodian state machine governing one Darwin VM incarnation
+/// from launch through protected freeze/thaw cycles and ordered 6-class teardown.
+#[derive(Clone, Debug)]
+pub struct DarwinVmSessionMachine {
+    incarnation_id: String,
+    firewall_policy_sha256: String,
+    freeze_policy: DarwinVmFreezePolicy,
+    state: DarwinVmSessionState,
+    freeze_cycles_completed: u32,
+    used_freeze_nonces: BTreeSet<String>,
+    teardown: Option<TeardownProgress>,
+    receipt: Option<DarwinVmTeardownReceipt>,
+}
+
+impl DarwinVmSessionMachine {
+    pub fn new(
+        incarnation_id: String,
+        firewall_policy_sha256: String,
+        freeze_policy: DarwinVmFreezePolicy,
+    ) -> Result<Self> {
+        validate_non_empty_token(&incarnation_id, "session.incarnation_id")?;
+        validate_sha256_hex(&firewall_policy_sha256, "session.firewall_policy_sha256")?;
+        freeze_policy.validate()?;
+        Ok(Self {
+            incarnation_id,
+            firewall_policy_sha256,
+            freeze_policy,
+            state: DarwinVmSessionState::Initialized,
+            freeze_cycles_completed: 0,
+            used_freeze_nonces: BTreeSet::new(),
+            teardown: None,
+            receipt: None,
+        })
+    }
+
+    pub fn state(&self) -> &DarwinVmSessionState {
+        &self.state
+    }
+
+    pub fn freeze_cycles_completed(&self) -> u32 {
+        self.freeze_cycles_completed
+    }
+
+    pub fn teardown_receipt(&self) -> Option<&DarwinVmTeardownReceipt> {
+        self.receipt.as_ref()
+    }
+
+    pub fn mark_booting(&mut self) -> Result<()> {
+        ensure!(
+            self.state == DarwinVmSessionState::Initialized,
+            "cannot transition to Booting from {:?}",
+            self.state
+        );
+        self.state = DarwinVmSessionState::Booting;
+        Ok(())
+    }
+
+    pub fn mark_running(&mut self) -> Result<()> {
+        ensure!(
+            self.state == DarwinVmSessionState::Booting,
+            "cannot transition to Running from {:?}",
+            self.state
+        );
+        self.state = DarwinVmSessionState::Running;
+        Ok(())
+    }
+
+    /// Initiates a protected freeze from `Running`, enforcing `max_freeze_cycles`
+    /// and single-use 256-bit freeze nonces.
+    pub fn request_freeze(&mut self, freeze_nonce_hex: String, now_unix_secs: u64) -> Result<()> {
+        ensure!(
+            self.state == DarwinVmSessionState::Running,
+            "cannot request freeze from state {:?}",
+            self.state
+        );
+        ensure!(
+            self.freeze_cycles_completed < self.freeze_policy.max_freeze_cycles,
+            "freeze cycle cap ({}) reached for incarnation '{}'",
+            self.freeze_policy.max_freeze_cycles,
+            self.incarnation_id
+        );
+        validate_sha256_hex(&freeze_nonce_hex, "freeze_nonce_hex")?;
+        ensure!(
+            self.used_freeze_nonces.insert(freeze_nonce_hex.clone()),
+            "freeze_nonce_hex must be unique across freeze/thaw cycles"
+        );
+        self.state = DarwinVmSessionState::Freezing {
+            freeze_nonce_hex,
+            requested_at_unix_secs: now_unix_secs,
+        };
+        Ok(())
+    }
+
+    /// Confirms that the helper paused the VM and recorded a state digest.
+    pub fn confirm_frozen(
+        &mut self,
+        freeze_nonce_hex: &str,
+        state_digest_hex: String,
+        now_unix_secs: u64,
+    ) -> Result<()> {
+        let DarwinVmSessionState::Freezing {
+            freeze_nonce_hex: expected_nonce,
+            requested_at_unix_secs,
+        } = &self.state
+        else {
+            bail!("cannot confirm freeze from state {:?}", self.state);
+        };
+        ensure!(
+            freeze_nonce_hex == expected_nonce,
+            "confirm_frozen nonce does not match pending freeze request"
+        );
+        ensure!(
+            now_unix_secs >= *requested_at_unix_secs,
+            "freeze confirmation timestamp moved backwards"
+        );
+        validate_sha256_hex(&state_digest_hex, "state_digest_hex")?;
+        self.state = DarwinVmSessionState::Frozen {
+            freeze_nonce_hex: expected_nonce.clone(),
+            frozen_at_unix_secs: now_unix_secs,
+            state_digest_hex,
+        };
+        Ok(())
+    }
+
+    /// Checks whether a currently `Frozen` session has exceeded its bounded
+    /// `max_freeze_duration_secs`, deterministically escalating to
+    /// `TearingDown { class: FreezeAbandoned }` if expired.
+    pub fn enforce_freeze_deadline(&mut self, now_unix_secs: u64) -> Result<bool> {
+        let DarwinVmSessionState::Frozen {
+            frozen_at_unix_secs,
+            ..
+        } = &self.state
+        else {
+            return Ok(false);
+        };
+        if now_unix_secs.saturating_sub(*frozen_at_unix_secs)
+            > self.freeze_policy.max_freeze_duration_secs
+        {
+            self.begin_teardown(DarwinVmTeardownClass::FreezeAbandoned)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Requests a verified thaw from `Frozen`, enforcing the matching freeze
+    /// nonce and bounded freeze deadline (automatically escalating to
+    /// `FreezeAbandoned` on expiry).
+    pub fn request_thaw(&mut self, freeze_nonce_hex: &str, now_unix_secs: u64) -> Result<()> {
+        let DarwinVmSessionState::Frozen {
+            freeze_nonce_hex: expected_nonce,
+            frozen_at_unix_secs,
+            ..
+        } = &self.state
+        else {
+            bail!("cannot request thaw from state {:?}", self.state);
+        };
+        if now_unix_secs.saturating_sub(*frozen_at_unix_secs)
+            > self.freeze_policy.max_freeze_duration_secs
+        {
+            self.begin_teardown(DarwinVmTeardownClass::FreezeAbandoned)?;
+            bail!(
+                "frozen session '{}' exceeded max_freeze_duration_secs ({}); escalated to freeze_abandoned teardown",
+                self.incarnation_id,
+                self.freeze_policy.max_freeze_duration_secs
+            );
+        }
+        ensure!(
+            freeze_nonce_hex == expected_nonce,
+            "request_thaw nonce does not match frozen session nonce"
+        );
+        self.state = DarwinVmSessionState::Thawing {
+            freeze_nonce_hex: expected_nonce.clone(),
+        };
+        Ok(())
+    }
+
+    /// Confirms that the helper resumed the VM back into `Running`.
+    pub fn confirm_thawed(&mut self, freeze_nonce_hex: &str) -> Result<()> {
+        let DarwinVmSessionState::Thawing {
+            freeze_nonce_hex: expected_nonce,
+        } = &self.state
+        else {
+            bail!("cannot confirm thaw from state {:?}", self.state);
+        };
+        ensure!(
+            freeze_nonce_hex == expected_nonce,
+            "confirm_thawed nonce does not match pending thaw request"
+        );
+        self.freeze_cycles_completed = self
+            .freeze_cycles_completed
+            .checked_add(1)
+            .context("freeze cycle counter overflow")?;
+        self.state = DarwinVmSessionState::Running;
+        Ok(())
+    }
+
+    /// Enters `TearingDown` with an immutable root [`DarwinVmTeardownClass`].
+    pub fn begin_teardown(&mut self, class: DarwinVmTeardownClass) -> Result<()> {
+        match self.state {
+            DarwinVmSessionState::TearingDown { .. } | DarwinVmSessionState::Terminated { .. } => {
+                bail!(
+                    "cannot begin teardown ({}) from state {:?}",
+                    class.as_str(),
+                    self.state
+                );
+            }
+            _ => {}
+        }
+        self.teardown = Some(TeardownProgress {
+            class,
+            vm_stopped: false,
+            exit_code: None,
+            helper_reaped_pid: None,
+            seed_destruction: None,
+        });
+        self.state = DarwinVmSessionState::TearingDown { class };
+        Ok(())
+    }
+
+    /// Barrier 1: records that the guest VM stopped (or helper was lost).
+    pub fn record_vm_stopped(&mut self, exit_code: i32) -> Result<()> {
+        let progress = self
+            .teardown
+            .as_mut()
+            .context("record_vm_stopped requires active TearingDown state")?;
+        ensure!(
+            !progress.vm_stopped,
+            "vm_stopped teardown barrier already recorded"
+        );
+        if progress.class == DarwinVmTeardownClass::NormalExit {
+            ensure!(
+                exit_code == 0,
+                "NormalExit teardown cannot record non-zero exit_code {exit_code}"
+            );
+        }
+        progress.vm_stopped = true;
+        progress.exit_code = Some(exit_code);
+        Ok(())
+    }
+
+    /// Barrier 2: records that the helper process PID has been reaped.
+    pub fn record_helper_reaped(&mut self, helper_pid: u32) -> Result<()> {
+        ensure!(helper_pid > 0, "helper_pid must be positive");
+        let progress = self
+            .teardown
+            .as_mut()
+            .context("record_helper_reaped requires active TearingDown state")?;
+        ensure!(
+            progress.vm_stopped,
+            "cannot record helper_reaped before vm_stopped barrier"
+        );
+        ensure!(
+            progress.helper_reaped_pid.is_none(),
+            "helper_reaped teardown barrier already recorded"
+        );
+        progress.helper_reaped_pid = Some(helper_pid);
+        Ok(())
+    }
+
+    /// Barrier 3: records verified host-side destruction of ephemeral seed/cred
+    /// files after helper exit.
+    pub fn record_seed_destroyed(&mut self, proof: SeedDestructionProof) -> Result<()> {
+        let progress = self
+            .teardown
+            .as_mut()
+            .context("record_seed_destroyed requires active TearingDown state")?;
+        ensure!(
+            progress.helper_reaped_pid.is_some(),
+            "cannot record seed_destroyed before helper_reaped barrier"
+        );
+        ensure!(
+            progress.seed_destruction.is_none(),
+            "seed_destroyed teardown barrier already recorded"
+        );
+        progress.seed_destruction = Some(proof);
+        Ok(())
+    }
+
+    /// Barrier 4: seals the immutable [`DarwinVmTeardownReceipt`] and transitions
+    /// the session to `Terminated`. Fails closed if any earlier barrier is missing.
+    pub fn seal_teardown_receipt(
+        &mut self,
+        sealed_at_unix_secs: u64,
+    ) -> Result<DarwinVmTeardownReceipt> {
+        ensure!(
+            sealed_at_unix_secs > 0,
+            "sealed_at_unix_secs must be positive"
+        );
+        let progress = self
+            .teardown
+            .as_ref()
+            .context("cannot seal teardown receipt without active teardown")?;
+        ensure!(
+            progress.vm_stopped,
+            "cannot seal teardown receipt before vm_stopped barrier"
+        );
+        let exit_code = progress
+            .exit_code
+            .context("missing exit_code in teardown progress")?;
+        let helper_pid = progress
+            .helper_reaped_pid
+            .context("cannot seal teardown receipt before helper_reaped barrier")?;
+        let seed_destruction = progress
+            .seed_destruction
+            .clone()
+            .context("cannot seal teardown receipt before seed_destroyed barrier")?;
+        let receipt = DarwinVmTeardownReceipt {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            incarnation_id: self.incarnation_id.clone(),
+            teardown_class: progress.class,
+            helper_pid,
+            exit_code,
+            freeze_cycles_completed: self.freeze_cycles_completed,
+            firewall_policy_sha256: self.firewall_policy_sha256.clone(),
+            seed_destruction,
+            sealed_at_unix_secs,
+        };
+        self.state = DarwinVmSessionState::Terminated {
+            class: progress.class,
+        };
+        self.receipt = Some(receipt.clone());
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proof() -> SeedDestructionProof {
+        SeedDestructionProof {
+            expected_count: 1,
+            reported_shredded_count: 1,
+            verified_absent_paths: vec!["/private/var/tmp/mars-vm/run-1/seed.json".to_owned()],
+        }
+    }
+
+    #[test]
+    fn six_class_teardown_classifier_maps_all_six_classes_and_rejects_contradictions() -> Result<()>
+    {
+        let make_event = |reason: &str, class: Option<&str>| DarwinVmLifecycleEvent {
+            schema_version: DARWIN_VM_SCHEMA_VERSION,
+            event: "stopped".to_owned(),
+            architecture: "arm64".to_owned(),
+            network_profile: "none".to_owned(),
+            reason: Some(reason.to_owned()),
+            shredded_files: Some(1),
+            teardown_class: class.map(str::to_owned),
+        };
+
+        assert_eq!(
+            DarwinVmTeardownClass::classify_helper_outcome(
+                Some(&make_event("guest_stopped", Some("normal_exit"))),
+                0,
+            )?,
+            DarwinVmTeardownClass::NormalExit
+        );
+        assert_eq!(
+            DarwinVmTeardownClass::classify_helper_outcome(
+                Some(&make_event("sigterm", Some("operator_cancellation"))),
+                143,
+            )?,
+            DarwinVmTeardownClass::OperatorCancellation
+        );
+        assert_eq!(
+            DarwinVmTeardownClass::classify_helper_outcome(
+                Some(&make_event("max_runtime_exceeded", Some("runtime_timeout"))),
+                124,
+            )?,
+            DarwinVmTeardownClass::RuntimeTimeout
+        );
+        assert_eq!(
+            DarwinVmTeardownClass::classify_helper_outcome(
+                Some(&make_event("vm stopped with error", Some("guest_crash"))),
+                1,
+            )?,
+            DarwinVmTeardownClass::GuestCrash
+        );
+        assert_eq!(
+            DarwinVmTeardownClass::classify_helper_outcome(None, 9)?,
+            DarwinVmTeardownClass::HelperLost
+        );
+        assert_eq!(
+            DarwinVmTeardownClass::classify_helper_outcome(
+                Some(&make_event(
+                    "freeze_deadline_exceeded",
+                    Some("freeze_abandoned")
+                )),
+                125,
+            )?,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
+
+        // Claiming normal_exit with non-zero exit_code fails closed.
+        assert!(DarwinVmTeardownClass::classify_helper_outcome(
+            Some(&make_event("guest_stopped", Some("normal_exit"))),
+            1,
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn freeze_thaw_state_machine_enforces_nonces_caps_deadlines_and_barrier_order() -> Result<()> {
+        let mut machine = DarwinVmSessionMachine::new(
+            "inc-session-1".to_owned(),
+            "c".repeat(SHA256_HEX_LEN),
+            DarwinVmFreezePolicy {
+                max_freeze_duration_secs: 60,
+                max_freeze_cycles: 2,
+            },
+        )?;
+        // Cannot jump straight to Running or Freeze from Initialized.
+        assert!(machine.mark_running().is_err());
+        assert!(machine.request_freeze("1".repeat(64), 100).is_err());
+
+        machine.mark_booting()?;
+        machine.mark_running()?;
+
+        // Cycle 1: Freeze -> Frozen -> Thaw -> Running.
+        let nonce1 = "1".repeat(64);
+        machine.request_freeze(nonce1.clone(), 100)?;
+        assert!(machine
+            .confirm_frozen(&"2".repeat(64), "d".repeat(64), 101)
+            .is_err());
+        machine.confirm_frozen(&nonce1, "d".repeat(64), 101)?;
+        assert!(!machine.enforce_freeze_deadline(150)?);
+        assert!(machine.request_thaw(&"2".repeat(64), 150).is_err());
+        machine.request_thaw(&nonce1, 150)?;
+        machine.confirm_thawed(&nonce1)?;
+        assert_eq!(machine.freeze_cycles_completed(), 1);
+        assert_eq!(*machine.state(), DarwinVmSessionState::Running);
+
+        // Reusing nonce1 fails closed.
+        assert!(machine.request_freeze(nonce1, 160).is_err());
+
+        // Cycle 2: Freeze -> exceed max_freeze_duration_secs -> FreezeAbandoned teardown!
+        let nonce2 = "2".repeat(64);
+        machine.request_freeze(nonce2.clone(), 200)?;
+        machine.confirm_frozen(&nonce2, "e".repeat(64), 201)?;
+        assert!(machine.request_thaw(&nonce2, 300).is_err());
+        assert_eq!(
+            *machine.state(),
+            DarwinVmSessionState::TearingDown {
+                class: DarwinVmTeardownClass::FreezeAbandoned
+            }
+        );
+
+        // Out-of-order barriers fail closed.
+        assert!(machine.record_helper_reaped(4242).is_err());
+        assert!(machine.record_seed_destroyed(sample_proof()).is_err());
+        assert!(machine.seal_teardown_receipt(305).is_err());
+
+        // Strict ordered barriers succeed and seal receipt.
+        machine.record_vm_stopped(125)?;
+        assert!(machine.seal_teardown_receipt(305).is_err());
+        machine.record_helper_reaped(4242)?;
+        assert!(machine.seal_teardown_receipt(305).is_err());
+        machine.record_seed_destroyed(sample_proof())?;
+        let receipt = machine.seal_teardown_receipt(305)?;
+        assert_eq!(
+            receipt.teardown_class,
+            DarwinVmTeardownClass::FreezeAbandoned
+        );
+        assert_eq!(receipt.helper_pid, 4242);
+        assert_eq!(receipt.exit_code, 125);
+        assert_eq!(receipt.freeze_cycles_completed, 1);
+        assert_eq!(
+            *machine.state(),
+            DarwinVmSessionState::Terminated {
+                class: DarwinVmTeardownClass::FreezeAbandoned
+            }
+        );
+        Ok(())
+    }
+}
