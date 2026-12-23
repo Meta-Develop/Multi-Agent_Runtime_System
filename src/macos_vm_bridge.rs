@@ -15,9 +15,12 @@
 //! 3. Serializes per-repository mirror operations under a per-repo `flock`,
 //!    transfers host Git commits additively via `git bundle` (all refs plus
 //!    `HEAD`, so detached HEAD commits are included) + `git fetch` into
-//!    `refs/remotes/host-mirror/*` (never overwriting guest refs/worktrees/objects),
-//!    and syncs only the working tree with `--exclude=.git`. Both normal
-//!    repositories and verified linked Git worktrees (`.git` gitfile) are accepted.
+//!    `refs/remotes/host-mirror/*` with the synthetic `HEAD` ref anchored in the
+//!    disjoint bridge-owned `refs/mars-host-mirror/HEAD` namespace (never
+//!    overwriting guest refs/worktrees/objects), and syncs only the working tree
+//!    with case-insensitive `.git` excludes plus excludes for registered nested
+//!    worktree roots. Both normal repositories and verified linked Git worktrees
+//!    and submodules (`.git` gitfile with a matching backpointer) are accepted.
 //! 4. Preserves the host repository-relative subdirectory as the guest working
 //!    directory, stages only explicit external host input files under safe
 //!    generated ASCII names, and runs the guest `mars` inside
@@ -815,65 +818,129 @@ fn resolve_guest_mars_bin(limactl: &Path, vm_name: &str) -> anyhow::Result<Strin
     )
 }
 
-/// Resolve a `git rev-parse` path key (such as `--git-dir`) for `root` to an
-/// absolute filesystem path.
-///
-/// Prefers `--path-format=absolute` (Git 2.31+); falls back to resolving the
-/// working-directory-relative output against `root` for older Git (such as the
-/// system Git on older macOS releases). Fails closed when Git cannot resolve the
-/// key, which is what broken or malformed `.git` gitfiles produce.
+/// Inherited Git environment variables that can silently redirect repository
+/// selection or override configuration. Host-side Git invocations must never
+/// inherit them: they would bind metadata lookups to whatever repository the
+/// ambient environment happens to point at instead of the selected checkout.
 #[cfg(target_os = "macos")]
-fn rev_parse_absolute_repo_path(root: &Path, key: &str) -> anyhow::Result<PathBuf> {
-    // First attempt uses --path-format=absolute (Git 2.31+); the second falls
-    // back to the working-directory-relative output for older Git.
-    for path_format in [Some("--path-format=absolute"), None] {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C").arg(root).arg("rev-parse");
-        if let Some(flag) = path_format {
-            cmd.arg(flag);
-        }
-        let output = cmd.arg(key).output();
-        let Ok(output) = output else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if raw.is_empty() {
-            continue;
-        }
-        // `Path::join` yields `raw` unchanged when it is already absolute.
-        let candidate = root.join(&raw);
-        return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+const INHERITED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+/// Remove every inherited Git repository-selection and config-override environment
+/// variable (including any `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` pairs present
+/// in the process environment) from `cmd`, so the child Git process only ever sees
+/// the repository selected on the command line.
+#[cfg(target_os = "macos")]
+fn sanitize_git_env(cmd: &mut std::process::Command) {
+    for var in INHERITED_GIT_ENV_VARS {
+        cmd.env_remove(var);
     }
-    anyhow::bail!(
-        "git rev-parse {key} failed for host repository {}",
-        root.display()
-    )
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str() {
+            if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+                cmd.env_remove(key);
+            }
+        }
+    }
 }
 
-/// Fail-closed verification that `root` is the top level of a real Git repository.
-///
-/// Accepts normal repositories (`.git` directory) as well as linked Git worktrees
-/// and submodules (`.git` regular file containing a `gitdir:` pointer). Git itself
-/// rejects malformed gitfiles and gitdirs; the resolved git dir and common dir must
-/// additionally exist as directories so any remaining inconsistency fails closed
-/// instead of being mirrored into the guest.
+/// Build a host-side `git` command bound to `root` with all inherited Git
+/// repository-selection and config-override environment variables removed. All
+/// host Git invocations in this module go through this helper so Git metadata
+/// always describes the selected checkout.
 #[cfg(target_os = "macos")]
-fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
-    let dot_git = root.join(".git");
-    if !dot_git.is_dir() && !dot_git.is_file() {
+fn host_git_command(root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(root);
+    sanitize_git_env(&mut cmd);
+    cmd
+}
+
+/// Resolve a `git rev-parse` path key (such as `--git-dir`) for `root` to a
+/// canonical absolute filesystem path.
+///
+/// Runs a single `git rev-parse <key>` through the sanitized host Git command and
+/// resolves the (possibly working-directory-relative) output against `root`.
+/// Canonicalization must succeed: broken or malformed `.git` gitfiles, dangling
+/// gitdir pointers, and unresolvable keys all fail closed instead of being
+/// mirrored into the guest.
+#[cfg(target_os = "macos")]
+fn rev_parse_absolute_repo_path(root: &Path, key: &str) -> anyhow::Result<PathBuf> {
+    let output = host_git_command(root).args(["rev-parse", key]).output()?;
+    if !output.status.success() {
         anyhow::bail!(
-            "verified Git directory .git was not found under {}",
+            "git rev-parse {key} failed for host repository {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        anyhow::bail!(
+            "git rev-parse {key} returned an empty path for host repository {}",
             root.display()
         );
     }
-    for (key, label) in [
-        ("--git-dir", "git dir"),
-        ("--git-common-dir", "git common dir"),
-    ] {
-        let dir = rev_parse_absolute_repo_path(root, key)?;
+    // `Path::join` yields `raw` unchanged when it is already absolute.
+    let candidate = root.join(&raw);
+    std::fs::canonicalize(&candidate).map_err(|err| {
+        anyhow::anyhow!(
+            "git rev-parse {key} resolved to {} for host repository {}, which cannot be canonicalized: {err}",
+            candidate.display(),
+            root.display()
+        )
+    })
+}
+
+/// Fail-closed verification that `root` is the top level of a real Git repository
+/// whose Git metadata is bound to this exact checkout.
+///
+/// Accepts normal repositories (`.git` directory) as well as linked Git worktrees
+/// and submodules (`.git` regular file containing a `gitdir:` pointer). Symlinks
+/// and other non-regular `.git` entries are rejected outright via
+/// `symlink_metadata`. For gitfiles, the referenced git dir must carry a
+/// backpointer to this exact checkout — linked worktrees via the admin dir's
+/// `gitdir` file, submodules via `core.worktree` in the git dir's own config — so
+/// a forged `.git` file that borrows another checkout's metadata without a
+/// matching backpointer fails closed instead of being mirrored into the guest.
+#[cfg(target_os = "macos")]
+fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
+    let dot_git = root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).map_err(|err| {
+        anyhow::anyhow!(
+            "verified Git directory .git was not found under {}: {err}",
+            root.display()
+        )
+    })?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
+        anyhow::bail!(
+            "host repository {} has a .git entry that is neither a real directory nor a regular file; symlinks and special files are rejected fail-closed",
+            root.display()
+        );
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to canonicalize host repository {}: {err}",
+            root.display()
+        )
+    })?;
+    let canonical_dot_git = std::fs::canonicalize(&dot_git)
+        .map_err(|err| anyhow::anyhow!("failed to canonicalize {}: {err}", dot_git.display()))?;
+    let git_dir = rev_parse_absolute_repo_path(root, "--git-dir")?;
+    let common_dir = rev_parse_absolute_repo_path(root, "--git-common-dir")?;
+    for (dir, label) in [(&git_dir, "git dir"), (&common_dir, "git common dir")] {
         if !dir.is_dir() {
             anyhow::bail!(
                 "host repository {} resolved {label} to {} which is not an existing directory",
@@ -882,15 +949,111 @@ fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
+    if file_type.is_dir() {
+        // Normal repository: the resolved git dir must be exactly this
+        // checkout's own .git directory.
+        if git_dir != canonical_dot_git {
+            anyhow::bail!(
+                "host repository {} resolves its git dir to {} which does not match its own .git directory {}",
+                root.display(),
+                git_dir.display(),
+                canonical_dot_git.display()
+            );
+        }
+        return Ok(());
+    }
+    // `.git` is a regular file (gitfile): linked worktree or submodule. The git
+    // dir must carry a backpointer to this exact checkout.
+    let backpointer = git_dir.join("gitdir");
+    if git_dir != common_dir && backpointer.is_file() {
+        // Linked worktree: <common>/worktrees/<name>/gitdir must name this
+        // checkout's .git gitfile.
+        let raw = std::fs::read_to_string(&backpointer).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read worktree backpointer {}: {err}",
+                backpointer.display()
+            )
+        })?;
+        let raw = raw.trim();
+        if raw.is_empty() {
+            anyhow::bail!("worktree backpointer {} is empty", backpointer.display());
+        }
+        let path = Path::new(raw);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            git_dir.join(path)
+        };
+        let canonical_back = std::fs::canonicalize(&resolved).map_err(|err| {
+            anyhow::anyhow!(
+                "worktree backpointer {} resolves to {} which cannot be canonicalized: {err}",
+                backpointer.display(),
+                resolved.display()
+            )
+        })?;
+        if canonical_back != canonical_dot_git {
+            anyhow::bail!(
+                "host repository {} borrows git dir {} whose backpointer names {} instead of this checkout's {}",
+                root.display(),
+                git_dir.display(),
+                canonical_back.display(),
+                canonical_dot_git.display()
+            );
+        }
+        return Ok(());
+    }
+    // Submodule-style gitfile: the git dir's own config must carry a
+    // `core.worktree` backpointer to this exact checkout root. Any gitfile
+    // without a matching backpointer (forged or dangling) fails closed here.
+    let config_path = git_dir.join("config");
+    let output = host_git_command(root)
+        .arg("config")
+        .arg("-f")
+        .arg(&config_path)
+        .args(["--no-includes", "--get", "core.worktree"])
+        .output()?;
+    if output.status.success() {
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !raw.is_empty() {
+            let path = Path::new(&raw);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                git_dir.join(path)
+            };
+            let canonical_worktree = std::fs::canonicalize(&resolved).map_err(|err| {
+                anyhow::anyhow!(
+                    "core.worktree {raw:?} in {} resolves to {} which cannot be canonicalized: {err}",
+                    config_path.display(),
+                    resolved.display()
+                )
+            })?;
+            if canonical_worktree == canonical_root {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "host repository {} borrows git dir {} whose core.worktree names {} instead of this checkout",
+                root.display(),
+                git_dir.display(),
+                canonical_worktree.display()
+            );
+        }
+    }
+    anyhow::bail!(
+        "host repository {} has a .git gitfile pointing at {} but that git dir carries no backpointer (gitdir file or core.worktree) to this checkout; refusing to mirror borrowed Git metadata",
+        root.display(),
+        git_dir.display()
+    )
 }
 
 /// Resolve and verify a host Git repository root.
 ///
 /// Never mirrors an arbitrary non-Git directory (such as `$HOME`). Accepts normal
 /// repositories (`.git` directory) as well as verified linked Git worktrees and
-/// submodules (`.git` regular file with a `gitdir:` pointer); malformed gitfiles,
-/// broken gitdir/common-dir links, and non-Git directories are rejected fail-closed.
+/// submodules (`.git` regular file with a `gitdir:` pointer whose git dir carries
+/// a matching backpointer to this checkout); malformed gitfiles, broken
+/// gitdir/common-dir links, forged gitfiles borrowing another checkout's metadata,
+/// symlinked `.git` entries, and non-Git directories are rejected fail-closed.
 #[cfg(target_os = "macos")]
 fn resolve_verified_host_git_repo(
     args: &[OsString],
@@ -902,9 +1065,7 @@ fn resolve_verified_host_git_repo(
         None => std::env::current_dir()?,
     };
     let canonical = std::fs::canonicalize(&target).unwrap_or(target);
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&canonical)
+    let output = host_git_command(&canonical)
         .args(["rev-parse", "--show-toplevel"])
         .output();
     match output {
@@ -946,41 +1107,76 @@ fn resolve_verified_host_git_repo(
 #[cfg(target_os = "macos")]
 const HOST_BUNDLE_REV_ARGS: &[&str] = &["--all", "HEAD"];
 
-/// Guest fetch refspecs mapping the bundle's branches and `HEAD` entry into the
-/// additive `refs/remotes/host-mirror/*` namespace.
+/// Guest fetch refspecs mapping the bundle's branches into the additive
+/// `refs/remotes/host-mirror/*` namespace and its `HEAD` entry into the disjoint
+/// bridge-owned `refs/mars-host-mirror/HEAD` ref.
 ///
 /// The explicit `HEAD` refspec matters when the host repository has no branches
 /// at all (for example a detached HEAD with every branch deleted): without it no
 /// refspec would match the bundle, the fetch would transfer no objects, and the
-/// subsequent `checkout --detach <oid>` would fail.
+/// subsequent `checkout --detach <oid>` would fail. The synthetic HEAD ref must
+/// NOT live under `refs/remotes/host-mirror/*`: a host branch named `HEAD/topic`
+/// maps to `refs/remotes/host-mirror/HEAD/topic`, which would collide with a
+/// `refs/remotes/host-mirror/HEAD` ref (Git cannot hold both a ref and a
+/// directory of refs at the same path), so the bridge-owned namespace keeps the
+/// two strictly disjoint.
 #[cfg(target_os = "macos")]
 const GUEST_FETCH_REFSPECS: &[&str] = &[
     "+refs/heads/*:refs/remotes/host-mirror/*",
-    "+HEAD:refs/remotes/host-mirror/HEAD",
+    "+HEAD:refs/mars-host-mirror/HEAD",
 ];
 
-/// Resolve the host repository's `HEAD` commit oid, or `None` when `HEAD` is
-/// unborn or unresolvable (in which case no bundle is transferred).
+/// Resolve the host repository's `HEAD` commit oid.
+///
+/// Returns `Ok(Some(oid))` when `HEAD` resolves to a commit and `Ok(None)` when
+/// `HEAD` is a genuinely unborn branch (a symbolic ref whose target has no
+/// commits yet, in which case no bundle is transferred). Any real Git failure —
+/// corrupt `HEAD`, detached `HEAD` pointing at a missing object, not a
+/// repository — returns `Err` so callers fail closed instead of silently
+/// treating errors as an unborn branch.
 #[cfg(target_os = "macos")]
 fn resolve_host_head_oid(host_repo: &Path) -> anyhow::Result<Option<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(host_repo)
-        .args(["rev-parse", "HEAD"])
+    let output = host_git_command(host_repo)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
         .output()?;
-    if !output.status.success() {
+    if output.status.success() {
+        let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if oid.is_empty() {
+            anyhow::bail!(
+                "git rev-parse HEAD^{{commit}} returned an empty oid for host repository {}",
+                host_repo.display()
+            );
+        }
+        return Ok(Some(oid));
+    }
+    if output.status.code() != Some(1) {
+        // Anything other than the quiet "ref does not resolve" exit code is a
+        // genuine Git error (corrupt HEAD, not a repository, ...): fail closed.
+        anyhow::bail!(
+            "failed to resolve HEAD commit for host repository {}: {}",
+            host_repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    // Exit 1 with --quiet: HEAD does not resolve to a commit. Distinguish a
+    // genuinely unborn branch (HEAD is still a symbolic ref) from a broken
+    // detached HEAD, which must fail closed.
+    let symbolic = host_git_command(host_repo)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()?;
+    if symbolic.status.success() {
         return Ok(None);
     }
-    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(if oid.is_empty() { None } else { Some(oid) })
+    anyhow::bail!(
+        "HEAD of host repository {} is detached but does not resolve to a commit; refusing to mirror a broken checkout",
+        host_repo.display()
+    )
 }
 
 /// Create an additive Git bundle (raw bytes) of all host refs plus `HEAD`.
 #[cfg(target_os = "macos")]
 fn create_host_bundle(host_repo: &Path) -> anyhow::Result<Vec<u8>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(host_repo)
+    let output = host_git_command(host_repo)
         .args(["bundle", "create", "-"])
         .args(HOST_BUNDLE_REV_ARGS)
         .output()?;
@@ -994,42 +1190,74 @@ fn create_host_bundle(host_repo: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Read the effective repository-local value of a Git config key from the host
-/// repository, strictly isolated from global and system config.
+/// repository, strictly isolated from global, system, and included config.
 ///
-/// Unlike `git config --local --get`, plain `git config --get` also honors
-/// `$GIT_DIR/config.worktree` when `extensions.worktreeConfig` is enabled, so
-/// linked worktrees with worktree-specific identity propagate correctly.
-/// `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` guarantee that only
-/// repository-local (common + worktree) config is read, never global/system
-/// config. Returns `Ok(None)` when the key is absent or empty.
+/// When `extensions.worktreeConfig` is enabled in the repository-local config,
+/// per-worktree values (`$GIT_DIR/config.worktree`) win; otherwise — or when the
+/// key is absent from the worktree config — the shared repository-local config is
+/// read. `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` guarantee that
+/// only repository-local config is read, and `--no-includes` guarantees that
+/// `[include]` / `[includeIf]` directives are never followed. Returns `Ok(None)`
+/// when the key is absent or empty.
 #[cfg(target_os = "macos")]
 fn read_host_repo_config(host_repo: &Path, key: &str) -> anyhow::Result<Option<String>> {
-    let output = std::process::Command::new("git")
+    // Git only honors $GIT_DIR/config.worktree when extensions.worktreeConfig is
+    // enabled in the repository-local config; probe it through the same isolated
+    // local scope so the worktree lookup below mirrors Git's own decision.
+    let worktree_config_enabled = matches!(
+        read_host_repo_config_scope(host_repo, "--local", "extensions.worktreeConfig")?,
+        Some(value)
+            if value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes")
+                || value.eq_ignore_ascii_case("on")
+                || value == "1"
+    );
+    if worktree_config_enabled {
+        // Per-worktree identity wins; fall back to the shared local config when
+        // the key is absent from config.worktree.
+        if let Some(value) = read_host_repo_config_scope(host_repo, "--worktree", key)? {
+            return Ok(Some(value));
+        }
+    }
+    read_host_repo_config_scope(host_repo, "--local", key)
+}
+
+/// Read one config key from a single repository-local scope (`--worktree` or
+/// `--local`) with global/system config disabled and includes never followed.
+/// Returns `Ok(None)` when the key is absent from that scope; any other Git
+/// failure is an error so callers fail closed.
+#[cfg(target_os = "macos")]
+fn read_host_repo_config_scope(
+    host_repo: &Path,
+    scope: &str,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    let output = host_git_command(host_repo)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .arg("-C")
-        .arg(host_repo)
-        .args(["config", "--get", key])
+        .args(["config", scope, "--no-includes", "--get", key])
         .output()?;
     if output.status.success() {
         let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
         return Ok(if value.is_empty() { None } else { Some(value) });
     }
     if output.status.code() == Some(1) {
-        // Exit code 1: key is not set in any repository-local config file.
+        // Exit code 1: key is not set in this repository-local scope.
         return Ok(None);
     }
     anyhow::bail!(
-        "failed to read repository-local {key} from host repository {}",
-        host_repo.display()
+        "failed to read repository-local {key} (scope {scope}) from host repository {}: {}",
+        host_repo.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
     )
 }
 
 /// Build the guest-side fetch + checkout script for one mirror sync.
 ///
 /// The bundle bytes are streamed to the script's stdin. Fetching is strictly
-/// additive into `refs/remotes/host-mirror/*`; the script refuses to overwrite a
-/// guest-checked-out branch and only ever runs `checkout --detach`.
+/// additive into `refs/remotes/host-mirror/*` (branches) and
+/// `refs/mars-host-mirror/HEAD` (the synthetic HEAD ref); the script refuses to
+/// overwrite a guest-checked-out branch and only ever runs `checkout --detach`.
 #[cfg(target_os = "macos")]
 fn guest_fetch_script(guest_repo: &str, guest_bundle: &str, host_head_oid: &str) -> String {
     let refspecs = GUEST_FETCH_REFSPECS
@@ -1054,15 +1282,147 @@ fn guest_fetch_script(guest_repo: &str, guest_bundle: &str, host_head_oid: &str)
     )
 }
 
+/// Guest-side guard script for mirror syncs where the host `HEAD` is unborn.
+///
+/// Runs before `rsync --delete` touches the working tree: when the guest mirror
+/// already contains any commit (on a branch or detached), the sync is refused
+/// fail-closed rather than overwriting a committed mirror with an unborn host
+/// working tree. Only a guest mirror that is itself a valid, unborn repository
+/// may be synced.
+#[cfg(target_os = "macos")]
+fn guest_unborn_guard_script(guest_repo: &str) -> String {
+    format!(
+        "set -eu; \
+         if ! git -C {dir} rev-parse --git-dir >/dev/null 2>&1; then \
+           echo 'guest mirror is not a valid git repository' >&2; exit 1; \
+         fi; \
+         if git -C {dir} rev-parse --verify -q 'HEAD^{{commit}}' >/dev/null 2>&1; then \
+           echo 'refusing to overwrite a committed guest mirror with an unborn host repository' >&2; \
+           exit 1; \
+         fi",
+        dir = shell_quote(guest_repo)
+    )
+}
+
+/// Base rsync exclude patterns for working-tree syncs.
+///
+/// `.[gG][iI][tT]` matches `.git` case-insensitively so Git metadata is never
+/// synced even on case-insensitive macOS volumes where a checkout may contain
+/// `.GIT` & friends; the pattern carries no slash, so it applies at every depth.
+#[cfg(target_os = "macos")]
+const RSYNC_BASE_EXCLUDES: &[&str] = &[
+    ".[gG][iI][tT]",
+    ".mars",
+    ".maco",
+    ".worktrees",
+    "target",
+    "node_modules",
+    ".venv",
+    ".agents/temp",
+    ".agents/storage",
+    ".env",
+    ".env.*",
+];
+
+/// Discover registered linked-worktree roots strictly inside `host_repo` and
+/// return rsync exclude patterns for them, anchored at the transfer root.
+///
+/// A nested linked worktree is a separate checkout: its working tree must not be
+/// mirrored as plain files of the outer repository. Paths are canonicalized so
+/// symlinked host paths cannot smuggle a nested worktree past the containment
+/// check; stale (prunable) registrations whose paths no longer exist are skipped,
+/// while any other canonicalization failure aborts the sync fail-closed.
+#[cfg(target_os = "macos")]
+fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<String>> {
+    let canonical_host = std::fs::canonicalize(host_repo).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to canonicalize host repository {}: {err}",
+            host_repo.display()
+        )
+    })?;
+    let output = host_git_command(host_repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git worktree list failed for host repository {}: {}",
+            host_repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut patterns: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let Some(path_str) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let path = PathBuf::from(path_str);
+        let canonical = match std::fs::canonicalize(&path) {
+            Ok(canonical) => canonical,
+            Err(err) => {
+                if !path.exists() {
+                    // Stale registration: nothing on disk left to exclude.
+                    continue;
+                }
+                return Err(anyhow::anyhow!(
+                    "failed to canonicalize registered worktree {}: {err}",
+                    path.display()
+                ));
+            }
+        };
+        // Only roots strictly inside this checkout need excluding; the checkout
+        // itself and worktrees outside it are left alone.
+        if canonical == canonical_host || !canonical.starts_with(&canonical_host) {
+            continue;
+        }
+        let Ok(relative) = canonical.strip_prefix(&canonical_host) else {
+            continue;
+        };
+        let Some(relative_str) = relative.to_str() else {
+            anyhow::bail!(
+                "registered nested worktree {} has a non-UTF-8 path; refusing to sync without a safe exclude pattern",
+                canonical.display()
+            );
+        };
+        let pattern = format!("/{relative_str}");
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    patterns.sort();
+    Ok(patterns)
+}
+
+/// Assemble the full rsync exclude argument list for one working-tree sync:
+/// the base excludes (case-insensitive `.git` and friends) plus one anchored
+/// exclude per registered nested worktree root.
+#[cfg(target_os = "macos")]
+fn rsync_exclude_args(host_repo: &Path) -> anyhow::Result<Vec<String>> {
+    let mut args: Vec<String> = RSYNC_BASE_EXCLUDES
+        .iter()
+        .map(|pattern| format!("--exclude={pattern}"))
+        .collect();
+    for pattern in nested_worktree_rsync_excludes(host_repo)? {
+        args.push(format!("--exclude={pattern}"));
+    }
+    Ok(args)
+}
+
 /// Synchronize a verified host Git repository into the guest-native `ext4` mirror
 /// without ever overwriting guest-owned Git refs, objects, packed-refs, index, or worktrees.
 ///
 /// 1. Transfers host Git history additively via `git bundle` (all refs plus `HEAD`,
 ///    so detached HEAD commits are included) + `git fetch` into
-///    `refs/remotes/host-mirror/*` (leaving all guest `refs/heads/*`, `refs/maco/*`,
+///    `refs/remotes/host-mirror/*` with the synthetic `HEAD` ref anchored at
+///    `refs/mars-host-mirror/HEAD` (leaving all guest `refs/heads/*`, `refs/maco/*`,
 ///    `.git/worktrees`, and guest objects untouched).
-/// 2. Syncs the working tree via `rsync --exclude=.git --exclude=.mars` so `.git`
-///    (directory or gitfile) is never overwritten or deleted by `rsync`.
+/// 2. When the host `HEAD` is unborn, no bundle is transferred; instead a guest
+///    guard refuses fail-closed to sync over a guest mirror that already contains
+///    commits.
+/// 3. Syncs the working tree via `rsync` with a case-insensitive `.git` exclude
+///    (plus `.mars` & friends and one anchored exclude per registered nested
+///    worktree root) so Git metadata and nested checkouts are never overwritten
+///    or deleted by `rsync`.
 #[cfg(target_os = "macos")]
 fn sync_repo_to_guest(
     limactl: &Path,
@@ -1140,34 +1500,55 @@ fn sync_repo_to_guest(
         }
     }
 
-    if let Some(head_oid) = host_head.as_deref() {
-        // Export host refs plus HEAD additively via git bundle and fetch in guest.
-        let pid = std::process::id();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let guest_bundle = format!("/tmp/mars-bundle-{pid}-{nanos}.bundle");
-        let bundle_bytes = create_host_bundle(host_repo)?;
-        // Stream bundle bytes to guest and fetch additively into `refs/remotes/host-mirror/*`.
-        // Never use `checkout -f`: refuse to discard tracked guest edits or clobber a guest branch.
-        let fetch_script = guest_fetch_script(guest_repo, &guest_bundle, head_oid);
-        let mut child = std::process::Command::new(limactl)
-            .args(["shell", "--workdir", "/", vm_name, "--", "sh", "-c"])
-            .arg(&fetch_script)
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(&bundle_bytes)?;
+    match host_head.as_deref() {
+        Some(head_oid) => {
+            // Export host refs plus HEAD additively via git bundle and fetch in guest.
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let guest_bundle = format!("/tmp/mars-bundle-{pid}-{nanos}.bundle");
+            let bundle_bytes = create_host_bundle(host_repo)?;
+            // Stream bundle bytes to guest and fetch additively into the mirror
+            // namespaces. Never use `checkout -f`: refuse to discard tracked guest
+            // edits or clobber a guest branch.
+            let fetch_script = guest_fetch_script(guest_repo, &guest_bundle, head_oid);
+            let mut child = std::process::Command::new(limactl)
+                .args(["shell", "--workdir", "/", vm_name, "--", "sh", "-c"])
+                .arg(&fetch_script)
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin.write_all(&bundle_bytes)?;
+            }
+            let fetch_status = child.wait()?;
+            if !fetch_status.success() {
+                anyhow::bail!("failed to fetch host Git bundle into guest mirror {guest_repo}");
+            }
         }
-        let fetch_status = child.wait()?;
-        if !fetch_status.success() {
-            anyhow::bail!("failed to fetch host Git bundle into guest mirror {guest_repo}");
+        None => {
+            // Host HEAD is unborn: no bundle is transferred. Before rsync
+            // --delete touches the working tree, refuse fail-closed when the
+            // guest mirror already contains commits (or is not a valid repo).
+            let guard_script = guest_unborn_guard_script(guest_repo);
+            let guard_status = std::process::Command::new(limactl)
+                .args(["shell", "--workdir", "/", vm_name, "--", "sh", "-c"])
+                .arg(&guard_script)
+                .status()?;
+            if !guard_status.success() {
+                anyhow::bail!(
+                    "host repository {} has an unborn HEAD but guest mirror {guest_repo} is already committed or invalid; refusing to overwrite it",
+                    host_repo.display()
+                );
+            }
         }
     }
 
-    // Sync only working tree files; `.git` and `.mars` are completely excluded from rsync.
+    // Sync only working tree files; Git metadata (case-insensitively), `.mars`
+    // & friends, and registered nested worktree roots are completely excluded.
+    let exclude_args = rsync_exclude_args(host_repo)?;
     let ssh_cmd = format!(
         "ssh -F {} -o BatchMode=yes",
         shell_quote(&ssh_config.to_string_lossy())
@@ -1175,27 +1556,9 @@ fn sync_repo_to_guest(
     let src = format!("{}/", host_repo.to_string_lossy().trim_end_matches('/'));
     let dst = format!("lima-{vm_name}:{guest_repo}/");
     let rsync_status = std::process::Command::new("rsync")
-        .args([
-            "-a",
-            "--delete",
-            "--chmod=go-w",
-            "--exclude=.git",
-            "--exclude=.mars",
-            "--exclude=.maco",
-            "--exclude=.worktrees",
-            "--exclude=target",
-            "--exclude=node_modules",
-            "--exclude=.venv",
-            "--exclude=.agents/temp",
-            "--exclude=.agents/storage",
-            "--exclude=.env",
-            "--exclude=.env.*",
-            "-e",
-            &ssh_cmd,
-            "--",
-            &src,
-            &dst,
-        ])
+        .args(["-a", "--delete", "--chmod=go-w"])
+        .args(&exclude_args)
+        .args(["-e", &ssh_cmd, "--", &src, &dst])
         .status()?;
     if !rsync_status.success() {
         anyhow::bail!("failed to sync host working tree to Lima guest mirror {guest_repo}");
@@ -1864,18 +2227,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        // Test fixtures must not inherit ambient Git repository-selection or
+        // config-override env vars, so results never depend on the environment
+        // the test runner happens to be invoked from.
+        sanitize_git_env(&mut cmd);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Mars Bridge Test")
             .env("GIT_AUTHOR_EMAIL", "mars-bridge@example.com")
             .env("GIT_COMMITTER_NAME", "Mars Bridge Test")
-            .env("GIT_COMMITTER_EMAIL", "mars-bridge@example.com")
-            .output()
-            .expect("spawn git");
+            .env("GIT_COMMITTER_EMAIL", "mars-bridge@example.com");
+        let output = cmd.output().expect("spawn git");
         assert!(
             output.status.success(),
             "git {args:?} failed in {}: {}",
@@ -1885,11 +2249,21 @@ mod tests {
         output
     }
 
+    /// Build a sanitized `/bin/sh -c` command for running generated guest scripts
+    /// locally in tests: no inherited Git env vars, global/system config disabled.
+    #[cfg(target_os = "macos")]
+    fn guest_script_command(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        sanitize_git_env(&mut cmd);
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    }
+
     #[cfg(target_os = "macos")]
     fn run_guest_fetch_script(script: &str, bundle: &[u8]) {
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(script)
+        let mut child = guest_script_command(script)
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn sh");
@@ -1904,6 +2278,41 @@ mod tests {
         }
         let status = child.wait().expect("wait for sh");
         assert!(status.success(), "guest fetch script failed: {script}");
+    }
+
+    /// Serializes tests that mutate the process environment (env mutation is
+    /// process-global while tests run on multiple threads).
+    #[cfg(target_os = "macos")]
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Restore process environment variables mutated by a test, even on panic.
+    #[cfg(target_os = "macos")]
+    struct EnvRestoreGuard(Vec<(OsString, Option<OsString>)>);
+
+    #[cfg(target_os = "macos")]
+    impl EnvRestoreGuard {
+        fn set(vars: &[(&str, &str)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, _)| (OsString::from(key), std::env::var_os(key)))
+                .collect();
+            for (key, value) in vars {
+                std::env::set_var(key, value);
+            }
+            Self(saved)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for EnvRestoreGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2017,6 +2426,137 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn verify_host_git_repo_root_rejects_forged_gitfiles_and_symlinks_fail_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let victim = temp.path().join("victim");
+        std::fs::create_dir_all(&victim).expect("create victim dir");
+        run_git(&victim, &["init", "-q", "-b", "main"]);
+        run_git(&victim, &["commit", "-q", "--allow-empty", "-m", "A"]);
+
+        // Positive control: the victim itself verifies.
+        verify_host_git_repo_root(&victim).expect("victim repo verifies");
+
+        // Forged checkout: a .git gitfile pointing at the victim's .git directory
+        // with no matching backpointer must be rejected even though Git itself
+        // happily resolves it.
+        let forged = temp.path().join("forged");
+        std::fs::create_dir_all(&forged).expect("create forged dir");
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", victim.join(".git").display()),
+        )
+        .expect("write forged gitfile");
+        assert!(
+            verify_host_git_repo_root(&forged).is_err(),
+            "forged gitfile borrowing another repo's .git dir must be rejected"
+        );
+        let args = os_args(&["mars", "run", "--repo", forged.to_str().expect("utf8 path")]);
+        assert!(
+            resolve_verified_host_git_repo(&args, false).is_err(),
+            "forged gitfile must be rejected through the full resolver"
+        );
+
+        // Forged checkout borrowing a real linked worktree's admin dir: the
+        // admin dir's backpointer names the original worktree, not this one.
+        let victim_wt = temp.path().join("victim-wt");
+        run_git(
+            &victim,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "vwt",
+                victim_wt.to_str().expect("utf8 path"),
+            ],
+        );
+        let gitfile = std::fs::read_to_string(victim_wt.join(".git")).expect("read gitfile");
+        let admin_dir = gitfile
+            .trim()
+            .strip_prefix("gitdir: ")
+            .expect("gitdir prefix");
+        let forged_wt = temp.path().join("forged-wt");
+        std::fs::create_dir_all(&forged_wt).expect("create forged-wt dir");
+        std::fs::write(forged_wt.join(".git"), format!("gitdir: {admin_dir}\n"))
+            .expect("write forged worktree gitfile");
+        assert!(
+            verify_host_git_repo_root(&forged_wt).is_err(),
+            "gitfile borrowing another checkout's worktree admin dir must be rejected"
+        );
+
+        // A symlinked .git must be rejected even though Git itself follows it.
+        let symlinked = temp.path().join("symlinked");
+        std::fs::create_dir_all(&symlinked).expect("create symlinked dir");
+        std::os::unix::fs::symlink(victim.join(".git"), symlinked.join(".git"))
+            .expect("symlink .git");
+        assert!(
+            verify_host_git_repo_root(&symlinked).is_err(),
+            "symlinked .git must be rejected fail-closed"
+        );
+        let args = os_args(&[
+            "mars",
+            "run",
+            "--repo",
+            symlinked.to_str().expect("utf8 path"),
+        ]);
+        assert!(
+            resolve_verified_host_git_repo(&args, false).is_err(),
+            "symlinked .git must be rejected through the full resolver"
+        );
+
+        // Positive control: a genuine linked worktree of the victim still verifies.
+        verify_host_git_repo_root(&victim_wt).expect("genuine linked worktree verifies");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_verified_host_git_repo_accepts_submodule_gitfiles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sub_src = temp.path().join("sub-src");
+        std::fs::create_dir_all(&sub_src).expect("create sub src");
+        run_git(&sub_src, &["init", "-q", "-b", "main"]);
+        run_git(&sub_src, &["commit", "-q", "--allow-empty", "-m", "sub"]);
+        let super_repo = temp.path().join("super");
+        std::fs::create_dir_all(&super_repo).expect("create super repo");
+        run_git(&super_repo, &["init", "-q", "-b", "main"]);
+        run_git(&super_repo, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        run_git(
+            &super_repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_src.to_str().expect("utf8 path"),
+                "sub",
+            ],
+        );
+
+        // A submodule checkout (.git gitfile whose git dir carries a core.worktree
+        // backpointer) must be accepted.
+        let submodule = super_repo.join("sub");
+        assert!(
+            submodule.join(".git").is_file(),
+            "submodule .git must be a gitfile"
+        );
+        let args = os_args(&[
+            "mars",
+            "run",
+            "--repo",
+            submodule.to_str().expect("utf8 path"),
+        ]);
+        let resolved = resolve_verified_host_git_repo(&args, false)
+            .expect("submodule resolves")
+            .expect("repo present");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&submodule).expect("canonicalize")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn read_host_repo_config_honors_worktree_config_without_leaking_global() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("repo");
@@ -2044,8 +2584,9 @@ mod tests {
             Some("Shared Name".to_string())
         );
 
-        // With extensions.worktreeConfig, worktree-specific values apply (plain
-        // `git config --local --get` would miss them).
+        // With extensions.worktreeConfig, worktree-specific values win over the
+        // shared config, and shared values still apply when the worktree config
+        // does not override them.
         run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
         run_git(
             &worktree,
@@ -2066,30 +2607,125 @@ mod tests {
             None
         );
 
-        // A value that exists only in global config must not leak through the
-        // helper's GIT_CONFIG_GLOBAL=/dev/null + GIT_CONFIG_NOSYSTEM=1 isolation.
+        // Global-config isolation: expose a planted global config through the
+        // process environment (GIT_CONFIG_GLOBAL and HOME) so the code under test
+        // provably runs with the planted config visible, then prove the helper
+        // still reads only repository-local config.
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
         let isolated = temp.path().join("isolated");
         std::fs::create_dir_all(&isolated).expect("create dir");
         run_git(&isolated, &["init", "-q", "-b", "main"]);
         let global_config = temp.path().join("global.gitconfig");
-        std::fs::write(&global_config, "[user]\n\tname = Global Name\n")
-            .expect("write global config");
-        let visible = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", &global_config)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        std::fs::write(
+            &global_config,
+            "[user]\n\tname = Global Name\n\temail = global@example.com\n",
+        )
+        .expect("write global config");
+        let fake_home = temp.path().join("fake-home");
+        std::fs::create_dir_all(&fake_home).expect("create fake home");
+        std::fs::write(fake_home.join(".gitconfig"), "[user]\n\tname = Home Name\n")
+            .expect("write home config");
+        let _restore = EnvRestoreGuard::set(&[
+            (
+                "GIT_CONFIG_GLOBAL",
+                global_config.to_str().expect("utf8 path"),
+            ),
+            ("HOME", fake_home.to_str().expect("utf8 path")),
+        ]);
+
+        // Sanity: a normally configured Git in this exact environment DOES see
+        // the planted global config (repo-selection env sanitized, config env
+        // inherited), so the isolation below is genuinely exercised.
+        let mut visible_cmd = std::process::Command::new("git");
+        visible_cmd
             .arg("-C")
             .arg(&isolated)
-            .args(["config", "--get", "user.name"])
-            .output()
-            .expect("spawn git");
+            .args(["config", "--get", "user.name"]);
+        sanitize_git_env(&mut visible_cmd);
+        let visible = visible_cmd.output().expect("spawn git");
         assert!(
             visible.status.success(),
-            "global-only user.name should be visible to a normally configured git"
+            "planted global config must be visible to a normally configured git: {}",
+            String::from_utf8_lossy(&visible.stderr)
         );
+        assert_eq!(
+            String::from_utf8_lossy(&visible.stdout).trim(),
+            "Global Name",
+            "GIT_CONFIG_GLOBAL must take precedence over the planted HOME config"
+        );
+
+        // The helper must not leak it: GIT_CONFIG_GLOBAL=/dev/null plus
+        // GIT_CONFIG_NOSYSTEM=1 isolate the read to repository-local config.
         assert_eq!(
             read_host_repo_config(&isolated, "user.name").expect("read config"),
             None,
             "global-only user.name must not leak through repository-local isolation"
+        );
+        assert_eq!(
+            read_host_repo_config(&isolated, "user.email").expect("read config"),
+            None,
+            "global-only user.email must not leak through repository-local isolation"
+        );
+
+        // Repository-local values still read correctly while the planted global
+        // config is exposed in the environment.
+        run_git(&isolated, &["config", "user.name", "Local Name"]);
+        assert_eq!(
+            read_host_repo_config(&isolated, "user.name").expect("read config"),
+            Some("Local Name".to_string())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_host_repo_config_never_follows_include_directives() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        // Plant [include] and [includeIf] directives pointing at an external file.
+        let included = temp.path().join("included.gitconfig");
+        std::fs::write(&included, "[user]\n\tname = Included Name\n")
+            .expect("write included config");
+        let config_path = repo.join(".git").join("config");
+        let mut config = std::fs::read_to_string(&config_path).expect("read config");
+        config.push_str(&format!(
+            "[include]\n\tpath = {}\n[includeIf \"gitdir:{}\"]\n\tpath = {}\n",
+            included.display(),
+            repo.display(),
+            included.display()
+        ));
+        std::fs::write(&config_path, config).expect("write config with includes");
+
+        // Sanity: plain `git config --get` (which follows includes by default)
+        // sees the included value, so the isolation below is genuinely exercised.
+        let mut visible_cmd = std::process::Command::new("git");
+        visible_cmd
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "--get", "user.name"]);
+        sanitize_git_env(&mut visible_cmd);
+        visible_cmd
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let visible = visible_cmd.output().expect("spawn git");
+        assert!(
+            visible.status.success(),
+            "included config must be visible to a normally configured git: {}",
+            String::from_utf8_lossy(&visible.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&visible.stdout).trim(),
+            "Included Name"
+        );
+
+        // The helper must never follow include directives.
+        assert_eq!(
+            read_host_repo_config(&repo, "user.name").expect("read config"),
+            None,
+            "included user.name must not leak through --no-includes isolation"
         );
     }
 
@@ -2098,12 +2734,19 @@ mod tests {
     fn bundle_rev_args_and_fetch_refspecs_cover_head() {
         assert!(HOST_BUNDLE_REV_ARGS.contains(&"--all"));
         assert!(HOST_BUNDLE_REV_ARGS.contains(&"HEAD"));
-        assert!(GUEST_FETCH_REFSPECS
-            .iter()
-            .any(|refspec| refspec.contains("refs/heads/*")));
-        assert!(GUEST_FETCH_REFSPECS
-            .iter()
-            .any(|refspec| refspec.contains("HEAD")));
+        assert!(GUEST_FETCH_REFSPECS.contains(&"+refs/heads/*:refs/remotes/host-mirror/*"));
+        // The synthetic HEAD ref must live in a bridge-owned namespace disjoint
+        // from refs/remotes/host-mirror/* so host branches like HEAD/topic cannot
+        // collide with it.
+        assert!(GUEST_FETCH_REFSPECS.contains(&"+HEAD:refs/mars-host-mirror/HEAD"));
+        for refspec in GUEST_FETCH_REFSPECS {
+            if refspec.contains("refs/remotes/host-mirror/") {
+                assert!(
+                    !refspec.contains("refs/mars-host-mirror/"),
+                    "namespaces must stay disjoint: {refspec}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2127,12 +2770,16 @@ mod tests {
         let bundle = create_host_bundle(&host).expect("create bundle");
         let bundle_path = temp.path().join("host.bundle");
         std::fs::write(&bundle_path, &bundle).expect("write bundle");
-        let listing = std::process::Command::new("git")
+        let mut listing_cmd = std::process::Command::new("git");
+        listing_cmd
             .arg("bundle")
             .arg("list-heads")
-            .arg(&bundle_path)
-            .output()
-            .expect("spawn git");
+            .arg(&bundle_path);
+        sanitize_git_env(&mut listing_cmd);
+        listing_cmd
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let listing = listing_cmd.output().expect("spawn git");
         assert!(listing.status.success(), "git bundle list-heads failed");
         let listing_stdout = String::from_utf8_lossy(&listing.stdout);
         assert!(
@@ -2159,11 +2806,11 @@ mod tests {
             head_oid,
             "guest mirror must check out the detached host HEAD commit"
         );
-        let mirror_head = run_git(&guest, &["rev-parse", "refs/remotes/host-mirror/HEAD"]);
+        let mirror_head = run_git(&guest, &["rev-parse", "refs/mars-host-mirror/HEAD"]);
         assert_eq!(
             String::from_utf8_lossy(&mirror_head.stdout).trim(),
             head_oid,
-            "guest mirror must anchor the host HEAD under host-mirror/HEAD"
+            "guest mirror must anchor the host HEAD under the bridge-owned mars-host-mirror namespace"
         );
     }
 
@@ -2201,6 +2848,310 @@ mod tests {
             String::from_utf8_lossy(&mirrored_branch.stdout).trim(),
             head_oid,
             "guest mirror must fetch host branches additively"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn guest_fetch_script_separates_synthetic_head_from_head_named_branches() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let host = temp.path().join("host");
+        std::fs::create_dir_all(&host).expect("create host dir");
+        run_git(&host, &["init", "-q", "-b", "main"]);
+        run_git(&host, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        // A branch whose name would collide with the synthetic HEAD ref if both
+        // lived under refs/remotes/host-mirror/.
+        run_git(&host, &["checkout", "-q", "-b", "HEAD/topic"]);
+        run_git(&host, &["commit", "-q", "--allow-empty", "-m", "B"]);
+        let topic_oid = String::from_utf8_lossy(&run_git(&host, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&host, &["checkout", "-q", "main"]);
+        let head_oid = resolve_host_head_oid(&host)
+            .expect("resolve HEAD")
+            .expect("HEAD present");
+
+        let bundle = create_host_bundle(&host).expect("create bundle");
+        let guest = temp.path().join("guest");
+        std::fs::create_dir_all(&guest).expect("create guest dir");
+        run_git(&guest, &["init", "-q", "-b", "main"]);
+        let guest_bundle = temp.path().join("guest-input.bundle");
+        let script = guest_fetch_script(
+            guest.to_str().expect("utf8 path"),
+            guest_bundle.to_str().expect("utf8 path"),
+            &head_oid,
+        );
+        run_guest_fetch_script(&script, &bundle);
+
+        // Both refs must exist in their disjoint namespaces, and the guest must
+        // be detached at the host HEAD commit.
+        let mirrored_topic = run_git(
+            &guest,
+            &["rev-parse", "refs/remotes/host-mirror/HEAD/topic"],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&mirrored_topic.stdout).trim(),
+            topic_oid,
+            "host branch HEAD/topic must fetch into refs/remotes/host-mirror/HEAD/topic"
+        );
+        let mirrored_head = run_git(&guest, &["rev-parse", "refs/mars-host-mirror/HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&mirrored_head.stdout).trim(),
+            head_oid,
+            "synthetic HEAD must fetch into the disjoint refs/mars-host-mirror/HEAD"
+        );
+        let guest_head = run_git(&guest, &["rev-parse", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&guest_head.stdout).trim(), head_oid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_host_head_oid_distinguishes_unborn_head_from_git_errors() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Committed repository resolves to its HEAD oid.
+        let committed = temp.path().join("committed");
+        std::fs::create_dir_all(&committed).expect("create dir");
+        run_git(&committed, &["init", "-q", "-b", "main"]);
+        run_git(&committed, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        let oid = resolve_host_head_oid(&committed)
+            .expect("committed resolves")
+            .expect("oid present");
+        assert_eq!(
+            oid,
+            String::from_utf8_lossy(&run_git(&committed, &["rev-parse", "HEAD"]).stdout).trim()
+        );
+
+        // A genuinely unborn branch is Ok(None), not an error.
+        let unborn = temp.path().join("unborn");
+        std::fs::create_dir_all(&unborn).expect("create dir");
+        run_git(&unborn, &["init", "-q", "-b", "main"]);
+        assert_eq!(
+            resolve_host_head_oid(&unborn).expect("unborn resolves"),
+            None
+        );
+
+        // A corrupt HEAD is a hard error and must not be treated as unborn.
+        let corrupt = temp.path().join("corrupt");
+        std::fs::create_dir_all(&corrupt).expect("create dir");
+        run_git(&corrupt, &["init", "-q", "-b", "main"]);
+        std::fs::write(corrupt.join(".git").join("HEAD"), "garbage\n").expect("corrupt HEAD");
+        assert!(
+            resolve_host_head_oid(&corrupt).is_err(),
+            "corrupt HEAD must fail closed"
+        );
+
+        // A detached HEAD pointing at a nonexistent object is a hard error too.
+        let dangling = temp.path().join("dangling");
+        std::fs::create_dir_all(&dangling).expect("create dir");
+        run_git(&dangling, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            dangling.join(".git").join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("write dangling HEAD");
+        assert!(
+            resolve_host_head_oid(&dangling).is_err(),
+            "dangling detached HEAD must fail closed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn guest_unborn_guard_script_allows_unborn_mirror_and_refuses_committed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // An unborn guest mirror (freshly initialized) passes the guard.
+        let unborn = temp.path().join("unborn");
+        std::fs::create_dir_all(&unborn).expect("create dir");
+        run_git(&unborn, &["init", "-q", "-b", "main"]);
+        let status = guest_script_command(&guest_unborn_guard_script(
+            unborn.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            status.success(),
+            "unborn guest mirror must pass the unborn guard"
+        );
+
+        // A committed guest mirror on a branch fails closed.
+        let committed = temp.path().join("committed");
+        std::fs::create_dir_all(&committed).expect("create dir");
+        run_git(&committed, &["init", "-q", "-b", "main"]);
+        run_git(&committed, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        let status = guest_script_command(&guest_unborn_guard_script(
+            committed.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "committed guest mirror must fail the unborn guard"
+        );
+
+        // A committed guest mirror with detached HEAD also fails closed.
+        run_git(&committed, &["checkout", "-q", "--detach", "HEAD"]);
+        let status = guest_script_command(&guest_unborn_guard_script(
+            committed.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "detached committed guest mirror must fail the unborn guard"
+        );
+
+        // A directory that is not a Git repository at all fails closed.
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).expect("create dir");
+        let status = guest_script_command(&guest_unborn_guard_script(
+            plain.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "non-repository guest dir must fail the unborn guard"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nested_worktree_rsync_excludes_discovers_only_strictly_inner_worktrees() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "A"]);
+
+        // No registered worktrees: no excludes.
+        assert!(nested_worktree_rsync_excludes(&repo)
+            .expect("excludes")
+            .is_empty());
+
+        // A linked worktree OUTSIDE the repo must not be excluded.
+        let outside = temp.path().join("outside-wt");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "outside",
+                outside.to_str().expect("utf8 path"),
+            ],
+        );
+        assert!(
+            nested_worktree_rsync_excludes(&repo)
+                .expect("excludes")
+                .is_empty(),
+            "worktrees outside the repo must not be excluded"
+        );
+
+        // A linked worktree strictly INSIDE the repo must be excluded, anchored
+        // at the transfer root.
+        let inner = repo.join("nested").join("inner-wt");
+        std::fs::create_dir_all(inner.parent().expect("parent")).expect("create nested parent");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "inner",
+                inner.to_str().expect("utf8 path"),
+            ],
+        );
+        let excludes = nested_worktree_rsync_excludes(&repo).expect("excludes");
+        assert_eq!(excludes, vec!["/nested/inner-wt".to_string()]);
+
+        // When the host repo is itself a linked worktree, neither its own root
+        // nor the main checkout nor sibling worktrees are excluded.
+        let outer_excludes = nested_worktree_rsync_excludes(&outside).expect("excludes");
+        assert!(
+            outer_excludes.is_empty(),
+            "linked worktree root must not exclude itself or siblings: {outer_excludes:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_excludes_case_insensitive_git_metadata_and_nested_worktrees() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        std::fs::write(repo.join("tracked.txt"), "keep\n").expect("write tracked file");
+        std::fs::create_dir_all(repo.join("sub")).expect("create sub dir");
+        std::fs::write(repo.join("sub").join("keep.txt"), "keep\n").expect("write sub file");
+
+        // Case variants of Git metadata (case-insensitive macOS volumes) at
+        // multiple depths must all be excluded.
+        for (dir, name) in [
+            (repo.clone(), ".GIT"),
+            (repo.clone(), ".Git"),
+            (repo.join("sub"), ".gIT"),
+        ] {
+            std::fs::create_dir_all(dir.join(name)).expect("create metadata dir");
+            std::fs::write(dir.join(name).join("config"), "secret\n").expect("write metadata");
+        }
+
+        // A registered linked worktree nested inside the repo must be excluded.
+        let inner = repo.join("inner-wt");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "inner",
+                inner.to_str().expect("utf8 path"),
+            ],
+        );
+        std::fs::write(inner.join("inner-file.txt"), "nested\n").expect("write inner file");
+
+        let exclude_args = rsync_exclude_args(&repo).expect("exclude args");
+        assert!(
+            exclude_args
+                .iter()
+                .any(|arg| arg == "--exclude=.[gG][iI][tT]"),
+            "case-insensitive .git exclude must be present: {exclude_args:?}"
+        );
+        assert!(
+            exclude_args.iter().any(|arg| arg == "--exclude=/inner-wt"),
+            "nested worktree exclude must be present: {exclude_args:?}"
+        );
+
+        // Run a real local rsync with exactly the production exclude arguments.
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(&dst).expect("create dst");
+        let status = std::process::Command::new("rsync")
+            .arg("-a")
+            .args(&exclude_args)
+            .arg("--")
+            .arg(format!("{}/", repo.to_string_lossy()))
+            .arg(&dst)
+            .status()
+            .expect("spawn rsync");
+        assert!(status.success(), "rsync with production excludes failed");
+
+        assert!(dst.join("tracked.txt").is_file());
+        assert!(dst.join("sub").join("keep.txt").is_file());
+        for name in [".git", ".GIT", ".Git"] {
+            assert!(!dst.join(name).exists(), "{name} must not be synced");
+        }
+        assert!(
+            !dst.join("sub").join(".gIT").exists(),
+            "nested .gIT must not be synced"
+        );
+        assert!(
+            !dst.join("inner-wt").exists(),
+            "nested worktree root must not be synced"
         );
     }
 }
