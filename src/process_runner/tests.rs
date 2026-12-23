@@ -2525,24 +2525,44 @@ fn sandbox_scan_accepts_single_component_dangling_symlink() {
 }
 
 #[cfg(target_os = "linux")]
+fn scan_tree_with_link(target: &str) -> std::io::Result<()> {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("worktree");
+    fs::create_dir_all(root.join("sub")).expect("tree");
+    std::os::unix::fs::symlink(target, root.join("sub/link")).expect("link");
+    let mut remaining = MAX_SANDBOX_ENTRY_SCAN;
+    let mut writable_links = BTreeMap::new();
+    scan_sandbox_tree(&root, true, &mut remaining, &mut writable_links)
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn sandbox_scan_refuses_other_dangling_symlinks() {
+fn sandbox_scan_accepts_dangling_symlinks_on_the_scanned_filesystem() {
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let absolute = elsewhere.path().join("missing/tool");
     for target in [
         "../x",
-        "/abs/x",
+        "../../outside/x",
         "a/b",
         "missing/",
         "./missing",
         "missing/.",
+        absolute.to_str().expect("utf8 path"),
     ] {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(target, &link).expect("dangling link");
-        let mut remaining = MAX_SANDBOX_ENTRY_SCAN;
-        let mut writable_links = BTreeMap::new();
-        let error = scan_sandbox_tree(temp.path(), true, &mut remaining, &mut writable_links)
-            .expect_err("only one normal component without a slash is inert");
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{target}");
+        scan_tree_with_link(target).unwrap_or_else(|error| panic!("{target}: {error}"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_scan_refuses_dangling_symlinks_into_other_mounts_and_loops() {
+    for target in [
+        "/proc/mars-missing-entry",
+        "/proc/self/mars-missing-entry/x",
+        "/dev/mars-missing-entry",
+        "link",
+    ] {
+        let error = scan_tree_with_link(target).expect_err("link must stay refused");
         assert!(
             error
                 .to_string()

@@ -2482,6 +2482,29 @@ pub(super) fn external_safety_verified(run: &ExternalAgentRun, runtime: Supervis
     }
 }
 
+/// Containment evidence for a finding. Missing evidence alone, `(None, None)`, does
+/// not tell a refusal before launch from a lost process, so name the launch state and
+/// the run's own (bounded) error too.
+pub(super) fn containment_evidence_summary(run: &ExternalAgentRun) -> String {
+    const MAX_ERROR_CHARS: usize = 600;
+    let evidence = (run.process_tree, run.side_effects);
+    let launch = if run.stdout.target_launch_attempted {
+        "target launch attempted"
+    } else {
+        "target never launched"
+    };
+    match run.error.as_deref() {
+        Some(error) => {
+            let mut bounded = error.chars().take(MAX_ERROR_CHARS).collect::<String>();
+            if bounded.len() < error.len() {
+                bounded.push_str("...");
+            }
+            format!("{evidence:?}; {launch}; error: {bounded}")
+        }
+        None => format!("{evidence:?}; {launch}"),
+    }
+}
+
 pub(super) fn external_containment_verified(
     run: &ExternalAgentRun,
     runtime: SupervisorRuntime,
@@ -3491,6 +3514,31 @@ mod grok_stream_usage_evidence {
     use crate::runtime_adapter::grok::{GrokStreamUsageEvidence, GrokStreamUsageNativeEvidence};
     use crate::runtime_adapter::{RuntimeAdapterConfig, RuntimeId};
     use std::time::Duration;
+
+    #[test]
+    fn missing_containment_evidence_names_its_cause_and_still_fails_closed() {
+        let mut run =
+            ExternalAgentRun::from_synthetic_capture("/workspace".into(), Vec::new(), Vec::new());
+        run.process_tree = None;
+        run.side_effects = None;
+        run.stdout.target_launch_attempted = false;
+        run.error = Some(format!("staging refused: {}", "é".repeat(2_000)));
+
+        assert!(!external_containment_verified(
+            &run,
+            SupervisorRuntime::Vibe
+        ));
+        let summary = containment_evidence_summary(&run);
+        assert!(summary.starts_with("(None, None); target never launched; error: staging refused"));
+        assert!(summary.ends_with("...") && summary.chars().count() < 700);
+
+        run.stdout.target_launch_attempted = true;
+        run.error = None;
+        assert_eq!(
+            containment_evidence_summary(&run),
+            "(None, None); target launch attempted"
+        );
+    }
 
     #[test]
     fn authenticated_command_record_retains_grok_stream_usage_evidence() {

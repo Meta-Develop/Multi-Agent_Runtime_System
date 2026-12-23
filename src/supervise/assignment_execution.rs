@@ -5738,9 +5738,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 outcome.findings.push(Finding {
             severity: FindingSeverity::Error,
             message: format!(
-                "external child process containment was not verified empty for '{}' attempt {attempt}; evidence: {:?}; report: {}",
+                "external child process containment was not verified empty for '{}' attempt {attempt}; evidence: {}; report: {}",
                 assignment.id,
-                (external_run.process_tree, external_run.side_effects),
+                containment_evidence_summary(external_run),
                 attempt_artifacts.raw_report_relative.display()
             ),
             paths: vec![attempt_artifacts.raw_report_relative.clone()],
@@ -6138,9 +6138,9 @@ fn observe_returned_attached_parent_run<'a>(
         outcome.findings.push(Finding {
             severity: FindingSeverity::Error,
             message: format!(
-                "external child process containment was not verified empty for '{}' attempt {attempt}; evidence: {:?}; report: {}",
+                "external child process containment was not verified empty for '{}' attempt {attempt}; evidence: {}; report: {}",
                 assignment.id,
-                (external_run.process_tree, external_run.side_effects),
+                containment_evidence_summary(external_run),
                 prepared.attempt_artifacts.raw_report_relative.display()
             ),
             paths: vec![prepared.attempt_artifacts.raw_report_relative.clone()],
@@ -9151,9 +9151,9 @@ fn dispatch_and_collect_parent_auditor(
         outcome.findings.push(Finding {
             severity: FindingSeverity::Error,
             message: format!(
-                "external parent auditor process containment was not verified empty for '{}'; evidence: {:?}; report: {}",
+                "external parent auditor process containment was not verified empty for '{}'; evidence: {}; report: {}",
                 auditor_id,
-                (auditor_run.process_tree, auditor_run.side_effects),
+                containment_evidence_summary(&auditor_run),
                 auditor_artifacts.raw_report_relative.display()
             ),
             paths: vec![auditor_artifacts.raw_report_relative.clone()],
