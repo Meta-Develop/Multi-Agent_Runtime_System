@@ -1662,6 +1662,37 @@ fn contains_git_gitfile(dir: &Path) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// Return true when the static rsync excludes (`RSYNC_BASE_EXCLUDES`) already
+/// keep the directory at `rel` (relative to the transfer root) out of the
+/// mirror, so the foreign-worktree walk skips it without scanning.
+///
+/// The skip set mirrors the directory-shaped entries of `RSYNC_BASE_EXCLUDES`
+/// and must stay in sync with that list. rsync matches any pattern that does
+/// not START with `/` against the end of the pathname, so the slash-less names
+/// (`.mars`, `target`, ...) exclude a directory basename at ANY depth and the
+/// interior-slash names (`.agents/temp`) exclude any trailing component
+/// sequence at any depth; a skipped directory is therefore never one rsync
+/// would sync.
+#[cfg(target_os = "macos")]
+fn statically_excluded_dir(rel: &Path) -> bool {
+    if rel.ends_with(Path::new(".agents/temp")) || rel.ends_with(Path::new(".agents/storage")) {
+        return true;
+    }
+    let Some(base) = rel.file_name() else {
+        return false;
+    };
+    [
+        ".mars",
+        ".maco",
+        ".worktrees",
+        "target",
+        "node_modules",
+        ".venv",
+    ]
+    .iter()
+    .any(|name| base == OsStr::new(name))
+}
+
 /// Discover untracked or ignored directories strictly inside `host_repo` that
 /// are linked Git worktrees of a DIFFERENT repository (`.git` gitfile) and
 /// return anchored rsync exclude patterns for them.
@@ -1672,8 +1703,7 @@ fn contains_git_gitfile(dir: &Path) -> anyhow::Result<bool> {
 /// while the base `.git` exclude strips its gitfile, silently detaching the
 /// mirrored copy from its own Git metadata. This helper parses NUL-delimited
 /// `git status --porcelain=v1 -z` output as raw bytes (no lossy UTF-8
-/// conversion) and checks each reported untracked (`??`) or ignored (`!!`)
-/// directory for a `.git` gitfile. Tracked entries — including tracked
+/// conversion). Tracked entries — including tracked
 /// submodules — never appear as `??`/`!!`, so they are never excluded, and no
 /// tracked tree is walked: Git itself reports the untracked/ignored directory
 /// roots and only those are inspected. Paths are canonicalized so symlinked
@@ -1681,12 +1711,14 @@ fn contains_git_gitfile(dir: &Path) -> anyhow::Result<bool> {
 /// stale entries whose paths no longer exist are skipped, while any other I/O
 /// error aborts the sync fail-closed.
 ///
-/// Limitation: with `--untracked-files=normal` Git collapses a fully untracked
-/// parent directory into a single `?? <parent>/` entry (and `--ignored=matching`
-/// collapses ignored directories likewise), so a foreign worktree nested below
-/// an untracked or ignored parent is reported only at the collapsed parent,
-/// which carries no gitfile of its own; such deeply nested foreign worktrees
-/// are not excluded.
+/// With `--untracked-files=normal` Git collapses a wholly untracked parent
+/// directory into a single `?? <parent>/` entry (and `--ignored=matching`
+/// collapses ignored directories likewise), so each reported root is walked
+/// iteratively — following no symlinks — to discover foreign worktrees nested
+/// arbitrarily deep beneath it. A directory carrying a `.git` gitfile is
+/// excluded and never descended into, so ordinary sibling files in the same
+/// parent keep syncing; directories already excluded statically by rsync
+/// (`.mars`, `target`, `node_modules`, ...) are skipped without scanning.
 #[cfg(target_os = "macos")]
 fn foreign_gitfile_worktree_excludes(
     host_repo: &Path,
@@ -1750,19 +1782,68 @@ fn foreign_gitfile_worktree_excludes(
         if canonical == canonical_host || !canonical.starts_with(canonical_host) {
             continue;
         }
-        // A foreign linked worktree carries a `.git` gitfile; plain untracked
-        // or ignored directories do not (and tracked submodules never appear
-        // in this output at all).
-        if !contains_git_gitfile(&canonical)? {
-            continue;
-        }
-        let Ok(relative) = canonical.strip_prefix(canonical_host) else {
+        let Ok(root_rel) = canonical.strip_prefix(canonical_host) else {
             continue;
         };
-        let mut pattern = OsString::from("/");
-        pattern.push(escape_rsync_glob_pattern(relative.as_os_str()));
-        if !patterns.contains(&pattern) {
-            patterns.push(pattern);
+        // Roots already excluded statically by rsync never reach the mirror,
+        // so skip them — and everything beneath them — without scanning.
+        if statically_excluded_dir(root_rel) {
+            continue;
+        }
+        // Git collapses wholly untracked/ignored parents into a single report,
+        // so walk each reported root iteratively to discover foreign worktrees
+        // nested arbitrarily deep beneath it. The stack carries paths relative
+        // to `canonical_host`; symlinks are never followed, so every visited
+        // directory stays inside the checkout.
+        let mut stack: Vec<PathBuf> = vec![root_rel.to_path_buf()];
+        while let Some(relative) = stack.pop() {
+            let dir = canonical_host.join(&relative);
+            // A foreign linked worktree carries a `.git` gitfile; plain
+            // untracked or ignored directories do not (and tracked submodules
+            // never appear in this output at all). Exclude a discovered
+            // worktree and do NOT descend into it, so ordinary sibling files
+            // in the same parent keep syncing.
+            if contains_git_gitfile(&dir)? {
+                let mut pattern = OsString::from("/");
+                pattern.push(escape_rsync_glob_pattern(relative.as_os_str()));
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
+                continue;
+            }
+            let entries = std::fs::read_dir(&dir).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to read untracked directory {}: {err}",
+                    dir.display()
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|err| {
+                    anyhow::anyhow!(
+                        "failed to read a directory entry of {}: {err}",
+                        dir.display()
+                    )
+                })?;
+                // `DirEntry::file_type` never follows symlinks, so symlinked
+                // directories are not descended into.
+                let file_type = entry.file_type().map_err(|err| {
+                    anyhow::anyhow!(
+                        "failed to stat {} in {}: {err}",
+                        entry.path().display(),
+                        dir.display()
+                    )
+                })?;
+                if !file_type.is_dir() {
+                    continue;
+                }
+                let child_rel = relative.join(entry.file_name());
+                // Subdirectories already excluded statically by rsync (e.g.
+                // `node_modules`, `target`) are skipped without scanning.
+                if statically_excluded_dir(&child_rel) {
+                    continue;
+                }
+                stack.push(child_rel);
+            }
         }
     }
     Ok(patterns)
@@ -4054,8 +4135,11 @@ mod tests {
             ],
         );
 
-        // A third foreign worktree whose root directory is IGNORED.
-        std::fs::write(repo_a.join(".gitignore"), "ignored-wt/\n").expect("write gitignore");
+        // A third foreign worktree whose root directory is IGNORED. The same
+        // .gitignore also wholly ignores the `ignored_parent/` directory used
+        // below.
+        std::fs::write(repo_a.join(".gitignore"), "ignored-wt/\nignored_parent/\n")
+            .expect("write gitignore");
         run_git(&repo_a, &["add", ".gitignore"]);
         run_git(&repo_a, &["commit", "-q", "-m", "gitignore"]);
         let foreign_ignored = repo_a.join("ignored-wt");
@@ -4076,15 +4160,76 @@ mod tests {
         std::fs::create_dir_all(&plain).expect("create plain dir");
         std::fs::write(plain.join("note.txt"), "note\n").expect("write plain file");
 
+        // A foreign worktree nested beneath a WHOLLY UNTRACKED parent
+        // directory, next to an ordinary sibling file. `git status` collapses
+        // the whole parent into a single `?? untracked_parent/` entry, so only
+        // the recursive walk beneath the collapsed root discovers the
+        // worktree while the sibling file keeps syncing.
+        let untracked_parent = repo_a.join("untracked_parent");
+        let nested_untracked = untracked_parent.join("nested_wt");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foreign-nested-untracked",
+                nested_untracked.to_str().expect("utf8 path"),
+            ],
+        );
+        std::fs::write(untracked_parent.join("sibling.txt"), "sibling\n")
+            .expect("write sibling file");
+
+        // A foreign worktree beneath a subdirectory that rsync already
+        // excludes statically (`node_modules`): the walk must skip it without
+        // scanning, and no anchored exclude is needed because the base
+        // excludes never sync it anyway.
+        let nested_skipped = untracked_parent.join("node_modules").join("foreign-wt");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foreign-nested-skipped",
+                nested_skipped.to_str().expect("utf8 path"),
+            ],
+        );
+
+        // A foreign worktree nested beneath a WHOLLY IGNORED parent directory,
+        // next to an ordinary sibling file, discovered the same way from the
+        // collapsed `!! ignored_parent/` report.
+        let ignored_parent = repo_a.join("ignored_parent");
+        let nested_ignored = ignored_parent.join("nested_wt");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foreign-nested-ignored",
+                nested_ignored.to_str().expect("utf8 path"),
+            ],
+        );
+        std::fs::write(ignored_parent.join("sibling.txt"), "sibling\n")
+            .expect("write sibling file");
+
         let excludes = nested_worktree_rsync_excludes(&repo_a).expect("excludes");
         assert_eq!(
             excludes,
             vec![
                 OsString::from("/foreign-wt"),
                 OsString::from("/ignored-wt"),
+                OsString::from("/ignored_parent/nested_wt"),
                 OsString::from("/sub/foreign-wt"),
+                OsString::from("/untracked_parent/nested_wt"),
             ],
-            "foreign linked worktrees must be excluded; plain untracked directories must not be"
+            "foreign linked worktrees must be excluded — including ones nested beneath wholly \\
+             untracked or ignored parents — while plain untracked directories and statically \\
+             excluded subdirectories (node_modules) must not be"
         );
 
         // A real local rsync with the production exclude arguments must not
@@ -4116,6 +4261,28 @@ mod tests {
         assert!(
             !dst.join("sub").join("foreign-wt").exists(),
             "foreign worktree below a tracked subdirectory must not be synced"
+        );
+        // Foreign worktrees nested beneath wholly untracked/ignored parents
+        // must be excluded, while their ordinary sibling files still sync.
+        assert!(
+            dst.join("untracked_parent").join("sibling.txt").is_file(),
+            "ordinary sibling file beneath a wholly untracked parent must still sync"
+        );
+        assert!(
+            !dst.join("untracked_parent").join("nested_wt").exists(),
+            "foreign worktree beneath a wholly untracked parent must not be synced"
+        );
+        assert!(
+            dst.join("ignored_parent").join("sibling.txt").is_file(),
+            "ordinary sibling file beneath a wholly ignored parent must still sync"
+        );
+        assert!(
+            !dst.join("ignored_parent").join("nested_wt").exists(),
+            "foreign worktree beneath a wholly ignored parent must not be synced"
+        );
+        assert!(
+            !dst.join("untracked_parent").join("node_modules").exists(),
+            "statically excluded node_modules must not be synced"
         );
     }
 
