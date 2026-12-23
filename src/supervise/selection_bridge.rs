@@ -6928,6 +6928,11 @@ fn selection_refusal_message(decision: &SelectionProvenance, role: AgentRole) ->
                 "; CAM model/effort metadata is unobserved or unusable for runtime '{}', so no catalog candidates were admitted; completing account login alone does not supply model metadata",
                 catalog.runtime
             ));
+            if catalog.runtime == runtime_name(SupervisorRuntime::ClaudeCode) {
+                message.push_str(
+                    "; Claude Code metadata is read only from the selected account's own CAM-managed home (`cache/model-catalog/*.json`, written by Claude Code itself when it runs with that home); a catalog in the ambient Claude Code config directory is not bound to the account and is never substituted",
+                );
+            }
         }
     }
     let grok_priors = input
@@ -16140,6 +16145,47 @@ pub(super) mod tests {
         assert!(catalog.models.is_empty());
         assert!(decision.candidate_set.is_empty());
         assert!(decision.choice.is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_unobserved_models_refusal_names_the_managed_home_and_ignores_ambient_catalog(
+    ) -> Result<()> {
+        let _fixture_policy = bind_fixture_routing_policy()?;
+        let observation = account_observe_result(
+            "claude-code",
+            CategoryObservation::unknown(),
+            Some(CategoryObservation::unknown()),
+        );
+        let ambient = crate::runtime_adapter::claude::parse_claude_model_catalog_cache(
+            br#"{"catalog":{"config":{"models":[{"id":"claude-opus-5-5"}]}}}"#,
+            1,
+        )?;
+        let mut advertised = AdvertisedCatalogSet::empty();
+        advertised.claude = Some(ambient);
+        let mut plan = test_plan();
+        plan.assignments = vec![worker_assignment()];
+        let resolution = initialize_supervisor_selection_with_history(
+            &mut plan,
+            SupervisorRuntime::ClaudeCode,
+            &RuntimeModelCatalog::OperatorDeclared,
+            &test_admission(),
+            &advertised,
+            Some(&default_resolved_profile()),
+            SupervisorQuotaSelectionInput::default(),
+            None,
+            Some(&observation),
+        )?;
+        let failure = resolution
+            .selection_preflight_failure
+            .context("Claude Code refusal")?;
+        assert_eq!(
+            failure.kind,
+            SupervisorSelectionPreflightFailureKind::FailClosed
+        );
+        assert!(failure.message.contains("CAM-managed home"));
+        assert!(plan.role_models.is_empty());
         Ok(())
     }
 

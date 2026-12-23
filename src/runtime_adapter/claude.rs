@@ -4964,6 +4964,136 @@ mod tests {
         assert_eq!(default_absolute_path, canonical_fixture);
     }
 
+    /// The catalog shape Claude Code 2.1 writes, reduced to one model of each kind and
+    /// carrying the neighbouring fields that observation must ignore.
+    fn native_catalog_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "version": 2,
+            "fetchedAt": 1_797_889_531_499i64,
+            "staleAt": 1_797_893_131_499i64,
+            "catalog": {
+                "surface": "cc",
+                "state": {"selected": null},
+                "config": {
+                    "id": "catalog",
+                    "provider_alias_targets": {},
+                    "safeguard_fallback_notices": {},
+                    "settings_vocabulary": {},
+                    "models": [
+                        {
+                            "id": "claude-opus-5-5",
+                            "name": "Opus",
+                            "section": "main",
+                            "min_claude_code_version": "2.1.0",
+                            "thinking": {
+                                "type": "effort",
+                                "description": "text",
+                                "effort_options": [
+                                    {"id": "low", "name": "Low"},
+                                    {"id": "medium", "name": "Medium", "badge": {"message": "Recommended"}},
+                                    {"id": "max", "name": "Max", "tooltip": {"content": "text"}},
+                                    {"id": "a-future-level", "name": "Future"}
+                                ]
+                            },
+                            "runtime": {
+                                "max_input_tokens": 1_000_000,
+                                "effort_levels": ["low", "medium", "max"],
+                                "default_effort": "medium"
+                            }
+                        },
+                        {
+                            "id": "claude-haiku-4-5-20251001",
+                            "section": "overflow",
+                            "auto_permission_mode": "off",
+                            "thinking": {"type": "none"},
+                            "runtime": {"max_input_tokens": 200_000}
+                        },
+                        {"id": "claude-future-1", "thinking": {"type": "a-future-type"}}
+                    ]
+                }
+            }
+        })
+    }
+
+    /// Payloads that must never yield a catalog, whatever else they contain.
+    fn malformed_catalogs() -> Vec<(&'static str, Vec<u8>)> {
+        let with_models = |models: serde_json::Value| {
+            let mut root = native_catalog_fixture();
+            root["catalog"]["config"]["models"] = models;
+            root.to_string().into_bytes()
+        };
+        let mut truncated = native_catalog_fixture().to_string().into_bytes();
+        truncated.pop();
+        let mut state_only = native_catalog_fixture();
+        state_only["catalog"]
+            .as_object_mut()
+            .expect("catalog object")
+            .remove("config");
+        let too_many = (0..=MAX_CLAUDE_MODEL_CATALOG_MODELS)
+            .map(|index| serde_json::json!({"id": format!("claude-{index}")}))
+            .collect::<Vec<_>>();
+        vec![
+            ("empty", Vec::new()),
+            ("truncated", truncated),
+            ("not an object", b"[]".to_vec()),
+            ("no config", state_only.to_string().into_bytes()),
+            ("models not an array", with_models(serde_json::json!({}))),
+            ("no models", with_models(serde_json::json!([]))),
+            (
+                "model without id",
+                with_models(serde_json::json!([{"name": "x"}])),
+            ),
+            (
+                "unsafe id",
+                with_models(serde_json::json!([{"id": "--model x"}])),
+            ),
+            (
+                "duplicate id",
+                with_models(serde_json::json!([{"id": "claude-a"}, {"id": "claude-a"}])),
+            ),
+            ("too many models", with_models(serde_json::json!(too_many))),
+            ("oversized", vec![b' '; MAX_CLAUDE_MODEL_CATALOG_BYTES + 1]),
+        ]
+    }
+
+    #[test]
+    fn claude_model_catalog_accepts_the_native_schema_and_refuses_malformed_payloads() {
+        let observed = parse_claude_model_catalog_cache(
+            native_catalog_fixture().to_string().as_bytes(),
+            1_797_889_999_000,
+        )
+        .expect("native schema");
+        let models = observed
+            .models()
+            .iter()
+            .map(|model| {
+                (
+                    model.id.as_str(),
+                    model.max_input_tokens,
+                    model.supported_efforts.join(","),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            models,
+            [
+                ("claude-future-1", None, String::new()),
+                ("claude-haiku-4-5-20251001", Some(200_000), String::new()),
+                (
+                    "claude-opus-5-5",
+                    Some(1_000_000),
+                    "low,medium,max".to_string()
+                ),
+            ]
+        );
+        for (case, bytes) in malformed_catalogs() {
+            assert!(
+                parse_claude_model_catalog_cache(&bytes, 1_797_889_999_000).is_err(),
+                "{case} must fail closed"
+            );
+        }
+    }
+
     #[test]
     fn claude_model_catalog_cache_selects_freshest_snapshot_and_rejects_symlinks() {
         let temp = tempfile::tempdir().expect("tempdir");

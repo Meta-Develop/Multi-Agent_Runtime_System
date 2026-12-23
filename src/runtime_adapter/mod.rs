@@ -900,7 +900,7 @@ impl RuntimeAdapterConfig {
             AdapterId::Antigravity => (
                 Self::antigravity_immutable_argument_template(),
                 OutputCaptureMode::Stdout,
-                false,
+                true,
             ),
             AdapterId::Codex | AdapterId::Fake => (Vec::new(), OutputCaptureMode::default(), false),
         };
@@ -1024,18 +1024,21 @@ impl RuntimeAdapterConfig {
         self.feed_prompt_on_stdin = false;
     }
 
+    /// The prompt is never an argument: it travels on stdin as the one user event
+    /// of [`antigravity::encode_stdin_prompt`]. Process arguments are visible to
+    /// other users, limited in size and refuse control characters such as newlines.
     pub(crate) fn antigravity_immutable_argument_template() -> Vec<String> {
         vec![
             "--mode".into(),
             "plan".into(),
             "--sandbox".into(),
+            "--input-format".into(),
+            "stream-json".into(),
             "--output-format".into(),
             "stream-json".into(),
             "--no-server".into(),
             "--model".into(),
             "{model}".into(),
-            "--print".into(),
-            "{prompt_text}".into(),
         ]
     }
 
@@ -1044,13 +1047,13 @@ impl RuntimeAdapterConfig {
             "--mode".into(),
             "accept-edits".into(),
             "--sandbox".into(),
+            "--input-format".into(),
+            "stream-json".into(),
             "--output-format".into(),
             "stream-json".into(),
             "--no-server".into(),
             "--model".into(),
             "{model}".into(),
-            "--print".into(),
-            "{prompt_text}".into(),
         ]
     }
 
@@ -1059,7 +1062,7 @@ impl RuntimeAdapterConfig {
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
-        self.feed_prompt_on_stdin = false;
+        self.feed_prompt_on_stdin = true;
         self
     }
 
@@ -1068,7 +1071,7 @@ impl RuntimeAdapterConfig {
         self.env_passthrough.clear();
         self.working_dir_flag = None;
         self.output_capture = OutputCaptureMode::Stdout;
-        self.feed_prompt_on_stdin = false;
+        self.feed_prompt_on_stdin = true;
     }
 
     /// Verify that an Antigravity launch config still matches the immutable
@@ -1666,6 +1669,20 @@ impl RuntimeAdapterConfig {
         self.execute_rendered(context, launch, &resolved)
     }
 
+    /// Bytes to write on stdin for `prompt`, framed as this launch's arguments
+    /// announce: one JSON user event under `--input-format stream-json`, else raw.
+    pub(crate) fn stdin_payload(&self, prompt: Vec<u8>) -> Result<Vec<u8>> {
+        if self
+            .argument_template
+            .windows(2)
+            .any(|args| args == ["--input-format", "stream-json"])
+        {
+            antigravity::encode_stdin_prompt(&prompt)
+        } else {
+            Ok(prompt)
+        }
+    }
+
     fn execute_rendered(
         &self,
         context: &LaunchContext<'_>,
@@ -1697,8 +1714,9 @@ impl RuntimeAdapterConfig {
                     context.prompt.display()
                 )
             })?;
+            let payload = self.stdin_payload(prompt)?;
             if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(&prompt).with_context(|| {
+                stdin.write_all(&payload).with_context(|| {
                     format!(
                         "failed to write prompt stdin for {}",
                         launch.program.display()
@@ -3523,7 +3541,7 @@ mod tests {
             ("MARS_ANTIGRAVITY_ENV", "SOME_VAR"),
             ("MARS_ANTIGRAVITY_CWD_FLAG", "--workspace"),
             ("MARS_ANTIGRAVITY_OUTPUT_CAPTURE", "output_file"),
-            ("MARS_ANTIGRAVITY_STDIN_PROMPT", "1"),
+            ("MARS_ANTIGRAVITY_STDIN_PROMPT", "0"),
         ];
         let lookup = |name: &str| {
             env.iter()
@@ -3543,7 +3561,7 @@ mod tests {
         assert!(loaded.env_passthrough.is_empty());
         assert_eq!(loaded.working_dir_flag, None);
         assert_eq!(loaded.output_capture, OutputCaptureMode::Stdout);
-        assert!(!loaded.feed_prompt_on_stdin);
+        assert!(loaded.feed_prompt_on_stdin);
         loaded.validate_immutable_antigravity_read_only_descriptor()?;
         assert!(loaded
             .validate_immutable_antigravity_writable_descriptor()
@@ -3624,13 +3642,13 @@ mod tests {
                 "--mode",
                 "plan",
                 "--sandbox",
+                "--input-format",
+                "stream-json",
                 "--output-format",
                 "stream-json",
                 "--no-server",
                 "--model",
                 "gemini-4-neon-medium",
-                "--print",
-                "check status",
             ]
         );
         assert_eq!(spec.output_capture, OutputCaptureMode::Stdout);

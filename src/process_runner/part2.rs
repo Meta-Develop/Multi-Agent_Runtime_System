@@ -2448,6 +2448,75 @@ fn scan_sandbox_regular_files(
     Ok(())
 }
 
+/// Bound on symlink expansions while resolving one link, matching the kernel's.
+#[cfg(target_os = "linux")]
+const MAX_SANDBOX_SYMLINK_EXPANSIONS: usize = 40;
+
+/// Whether the dangling symlink at `path` leads nowhere on the scanned filesystem.
+///
+/// Checkouts routinely track links to content that exists only on another machine.
+/// Such a link grants nothing: the mount namespace, not the link, decides what the
+/// sandbox reaches, and a link to an *existing* file there is already permitted. The
+/// target is resolved without following anything implicitly, and the place where it
+/// stops existing must be on `root_device`. A name missing below another mount
+/// (`/proc`, `/run`, `/dev`, ...) stays refused, because those trees differ inside the
+/// sandbox or gain entries at any time. Loops, races and other errors are refused too.
+#[cfg(target_os = "linux")]
+fn dangling_symlink_is_inert(path: &Path, root_device: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    fn push_target(pending: &mut Vec<OsString>, target: &Path) {
+        pending.extend(
+            target
+                .components()
+                .rev()
+                .map(|component| component.as_os_str().to_os_string()),
+        );
+    }
+
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let mut resolved = fs::canonicalize(parent)?;
+    let mut pending = Vec::new();
+    push_target(&mut pending, &fs::read_link(path)?);
+    let mut expansions = 1;
+    while let Some(component) = pending.pop() {
+        match Path::new(&component).components().next() {
+            Some(Component::RootDir) => {
+                resolved = PathBuf::from("/");
+                continue;
+            }
+            Some(Component::ParentDir) => {
+                resolved.pop();
+                continue;
+            }
+            Some(Component::Normal(name)) => resolved.push(name),
+            Some(Component::CurDir | Component::Prefix(_)) | None => continue,
+        }
+        let metadata = match fs::symlink_metadata(&resolved) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                resolved.pop();
+                return Ok(fs::symlink_metadata(&resolved)?.dev() == root_device);
+            }
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() {
+            expansions += 1;
+            if expansions > MAX_SANDBOX_SYMLINK_EXPANSIONS {
+                return Ok(false);
+            }
+            let target = fs::read_link(&resolved)?;
+            resolved.pop();
+            push_target(&mut pending, &target);
+        }
+    }
+    // Everything resolved after all, so the link changed during the scan.
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 fn scan_sandbox_tree(
     root: &Path,
@@ -2486,15 +2555,10 @@ fn scan_sandbox_tree(
             let target = match fs::metadata(&path) {
                 Ok(target) => target,
                 Err(error) => {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        let link = fs::read_link(&path)?;
-                        // A missing sibling named by one normal component is inert.
-                        if matches!(
-                            link.components().next(),
-                            Some(std::path::Component::Normal(name)) if link.as_os_str() == name
-                        ) {
-                            continue;
-                        }
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && dangling_symlink_is_inert(&path, root_device)?
+                    {
+                        continue;
                     }
                     return Err(std::io::Error::new(
                         error.kind(),
