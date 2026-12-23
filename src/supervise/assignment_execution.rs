@@ -4928,6 +4928,7 @@ fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Vibe
+            | SupervisorRuntime::Antigravity
     )
 }
 
