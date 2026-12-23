@@ -5055,9 +5055,39 @@ fn dispatch_and_capture_child_attempt<'a>(
         None,
     )?;
     if let Some(error) = captured.post_return_error.take() {
-        return Err(error);
+        return Err(abandon_captured_child_attempt(context, &captured, error));
     }
     Ok(captured)
+}
+
+/// Retain evidence for a returned attempt that will never be collected, then discard
+/// its invocation scratches so finalization is not refused over them. An attempt
+/// without verified quiescence keeps both scratches outstanding.
+fn abandon_captured_child_attempt(
+    context: &AssignmentExecutionContext<'_, '_>,
+    captured: &CapturedChildAttempt<'_>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let imported = with_supervisor_artifacts(context.artifacts, |writer, _| {
+        import_external_attempt_evidence(
+            writer,
+            ExternalAttemptEvidenceContext {
+                incoming_scratch: &captured.incoming_scratch,
+                capture_scratch: &captured.capture_scratch,
+                artifacts: &captured.attempt_artifacts,
+                external_run: &captured.external_run,
+                external_command: &captured.command,
+                raw_report_validated: false,
+                runtime: captured.launch_runtime,
+            },
+        )
+    });
+    match imported {
+        Ok(()) => error,
+        Err(import) => error.context(format!(
+            "abandoned child attempt evidence import or scratch cleanup failed: {import:#}"
+        )),
+    }
 }
 
 // A settled capture retains post-return diagnostic failures for its owner to
@@ -12680,6 +12710,12 @@ mod decomposition_tests {
     }
 
     #[test]
+    fn captured_child_boundary_post_return_error_discards_only_quiescent_scratch() {
+        exercise_captured_child_boundary("abandon-quiescent");
+        exercise_captured_child_boundary("abandon-unverified");
+    }
+
+    #[test]
     fn parent_lens_budget_interruption_is_not_child_repair() {
         exercise_captured_child_boundary("lens-budget");
     }
@@ -13010,6 +13046,31 @@ mod decomposition_tests {
                 budget_ledger.report().unwrap().consumed,
                 budget_after_capture
             );
+            return;
+        }
+        if case.starts_with("abandon-") {
+            let quiescent = case == "abandon-quiescent";
+            captured.launch_runtime = SupervisorRuntime::Antigravity;
+            captured.external_run.stdout.target_launch_attempted = !quiescent;
+            captured.external_run.process_tree = None;
+            captured.external_run.side_effects = None;
+            let error = format!(
+                "{:#}",
+                abandon_captured_child_attempt(
+                    &context,
+                    &captured,
+                    anyhow!("fixture post-return failure"),
+                )
+            );
+            assert!(error.contains("fixture post-return failure"), "{error}");
+            assert_eq!(
+                error.contains("without verified process quiescence"),
+                !quiescent,
+                "{error}"
+            );
+            assert_eq!(incoming.exists(), !quiescent);
+            assert_eq!(capture.exists(), !quiescent);
+            assert!(!report_path.exists());
             return;
         }
         if case == "malformed" {
