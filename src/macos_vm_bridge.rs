@@ -13,9 +13,11 @@
 //!    the last bridge invocation exits AND the guest explicitly confirms an idle
 //!    token matching that exact `boot_id` (unless `MARS_LIMA_KEEP_ALIVE=1`).
 //! 3. Serializes per-repository mirror operations under a per-repo `flock`,
-//!    transfers host Git commits additively via `git bundle` + `git fetch` into
+//!    transfers host Git commits additively via `git bundle` (all refs plus
+//!    `HEAD`, so detached HEAD commits are included) + `git fetch` into
 //!    `refs/remotes/host-mirror/*` (never overwriting guest refs/worktrees/objects),
-//!    and syncs only the working tree with `--exclude=.git`.
+//!    and syncs only the working tree with `--exclude=.git`. Both normal
+//!    repositories and verified linked Git worktrees (`.git` gitfile) are accepted.
 //! 4. Preserves the host repository-relative subdirectory as the guest working
 //!    directory, stages only explicit external host input files under safe
 //!    generated ASCII names, and runs the guest `mars` inside
@@ -813,10 +815,82 @@ fn resolve_guest_mars_bin(limactl: &Path, vm_name: &str) -> anyhow::Result<Strin
     )
 }
 
+/// Resolve a `git rev-parse` path key (such as `--git-dir`) for `root` to an
+/// absolute filesystem path.
+///
+/// Prefers `--path-format=absolute` (Git 2.31+); falls back to resolving the
+/// working-directory-relative output against `root` for older Git (such as the
+/// system Git on older macOS releases). Fails closed when Git cannot resolve the
+/// key, which is what broken or malformed `.git` gitfiles produce.
+#[cfg(target_os = "macos")]
+fn rev_parse_absolute_repo_path(root: &Path, key: &str) -> anyhow::Result<PathBuf> {
+    // First attempt uses --path-format=absolute (Git 2.31+); the second falls
+    // back to the working-directory-relative output for older Git.
+    for path_format in [Some("--path-format=absolute"), None] {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(root).arg("rev-parse");
+        if let Some(flag) = path_format {
+            cmd.arg(flag);
+        }
+        let output = cmd.arg(key).output();
+        let Ok(output) = output else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        // `Path::join` yields `raw` unchanged when it is already absolute.
+        let candidate = root.join(&raw);
+        return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+    }
+    anyhow::bail!(
+        "git rev-parse {key} failed for host repository {}",
+        root.display()
+    )
+}
+
+/// Fail-closed verification that `root` is the top level of a real Git repository.
+///
+/// Accepts normal repositories (`.git` directory) as well as linked Git worktrees
+/// and submodules (`.git` regular file containing a `gitdir:` pointer). Git itself
+/// rejects malformed gitfiles and gitdirs; the resolved git dir and common dir must
+/// additionally exist as directories so any remaining inconsistency fails closed
+/// instead of being mirrored into the guest.
+#[cfg(target_os = "macos")]
+fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
+    let dot_git = root.join(".git");
+    if !dot_git.is_dir() && !dot_git.is_file() {
+        anyhow::bail!(
+            "verified Git directory .git was not found under {}",
+            root.display()
+        );
+    }
+    for (key, label) in [
+        ("--git-dir", "git dir"),
+        ("--git-common-dir", "git common dir"),
+    ] {
+        let dir = rev_parse_absolute_repo_path(root, key)?;
+        if !dir.is_dir() {
+            anyhow::bail!(
+                "host repository {} resolved {label} to {} which is not an existing directory",
+                root.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Resolve and verify a host Git repository root.
 ///
-/// Never mirrors an arbitrary non-Git directory (such as `$HOME`). Rejects host
-/// linked worktrees whose `.git` file contains host-absolute paths invalid in Linux.
+/// Never mirrors an arbitrary non-Git directory (such as `$HOME`). Accepts normal
+/// repositories (`.git` directory) as well as verified linked Git worktrees and
+/// submodules (`.git` regular file with a `gitdir:` pointer); malformed gitfiles,
+/// broken gitdir/common-dir links, and non-Git directories are rejected fail-closed.
 #[cfg(target_os = "macos")]
 fn resolve_verified_host_git_repo(
     args: &[OsString],
@@ -846,19 +920,7 @@ fn resolve_verified_host_git_repo(
                 );
             }
             let root_path = std::fs::canonicalize(&root).unwrap_or_else(|_| PathBuf::from(&root));
-            let dot_git = root_path.join(".git");
-            if dot_git.is_file() {
-                anyhow::bail!(
-                    "host path {} is a linked Git worktree (.git is a file referencing host-absolute paths); invoke MARS from the main repository checkout instead",
-                    root_path.display()
-                );
-            }
-            if !dot_git.is_dir() {
-                anyhow::bail!(
-                    "verified Git directory .git was not found under {}",
-                    root_path.display()
-                );
-            }
+            verify_host_git_repo_root(&root_path)?;
             Ok(Some(root_path))
         }
         _ => {
@@ -874,14 +936,133 @@ fn resolve_verified_host_git_repo(
     }
 }
 
+/// Rev arguments for `git bundle create` that export every host ref plus the
+/// checked-out `HEAD` commit.
+///
+/// `git rev-list --all` already lists `HEAD`, but passing it explicitly guarantees
+/// the bundle carries a `HEAD` ref entry even when HEAD is detached at a commit
+/// unreachable from any branch or tag, so the guest can always fetch the exact
+/// commit it must check out. Verified clean for both attached and detached HEAD.
+#[cfg(target_os = "macos")]
+const HOST_BUNDLE_REV_ARGS: &[&str] = &["--all", "HEAD"];
+
+/// Guest fetch refspecs mapping the bundle's branches and `HEAD` entry into the
+/// additive `refs/remotes/host-mirror/*` namespace.
+///
+/// The explicit `HEAD` refspec matters when the host repository has no branches
+/// at all (for example a detached HEAD with every branch deleted): without it no
+/// refspec would match the bundle, the fetch would transfer no objects, and the
+/// subsequent `checkout --detach <oid>` would fail.
+#[cfg(target_os = "macos")]
+const GUEST_FETCH_REFSPECS: &[&str] = &[
+    "+refs/heads/*:refs/remotes/host-mirror/*",
+    "+HEAD:refs/remotes/host-mirror/HEAD",
+];
+
+/// Resolve the host repository's `HEAD` commit oid, or `None` when `HEAD` is
+/// unborn or unresolvable (in which case no bundle is transferred).
+#[cfg(target_os = "macos")]
+fn resolve_host_head_oid(host_repo: &Path) -> anyhow::Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(host_repo)
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if oid.is_empty() { None } else { Some(oid) })
+}
+
+/// Create an additive Git bundle (raw bytes) of all host refs plus `HEAD`.
+#[cfg(target_os = "macos")]
+fn create_host_bundle(host_repo: &Path) -> anyhow::Result<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(host_repo)
+        .args(["bundle", "create", "-"])
+        .args(HOST_BUNDLE_REV_ARGS)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "failed to create Git bundle for host repository {}",
+            host_repo.display()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// Read the effective repository-local value of a Git config key from the host
+/// repository, strictly isolated from global and system config.
+///
+/// Unlike `git config --local --get`, plain `git config --get` also honors
+/// `$GIT_DIR/config.worktree` when `extensions.worktreeConfig` is enabled, so
+/// linked worktrees with worktree-specific identity propagate correctly.
+/// `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` guarantee that only
+/// repository-local (common + worktree) config is read, never global/system
+/// config. Returns `Ok(None)` when the key is absent or empty.
+#[cfg(target_os = "macos")]
+fn read_host_repo_config(host_repo: &Path, key: &str) -> anyhow::Result<Option<String>> {
+    let output = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("-C")
+        .arg(host_repo)
+        .args(["config", "--get", key])
+        .output()?;
+    if output.status.success() {
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Ok(if value.is_empty() { None } else { Some(value) });
+    }
+    if output.status.code() == Some(1) {
+        // Exit code 1: key is not set in any repository-local config file.
+        return Ok(None);
+    }
+    anyhow::bail!(
+        "failed to read repository-local {key} from host repository {}",
+        host_repo.display()
+    )
+}
+
+/// Build the guest-side fetch + checkout script for one mirror sync.
+///
+/// The bundle bytes are streamed to the script's stdin. Fetching is strictly
+/// additive into `refs/remotes/host-mirror/*`; the script refuses to overwrite a
+/// guest-checked-out branch and only ever runs `checkout --detach`.
+#[cfg(target_os = "macos")]
+fn guest_fetch_script(guest_repo: &str, guest_bundle: &str, host_head_oid: &str) -> String {
+    let refspecs = GUEST_FETCH_REFSPECS
+        .iter()
+        .map(|refspec| shell_quote(refspec))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "set -eu; umask 0077; trap 'rm -f -- {bundle}' EXIT; cat > {bundle}; \
+         git -C {dir} fetch -q --no-tags {bundle} {refspecs}; \
+         cur=$(git -C {dir} rev-parse --verify -q HEAD || true); \
+         if [ -n \"$cur\" ] && git -C {dir} symbolic-ref -q HEAD >/dev/null 2>&1; then \
+           echo 'refusing to overwrite guest-checked-out branch in mirror' >&2; exit 1; \
+         fi; \
+         if [ \"$cur\" != {oid} ]; then \
+           git -C {dir} checkout -q --detach {oid}; \
+         fi",
+        bundle = shell_quote(guest_bundle),
+        dir = shell_quote(guest_repo),
+        refspecs = refspecs,
+        oid = shell_quote(host_head_oid),
+    )
+}
+
 /// Synchronize a verified host Git repository into the guest-native `ext4` mirror
 /// without ever overwriting guest-owned Git refs, objects, packed-refs, index, or worktrees.
 ///
-/// 1. Transfers host Git history additively via `git bundle` + `git fetch` into
+/// 1. Transfers host Git history additively via `git bundle` (all refs plus `HEAD`,
+///    so detached HEAD commits are included) + `git fetch` into
 ///    `refs/remotes/host-mirror/*` (leaving all guest `refs/heads/*`, `refs/maco/*`,
 ///    `.git/worktrees`, and guest objects untouched).
 /// 2. Syncs the working tree via `rsync --exclude=.git --exclude=.mars` so `.git`
-///    is never overwritten or deleted by `rsync`.
+///    (directory or gitfile) is never overwritten or deleted by `rsync`.
 #[cfg(target_os = "macos")]
 fn sync_repo_to_guest(
     limactl: &Path,
@@ -890,23 +1071,7 @@ fn sync_repo_to_guest(
     host_repo: &Path,
     guest_repo: &str,
 ) -> anyhow::Result<()> {
-    let head_output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(host_repo)
-        .args(["rev-parse", "HEAD"])
-        .output()?;
-    let host_head = if head_output.status.success() {
-        let oid = String::from_utf8_lossy(&head_output.stdout)
-            .trim()
-            .to_string();
-        if oid.is_empty() {
-            None
-        } else {
-            Some(oid)
-        }
-    } else {
-        None
-    };
+    let host_head = resolve_host_head_oid(host_repo)?;
 
     let init_script = format!(
         "set -eu; umask 0022; mkdir -p -- {dir}; if [ ! -d {dir}/.git ]; then git -C {dir} init -q; fi",
@@ -923,49 +1088,32 @@ fn sync_repo_to_guest(
     // Propagate repository-local `user.name` and `user.email` (strictly isolated from
     // global/system Git config) and unset stale guest keys when absent on the host.
     for key in ["user.name", "user.email"] {
-        let out = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .arg("-C")
-            .arg(host_repo)
-            .args(["config", "--local", "--get", key])
-            .output()?;
-        if out.status.success() {
-            let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !value.is_empty() {
-                let set_status = std::process::Command::new(limactl)
-                    .args([
-                        "shell",
-                        "--workdir",
-                        "/",
-                        vm_name,
-                        "--",
-                        "env",
-                        "GIT_CONFIG_GLOBAL=/dev/null",
-                        "GIT_CONFIG_NOSYSTEM=1",
-                        "git",
-                        "-C",
-                        guest_repo,
-                        "config",
-                        "--local",
-                        key,
-                        &value,
-                    ])
-                    .status()?;
-                if !set_status.success() {
-                    anyhow::bail!(
-                        "failed to set repository-local {key} in guest mirror {guest_repo}"
-                    );
-                }
-                continue;
+        if let Some(value) = read_host_repo_config(host_repo, key)? {
+            let set_status = std::process::Command::new(limactl)
+                .args([
+                    "shell",
+                    "--workdir",
+                    "/",
+                    vm_name,
+                    "--",
+                    "env",
+                    "GIT_CONFIG_GLOBAL=/dev/null",
+                    "GIT_CONFIG_NOSYSTEM=1",
+                    "git",
+                    "-C",
+                    guest_repo,
+                    "config",
+                    "--local",
+                    key,
+                    &value,
+                ])
+                .status()?;
+            if !set_status.success() {
+                anyhow::bail!("failed to set repository-local {key} in guest mirror {guest_repo}");
             }
-        } else if out.status.code() != Some(1) {
-            anyhow::bail!(
-                "failed to read repository-local {key} from host repository {}",
-                host_repo.display()
-            );
+            continue;
         }
-        // Key is absent (or empty) in host local config: clear any stale value in guest mirror.
+        // Key is absent (or empty) in host repository-local config: clear any stale value in guest mirror.
         let unset_status = std::process::Command::new(limactl)
             .args([
                 "shell",
@@ -992,41 +1140,18 @@ fn sync_repo_to_guest(
         }
     }
 
-    if let Some(host_head_oid) = host_head.as_deref() {
-        // Export host refs additively via git bundle into a temporary host file and fetch in guest.
+    if let Some(head_oid) = host_head.as_deref() {
+        // Export host refs plus HEAD additively via git bundle and fetch in guest.
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let guest_bundle = format!("/tmp/mars-bundle-{pid}-{nanos}.bundle");
-        let bundle_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(host_repo)
-            .args(["bundle", "create", "-", "--all"])
-            .output()?;
-        if !bundle_out.status.success() {
-            anyhow::bail!(
-                "failed to create Git bundle for host repository {}",
-                host_repo.display()
-            );
-        }
+        let bundle_bytes = create_host_bundle(host_repo)?;
         // Stream bundle bytes to guest and fetch additively into `refs/remotes/host-mirror/*`.
         // Never use `checkout -f`: refuse to discard tracked guest edits or clobber a guest branch.
-        let fetch_script = format!(
-            "set -eu; umask 0077; trap 'rm -f -- {bundle}' EXIT; cat > {bundle}; \
-             git -C {dir} fetch -q --no-tags {bundle} '+refs/heads/*:refs/remotes/host-mirror/*'; \
-             cur=$(git -C {dir} rev-parse --verify -q HEAD || true); \
-             if [ -n \"$cur\" ] && git -C {dir} symbolic-ref -q HEAD >/dev/null 2>&1; then \
-               echo 'refusing to overwrite guest-checked-out branch in mirror' >&2; exit 1; \
-             fi; \
-             if [ \"$cur\" != {oid} ]; then \
-               git -C {dir} checkout -q --detach {oid}; \
-             fi",
-            bundle = shell_quote(&guest_bundle),
-            dir = shell_quote(guest_repo),
-            oid = shell_quote(host_head_oid),
-        );
+        let fetch_script = guest_fetch_script(guest_repo, &guest_bundle, head_oid);
         let mut child = std::process::Command::new(limactl)
             .args(["shell", "--workdir", "/", vm_name, "--", "sh", "-c"])
             .arg(&fetch_script)
@@ -1034,7 +1159,7 @@ fn sync_repo_to_guest(
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             use std::io::Write;
-            stdin.write_all(&bundle_out.stdout)?;
+            stdin.write_all(&bundle_bytes)?;
         }
         let fetch_status = child.wait()?;
         if !fetch_status.success() {
@@ -1715,5 +1840,367 @@ mod tests {
             "child must prove it actually received forwarded SIGTERM rather than SIGKILL"
         );
         RECEIVED_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn guest_mirror_dir_distinguishes_main_checkout_from_linked_worktree() {
+        // Same directory name under different parents (main checkout vs linked
+        // worktree) must never collide on the guest mirror directory or on the
+        // per-repo flock key derived from the host path hash.
+        let main = Path::new("/Users/dev/a/project");
+        let linked = Path::new("/Users/dev/b/project");
+        let main_dir = guest_mirror_dir("/home/guest", main);
+        let linked_dir = guest_mirror_dir("/home/guest", linked);
+        assert_ne!(main_dir, linked_dir);
+        assert!(main_dir.starts_with("/home/guest/mars-host-repos/project-"));
+        assert!(linked_dir.starts_with("/home/guest/mars-host-repos/project-"));
+        // Derivation is stable for the same host path, so the per-repo flock and
+        // the mirror directory always agree.
+        assert_eq!(main_dir, guest_mirror_dir("/home/guest", main));
+        let main_hash = sha256_hex(main.to_string_lossy().as_bytes());
+        let linked_hash = sha256_hex(linked.to_string_lossy().as_bytes());
+        assert_ne!(&main_hash[..12], &linked_hash[..12]);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Mars Bridge Test")
+            .env("GIT_AUTHOR_EMAIL", "mars-bridge@example.com")
+            .env("GIT_COMMITTER_NAME", "Mars Bridge Test")
+            .env("GIT_COMMITTER_EMAIL", "mars-bridge@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_guest_fetch_script(script: &str, bundle: &[u8]) {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(bundle)
+                .expect("stream bundle");
+        }
+        let status = child.wait().expect("wait for sh");
+        assert!(status.success(), "guest fetch script failed: {script}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_verified_host_git_repo_accepts_normal_repo_and_linked_worktree() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        // Normal repository (.git directory) is accepted.
+        let args = os_args(&["mars", "run", "--repo", repo.to_str().expect("utf8 path")]);
+        let resolved = resolve_verified_host_git_repo(&args, false)
+            .expect("normal repo resolves")
+            .expect("repo present");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&repo).expect("canonicalize")
+        );
+
+        // Linked worktree (.git regular file) is accepted.
+        let worktree = temp.path().join("wt");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree.to_str().expect("utf8 path"),
+            ],
+        );
+        assert!(
+            worktree.join(".git").is_file(),
+            "linked worktree .git must be a regular file"
+        );
+        let args = os_args(&[
+            "mars",
+            "run",
+            "--repo",
+            worktree.to_str().expect("utf8 path"),
+        ]);
+        let resolved = resolve_verified_host_git_repo(&args, false)
+            .expect("linked worktree resolves")
+            .expect("repo present");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&worktree).expect("canonicalize")
+        );
+
+        // A subdirectory inside the linked worktree resolves to the worktree root.
+        let subdir = worktree.join("sub").join("dir");
+        std::fs::create_dir_all(&subdir).expect("create subdir");
+        let args = os_args(&["mars", "run", "--repo", subdir.to_str().expect("utf8 path")]);
+        let resolved = resolve_verified_host_git_repo(&args, false)
+            .expect("worktree subdir resolves")
+            .expect("repo present");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&worktree).expect("canonicalize")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_verified_host_git_repo_rejects_broken_gitfiles_fail_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let garbage = temp.path().join("garbage");
+        std::fs::create_dir_all(&garbage).expect("create dir");
+        std::fs::write(garbage.join(".git"), "garbage content\n").expect("write gitfile");
+
+        let dangling = temp.path().join("dangling");
+        std::fs::create_dir_all(&dangling).expect("create dir");
+        std::fs::write(
+            dangling.join(".git"),
+            "gitdir: /nonexistent/mars-bridge-test\n",
+        )
+        .expect("write gitfile");
+
+        let empty_gitdir = temp.path().join("empty-gitdir");
+        std::fs::create_dir_all(&empty_gitdir).expect("create dir");
+        std::fs::write(empty_gitdir.join(".git"), "gitdir: \n").expect("write gitfile");
+
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).expect("create dir");
+
+        for dir in [&garbage, &dangling, &empty_gitdir, &plain] {
+            let args = os_args(&["mars", "run", "--repo", dir.to_str().expect("utf8 path")]);
+            assert!(
+                resolve_verified_host_git_repo(&args, false).is_err(),
+                "expected fail-closed rejection for {}",
+                dir.display()
+            );
+            // repo_optional must not rescue an explicit --repo target.
+            assert!(
+                resolve_verified_host_git_repo(&args, true).is_err(),
+                "expected fail-closed rejection (repo_optional) for {}",
+                dir.display()
+            );
+        }
+
+        // The verifier itself fails closed on a .git directory that is not a
+        // valid repository.
+        let empty_dot_git = temp.path().join("empty-dot-git");
+        std::fs::create_dir_all(empty_dot_git.join(".git")).expect("create .git dir");
+        assert!(verify_host_git_repo_root(&empty_dot_git).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_host_repo_config_honors_worktree_config_without_leaking_global() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        run_git(&repo, &["config", "user.name", "Shared Name"]);
+        run_git(&repo, &["config", "user.email", "shared@example.com"]);
+
+        // A linked worktree sees the shared repository-local config.
+        let worktree = temp.path().join("wt");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree.to_str().expect("utf8 path"),
+            ],
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.name").expect("read config"),
+            Some("Shared Name".to_string())
+        );
+
+        // With extensions.worktreeConfig, worktree-specific values apply (plain
+        // `git config --local --get` would miss them).
+        run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        run_git(
+            &worktree,
+            &["config", "--worktree", "user.email", "wt@example.com"],
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.email").expect("read config"),
+            Some("wt@example.com".to_string())
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.name").expect("read config"),
+            Some("Shared Name".to_string())
+        );
+
+        // Absent keys are Ok(None), not an error.
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.signingkey").expect("read config"),
+            None
+        );
+
+        // A value that exists only in global config must not leak through the
+        // helper's GIT_CONFIG_GLOBAL=/dev/null + GIT_CONFIG_NOSYSTEM=1 isolation.
+        let isolated = temp.path().join("isolated");
+        std::fs::create_dir_all(&isolated).expect("create dir");
+        run_git(&isolated, &["init", "-q", "-b", "main"]);
+        let global_config = temp.path().join("global.gitconfig");
+        std::fs::write(&global_config, "[user]\n\tname = Global Name\n")
+            .expect("write global config");
+        let visible = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(&isolated)
+            .args(["config", "--get", "user.name"])
+            .output()
+            .expect("spawn git");
+        assert!(
+            visible.status.success(),
+            "global-only user.name should be visible to a normally configured git"
+        );
+        assert_eq!(
+            read_host_repo_config(&isolated, "user.name").expect("read config"),
+            None,
+            "global-only user.name must not leak through repository-local isolation"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_rev_args_and_fetch_refspecs_cover_head() {
+        assert!(HOST_BUNDLE_REV_ARGS.contains(&"--all"));
+        assert!(HOST_BUNDLE_REV_ARGS.contains(&"HEAD"));
+        assert!(GUEST_FETCH_REFSPECS
+            .iter()
+            .any(|refspec| refspec.contains("refs/heads/*")));
+        assert!(GUEST_FETCH_REFSPECS
+            .iter()
+            .any(|refspec| refspec.contains("HEAD")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_and_guest_fetch_script_transfer_detached_head_commit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let host = temp.path().join("host");
+        std::fs::create_dir_all(&host).expect("create host dir");
+        run_git(&host, &["init", "-q", "-b", "main"]);
+        run_git(&host, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        // Detach HEAD at a commit reachable from NO ref, then delete every
+        // branch: the worst case for a heads-only fetch refspec.
+        run_git(&host, &["checkout", "-q", "--detach", "HEAD"]);
+        run_git(&host, &["commit", "-q", "--allow-empty", "-m", "B"]);
+        let head_oid = resolve_host_head_oid(&host)
+            .expect("resolve HEAD")
+            .expect("HEAD present");
+        run_git(&host, &["update-ref", "-d", "refs/heads/main"]);
+
+        // The bundle must carry a HEAD ref entry for the detached commit.
+        let bundle = create_host_bundle(&host).expect("create bundle");
+        let bundle_path = temp.path().join("host.bundle");
+        std::fs::write(&bundle_path, &bundle).expect("write bundle");
+        let listing = std::process::Command::new("git")
+            .arg("bundle")
+            .arg("list-heads")
+            .arg(&bundle_path)
+            .output()
+            .expect("spawn git");
+        assert!(listing.status.success(), "git bundle list-heads failed");
+        let listing_stdout = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            listing_stdout.contains("HEAD") && listing_stdout.contains(&head_oid),
+            "bundle must contain a HEAD entry for {head_oid}: {listing_stdout}"
+        );
+
+        // The generated guest fetch script must import the detached commit and
+        // check it out, driven exactly like production streams the bundle.
+        let guest = temp.path().join("guest");
+        std::fs::create_dir_all(&guest).expect("create guest dir");
+        run_git(&guest, &["init", "-q", "-b", "main"]);
+        let guest_bundle = temp.path().join("guest-input.bundle");
+        let script = guest_fetch_script(
+            guest.to_str().expect("utf8 path"),
+            guest_bundle.to_str().expect("utf8 path"),
+            &head_oid,
+        );
+        run_guest_fetch_script(&script, &bundle);
+
+        let guest_head = run_git(&guest, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&guest_head.stdout).trim(),
+            head_oid,
+            "guest mirror must check out the detached host HEAD commit"
+        );
+        let mirror_head = run_git(&guest, &["rev-parse", "refs/remotes/host-mirror/HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&mirror_head.stdout).trim(),
+            head_oid,
+            "guest mirror must anchor the host HEAD under host-mirror/HEAD"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_and_guest_fetch_script_handle_attached_head() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let host = temp.path().join("host");
+        std::fs::create_dir_all(&host).expect("create host dir");
+        run_git(&host, &["init", "-q", "-b", "main"]);
+        run_git(&host, &["commit", "-q", "--allow-empty", "-m", "A"]);
+        let head_oid = resolve_host_head_oid(&host)
+            .expect("resolve HEAD")
+            .expect("HEAD present");
+
+        // `--all HEAD` must stay clean when HEAD is attached to a branch.
+        let bundle = create_host_bundle(&host).expect("create bundle");
+        assert!(!bundle.is_empty());
+
+        let guest = temp.path().join("guest");
+        std::fs::create_dir_all(&guest).expect("create guest dir");
+        run_git(&guest, &["init", "-q", "-b", "main"]);
+        let guest_bundle = temp.path().join("guest-input.bundle");
+        let script = guest_fetch_script(
+            guest.to_str().expect("utf8 path"),
+            guest_bundle.to_str().expect("utf8 path"),
+            &head_oid,
+        );
+        run_guest_fetch_script(&script, &bundle);
+
+        let guest_head = run_git(&guest, &["rev-parse", "HEAD"]);
+        assert_eq!(String::from_utf8_lossy(&guest_head.stdout).trim(), head_oid);
+        let mirrored_branch = run_git(&guest, &["rev-parse", "refs/remotes/host-mirror/main"]);
+        assert_eq!(
+            String::from_utf8_lossy(&mirrored_branch.stdout).trim(),
+            head_oid,
+            "guest mirror must fetch host branches additively"
+        );
     }
 }
