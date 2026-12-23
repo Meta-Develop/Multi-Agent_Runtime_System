@@ -872,6 +872,20 @@ fn host_git_command(root: &Path) -> std::process::Command {
     cmd
 }
 
+/// Strip exactly one trailing line feed (`\n`) from raw command output bytes.
+///
+/// Nothing else is removed: in particular a trailing `\r` is kept, because
+/// paths and ref names are arbitrary non-NUL Unix byte sequences and any
+/// whitespace trimming or lossy UTF-8 conversion could silently rewrite them
+/// into a different (attacker-controlled) path or ref.
+#[cfg(target_os = "macos")]
+fn strip_trailing_lf(bytes: &[u8]) -> &[u8] {
+    match bytes.last() {
+        Some(b'\n') => &bytes[..bytes.len() - 1],
+        _ => bytes,
+    }
+}
+
 /// Resolve a `git rev-parse` path key (such as `--git-dir`) for `root` to a
 /// canonical absolute filesystem path.
 ///
@@ -890,17 +904,10 @@ fn rev_parse_absolute_repo_path(root: &Path, key: &str) -> anyhow::Result<PathBu
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    // Strip exactly one trailing line terminator (LF, or CRLF) from the raw
-    // output bytes and keep every other byte intact: paths are arbitrary
-    // non-NUL Unix byte sequences, so no lossy UTF-8 conversion or whitespace
-    // trimming may touch them.
-    let mut raw = output.stdout.as_slice();
-    if raw.last() == Some(&b'\n') {
-        raw = &raw[..raw.len() - 1];
-        if raw.last() == Some(&b'\r') {
-            raw = &raw[..raw.len() - 1];
-        }
-    }
+    // Strip exactly one trailing LF from the raw output bytes and keep every
+    // other byte intact: paths are arbitrary non-NUL Unix byte sequences, so
+    // no lossy UTF-8 conversion or whitespace trimming may touch them.
+    let raw = strip_trailing_lf(&output.stdout);
     if raw.is_empty() {
         anyhow::bail!(
             "git rev-parse {key} returned an empty path for host repository {}",
@@ -1175,8 +1182,12 @@ fn resolve_verified_host_git_repo(
         .output();
     match output {
         Ok(output) if output.status.success() => {
-            let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if root.is_empty() {
+            // Keep the raw output bytes (minus one trailing LF): repository
+            // paths are arbitrary non-NUL Unix byte sequences, so no lossy
+            // UTF-8 conversion or whitespace trimming may rewrite them.
+            use std::os::unix::ffi::OsStrExt;
+            let raw = strip_trailing_lf(&output.stdout);
+            if raw.is_empty() {
                 if repo_optional && explicit_repo.is_none() {
                     return Ok(None);
                 }
@@ -1185,7 +1196,8 @@ fn resolve_verified_host_git_repo(
                     canonical.display()
                 );
             }
-            let root_path = std::fs::canonicalize(&root).unwrap_or_else(|_| PathBuf::from(&root));
+            let root = PathBuf::from(OsStr::from_bytes(raw));
+            let root_path = std::fs::canonicalize(&root).unwrap_or(root);
             verify_host_git_repo_root(&root_path)?;
             Ok(Some(root_path))
         }
@@ -1234,11 +1246,13 @@ const GUEST_FETCH_REFSPECS: &[&str] = &[
 /// Resolve the host repository's `HEAD` commit oid.
 ///
 /// Returns `Ok(Some(oid))` when `HEAD` resolves to a commit and `Ok(None)` when
-/// `HEAD` is a genuinely unborn branch (a symbolic ref whose target has no
-/// commits yet, in which case no bundle is transferred). Any real Git failure —
-/// corrupt `HEAD`, detached `HEAD` pointing at a missing object, not a
-/// repository — returns `Err` so callers fail closed instead of silently
-/// treating errors as an unborn branch.
+/// `HEAD` is a genuinely unborn branch (a symbolic ref whose target ref does
+/// not exist at all, verified with `git show-ref --exists`: exit 2 means
+/// genuinely absent, exit 0 means the ref exists, anything else is a Git
+/// error). Any real Git failure — corrupt `HEAD`, detached `HEAD` pointing at
+/// a missing object, an existing but non-commit ref target, not a repository —
+/// returns `Err` so callers fail closed instead of silently treating errors as
+/// an unborn branch.
 #[cfg(target_os = "macos")]
 fn resolve_host_head_oid(host_repo: &Path) -> anyhow::Result<Option<String>> {
     let output = host_git_command(host_repo)
@@ -1276,34 +1290,47 @@ fn resolve_host_head_oid(host_repo: &Path) -> anyhow::Result<Option<String>> {
             host_repo.display()
         );
     }
-    let symref = String::from_utf8_lossy(&symbolic.stdout).trim().to_string();
+    // Keep the symbolic ref target as raw bytes (minus one trailing LF): ref
+    // names are arbitrary non-NUL Unix byte sequences, and a lossy UTF-8
+    // conversion or whitespace trim could rewrite the name into a different
+    // ref, making an existing ref look absent (fail open).
+    use std::os::unix::ffi::OsStrExt;
+    let symref = OsStr::from_bytes(strip_trailing_lf(&symbolic.stdout));
     if symref.is_empty() {
         anyhow::bail!(
             "git symbolic-ref HEAD returned an empty ref for host repository {}",
             host_repo.display()
         );
     }
-    // If the symbolic ref target itself resolves, HEAD is NOT genuinely unborn
-    // (for example the branch ref points at a non-commit or corrupt object):
-    // fail closed instead of treating it as an unborn branch.
+    // Check exact existence of the symbolic ref target with
+    // `git show-ref --exists` (Git >= 2.43; verified on macOS Git 2.56 and
+    // Lima guest Git 2.53): exit 0 = the ref exists, exit 2 = the ref
+    // genuinely does not exist, any other exit = a Git error (corrupt or
+    // malformed ref state). Only a genuinely absent target is an unborn
+    // branch; an existing target or any error fails closed.
     let target = host_git_command(host_repo)
-        .args(["rev-parse", "--verify", "--quiet", &symref])
+        .arg("show-ref")
+        .arg("--exists")
+        .arg(symref)
         .output()?;
-    if target.status.success() {
-        anyhow::bail!(
-            "HEAD of host repository {} points at {symref} which resolves but not to a commit; refusing to mirror a broken checkout",
-            host_repo.display()
-        );
+    match target.status.code() {
+        Some(2) => Ok(None),
+        Some(0) => {
+            anyhow::bail!(
+                "HEAD of host repository {} points at {} which exists but HEAD does not resolve to a commit; refusing to mirror a broken checkout",
+                host_repo.display(),
+                symref.to_string_lossy()
+            );
+        }
+        _ => {
+            anyhow::bail!(
+                "failed to verify {} for host repository {}: {}",
+                symref.to_string_lossy(),
+                host_repo.display(),
+                String::from_utf8_lossy(&target.stderr).trim()
+            );
+        }
     }
-    if target.status.code() != Some(1) {
-        anyhow::bail!(
-            "failed to verify {symref} for host repository {}: {}",
-            host_repo.display(),
-            String::from_utf8_lossy(&target.stderr).trim()
-        );
-    }
-    // The symbolic ref target truly does not exist: genuine unborn branch.
-    Ok(None)
 }
 
 /// Create an additive Git bundle (raw bytes) of all host refs plus `HEAD`.
@@ -1459,22 +1486,39 @@ fn guest_fetch_script(guest_repo: &str, guest_bundle: &str, host_head_oid: &str)
 /// unborn host working tree. Only a guest mirror that is itself a valid,
 /// non-detached, completely ref-less repository with an unborn HEAD may be
 /// synced; every check fails closed with a clear stderr message.
+///
+/// Every Git interrogation captures stdout into a variable instead of hiding
+/// it behind `>/dev/null` or a `[ -n "$(...)" ]` test: under `set -e` a failing
+/// command substitution then aborts the script (a substitution inside a test
+/// would swallow that exit status), and the captured output is validated
+/// exactly. `--is-inside-work-tree` must print `true`; a bare repository or a
+/// `.git` directory prints `false` with exit 0 and is rejected.
+/// `git show-ref --exists` distinguishes a genuinely absent ref (exit 2) from
+/// an existing ref (exit 0) and from any Git error (any other exit), all
+/// failing closed; semantics verified on macOS Git 2.56 and Lima guest Git
+/// 2.53.
 #[cfg(target_os = "macos")]
 fn guest_unborn_guard_script(guest_repo: &str) -> String {
     format!(
         "set -eu; \
-         if ! git -C {dir} rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
-           echo 'guest mirror is not a valid git repository' >&2; exit 1; \
+         inside=$(git -C {dir} rev-parse --is-inside-work-tree); \
+         if [ \"$inside\" != \"true\" ]; then \
+           echo 'guest mirror is not a valid git work tree' >&2; exit 1; \
          fi; \
-         if ! git -C {dir} symbolic-ref -q HEAD >/dev/null 2>&1; then \
+         symref=$(git -C {dir} symbolic-ref -q HEAD) || {{ \
            echo 'guest mirror HEAD is detached or broken; refusing to sync an unborn host over it' >&2; \
            exit 1; \
-         fi; \
-         if git -C {dir} rev-parse --verify -q HEAD >/dev/null 2>&1; then \
+         }}; \
+         rc=0; \
+         git -C {dir} show-ref --exists \"$symref\" || rc=$?; \
+         if [ \"$rc\" -eq 0 ]; then \
            echo 'refusing to overwrite a committed guest mirror with an unborn host repository' >&2; \
            exit 1; \
+         elif [ \"$rc\" -ne 2 ]; then \
+           echo 'failed to verify guest mirror HEAD ref state' >&2; exit 1; \
          fi; \
-         if [ -n \"$(git -C {dir} for-each-ref --count=1)\" ]; then \
+         refs=$(git -C {dir} for-each-ref --count=1); \
+         if [ -n \"$refs\" ]; then \
            echo 'refusing to overwrite a guest mirror that already contains refs with an unborn host repository' >&2; \
            exit 1; \
          fi",
@@ -1506,11 +1550,24 @@ const RSYNC_BASE_EXCLUDES: &[&str] = &[
 /// path so the path matches literally when embedded in an anchored
 /// `--exclude` pattern. Works on raw bytes so arbitrary valid Unix path bytes
 /// survive unchanged.
+///
+/// Per rsync's pattern matching rules a pattern that contains NONE of `*`,
+/// `?`, `[` is matched literally, backslashes included — escape sequences are
+/// only interpreted in wildcard mode. Escaping unconditionally would therefore
+/// corrupt patterns for names that contain `]` or `\` but no wildcard: the
+/// extra backslash becomes part of the literal pattern and the exclude misses
+/// the directory entirely. So patterns without wildcard characters are
+/// returned unchanged, and only wildcard-containing patterns get escaped.
 #[cfg(target_os = "macos")]
 fn escape_rsync_glob_pattern(rel: &OsStr) -> OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let mut out = Vec::with_capacity(rel.len() + 8);
-    for &byte in rel.as_bytes() {
+    let bytes = rel.as_bytes();
+    let has_wildcard = bytes.iter().any(|b| matches!(b, b'*' | b'?' | b'['));
+    if !has_wildcard {
+        return rel.to_os_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    for &byte in bytes {
         if matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']') {
             out.push(b'\\');
         }
@@ -3350,6 +3407,56 @@ mod tests {
             resolve_host_head_oid(&dangling).is_err(),
             "dangling detached HEAD must fail closed"
         );
+
+        // A corrupt loose ref at HEAD's symbolic target is a hard error, not
+        // an unborn branch.
+        let corrupt_ref = temp.path().join("corrupt-ref");
+        std::fs::create_dir_all(&corrupt_ref).expect("create dir");
+        run_git(&corrupt_ref, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            corrupt_ref
+                .join(".git")
+                .join("refs")
+                .join("heads")
+                .join("main"),
+            "garbage\n",
+        )
+        .expect("corrupt branch ref");
+        assert!(
+            resolve_host_head_oid(&corrupt_ref).is_err(),
+            "corrupt ref at HEAD target must fail closed"
+        );
+
+        // A ref whose name contains non-UTF-8 bytes can exist in packed-refs
+        // (those bytes are file content, not a filesystem name). HEAD points
+        // at it and it points at a blob, so HEAD does not resolve to a commit.
+        // The raw-byte symref must reach `git show-ref --exists` unchanged: a
+        // lossy UTF-8 conversion would mangle the name into a nonexistent ref
+        // and misclassify this broken checkout as an unborn branch (fail open).
+        let non_utf8 = temp.path().join("non-utf8-ref");
+        std::fs::create_dir_all(&non_utf8).expect("create dir");
+        run_git(&non_utf8, &["init", "-q", "-b", "main"]);
+        std::fs::write(non_utf8.join("f.txt"), "hello\n").expect("write file");
+        let blob_oid =
+            String::from_utf8_lossy(&run_git(&non_utf8, &["hash-object", "-w", "f.txt"]).stdout)
+                .trim()
+                .to_string();
+        std::fs::write(
+            non_utf8.join(".git").join("HEAD"),
+            b"ref: refs/heads/m\xffain\n",
+        )
+        .expect("write HEAD with raw-byte refname");
+        let mut packed =
+            format!("# pack-refs with: peeled fully-peeled sorted \n{blob_oid} refs/heads/m")
+                .into_bytes();
+        packed.push(0xff);
+        packed.extend_from_slice(b"ain\n");
+        std::fs::write(non_utf8.join(".git").join("packed-refs"), &packed)
+            .expect("write packed-refs with raw-byte refname");
+        assert!(
+            resolve_host_head_oid(&non_utf8).is_err(),
+            "existing ref with a non-UTF-8 name must fail closed, not be misread as unborn"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -3445,6 +3552,92 @@ mod tests {
         assert!(
             !status.success(),
             "detached guest mirror HEAD with a missing object must fail the unborn guard"
+        );
+
+        // A BARE repository prints `false` from --is-inside-work-tree with
+        // exit 0; the guard must reject it on the printed value, not the exit
+        // status.
+        let bare = temp.path().join("bare");
+        run_git(
+            temp.path(),
+            &["init", "-q", "--bare", bare.to_str().expect("utf8 path")],
+        );
+        let status = guest_script_command(&guest_unborn_guard_script(
+            bare.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "bare guest repository must fail the unborn guard"
+        );
+
+        // The `.git` directory of an unborn repository also prints `false`
+        // from --is-inside-work-tree with exit 0 and must be rejected.
+        let dot_git = unborn.join(".git");
+        let status = guest_script_command(&guest_unborn_guard_script(
+            dot_git.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "a .git directory must fail the unborn guard"
+        );
+
+        // A corrupt ref at HEAD's symbolic target is invalid ref state and
+        // must fail closed.
+        let corrupt_ref = temp.path().join("corrupt-ref");
+        std::fs::create_dir_all(&corrupt_ref).expect("create dir");
+        run_git(&corrupt_ref, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            corrupt_ref
+                .join(".git")
+                .join("refs")
+                .join("heads")
+                .join("main"),
+            "garbage\n",
+        )
+        .expect("corrupt branch ref");
+        let status = guest_script_command(&guest_unborn_guard_script(
+            corrupt_ref.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "guest mirror with a corrupt ref must fail the unborn guard"
+        );
+
+        // A ref that exists but points at a non-commit object makes
+        // `git show-ref --exists` exit 0: the mirror is not ref-less and must
+        // be refused.
+        let blob_pointed = temp.path().join("blob-pointed");
+        std::fs::create_dir_all(&blob_pointed).expect("create dir");
+        run_git(&blob_pointed, &["init", "-q", "-b", "main"]);
+        std::fs::write(blob_pointed.join("f.txt"), "hello\n").expect("write file");
+        let blob_oid = String::from_utf8_lossy(
+            &run_git(&blob_pointed, &["hash-object", "-w", "f.txt"]).stdout,
+        )
+        .trim()
+        .to_string();
+        std::fs::write(
+            blob_pointed
+                .join(".git")
+                .join("refs")
+                .join("heads")
+                .join("main"),
+            format!("{blob_oid}\n"),
+        )
+        .expect("point branch ref at blob");
+        let status = guest_script_command(&guest_unborn_guard_script(
+            blob_pointed.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "guest mirror whose HEAD ref exists must fail the unborn guard"
         );
     }
 
@@ -3578,6 +3771,34 @@ mod tests {
         );
         std::fs::write(inner.join("inner-file.txt"), "nested\n").expect("write inner file");
 
+        // Worktrees whose names contain `]` or `\` but NO rsync wildcard
+        // character (`*`, `?`, `[`): rsync matches such patterns literally,
+        // backslashes included, so their excludes must pass through unchanged.
+        let bracket = repo.join("nested]1");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "inner-bracket",
+                bracket.to_str().expect("utf8 path"),
+            ],
+        );
+        let backslash = repo.join("nested\\1");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "inner-backslash",
+                backslash.to_str().expect("utf8 path"),
+            ],
+        );
+
         let exclude_args = rsync_exclude_args(&repo).expect("exclude args");
         assert!(
             exclude_args
@@ -3590,6 +3811,18 @@ mod tests {
                 .iter()
                 .any(|arg| arg == OsStr::new("--exclude=/nested\\[1\\]")),
             "bracketed nested worktree exclude must be glob-escaped: {exclude_args:?}"
+        );
+        assert!(
+            exclude_args
+                .iter()
+                .any(|arg| arg == OsStr::new("--exclude=/nested]1")),
+            "bracket-only name has no wildcard, so its exclude must stay literal: {exclude_args:?}"
+        );
+        assert!(
+            exclude_args
+                .iter()
+                .any(|arg| arg == OsStr::new("--exclude=/nested\\1")),
+            "backslash name has no wildcard, so its exclude must stay literal: {exclude_args:?}"
         );
 
         // Run a real local rsync with exactly the production exclude arguments.
@@ -3611,6 +3844,14 @@ mod tests {
             !dst.join("nested[1]").exists(),
             "bracketed nested worktree root must not be synced"
         );
+        assert!(
+            !dst.join("nested]1").exists(),
+            "bracket-only nested worktree root must not be synced"
+        );
+        assert!(
+            !dst.join("nested\\1").exists(),
+            "backslash nested worktree root must not be synced"
+        );
 
         // Contrast: the UNESCAPED pattern treats [1] as a glob character class
         // and fails to exclude the bracketed directory, proving the escaping
@@ -3629,6 +3870,31 @@ mod tests {
         assert!(
             contrast_dst.join("nested[1]").exists(),
             "unescaped pattern must NOT exclude the bracketed directory (control)"
+        );
+
+        // Contrast: the old UNCONDITIONAL escaping produced /nested\]1 and
+        // /nested\\1. Those patterns contain no wildcard character, so rsync
+        // matches them literally — backslash included — and they MISS the real
+        // directories, proving the conditional escaping above is load-bearing.
+        let overescaped_dst = temp.path().join("overescaped-dst");
+        std::fs::create_dir_all(&overescaped_dst).expect("create overescaped dst");
+        let status = std::process::Command::new("rsync")
+            .arg("-a")
+            .arg("--exclude=/nested\\]1")
+            .arg("--exclude=/nested\\\\1")
+            .arg("--")
+            .arg(format!("{}/", repo.to_string_lossy()))
+            .arg(&overescaped_dst)
+            .status()
+            .expect("spawn rsync");
+        assert!(status.success(), "over-escaped contrast rsync run failed");
+        assert!(
+            overescaped_dst.join("nested]1").exists(),
+            "over-escaped pattern must NOT exclude the bracket-only directory (control)"
+        );
+        assert!(
+            overescaped_dst.join("nested\\1").exists(),
+            "over-escaped pattern must NOT exclude the backslash directory (control)"
         );
     }
 }
