@@ -1663,34 +1663,54 @@ fn contains_git_gitfile(dir: &Path) -> anyhow::Result<bool> {
 }
 
 /// Return true when the static rsync excludes (`RSYNC_BASE_EXCLUDES`) already
-/// keep the directory at `rel` (relative to the transfer root) out of the
-/// mirror, so the foreign-worktree walk skips it without scanning.
+/// keep the directory at `rel` (relative to the transfer root) — or ANY of its
+/// non-empty ancestors — out of the mirror, so the foreign-worktree walk prunes
+/// it and everything beneath it without scanning.
 ///
-/// The skip set mirrors the directory-shaped entries of `RSYNC_BASE_EXCLUDES`
-/// and must stay in sync with that list. rsync matches any pattern that does
-/// not START with `/` against the end of the pathname, so the slash-less names
-/// (`.mars`, `target`, ...) exclude a directory basename at ANY depth and the
-/// interior-slash names (`.agents/temp`) exclude any trailing component
-/// sequence at any depth; a skipped directory is therefore never one rsync
-/// would sync.
+/// The skip set mirrors ALL entries of `RSYNC_BASE_EXCLUDES` and must stay in
+/// sync with that list. rsync matches any pattern that does not START with `/`
+/// against the end of the pathname, so the slash-less names (`.mars`, `target`,
+/// `.env`, ...) exclude a directory basename at ANY depth, the case-insensitive
+/// `.[gG][iI][tT]` pattern excludes Git metadata at any depth, and the
+/// interior-slash names (`.agents/temp`, `.agents/storage`) exclude any
+/// trailing component sequence at any depth. An excluded directory's whole
+/// subtree is never synced either, so every non-empty ancestor of `rel` is
+/// checked: descendants of an excluded directory (such as `target/private/`
+/// or `.env.local/`) are pruned before any `symlink_metadata` or `read_dir`
+/// touches them.
 #[cfg(target_os = "macos")]
 fn statically_excluded_dir(rel: &Path) -> bool {
-    if rel.ends_with(Path::new(".agents/temp")) || rel.ends_with(Path::new(".agents/storage")) {
-        return true;
+    use std::os::unix::ffi::OsStrExt;
+    for ancestor in rel.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if ancestor.ends_with(Path::new(".agents/temp"))
+            || ancestor.ends_with(Path::new(".agents/storage"))
+        {
+            return true;
+        }
+        let Some(base) = ancestor.file_name() else {
+            continue;
+        };
+        let base = base.as_bytes();
+        if base == b".mars"
+            || base == b".maco"
+            || base == b".worktrees"
+            || base == b"target"
+            || base == b"node_modules"
+            || base == b".venv"
+        {
+            return true;
+        }
+        if base == b".env" || base.starts_with(b".env.") {
+            return true;
+        }
+        if base.eq_ignore_ascii_case(b".git") {
+            return true;
+        }
     }
-    let Some(base) = rel.file_name() else {
-        return false;
-    };
-    [
-        ".mars",
-        ".maco",
-        ".worktrees",
-        "target",
-        "node_modules",
-        ".venv",
-    ]
-    .iter()
-    .any(|name| base == OsStr::new(name))
+    false
 }
 
 /// Discover untracked or ignored directories strictly inside `host_repo` that
@@ -1718,7 +1738,9 @@ fn statically_excluded_dir(rel: &Path) -> bool {
 /// arbitrarily deep beneath it. A directory carrying a `.git` gitfile is
 /// excluded and never descended into, so ordinary sibling files in the same
 /// parent keep syncing; directories already excluded statically by rsync
-/// (`.mars`, `target`, `node_modules`, ...) are skipped without scanning.
+/// (`.mars`, `target`, `node_modules`, `.env`, ... — and everything beneath
+/// them) are pruned before any filesystem access, so even an unreadable
+/// excluded directory never aborts the sync.
 #[cfg(target_os = "macos")]
 fn foreign_gitfile_worktree_excludes(
     host_repo: &Path,
@@ -1757,7 +1779,15 @@ fn foreign_gitfile_worktree_excludes(
         if rel_bytes.is_empty() {
             continue;
         }
-        let candidate = host_repo.join(OsStr::from_bytes(rel_bytes));
+        let rel = Path::new(OsStr::from_bytes(rel_bytes));
+        // Roots already excluded statically by rsync — including anything
+        // beneath an excluded ancestor such as `target/private/` or
+        // `.env.local/` — are pruned BEFORE any filesystem access, so an
+        // unreadable excluded directory can never abort the sync.
+        if statically_excluded_dir(rel) {
+            continue;
+        }
+        let candidate = host_repo.join(rel);
         // Stale entries whose paths no longer exist are skipped; any other
         // I/O error aborts the sync fail-closed.
         match std::fs::symlink_metadata(&candidate) {
@@ -1785,8 +1815,10 @@ fn foreign_gitfile_worktree_excludes(
         let Ok(root_rel) = canonical.strip_prefix(canonical_host) else {
             continue;
         };
-        // Roots already excluded statically by rsync never reach the mirror,
-        // so skip them — and everything beneath them — without scanning.
+        // The canonicalized host-relative path can differ from the reported
+        // one (e.g. symlinked host paths), so check it too: roots already
+        // excluded statically by rsync never reach the mirror, so skip them —
+        // and everything beneath them — without scanning.
         if statically_excluded_dir(root_rel) {
             continue;
         }
@@ -4479,6 +4511,125 @@ mod tests {
         assert!(
             overescaped_dst.join("nested\\1").exists(),
             "over-escaped pattern must NOT exclude the backslash directory (control)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn statically_excluded_dir_mirrors_all_base_excludes_and_their_descendants() {
+        for rel in [
+            ".env",
+            ".env.local",
+            ".env.",
+            ".git",
+            ".GIT",
+            ".Git",
+            "target",
+            "target/private",
+            "target/private/deep/deeper",
+            "node_modules",
+            "node_modules/pkg",
+            ".mars",
+            ".mars/nested",
+            ".maco",
+            ".worktrees",
+            ".worktrees/wt",
+            ".venv",
+            ".venv/lib",
+            ".agents/temp",
+            ".agents/temp/sub",
+            ".agents/temp/sub/nested",
+            ".agents/storage",
+            ".agents/storage/sub",
+            "a/b/target/c",
+            "x/.env.local/y",
+            "sub/.GIT/objects",
+        ] {
+            assert!(
+                statically_excluded_dir(Path::new(rel)),
+                "{rel} must be statically excluded"
+            );
+        }
+        for rel in [
+            "",
+            "src",
+            "src/main.rs",
+            "targeted",
+            "mytarget",
+            "environment",
+            ".envious",
+            ".github",
+            "git",
+            ".agents",
+            ".agents/other",
+            "sub/dir",
+        ] {
+            assert!(
+                !statically_excluded_dir(Path::new(rel)),
+                "{rel} must NOT be statically excluded"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foreign_gitfile_worktree_excludes_prunes_unreadable_excluded_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        // `target/` carries a tracked file so Git reports the untracked
+        // `target/private/` root specifically (rather than collapsing all of
+        // `target/`), and `private/` holds a readable file next to an
+        // UNREADABLE subdirectory.
+        std::fs::create_dir_all(repo.join("target/private/secret"))
+            .expect("create target/private/secret");
+        std::fs::write(repo.join("target/keep.txt"), "keep\n").expect("write tracked file");
+        run_git(&repo, &["add", "target/keep.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "tracked"]);
+        std::fs::write(repo.join("target/private/f.txt"), "f\n").expect("write file");
+        std::fs::write(repo.join("target/private/secret/s.txt"), "s\n").expect("write secret");
+
+        // `.env.local/` likewise holds a readable file next to an UNREADABLE
+        // subdirectory, so Git still reports `?? .env.local/`.
+        std::fs::create_dir_all(repo.join(".env.local/inner")).expect("create .env.local/inner");
+        std::fs::write(repo.join(".env.local/top.txt"), "t\n").expect("write file");
+        std::fs::write(repo.join(".env.local/inner/s.txt"), "s\n").expect("write secret");
+
+        // A plain readable untracked directory keeps the walk honest.
+        std::fs::create_dir_all(repo.join("plain-dir")).expect("create plain dir");
+        std::fs::write(repo.join("plain-dir/note.txt"), "n\n").expect("write note");
+
+        let unreadable = [
+            repo.join("target/private/secret"),
+            repo.join(".env.local/inner"),
+        ];
+        for dir in &unreadable {
+            let mut perms = std::fs::metadata(dir).expect("metadata").permissions();
+            perms.set_mode(0o000);
+            std::fs::set_permissions(dir, perms).expect("chmod 000");
+        }
+
+        let canonical_host = std::fs::canonicalize(&repo).expect("canonicalize repo");
+        let result = foreign_gitfile_worktree_excludes(&repo, &canonical_host);
+
+        // Restore permissions immediately so cleanup succeeds even when an
+        // assertion below fails.
+        for dir in &unreadable {
+            let mut perms = std::fs::metadata(dir).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(dir, perms).expect("restore chmod");
+        }
+
+        let excludes = result.expect(
+            "unreadable directories beneath statically excluded roots must be pruned without failing",
+        );
+        assert!(
+            excludes.is_empty(),
+            "no foreign worktrees exist, so no excludes are expected: {excludes:?}"
         );
     }
 }
