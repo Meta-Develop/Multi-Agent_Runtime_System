@@ -1032,13 +1032,10 @@ fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
                 root.display()
             )
         })?;
-        let mut commondir_bytes = commondir_raw.as_slice();
-        if commondir_bytes.last() == Some(&b'\n') {
-            commondir_bytes = &commondir_bytes[..commondir_bytes.len() - 1];
-            if commondir_bytes.last() == Some(&b'\r') {
-                commondir_bytes = &commondir_bytes[..commondir_bytes.len() - 1];
-            }
-        }
+        // Keep the raw bytes (minus one trailing LF): the commondir path is an
+        // arbitrary non-NUL Unix byte sequence, so no lossy UTF-8 conversion or
+        // whitespace trimming may rewrite it into a different path.
+        let commondir_bytes = strip_trailing_lf(&commondir_raw);
         if commondir_bytes.is_empty() {
             anyhow::bail!(
                 "worktree commondir file {} for host repository {} is empty",
@@ -1070,13 +1067,16 @@ fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
             );
         }
         // <common>/worktrees/<name>/gitdir must name this checkout's .git gitfile.
-        let raw = std::fs::read_to_string(&backpointer).map_err(|err| {
+        // Read it as raw bytes (minus one trailing LF): the backpointer path is
+        // an arbitrary non-NUL Unix byte sequence, so no lossy UTF-8 conversion
+        // or whitespace trimming may rewrite it into a different path.
+        let raw = std::fs::read(&backpointer).map_err(|err| {
             anyhow::anyhow!(
                 "failed to read worktree backpointer {}: {err}",
                 backpointer.display()
             )
         })?;
-        let raw = raw.trim();
+        let raw = OsStr::from_bytes(strip_trailing_lf(&raw));
         if raw.is_empty() {
             anyhow::bail!("worktree backpointer {} is empty", backpointer.display());
         }
@@ -1360,10 +1360,13 @@ fn create_host_bundle(host_repo: &Path) -> anyhow::Result<Vec<u8>> {
 /// When `extensions.worktreeConfig` is enabled in the repository-local config,
 /// per-worktree values (`$GIT_DIR/config.worktree`) win; otherwise — or when the
 /// key is absent from the worktree config — the shared repository-local config is
-/// read. `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` guarantee that
-/// only repository-local config is read, and `--no-includes` guarantees that
-/// `[include]` / `[includeIf]` directives are never followed. Returns `Ok(None)`
-/// when the key is absent or empty.
+/// read. An explicitly empty per-worktree value is honored as the effective
+/// value exactly as Git honors it (it overrides the shared config), so it never
+/// falls back to the shared value. `GIT_CONFIG_GLOBAL=/dev/null` and
+/// `GIT_CONFIG_NOSYSTEM=1` guarantee that only repository-local config is read,
+/// and `--no-includes` guarantees that `[include]` / `[includeIf]` directives are
+/// never followed. Returns `Ok(None)` when the key is absent or when the
+/// effective value is empty.
 #[cfg(target_os = "macos")]
 fn read_host_repo_config(host_repo: &Path, key: &str) -> anyhow::Result<Option<String>> {
     // Git only honors $GIT_DIR/config.worktree when extensions.worktreeConfig is
@@ -1372,20 +1375,29 @@ fn read_host_repo_config(host_repo: &Path, key: &str) -> anyhow::Result<Option<S
     // numeric values are interpreted exactly as Git interprets them.
     let worktree_config_enabled =
         read_host_repo_config_bool(host_repo, "extensions.worktreeConfig")?.unwrap_or(false);
-    if worktree_config_enabled {
-        // Per-worktree identity wins; fall back to the shared local config when
-        // the key is absent from config.worktree.
-        if let Some(value) = read_host_repo_config_scope(host_repo, "--worktree", key)? {
-            return Ok(Some(value));
+    // Select the effective scope first: the per-worktree config wins whenever
+    // the key is present there — including an explicitly empty value. Only a
+    // key that is absent from config.worktree falls back to the shared local
+    // config.
+    let effective = if worktree_config_enabled {
+        match read_host_repo_config_scope(host_repo, "--worktree", key)? {
+            Some(value) => Some(value),
+            None => read_host_repo_config_scope(host_repo, "--local", key)?,
         }
-    }
-    read_host_repo_config_scope(host_repo, "--local", key)
+    } else {
+        read_host_repo_config_scope(host_repo, "--local", key)?
+    };
+    // Collapse an empty effective value to None only AFTER the scope selection,
+    // so an explicitly empty per-worktree value never resurrects the shared one.
+    Ok(effective.filter(|value| !value.is_empty()))
 }
 
 /// Read one config key from a single repository-local scope (`--worktree` or
 /// `--local`) with global/system config disabled and includes never followed.
-/// Returns `Ok(None)` when the key is absent from that scope; any other Git
-/// failure is an error so callers fail closed.
+/// Returns `Ok(Some(value))` whenever Git exits 0 — including an explicitly
+/// empty value, which callers must be able to distinguish from an absent key —
+/// and `Ok(None)` only when the key is absent from that scope (exit code 1);
+/// any other Git failure is an error so callers fail closed.
 #[cfg(target_os = "macos")]
 fn read_host_repo_config_scope(
     host_repo: &Path,
@@ -1399,7 +1411,7 @@ fn read_host_repo_config_scope(
         .output()?;
     if output.status.success() {
         let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Ok(if value.is_empty() { None } else { Some(value) });
+        return Ok(Some(value));
     }
     if output.status.code() == Some(1) {
         // Exit code 1: key is not set in this repository-local scope.
@@ -1601,6 +1613,161 @@ fn rsync_source_arg(host_repo: &Path) -> OsString {
     OsString::from_vec(v)
 }
 
+/// Check whether `dir` directly contains a `.git` regular file (a gitfile, as
+/// carried by linked worktrees and submodules), matching the entry name
+/// case-insensitively so case-insensitive APFS volumes and case-sensitive
+/// volumes behave identically. `.git` directories and symlinks do not count.
+/// I/O errors other than a missing `.git` entry abort fail-closed.
+#[cfg(target_os = "macos")]
+fn contains_git_gitfile(dir: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    // Fast path: a direct lookup. On case-insensitive volumes this also
+    // resolves on-disk case variants such as `.GIT`; on case-sensitive volumes
+    // it matches the exact `.git` spelling.
+    let dot_git = dir.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(metadata) => return Ok(metadata.file_type().is_file()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "failed to stat {}: {err}",
+                dot_git.display()
+            ))
+        }
+    }
+    // Slow path (case-sensitive volumes carrying a case variant such as
+    // `.GIT`): scan the directory entries for a case-insensitive name match.
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| anyhow::anyhow!("failed to read directory {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read a directory entry of {}: {err}",
+                dir.display()
+            )
+        })?;
+        if entry.file_name().as_bytes().eq_ignore_ascii_case(b".git") {
+            // `DirEntry::file_type` never follows symlinks, so a symlinked
+            // `.git` does not count as a gitfile.
+            let file_type = entry.file_type().map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to stat {} in {}: {err}",
+                    entry.path().display(),
+                    dir.display()
+                )
+            })?;
+            return Ok(file_type.is_file());
+        }
+    }
+    Ok(false)
+}
+
+/// Discover untracked or ignored directories strictly inside `host_repo` that
+/// are linked Git worktrees of a DIFFERENT repository (`.git` gitfile) and
+/// return anchored rsync exclude patterns for them.
+///
+/// `git worktree list` only reports worktrees registered to the same
+/// repository, so a foreign linked worktree placed inside `host_repo` (as an
+/// untracked or ignored directory) would otherwise be mirrored as plain files
+/// while the base `.git` exclude strips its gitfile, silently detaching the
+/// mirrored copy from its own Git metadata. This helper parses NUL-delimited
+/// `git status --porcelain=v1 -z` output as raw bytes (no lossy UTF-8
+/// conversion) and checks each reported untracked (`??`) or ignored (`!!`)
+/// directory for a `.git` gitfile. Tracked entries — including tracked
+/// submodules — never appear as `??`/`!!`, so they are never excluded, and no
+/// tracked tree is walked: Git itself reports the untracked/ignored directory
+/// roots and only those are inspected. Paths are canonicalized so symlinked
+/// host paths cannot smuggle a nested checkout past the containment check;
+/// stale entries whose paths no longer exist are skipped, while any other I/O
+/// error aborts the sync fail-closed.
+///
+/// Limitation: with `--untracked-files=normal` Git collapses a fully untracked
+/// parent directory into a single `?? <parent>/` entry (and `--ignored=matching`
+/// collapses ignored directories likewise), so a foreign worktree nested below
+/// an untracked or ignored parent is reported only at the collapsed parent,
+/// which carries no gitfile of its own; such deeply nested foreign worktrees
+/// are not excluded.
+#[cfg(target_os = "macos")]
+fn foreign_gitfile_worktree_excludes(
+    host_repo: &Path,
+    canonical_host: &Path,
+) -> anyhow::Result<Vec<OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let output = host_git_command(host_repo)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "-z",
+        ])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git status failed for host repository {}: {}",
+            host_repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut patterns: Vec<OsString> = Vec::new();
+    for record in output.stdout.split(|&byte| byte == b'\0') {
+        // Porcelain v1 entries are `<XY> <path>`; only untracked (`??`) and
+        // ignored (`!!`) directories (trailing `/`) can be foreign checkouts.
+        let Some(path_bytes) = record
+            .strip_prefix(b"?? ")
+            .or_else(|| record.strip_prefix(b"!! "))
+        else {
+            continue;
+        };
+        let Some(rel_bytes) = path_bytes.strip_suffix(b"/") else {
+            continue;
+        };
+        if rel_bytes.is_empty() {
+            continue;
+        }
+        let candidate = host_repo.join(OsStr::from_bytes(rel_bytes));
+        // Stale entries whose paths no longer exist are skipped; any other
+        // I/O error aborts the sync fail-closed.
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "failed to stat untracked directory {}: {err}",
+                    candidate.display()
+                ))
+            }
+        }
+        let canonical = std::fs::canonicalize(&candidate).map_err(|err| {
+            anyhow::anyhow!(
+                "failed to canonicalize untracked directory {}: {err}",
+                candidate.display()
+            )
+        })?;
+        // Only roots strictly inside this checkout need excluding; the checkout
+        // itself and directories outside it are left alone.
+        if canonical == canonical_host || !canonical.starts_with(canonical_host) {
+            continue;
+        }
+        // A foreign linked worktree carries a `.git` gitfile; plain untracked
+        // or ignored directories do not (and tracked submodules never appear
+        // in this output at all).
+        if !contains_git_gitfile(&canonical)? {
+            continue;
+        }
+        let Ok(relative) = canonical.strip_prefix(canonical_host) else {
+            continue;
+        };
+        let mut pattern = OsString::from("/");
+        pattern.push(escape_rsync_glob_pattern(relative.as_os_str()));
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    Ok(patterns)
+}
+
 /// Discover registered linked-worktree roots strictly inside `host_repo` and
 /// return rsync exclude patterns for them, anchored at the transfer root.
 ///
@@ -1611,9 +1778,12 @@ fn rsync_source_arg(host_repo: &Path) -> OsString {
 /// non-UTF-8 bytes parse exactly). Paths are canonicalized so symlinked host
 /// paths cannot smuggle a nested worktree past the containment check; stale
 /// (prunable) registrations whose paths no longer exist are skipped, while any
-/// other I/O error aborts the sync fail-closed. Returned patterns have rsync
-/// glob metacharacters escaped so bracketed or wildcard-containing directory
-/// names are excluded literally.
+/// other I/O error aborts the sync fail-closed. Unregistered nested checkouts —
+/// linked worktrees of a different repository placed inside this working tree
+/// as untracked or ignored directories — are discovered additionally via
+/// `foreign_gitfile_worktree_excludes`. Returned patterns have rsync glob
+/// metacharacters escaped so bracketed or wildcard-containing directory names
+/// are excluded literally.
 #[cfg(target_os = "macos")]
 fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStrExt;
@@ -1669,6 +1839,14 @@ fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsStri
         };
         let mut pattern = OsString::from("/");
         pattern.push(escape_rsync_glob_pattern(relative.as_os_str()));
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    // Also exclude unregistered nested checkouts: linked worktrees of a
+    // DIFFERENT repository placed inside this working tree as untracked or
+    // ignored directories, which `git worktree list` never reports.
+    for pattern in foreign_gitfile_worktree_excludes(host_repo, &canonical_host)? {
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
         }
@@ -3185,6 +3363,73 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn read_host_repo_config_preserves_explicitly_empty_worktree_values() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        run_git(&repo, &["config", "user.name", "Shared Name"]);
+        run_git(&repo, &["config", "user.email", "shared@example.com"]);
+        run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+
+        let worktree = temp.path().join("wt");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree.to_str().expect("utf8 path"),
+            ],
+        );
+
+        // Without a per-worktree override the shared value applies.
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.name").expect("read config"),
+            Some("Shared Name".to_string())
+        );
+
+        // An explicitly EMPTY per-worktree value is the effective identity
+        // (Git itself lets it override the shared config in its default
+        // scope), so it must collapse to None instead of falling back to the
+        // shared value.
+        run_git(&worktree, &["config", "--worktree", "user.name", ""]);
+        let git_default_scope = run_git(
+            &worktree,
+            &["config", "--no-includes", "--get", "user.name"],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&git_default_scope.stdout).trim(),
+            "",
+            "sanity: Git itself honors the empty per-worktree override"
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.name").expect("read config"),
+            None,
+            "an explicitly empty config.worktree value must not fall back to the shared value"
+        );
+
+        // Keys absent from config.worktree still fall back to the shared
+        // config, and a non-empty per-worktree value still wins.
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.email").expect("read config"),
+            Some("shared@example.com".to_string())
+        );
+        run_git(
+            &worktree,
+            &["config", "--worktree", "user.email", "wt@example.com"],
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.email").expect("read config"),
+            Some("wt@example.com".to_string())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn bundle_rev_args_and_fetch_refspecs_cover_head() {
         assert!(HOST_BUNDLE_REV_ARGS.contains(&"--all"));
         assert!(HOST_BUNDLE_REV_ARGS.contains(&"HEAD"));
@@ -3755,6 +4000,122 @@ mod tests {
         assert!(
             outer_excludes.is_empty(),
             "linked worktree root must not exclude itself or siblings: {outer_excludes:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nested_worktree_rsync_excludes_discovers_foreign_repo_worktrees() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_a = temp.path().join("repo-a");
+        let repo_b = temp.path().join("repo-b");
+        for repo in [&repo_a, &repo_b] {
+            std::fs::create_dir_all(repo).expect("create repo dir");
+            run_git(repo, &["init", "-q", "-b", "main"]);
+            run_git(repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        }
+        std::fs::write(repo_a.join("tracked.txt"), "keep\n").expect("write tracked file");
+        run_git(&repo_a, &["add", "tracked.txt"]);
+        run_git(&repo_a, &["commit", "-q", "-m", "tracked"]);
+
+        // A linked worktree of the FOREIGN repository repo_b, nested directly
+        // inside repo_a's working tree as an untracked directory. repo_a's
+        // `git worktree list` never reports it.
+        let foreign = repo_a.join("foreign-wt");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foreign",
+                foreign.to_str().expect("utf8 path"),
+            ],
+        );
+        std::fs::write(foreign.join("foreign-file.txt"), "foreign\n").expect("write foreign file");
+
+        // A second foreign worktree nested below a TRACKED subdirectory.
+        let sub = repo_a.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+        std::fs::write(sub.join("tracked.txt"), "keep\n").expect("write sub tracked file");
+        run_git(&repo_a, &["add", "sub/tracked.txt"]);
+        run_git(&repo_a, &["commit", "-q", "-m", "sub"]);
+        let foreign_sub = sub.join("foreign-wt");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foreign-sub",
+                foreign_sub.to_str().expect("utf8 path"),
+            ],
+        );
+
+        // A third foreign worktree whose root directory is IGNORED.
+        std::fs::write(repo_a.join(".gitignore"), "ignored-wt/\n").expect("write gitignore");
+        run_git(&repo_a, &["add", ".gitignore"]);
+        run_git(&repo_a, &["commit", "-q", "-m", "gitignore"]);
+        let foreign_ignored = repo_a.join("ignored-wt");
+        run_git(
+            &repo_b,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "foreign-ignored",
+                foreign_ignored.to_str().expect("utf8 path"),
+            ],
+        );
+
+        // A plain untracked directory (no gitfile) must NOT be excluded.
+        let plain = repo_a.join("plain-dir");
+        std::fs::create_dir_all(&plain).expect("create plain dir");
+        std::fs::write(plain.join("note.txt"), "note\n").expect("write plain file");
+
+        let excludes = nested_worktree_rsync_excludes(&repo_a).expect("excludes");
+        assert_eq!(
+            excludes,
+            vec![
+                OsString::from("/foreign-wt"),
+                OsString::from("/ignored-wt"),
+                OsString::from("/sub/foreign-wt"),
+            ],
+            "foreign linked worktrees must be excluded; plain untracked directories must not be"
+        );
+
+        // A real local rsync with the production exclude arguments must not
+        // copy any foreign worktree file, while tracked and plain untracked
+        // files still sync.
+        let exclude_args = rsync_exclude_args(&repo_a).expect("exclude args");
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(&dst).expect("create dst");
+        let status = std::process::Command::new("rsync")
+            .arg("-a")
+            .args(&exclude_args)
+            .arg("--")
+            .arg(rsync_source_arg(&repo_a))
+            .arg(&dst)
+            .status()
+            .expect("spawn rsync");
+        assert!(status.success(), "rsync with production excludes failed");
+        assert!(dst.join("tracked.txt").is_file());
+        assert!(dst.join("sub").join("tracked.txt").is_file());
+        assert!(dst.join("plain-dir").join("note.txt").is_file());
+        assert!(
+            !dst.join("foreign-wt").exists(),
+            "untracked foreign worktree must not be synced"
+        );
+        assert!(
+            !dst.join("ignored-wt").exists(),
+            "ignored foreign worktree must not be synced"
+        );
+        assert!(
+            !dst.join("sub").join("foreign-wt").exists(),
+            "foreign worktree below a tracked subdirectory must not be synced"
         );
     }
 
