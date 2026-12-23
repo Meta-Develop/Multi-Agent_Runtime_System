@@ -1968,19 +1968,129 @@ fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsStri
     Ok(patterns)
 }
 
+/// Maximum size allowed for an untracked gitignored path during host-to-guest
+/// working-tree rsync. Larger gitignored entries (for example `artifacts/` or
+/// `data/` holding gigabytes of local SQLite databases or datasets) are
+/// excluded so they cannot exhaust the bounded Lima guest VM disk.
+#[cfg(target_os = "macos")]
+const MAX_SYNCED_GITIGNORED_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn path_exceeds_size_limit(path: &Path, limit: u64) -> bool {
+    let mut stack = vec![path.to_path_buf()];
+    let mut total: u64 = 0;
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+            if total > limit {
+                return true;
+            }
+        } else if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collect anchored rsync exclude patterns for oversized untracked gitignored
+/// paths in `host_repo` (exceeding `max_bytes`).
+///
+/// Small gitignored files and directories continue to sync (preserving existing
+/// working-tree sync contracts), while multi-gigabyte ignored directories such
+/// as local artifacts or raw datasets are excluded before exhausting the Lima
+/// guest VM disk. Tracked files and plain (non-ignored) untracked files are
+/// never excluded because `--others --ignored` lists only untracked ignored
+/// entries.
+#[cfg(target_os = "macos")]
+fn gitignored_rsync_excludes(host_repo: &Path, max_bytes: u64) -> anyhow::Result<Vec<OsString>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(host_repo)
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "failed to list gitignored paths in {}: {}",
+            host_repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut patterns = Vec::new();
+    for raw in output.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = Path::new(OsStr::from_bytes(trimmed));
+        if statically_excluded_dir(rel) {
+            continue;
+        }
+        if !path_exceeds_size_limit(&host_repo.join(rel), max_bytes) {
+            continue;
+        }
+        let escaped = escape_rsync_glob_pattern(rel.as_os_str());
+        let mut anchored = Vec::with_capacity(escaped.as_bytes().len() + 1);
+        anchored.push(b'/');
+        anchored.extend_from_slice(escaped.as_bytes());
+        patterns.push(OsString::from_vec(anchored));
+    }
+    patterns.sort();
+    patterns.dedup();
+    Ok(patterns)
+}
+
 /// Assemble the full rsync exclude argument list for one working-tree sync:
-/// the base excludes (case-insensitive `.git` and friends) plus one anchored
-/// exclude per registered nested worktree root.
+/// the base excludes (case-insensitive `.git` and friends), oversized untracked
+/// gitignored paths, and one anchored exclude per registered nested worktree
+/// root.
 #[cfg(target_os = "macos")]
 fn rsync_exclude_args(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
-    let mut args: Vec<OsString> = RSYNC_BASE_EXCLUDES
-        .iter()
-        .map(|pattern| OsString::from(format!("--exclude={pattern}")))
-        .collect();
+    let mut seen = std::collections::BTreeSet::<OsString>::new();
+    let mut args: Vec<OsString> = Vec::new();
+    for pattern in RSYNC_BASE_EXCLUDES {
+        let pat = OsString::from(*pattern);
+        if seen.insert(pat.clone()) {
+            args.push(OsString::from(format!("--exclude={pattern}")));
+        }
+    }
     for pattern in nested_worktree_rsync_excludes(host_repo)? {
-        let mut arg = OsString::from("--exclude=");
-        arg.push(&pattern);
-        args.push(arg);
+        if seen.insert(pattern.clone()) {
+            let mut arg = OsString::from("--exclude=");
+            arg.push(&pattern);
+            args.push(arg);
+        }
+    }
+    for pattern in gitignored_rsync_excludes(host_repo, MAX_SYNCED_GITIGNORED_BYTES)? {
+        if seen.insert(pattern.clone()) {
+            let mut arg = OsString::from("--exclude=");
+            arg.push(&pattern);
+            args.push(arg);
+        }
     }
     Ok(args)
 }
@@ -4631,5 +4741,69 @@ mod tests {
             excludes.is_empty(),
             "no foreign worktrees exist, so no excludes are expected: {excludes:?}"
         );
+    }
+
+    #[test]
+    fn gitignored_rsync_excludes_skips_oversized_paths_and_keeps_small_ones() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+
+        std::fs::write(repo.join(".gitignore"), "artifacts/\nsmall_ign/\n*.local.log\n")
+            .expect("gitignore");
+        std::fs::write(repo.join("tracked.txt"), "ok\n").expect("tracked");
+        std::fs::create_dir_all(repo.join("artifacts")).expect("artifacts dir");
+        std::fs::write(repo.join("artifacts/big.sqlite"), vec![0u8; 4096]).expect("big sqlite");
+        std::fs::create_dir_all(repo.join("small_ign")).expect("small dir");
+        std::fs::write(repo.join("small_ign/note.txt"), "tiny\n").expect("tiny");
+        std::fs::write(repo.join("debug.local.log"), vec![1u8; 4096]).expect("big log");
+        std::fs::create_dir_all(repo.join("plain")).expect("plain dir");
+        std::fs::write(repo.join("plain/note.txt"), "keep\n").expect("note");
+
+        run_git(&repo, &["add", ".gitignore", "tracked.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let excludes = gitignored_rsync_excludes(&repo, 1024).expect("excludes");
+        assert!(
+            excludes.contains(&OsString::from("/artifacts")),
+            "oversized gitignored dir must be excluded: {excludes:?}"
+        );
+        assert!(
+            excludes.contains(&OsString::from("/debug.local.log")),
+            "oversized gitignored file must be excluded: {excludes:?}"
+        );
+        assert!(
+            !excludes.contains(&OsString::from("/small_ign")),
+            "small gitignored dir must stay eligible: {excludes:?}"
+        );
+
+        let mut rsync_args: Vec<OsString> = RSYNC_BASE_EXCLUDES
+            .iter()
+            .map(|p| OsString::from(format!("--exclude={p}")))
+            .collect();
+        for pat in &excludes {
+            let mut a = OsString::from("--exclude=");
+            a.push(pat);
+            rsync_args.push(a);
+        }
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(&dst).expect("create dst");
+        let status = std::process::Command::new("rsync")
+            .arg("-a")
+            .args(&rsync_args)
+            .arg("--")
+            .arg(rsync_source_arg(&repo))
+            .arg(&dst)
+            .status()
+            .expect("spawn rsync");
+        assert!(status.success(), "rsync failed");
+        assert!(dst.join("tracked.txt").is_file());
+        assert!(dst.join("plain/note.txt").is_file());
+        assert!(dst.join("small_ign/note.txt").is_file());
+        assert!(!dst.join("artifacts").exists());
+        assert!(!dst.join("debug.local.log").exists());
     }
 }
