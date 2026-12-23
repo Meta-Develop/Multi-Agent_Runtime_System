@@ -233,7 +233,7 @@ pub fn guest_mirror_dir(guest_home: &str, host_repo: &Path) -> String {
     } else {
         sanitized
     };
-    let digest = sha256_hex(host_repo.to_string_lossy().as_bytes());
+    let digest = sha256_hex(host_repo.as_os_str().as_encoded_bytes());
     let home = guest_home.trim_end_matches('/');
     format!("{home}/mars-host-repos/{slug}-{}", &digest[..12])
 }
@@ -514,7 +514,7 @@ pub fn maybe_bridge_to_lima(normalized_args: &[OsString]) -> anyhow::Result<Opti
 
     let (_repo_lock, guest_repo, workdir) = match host_repo.as_ref() {
         Some(repo) => {
-            let repo_hash = sha256_hex(repo.to_string_lossy().as_bytes());
+            let repo_hash = sha256_hex(repo.as_os_str().as_encoded_bytes());
             let repo_lock = lock_repo_mirror(&lease.lease_dir, &repo_hash[..12])?;
             let mirror = guest_mirror_dir(guest_home, repo);
             sync_repo_to_guest(&limactl, &vm_name, &vm_info.ssh_config, repo, &mirror)?;
@@ -1125,9 +1125,13 @@ fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
         .args(["--no-includes", "--get", "core.worktree"])
         .output()?;
     if output.status.success() {
-        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // Keep the raw output bytes (minus one trailing LF): `core.worktree`
+        // paths are arbitrary non-NUL Unix byte sequences, so no lossy UTF-8
+        // conversion or whitespace trimming may rewrite them.
+        use std::os::unix::ffi::OsStrExt;
+        let raw = OsStr::from_bytes(strip_trailing_lf(&output.stdout));
         if !raw.is_empty() {
-            let path = Path::new(&raw);
+            let path = Path::new(raw);
             let resolved = if path.is_absolute() {
                 path.to_path_buf()
             } else {
@@ -1135,7 +1139,8 @@ fn verify_host_git_repo_root(root: &Path) -> anyhow::Result<()> {
             };
             let canonical_worktree = std::fs::canonicalize(&resolved).map_err(|err| {
                 anyhow::anyhow!(
-                    "core.worktree {raw:?} in {} resolves to {} which cannot be canonicalized: {err}",
+                    "core.worktree {:?} in {} resolves to {} which cannot be canonicalized: {err}",
+                    raw,
                     config_path.display(),
                     resolved.display()
                 )
@@ -1496,7 +1501,10 @@ fn guest_fetch_script(guest_repo: &str, guest_bundle: &str, host_head_oid: &str)
 /// `git show-ref --exists` distinguishes a genuinely absent ref (exit 2) from
 /// an existing ref (exit 0) and from any Git error (any other exit), all
 /// failing closed; semantics verified on macOS Git 2.56 and Lima guest Git
-/// 2.53.
+/// 2.53. The final `for-each-ref` probe captures BOTH stdout and stderr
+/// (`2>&1`): under `set -e` a nonzero exit aborts, and any diagnostic output
+/// on either stream (such as `warning: ignoring broken ref ...`) makes the
+/// captured variable non-empty and fails closed.
 #[cfg(target_os = "macos")]
 fn guest_unborn_guard_script(guest_repo: &str) -> String {
     format!(
@@ -1517,9 +1525,9 @@ fn guest_unborn_guard_script(guest_repo: &str) -> String {
          elif [ \"$rc\" -ne 2 ]; then \
            echo 'failed to verify guest mirror HEAD ref state' >&2; exit 1; \
          fi; \
-         refs=$(git -C {dir} for-each-ref --count=1); \
+         refs=$(git -C {dir} for-each-ref --count=1 2>&1); \
          if [ -n \"$refs\" ]; then \
-           echo 'refusing to overwrite a guest mirror that already contains refs with an unborn host repository' >&2; \
+           echo 'refusing to overwrite a guest mirror with existing or broken refs using an unborn host repository' >&2; \
            exit 1; \
          fi",
         dir = shell_quote(guest_repo)
@@ -1574,6 +1582,23 @@ fn escape_rsync_glob_pattern(rel: &OsStr) -> OsString {
         out.push(byte);
     }
     OsString::from_vec(out)
+}
+
+/// Build an rsync source argument from a host path's raw bytes: strip any
+/// trailing `/` bytes and append exactly one, so arbitrary non-UTF-8 host
+/// paths are passed to rsync byte-for-byte without lossy UTF-8 conversion.
+#[cfg(target_os = "macos")]
+fn rsync_source_arg(host_repo: &Path) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = host_repo.as_os_str().as_bytes();
+    let trimmed = bytes
+        .iter()
+        .rposition(|&b| b != b'/')
+        .map_or(&bytes[..0], |i| &bytes[..=i]);
+    let mut v = Vec::with_capacity(trimmed.len() + 1);
+    v.extend_from_slice(trimmed);
+    v.push(b'/');
+    OsString::from_vec(v)
 }
 
 /// Discover registered linked-worktree roots strictly inside `host_repo` and
@@ -1820,12 +1845,17 @@ fn sync_repo_to_guest(
         "ssh -F {} -o BatchMode=yes",
         shell_quote(&ssh_config.to_string_lossy())
     );
-    let src = format!("{}/", host_repo.to_string_lossy().trim_end_matches('/'));
+    // Build the rsync source argument from raw path bytes (no lossy UTF-8
+    // conversion): strip any trailing slashes and append exactly one, so
+    // arbitrary non-UTF-8 host paths are passed to rsync byte-for-byte.
+    let src = rsync_source_arg(host_repo);
     let dst = format!("lima-{vm_name}:{guest_repo}/");
     let rsync_status = std::process::Command::new("rsync")
         .args(["-a", "--delete", "--chmod=go-w"])
         .args(&exclude_args)
-        .args(["-e", &ssh_cmd, "--", &src, &dst])
+        .args(["-e", &ssh_cmd, "--"])
+        .arg(&src)
+        .arg(&dst)
         .status()?;
     if !rsync_status.success() {
         anyhow::bail!("failed to sync host working tree to Lima guest mirror {guest_repo}");
@@ -2487,8 +2517,8 @@ mod tests {
         // Derivation is stable for the same host path, so the per-repo flock and
         // the mirror directory always agree.
         assert_eq!(main_dir, guest_mirror_dir("/home/guest", main));
-        let main_hash = sha256_hex(main.to_string_lossy().as_bytes());
-        let linked_hash = sha256_hex(linked.to_string_lossy().as_bytes());
+        let main_hash = sha256_hex(main.as_os_str().as_encoded_bytes());
+        let linked_hash = sha256_hex(linked.as_os_str().as_encoded_bytes());
         assert_ne!(&main_hash[..12], &linked_hash[..12]);
     }
 
@@ -2545,41 +2575,6 @@ mod tests {
         }
         let status = child.wait().expect("wait for sh");
         assert!(status.success(), "guest fetch script failed: {script}");
-    }
-
-    /// Serializes tests that mutate the process environment (env mutation is
-    /// process-global while tests run on multiple threads).
-    #[cfg(target_os = "macos")]
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Restore process environment variables mutated by a test, even on panic.
-    #[cfg(target_os = "macos")]
-    struct EnvRestoreGuard(Vec<(OsString, Option<OsString>)>);
-
-    #[cfg(target_os = "macos")]
-    impl EnvRestoreGuard {
-        fn set(vars: &[(&str, &str)]) -> Self {
-            let saved = vars
-                .iter()
-                .map(|(key, _)| (OsString::from(key), std::env::var_os(key)))
-                .collect();
-            for (key, value) in vars {
-                std::env::set_var(key, value);
-            }
-            Self(saved)
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Drop for EnvRestoreGuard {
-        fn drop(&mut self) {
-            for (key, value) in &self.0 {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2917,6 +2912,55 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn read_host_repo_config_honors_worktree_config_without_leaking_global() {
+        // Child entry point: when the sentinel is set, this process was spawned
+        // by the parent branch below with planted HOME and GIT_CONFIG_GLOBAL
+        // visible ONLY in this child's environment. Run the full test body here
+        // so the parallel test runner's process-wide env is never mutated.
+        if std::env::var_os("MARS_TEST_ISOLATED_CONFIG_CHILD").is_some() {
+            run_read_host_repo_config_isolated_body();
+            return;
+        }
+
+        // Parent: plant a global config and a fake HOME, then spawn a child
+        // process (this same test binary, exact test filter) with those env
+        // vars set ONLY on the child Command. Sibling tests running in parallel
+        // in this process never observe the mutated environment.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let global_config = temp.path().join("global.gitconfig");
+        std::fs::write(
+            &global_config,
+            "[user]\n\tname = Global Name\n\temail = global@example.com\n",
+        )
+        .expect("write global config");
+        let fake_home = temp.path().join("fake-home");
+        std::fs::create_dir_all(&fake_home).expect("create fake home");
+        std::fs::write(fake_home.join(".gitconfig"), "[user]\n\tname = Home Name\n")
+            .expect("write home config");
+
+        let status = std::process::Command::new(std::env::current_exe().expect("current exe"))
+            .args([
+                "--exact",
+                "macos_vm_bridge::tests::read_host_repo_config_honors_worktree_config_without_leaking_global",
+                "--nocapture",
+            ])
+            .env("MARS_TEST_ISOLATED_CONFIG_CHILD", "1")
+            .env("HOME", &fake_home)
+            .env("GIT_CONFIG_GLOBAL", &global_config)
+            .status()
+            .expect("spawn isolated child");
+        assert!(
+            status.success(),
+            "isolated child process must pass all assertions: {status}"
+        );
+    }
+
+    /// Test body for `read_host_repo_config_honors_worktree_config_without_leaking_global`,
+    /// executed inside a child process whose `HOME` and `GIT_CONFIG_GLOBAL` point
+    /// at planted fixture files. The production `read_host_repo_config` under test
+    /// is completely unmodified; only the child's environment carries the planted
+    /// global config.
+    #[cfg(target_os = "macos")]
+    fn run_read_host_repo_config_isolated_body() {
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("create repo dir");
@@ -2966,31 +3010,14 @@ mod tests {
             None
         );
 
-        // Global-config isolation: expose a planted global config through the
-        // process environment (GIT_CONFIG_GLOBAL and HOME) so the code under test
-        // provably runs with the planted config visible, then prove the helper
-        // still reads only repository-local config.
-        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        // Global-config isolation: this child process was spawned with planted
+        // HOME and GIT_CONFIG_GLOBAL pointing at fixture files, so the code
+        // under test provably runs with the planted config visible in its
+        // environment. Prove the helper still reads only repository-local
+        // config.
         let isolated = temp.path().join("isolated");
         std::fs::create_dir_all(&isolated).expect("create dir");
         run_git(&isolated, &["init", "-q", "-b", "main"]);
-        let global_config = temp.path().join("global.gitconfig");
-        std::fs::write(
-            &global_config,
-            "[user]\n\tname = Global Name\n\temail = global@example.com\n",
-        )
-        .expect("write global config");
-        let fake_home = temp.path().join("fake-home");
-        std::fs::create_dir_all(&fake_home).expect("create fake home");
-        std::fs::write(fake_home.join(".gitconfig"), "[user]\n\tname = Home Name\n")
-            .expect("write home config");
-        let _restore = EnvRestoreGuard::set(&[
-            (
-                "GIT_CONFIG_GLOBAL",
-                global_config.to_str().expect("utf8 path"),
-            ),
-            ("HOME", fake_home.to_str().expect("utf8 path")),
-        ]);
 
         // Sanity: a normally configured Git in this exact environment DOES see
         // the planted global config (repo-selection env sanitized, config env
@@ -3609,6 +3636,35 @@ mod tests {
             "guest mirror with a corrupt ref must fail the unborn guard"
         );
 
+        // A broken loose ref OUTSIDE HEAD's symbolic target: HEAD points at
+        // the unborn `refs/heads/main` (which does not exist, so
+        // `show-ref --exists` exits 2 and passes), but a corrupt
+        // `.git/refs/heads/broken` makes `git for-each-ref` emit
+        // `warning: ignoring broken ref ...` on stderr. Without `2>&1` that
+        // warning would escape capture and the guard would fail OPEN; with
+        // `2>&1` the captured output is non-empty and the guard fails closed.
+        let broken_ref = temp.path().join("broken-ref-outside-head");
+        std::fs::create_dir_all(&broken_ref).expect("create dir");
+        run_git(&broken_ref, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            broken_ref
+                .join(".git")
+                .join("refs")
+                .join("heads")
+                .join("broken"),
+            b"\xff\xfe invalid bytes\n",
+        )
+        .expect("write broken loose ref");
+        let status = guest_script_command(&guest_unborn_guard_script(
+            broken_ref.to_str().expect("utf8 path"),
+        ))
+        .status()
+        .expect("run guard");
+        assert!(
+            !status.success(),
+            "guest mirror with a broken ref outside HEAD must fail the unborn guard"
+        );
+
         // A ref that exists but points at a non-commit object makes
         // `git show-ref --exists` exit 0: the mirror is not ref-less and must
         // be refused.
@@ -3734,7 +3790,7 @@ mod tests {
             .arg("-a")
             .args(&base_exclude_args)
             .arg("--")
-            .arg(format!("{}/", plain.to_string_lossy()))
+            .arg(rsync_source_arg(&plain))
             .arg(&plain_dst)
             .status()
             .expect("spawn rsync");
@@ -3832,7 +3888,7 @@ mod tests {
             .arg("-a")
             .args(&exclude_args)
             .arg("--")
-            .arg(format!("{}/", repo.to_string_lossy()))
+            .arg(rsync_source_arg(&repo))
             .arg(&dst)
             .status()
             .expect("spawn rsync");
@@ -3862,7 +3918,7 @@ mod tests {
             .arg("-a")
             .arg("--exclude=/nested[1]")
             .arg("--")
-            .arg(format!("{}/", repo.to_string_lossy()))
+            .arg(rsync_source_arg(&repo))
             .arg(&contrast_dst)
             .status()
             .expect("spawn rsync");
@@ -3883,7 +3939,7 @@ mod tests {
             .arg("--exclude=/nested\\]1")
             .arg("--exclude=/nested\\\\1")
             .arg("--")
-            .arg(format!("{}/", repo.to_string_lossy()))
+            .arg(rsync_source_arg(&repo))
             .arg(&overescaped_dst)
             .status()
             .expect("spawn rsync");
