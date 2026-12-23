@@ -610,10 +610,17 @@ pub(crate) fn stop_message(outcome: &str) -> Option<String> {
     ))
 }
 
+/// Tag shared by every stream line. Other entry types reuse `message` field names
+/// with different shapes (`agent_result` carries a bare-string `outcome`), so only
+/// `message` lines are decoded as [`StreamEntry`].
 #[derive(Deserialize)]
-struct StreamEntry {
+struct StreamEntryTag {
     #[serde(rename = "type")]
     entry_type: String,
+}
+
+#[derive(Deserialize)]
+struct StreamEntry {
     #[serde(default)]
     role: Option<String>,
     #[serde(default, rename = "generationStatus")]
@@ -669,11 +676,13 @@ pub(crate) fn final_assistant_text(bytes: &[u8]) -> Result<String> {
         if line_count > MAX_STREAM_LINES {
             bail!("vibe stream exceeds {MAX_STREAM_LINES} lines");
         }
-        let entry: StreamEntry = serde_json::from_slice(line)
+        let tag: StreamEntryTag = serde_json::from_slice(line)
             .with_context(|| format!("parse vibe stream line {}", index + 1))?;
-        if entry.entry_type != "message" {
+        if tag.entry_type != "message" {
             continue;
         }
+        let entry: StreamEntry = serde_json::from_slice(line)
+            .with_context(|| format!("parse vibe stream line {}", index + 1))?;
         if entry.role.as_deref() != Some("assistant") {
             continue;
         }

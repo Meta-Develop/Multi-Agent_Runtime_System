@@ -1562,10 +1562,20 @@ const RSYNC_BASE_EXCLUDES: &[&str] = &[
     ".venv",
     ".agents/temp",
     ".agents/storage",
-    ".agents/external",
     ".env",
     ".env.*",
 ];
+
+/// Host-local package links (`.agents/external/<package>`) at any depth. Their
+/// targets are never synced, so in the guest they dangle and the strict sandbox
+/// scan rejects the whole tree.
+///
+/// Unlike `RSYNC_BASE_EXCLUDES` this must not be an `--exclude`: an exclude also
+/// protects the receiver's copy from `--delete`, so links mirrored by an earlier
+/// sync would stay in the guest forever. It is a sender-side hide rule instead,
+/// which skips the host copy and lets `--delete` remove the stale guest one.
+#[cfg(target_os = "macos")]
+const RSYNC_HIDDEN_EXTERNAL: &str = ".agents/external";
 
 /// Escape rsync filter-pattern metacharacters (`\`, `*`, `?`, `[`, `]`) in a
 /// path so the path matches literally when embedded in an anchored
@@ -1663,18 +1673,18 @@ fn contains_git_gitfile(dir: &Path) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Return true when the static rsync excludes (`RSYNC_BASE_EXCLUDES`) already
-/// keep the directory at `rel` (relative to the transfer root) — or ANY of its
+/// Return true when the static rsync rules (`RSYNC_BASE_EXCLUDES` and
+/// `RSYNC_HIDDEN_EXTERNAL`) already keep the directory at `rel` (relative to the transfer root) — or ANY of its
 /// non-empty ancestors — out of the mirror, so the foreign-worktree walk prunes
 /// it and everything beneath it without scanning.
 ///
-/// The skip set mirrors ALL entries of `RSYNC_BASE_EXCLUDES` and must stay in
-/// sync with that list. rsync matches any pattern that does not START with `/`
+/// The skip set mirrors ALL entries of both constants and must stay in sync
+/// with them. rsync matches any pattern that does not START with `/`
 /// against the end of the pathname, so the slash-less names (`.mars`, `target`,
 /// `.env`, ...) exclude a directory basename at ANY depth, the case-insensitive
 /// `.[gG][iI][tT]` pattern excludes Git metadata at any depth, and the
-/// interior-slash names (`.agents/temp`, `.agents/storage`) exclude any
-/// trailing component sequence at any depth. An excluded directory's whole
+/// interior-slash names (`.agents/temp`, `.agents/storage`,
+/// `.agents/external`) exclude any trailing component sequence at any depth. An excluded directory's whole
 /// subtree is never synced either, so every non-empty ancestor of `rel` is
 /// checked: descendants of an excluded directory (such as `target/private/`
 /// or `.env.local/`) are pruned before any `symlink_metadata` or `read_dir`
@@ -1688,6 +1698,7 @@ fn statically_excluded_dir(rel: &Path) -> bool {
         }
         if ancestor.ends_with(Path::new(".agents/temp"))
             || ancestor.ends_with(Path::new(".agents/storage"))
+            || ancestor.ends_with(Path::new(RSYNC_HIDDEN_EXTERNAL))
         {
             return true;
         }
@@ -2065,10 +2076,45 @@ fn gitignored_rsync_excludes(host_repo: &Path, max_bytes: u64) -> anyhow::Result
     Ok(patterns)
 }
 
-/// Assemble the full rsync exclude argument list for one working-tree sync:
-/// the base excludes (case-insensitive `.git` and friends), oversized untracked
-/// gitignored paths, and one anchored exclude per registered nested worktree
-/// root.
+/// Anchored rsync patterns for every Git-tracked `.agents/external/<entry>`. The
+/// guest checkout owns those, so the sync must not delete them and leave the guest
+/// primary dirty.
+#[cfg(target_os = "macos")]
+fn tracked_external_rsync_patterns(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(host_repo)
+        .args(["--no-optional-locks", "ls-files", "-z", "--"])
+        .arg(format!(":(glob)**/{RSYNC_HIDDEN_EXTERNAL}/**"))
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "failed to list tracked {RSYNC_HIDDEN_EXTERNAL} paths in {}: {}",
+            host_repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut patterns = std::collections::BTreeSet::new();
+    for raw in output.stdout.split(|byte| *byte == 0) {
+        let entry = Path::new(OsStr::from_bytes(raw)).ancestors().find(|path| {
+            path.parent()
+                .is_some_and(|parent| parent.ends_with(RSYNC_HIDDEN_EXTERNAL))
+        });
+        if let Some(entry) = entry {
+            let mut anchored = b"/".to_vec();
+            anchored.extend_from_slice(escape_rsync_glob_pattern(entry.as_os_str()).as_bytes());
+            patterns.insert(OsString::from_vec(anchored));
+        }
+    }
+    Ok(patterns.into_iter().collect())
+}
+
+/// Assemble the full rsync filter argument list for one working-tree sync:
+/// the base excludes (case-insensitive `.git` and friends), the hidden
+/// `.agents/external` links, oversized untracked gitignored paths, and one
+/// anchored exclude per registered nested worktree root.
 #[cfg(target_os = "macos")]
 fn rsync_exclude_args(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
     let mut seen = std::collections::BTreeSet::<OsString>::new();
@@ -2078,6 +2124,14 @@ fn rsync_exclude_args(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
         if seen.insert(pat.clone()) {
             args.push(OsString::from(format!("--exclude={pattern}")));
         }
+    }
+    args.push(OsString::from(format!(
+        "--filter=H {RSYNC_HIDDEN_EXTERNAL}"
+    )));
+    for pattern in tracked_external_rsync_patterns(host_repo)? {
+        let mut arg = OsString::from("--filter=P ");
+        arg.push(&pattern);
+        args.push(arg);
     }
     for pattern in nested_worktree_rsync_excludes(host_repo)? {
         if seen.insert(pattern.clone()) {
@@ -4652,6 +4706,10 @@ mod tests {
             ".agents/temp/sub/nested",
             ".agents/storage",
             ".agents/storage/sub",
+            ".agents/external",
+            ".agents/external/pkg",
+            "projects/a/b/.agents/external",
+            "projects/a/b/.agents/external/pkg",
             "a/b/target/c",
             "x/.env.local/y",
             "sub/.GIT/objects",
@@ -4673,6 +4731,8 @@ mod tests {
             "git",
             ".agents",
             ".agents/other",
+            "external",
+            "sub/external/pkg",
             "sub/dir",
         ] {
             assert!(
@@ -4680,6 +4740,73 @@ mod tests {
                 "{rel} must NOT be statically excluded"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_drops_stale_external_links_at_every_depth_but_keeps_tracked_ones() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let dst = temp.path().join("dst");
+        let nested = "projects/a/b/.agents/external/pkg";
+        let root = ".agents/external/pkg";
+        let tracked = "projects/t [1]/.agents/external/pkg";
+        let link = |base: &Path, rel: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            std::os::unix::fs::symlink("../../missing/pkg", path).expect("symlink");
+        };
+        std::fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("tracked.txt"), "keep\n").expect("write tracked file");
+        link(&repo, tracked);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        link(&repo, root);
+        link(&repo, nested);
+        std::fs::write(repo.join("projects/a/b/note.txt"), "keep\n").expect("write note");
+
+        // A guest mirror left by a sync that predates the rule, plus guest-owned
+        // state that `--delete` must keep.
+        for rel in [root, nested, tracked] {
+            link(&dst, rel);
+        }
+        for guest_owned in [".git", ".mars", ".agents/storage"] {
+            std::fs::create_dir_all(dst.join(guest_owned)).expect("create guest dir");
+            std::fs::write(dst.join(guest_owned).join("state"), "guest\n").expect("guest state");
+        }
+
+        let sync = |dst: &Path| {
+            let status = std::process::Command::new("rsync")
+                .args(["-a", "--delete", "--chmod=go-w"])
+                .args(rsync_exclude_args(&repo).expect("exclude args"))
+                .arg("--")
+                .arg(rsync_source_arg(&repo))
+                .arg(dst)
+                .status()
+                .expect("spawn rsync");
+            assert!(status.success(), "rsync failed");
+        };
+        let present = |base: &Path, rel: &str| base.join(rel).symlink_metadata().is_ok();
+
+        sync(&dst);
+        for rel in [root, nested] {
+            assert!(!present(&dst, rel), "stale {rel} must be deleted");
+        }
+        assert!(present(&dst, tracked), "checkout-owned link must survive");
+        for guest_owned in [".git", ".mars", ".agents/storage"] {
+            assert!(dst.join(guest_owned).join("state").is_file());
+        }
+        assert!(dst.join("projects/a/b/note.txt").is_file());
+
+        // rsync itself never transfers any of them into a fresh mirror.
+        let fresh = temp.path().join("fresh");
+        std::fs::create_dir_all(&fresh).expect("create fresh dst");
+        sync(&fresh);
+        for rel in [root, nested, tracked] {
+            assert!(!present(&fresh, rel), "{rel} must not be synced");
+        }
+        assert!(fresh.join("tracked.txt").is_file());
     }
 
     #[cfg(target_os = "macos")]
@@ -4744,6 +4871,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn gitignored_rsync_excludes_skips_oversized_paths_and_keeps_small_ones() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -4753,8 +4881,11 @@ mod tests {
         run_git(&repo, &["config", "user.name", "Test"]);
         run_git(&repo, &["config", "user.email", "test@example.com"]);
 
-        std::fs::write(repo.join(".gitignore"), "artifacts/\nsmall_ign/\n*.local.log\n")
-            .expect("gitignore");
+        std::fs::write(
+            repo.join(".gitignore"),
+            "artifacts/\nsmall_ign/\n*.local.log\n",
+        )
+        .expect("gitignore");
         std::fs::write(repo.join("tracked.txt"), "ok\n").expect("tracked");
         std::fs::create_dir_all(repo.join("artifacts")).expect("artifacts dir");
         std::fs::write(repo.join("artifacts/big.sqlite"), vec![0u8; 4096]).expect("big sqlite");
