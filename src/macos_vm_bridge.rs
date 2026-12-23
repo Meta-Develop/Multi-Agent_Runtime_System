@@ -1562,6 +1562,7 @@ const RSYNC_BASE_EXCLUDES: &[&str] = &[
     ".venv",
     ".agents/temp",
     ".agents/storage",
+    ".agents/external",
     ".env",
     ".env.*",
 ];
