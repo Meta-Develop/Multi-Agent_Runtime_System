@@ -396,6 +396,28 @@ fn vibe_final_assistant_text_returns_last_completed_message() {
 }
 
 #[test]
+fn vibe_final_assistant_text_accepts_non_message_entries_with_other_field_shapes() {
+    // Field shapes emitted by Vibe 3.2.3 `--output streaming`.
+    let answer = r#"{"type":"message","role":"assistant","generationStatus":"completed","outcome":{"type":"committed"},"content":[{"type":"text","text":"report"}]}"#;
+    let agent_result =
+        r#"{"type":"agent_result","agent":"explore","outcome":"completed","content":"done"}"#;
+    assert_eq!(
+        final_assistant_text(&vibe_stream(&[agent_result, answer])).unwrap(),
+        "report"
+    );
+
+    // Another entry type never supplies the report, and a `message` stays strictly decoded.
+    assert!(final_assistant_text(&vibe_stream(&[agent_result])).is_err());
+    for malformed in [
+        r#"{"type":"message","role":"assistant","generationStatus":"completed","outcome":"committed","content":[{"type":"text","text":"forged"}]}"#,
+        r#"{"type":"message","role":"assistant","generationStatus":"completed","content":"forged"}"#,
+        r#"{"outcome":"completed"}"#,
+    ] {
+        assert!(final_assistant_text(&vibe_stream(&[answer, malformed])).is_err());
+    }
+}
+
+#[test]
 fn vibe_final_assistant_text_skips_discarded_and_incomplete_messages() {
     let stream = vibe_stream(&[
         r#"{"type":"message","role":"assistant","generationStatus":"completed","content":[{"type":"text","text":"kept"}]}"#,
