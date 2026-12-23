@@ -11967,9 +11967,6 @@ fn run_external_agent_runtime_inner(
             let preparation_failure =
                 target_process_environment_failure(&error, target_spec.invocation);
             if let Some((category, requirement)) = preparation_failure {
-                if process_run_error_definitely_before_process_start(&error) {
-                    report.stdout.target_launch_attempted = false;
-                }
                 record_environment_failure(
                     &mut report,
                     category,
@@ -15366,6 +15363,12 @@ fn retain_pre_release_refusal_evidence(
         report.timed_out = matches!(error, ProcessRunError::SetupTimeout { .. });
         report.stdout.target_launch_attempted = !definitely_before_start;
     }
+    // The caller marks the launch before entering the runner. A refusal that proves no
+    // target started has no process tree to attest, whether or not it is also an
+    // environment failure; leaving the mark set would strand the invocation scratches.
+    if process_run_error_definitely_before_process_start(error) {
+        report.stdout.target_launch_attempted = false;
+    }
 }
 
 fn retain_environment_preflight_process_evidence(
@@ -16278,6 +16281,119 @@ mod preflight_quiescence_regression {
             assert!(report.timed_out);
             assert_eq!(report.stdout.target_launch_attempted, !quiescent);
             assert_eq!(report.scratch_quiescence_verified(), quiescent);
+        }
+    }
+
+    #[test]
+    fn runner_errors_release_scratch_only_when_no_target_started() {
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            ".",
+            "prompt",
+            "log",
+            "output",
+            Duration::from_secs(1),
+        );
+        let label = || "external agent".to_string();
+        let program = || "agy".to_string();
+        let source = || std::io::Error::other("injected runner failure");
+        let unverified = || {
+            Box::new(crate::process_runner::ProcessFailureEvidence {
+                stdout: Default::default(),
+                stderr: Default::default(),
+                process_tree: ProcessTreeEvidence::Unverified(
+                    ContainmentBackend::SystemdUserService,
+                ),
+                side_effects: SideEffectConfinementEvidence::Unverified(
+                    SideEffectConfinementProfileKind::ExternalCodex,
+                ),
+                process_error: None,
+                stdin_error: None,
+            })
+        };
+        let cases = [
+            (
+                ProcessRunError::Spawn {
+                    label: label(),
+                    command: program(),
+                    current_dir: PathBuf::from("."),
+                    source: source(),
+                },
+                true,
+            ),
+            (
+                ProcessRunError::StdinTooLarge {
+                    label: label(),
+                    limit: 0,
+                    actual: 1,
+                },
+                true,
+            ),
+            (
+                ProcessRunError::Cancelled {
+                    label: label(),
+                    command: program(),
+                    phase: "initial setup",
+                    evidence: None,
+                },
+                true,
+            ),
+            (
+                ProcessRunError::ContainmentUnavailable {
+                    label: label(),
+                    command: program(),
+                    source: source(),
+                },
+                true,
+            ),
+            // Every case below may have left a live target behind.
+            (
+                ProcessRunError::Cancelled {
+                    label: label(),
+                    command: program(),
+                    phase: "target runtime",
+                    evidence: Some(unverified()),
+                },
+                false,
+            ),
+            (
+                ProcessRunError::Wait {
+                    label: label(),
+                    command: program(),
+                    evidence: unverified(),
+                    source: source(),
+                },
+                false,
+            ),
+            (
+                ProcessRunError::ProcessOwnership {
+                    label: label(),
+                    command: program(),
+                    source: source(),
+                },
+                false,
+            ),
+            (
+                ProcessRunError::IoSetup {
+                    label: label(),
+                    command: program(),
+                    source: source(),
+                },
+                false,
+            ),
+        ];
+        for (error, quiescent) in cases {
+            let mut report = explicit_custom_policy_refusal(&command);
+            report.process_tree = None;
+            report.side_effects = None;
+            report.stdout.target_launch_attempted = true;
+            retain_pre_release_refusal_evidence(
+                &mut report,
+                &error,
+                SideEffectConfinementProfileKind::ExternalCodex,
+            );
+            assert_eq!(report.scratch_quiescence_verified(), quiescent, "{error:?}");
+            assert_eq!(report.stdout.target_launch_attempted, !quiescent);
         }
     }
 
