@@ -1725,9 +1725,29 @@ fn statically_excluded_dir(rel: &Path) -> bool {
     false
 }
 
+/// Anchor a repository-relative path at the rsync transfer root, escaped so it
+/// matches literally.
+#[cfg(target_os = "macos")]
+fn anchored_rsync_pattern(rel: &Path) -> OsString {
+    let mut pattern = OsString::from("/");
+    pattern.push(escape_rsync_glob_pattern(rel.as_os_str()));
+    pattern
+}
+
+/// Untracked and ignored content that needs its own rsync rule.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct UntrackedScan {
+    /// Anchored exclude patterns of foreign linked worktrees.
+    foreign_worktrees: Vec<OsString>,
+    /// Repository-relative paths of every symlink outside excluded trees.
+    symlinks: Vec<PathBuf>,
+}
+
 /// Discover untracked or ignored directories strictly inside `host_repo` that
 /// are linked Git worktrees of a DIFFERENT repository (`.git` gitfile) and
-/// return anchored rsync exclude patterns for them.
+/// return anchored rsync exclude patterns for them, together with every
+/// untracked or ignored symlink met on the way.
 ///
 /// `git worktree list` only reports worktrees registered to the same
 /// repository, so a foreign linked worktree placed inside `host_repo` (as an
@@ -1754,10 +1774,7 @@ fn statically_excluded_dir(rel: &Path) -> bool {
 /// them) are pruned before any filesystem access, so even an unreadable
 /// excluded directory never aborts the sync.
 #[cfg(target_os = "macos")]
-fn foreign_gitfile_worktree_excludes(
-    host_repo: &Path,
-    canonical_host: &Path,
-) -> anyhow::Result<Vec<OsString>> {
+fn scan_untracked_tree(host_repo: &Path, canonical_host: &Path) -> anyhow::Result<UntrackedScan> {
     use std::os::unix::ffi::OsStrExt;
     let output = host_git_command(host_repo)
         .args([
@@ -1775,19 +1792,18 @@ fn foreign_gitfile_worktree_excludes(
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let mut patterns: Vec<OsString> = Vec::new();
+    let mut scan = UntrackedScan::default();
     for record in output.stdout.split(|&byte| byte == b'\0') {
-        // Porcelain v1 entries are `<XY> <path>`; only untracked (`??`) and
-        // ignored (`!!`) directories (trailing `/`) can be foreign checkouts.
+        // Porcelain v1 entries are `<XY> <path>`. Only untracked (`??`) and
+        // ignored (`!!`) entries matter here; the guest checkout owns the rest.
         let Some(path_bytes) = record
             .strip_prefix(b"?? ")
             .or_else(|| record.strip_prefix(b"!! "))
         else {
             continue;
         };
-        let Some(rel_bytes) = path_bytes.strip_suffix(b"/") else {
-            continue;
-        };
+        // Only directories carry a trailing `/`.
+        let rel_bytes = path_bytes.strip_suffix(b"/").unwrap_or(path_bytes);
         if rel_bytes.is_empty() {
             continue;
         }
@@ -1804,11 +1820,15 @@ fn foreign_gitfile_worktree_excludes(
         // I/O error aborts the sync fail-closed.
         match std::fs::symlink_metadata(&candidate) {
             Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                scan.symlinks.push(rel.to_path_buf());
+                continue;
+            }
             Ok(_) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 return Err(anyhow::anyhow!(
-                    "failed to stat untracked directory {}: {err}",
+                    "failed to stat untracked path {}: {err}",
                     candidate.display()
                 ))
             }
@@ -1848,10 +1868,9 @@ fn foreign_gitfile_worktree_excludes(
             // worktree and do NOT descend into it, so ordinary sibling files
             // in the same parent keep syncing.
             if contains_git_gitfile(&dir)? {
-                let mut pattern = OsString::from("/");
-                pattern.push(escape_rsync_glob_pattern(relative.as_os_str()));
-                if !patterns.contains(&pattern) {
-                    patterns.push(pattern);
+                let pattern = anchored_rsync_pattern(&relative);
+                if !scan.foreign_worktrees.contains(&pattern) {
+                    scan.foreign_worktrees.push(pattern);
                 }
                 continue;
             }
@@ -1877,7 +1896,7 @@ fn foreign_gitfile_worktree_excludes(
                         dir.display()
                     )
                 })?;
-                if !file_type.is_dir() {
+                if !file_type.is_dir() && !file_type.is_symlink() {
                     continue;
                 }
                 let child_rel = relative.join(entry.file_name());
@@ -1886,11 +1905,15 @@ fn foreign_gitfile_worktree_excludes(
                 if statically_excluded_dir(&child_rel) {
                     continue;
                 }
+                if file_type.is_symlink() {
+                    scan.symlinks.push(child_rel);
+                    continue;
+                }
                 stack.push(child_rel);
             }
         }
     }
-    Ok(patterns)
+    Ok(scan)
 }
 
 /// Discover registered linked-worktree roots strictly inside `host_repo` and
@@ -1906,18 +1929,16 @@ fn foreign_gitfile_worktree_excludes(
 /// other I/O error aborts the sync fail-closed. Unregistered nested checkouts —
 /// linked worktrees of a different repository placed inside this working tree
 /// as untracked or ignored directories — are discovered additionally via
-/// `foreign_gitfile_worktree_excludes`. Returned patterns have rsync glob
+/// `scan_untracked_tree`, whose result is passed in. Returned patterns have rsync glob
 /// metacharacters escaped so bracketed or wildcard-containing directory names
 /// are excluded literally.
 #[cfg(target_os = "macos")]
-fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
+fn nested_worktree_rsync_excludes(
+    host_repo: &Path,
+    canonical_host: &Path,
+    foreign_worktrees: &[OsString],
+) -> anyhow::Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStrExt;
-    let canonical_host = std::fs::canonicalize(host_repo).map_err(|err| {
-        anyhow::anyhow!(
-            "failed to canonicalize host repository {}: {err}",
-            host_repo.display()
-        )
-    })?;
     let output = host_git_command(host_repo)
         .args(["worktree", "list", "--porcelain", "-z"])
         .output()?;
@@ -1956,14 +1977,13 @@ fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsStri
         })?;
         // Only roots strictly inside this checkout need excluding; the checkout
         // itself and worktrees outside it are left alone.
-        if canonical == canonical_host || !canonical.starts_with(&canonical_host) {
+        if canonical == canonical_host || !canonical.starts_with(canonical_host) {
             continue;
         }
-        let Ok(relative) = canonical.strip_prefix(&canonical_host) else {
+        let Ok(relative) = canonical.strip_prefix(canonical_host) else {
             continue;
         };
-        let mut pattern = OsString::from("/");
-        pattern.push(escape_rsync_glob_pattern(relative.as_os_str()));
+        let pattern = anchored_rsync_pattern(relative);
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
         }
@@ -1971,9 +1991,9 @@ fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsStri
     // Also exclude unregistered nested checkouts: linked worktrees of a
     // DIFFERENT repository placed inside this working tree as untracked or
     // ignored directories, which `git worktree list` never reports.
-    for pattern in foreign_gitfile_worktree_excludes(host_repo, &canonical_host)? {
-        if !patterns.contains(&pattern) {
-            patterns.push(pattern);
+    for pattern in foreign_worktrees {
+        if !patterns.contains(pattern) {
+            patterns.push(pattern.clone());
         }
     }
     patterns.sort();
@@ -1987,27 +2007,32 @@ fn nested_worktree_rsync_excludes(host_repo: &Path) -> anyhow::Result<Vec<OsStri
 #[cfg(target_os = "macos")]
 const MAX_SYNCED_GITIGNORED_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Whether the content rsync would transfer from `rel` exceeds `limit` bytes.
+///
+/// Statically excluded subtrees are never transferred, so they do not count: a
+/// small ignored directory is not dropped because of the `node_modules` inside
+/// it. Symlinks are never followed and count as empty. An unreadable entry does
+/// not count either; rsync itself reports it and fails the sync.
 #[cfg(target_os = "macos")]
-fn path_exceeds_size_limit(path: &Path, limit: u64) -> bool {
-    let mut stack = vec![path.to_path_buf()];
+fn path_exceeds_size_limit(host_repo: &Path, rel: &Path, limit: u64) -> bool {
+    let mut stack = vec![rel.to_path_buf()];
     let mut total: u64 = 0;
-    while let Some(cur) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+    while let Some(rel) = stack.pop() {
+        if statically_excluded_dir(&rel) {
             continue;
         }
+        let path = host_repo.join(&rel);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.is_file() {
             total = total.saturating_add(meta.len());
             if total > limit {
                 return true;
             }
         } else if meta.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&cur) {
-                for entry in entries.flatten() {
-                    stack.push(entry.path());
-                }
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                stack.extend(entries.flatten().map(|entry| rel.join(entry.file_name())));
             }
         }
     }
@@ -2025,11 +2050,9 @@ fn path_exceeds_size_limit(path: &Path, limit: u64) -> bool {
 /// entries.
 #[cfg(target_os = "macos")]
 fn gitignored_rsync_excludes(host_repo: &Path, max_bytes: u64) -> anyhow::Result<Vec<OsString>> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::ffi::OsStrExt;
 
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(host_repo)
+    let output = host_git_command(host_repo)
         .args([
             "--no-optional-locks",
             "-c",
@@ -2062,14 +2085,10 @@ fn gitignored_rsync_excludes(host_repo: &Path, max_bytes: u64) -> anyhow::Result
         if statically_excluded_dir(rel) {
             continue;
         }
-        if !path_exceeds_size_limit(&host_repo.join(rel), max_bytes) {
+        if !path_exceeds_size_limit(host_repo, rel, max_bytes) {
             continue;
         }
-        let escaped = escape_rsync_glob_pattern(rel.as_os_str());
-        let mut anchored = Vec::with_capacity(escaped.as_bytes().len() + 1);
-        anchored.push(b'/');
-        anchored.extend_from_slice(escaped.as_bytes());
-        patterns.push(OsString::from_vec(anchored));
+        patterns.push(anchored_rsync_pattern(rel));
     }
     patterns.sort();
     patterns.dedup();
@@ -2081,11 +2100,9 @@ fn gitignored_rsync_excludes(host_repo: &Path, max_bytes: u64) -> anyhow::Result
 /// primary dirty.
 #[cfg(target_os = "macos")]
 fn tracked_external_rsync_patterns(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::ffi::OsStrExt;
 
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(host_repo)
+    let output = host_git_command(host_repo)
         .args(["--no-optional-locks", "ls-files", "-z", "--"])
         .arg(format!(":(glob)**/{RSYNC_HIDDEN_EXTERNAL}/**"))
         .output()?;
@@ -2103,48 +2120,148 @@ fn tracked_external_rsync_patterns(host_repo: &Path) -> anyhow::Result<Vec<OsStr
                 .is_some_and(|parent| parent.ends_with(RSYNC_HIDDEN_EXTERNAL))
         });
         if let Some(entry) = entry {
-            let mut anchored = b"/".to_vec();
-            anchored.extend_from_slice(escape_rsync_glob_pattern(entry.as_os_str()).as_bytes());
-            patterns.insert(OsString::from_vec(anchored));
+            patterns.insert(anchored_rsync_pattern(entry));
         }
     }
     Ok(patterns.into_iter().collect())
 }
 
-/// Assemble the full rsync filter argument list for one working-tree sync:
-/// the base excludes (case-insensitive `.git` and friends), the hidden
-/// `.agents/external` links, oversized untracked gitignored paths, and one
-/// anchored exclude per registered nested worktree root.
+/// Bound on symlink expansions while resolving one link, matching the kernel's.
+#[cfg(target_os = "macos")]
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
+
+/// Whether the symlink at `link` (repository-relative) leads somewhere the guest
+/// mirror cannot provide: an absolute host path, a path outside the repository,
+/// an excluded path, or a symlink loop.
+///
+/// The target is resolved one component at a time with `lstat` and `readlink`,
+/// so nothing outside the repository is ever inspected. A link that merely
+/// dangles inside the repository is mirrored unchanged, exactly as on the host.
+#[cfg(target_os = "macos")]
+fn symlink_leaves_mirror(
+    host_repo: &Path,
+    link: &Path,
+    excluded: &std::collections::BTreeSet<OsString>,
+) -> anyhow::Result<bool> {
+    use std::path::Component;
+
+    let mut resolved = PathBuf::new();
+    let mut pending: Vec<OsString> = link
+        .iter()
+        .rev()
+        .map(std::ffi::OsStr::to_os_string)
+        .collect();
+    let mut expansions = 0;
+    while let Some(component) = pending.pop() {
+        match Path::new(&component).components().next() {
+            Some(Component::Normal(name)) => resolved.push(name),
+            Some(Component::ParentDir) => {
+                if !resolved.pop() {
+                    return Ok(true);
+                }
+                continue;
+            }
+            Some(Component::RootDir | Component::Prefix(_)) => return Ok(true),
+            Some(Component::CurDir) | None => continue,
+        }
+        if statically_excluded_dir(&resolved)
+            || excluded.contains(&anchored_rsync_pattern(&resolved))
+        {
+            return Ok(true);
+        }
+        let path = host_repo.join(&resolved);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                // Nothing exists here, but the remaining components may still
+                // name an excluded path or climb out of the repository.
+                continue;
+            }
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "failed to inspect symlink target {}: {err}",
+                    path.display()
+                ))
+            }
+        };
+        if !metadata.file_type().is_symlink() {
+            continue;
+        }
+        expansions += 1;
+        if expansions > MAX_SYMLINK_EXPANSIONS {
+            return Ok(true);
+        }
+        let target = std::fs::read_link(&path)
+            .map_err(|err| anyhow::anyhow!("failed to read symlink {}: {err}", path.display()))?;
+        resolved.pop();
+        pending.extend(
+            target
+                .components()
+                .rev()
+                .map(|component| component.as_os_str().to_os_string()),
+        );
+    }
+    Ok(false)
+}
+
+/// Assemble the full rsync filter argument list for one working-tree sync. This
+/// is the only place that decides what the guest mirror receives:
+///
+/// - excludes (host copy skipped, guest copy protected from `--delete`): the
+///   base patterns, nested worktree roots and oversized gitignored paths;
+/// - hide rules (host copy skipped, stale guest copy deleted): `.agents/external`
+///   and every untracked symlink whose target the guest cannot provide.
+///
+/// Tracked paths are never hidden by the symlink rule, because the guest checkout
+/// materializes them and deleting one would leave the guest primary dirty.
 #[cfg(target_os = "macos")]
 fn rsync_exclude_args(host_repo: &Path) -> anyhow::Result<Vec<OsString>> {
-    let mut seen = std::collections::BTreeSet::<OsString>::new();
-    let mut args: Vec<OsString> = Vec::new();
-    for pattern in RSYNC_BASE_EXCLUDES {
-        let pat = OsString::from(*pattern);
-        if seen.insert(pat.clone()) {
-            args.push(OsString::from(format!("--exclude={pattern}")));
-        }
+    fn rule(prefix: &str, pattern: &OsStr) -> OsString {
+        let mut arg = OsString::from(prefix);
+        arg.push(pattern);
+        arg
     }
-    args.push(OsString::from(format!(
-        "--filter=H {RSYNC_HIDDEN_EXTERNAL}"
-    )));
+
+    let canonical_host = std::fs::canonicalize(host_repo).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to canonicalize host repository {}: {err}",
+            host_repo.display()
+        )
+    })?;
+    let untracked = scan_untracked_tree(host_repo, &canonical_host)?;
+    let mut args: Vec<OsString> = RSYNC_BASE_EXCLUDES
+        .iter()
+        .map(|pattern| rule("--exclude=", OsStr::new(pattern)))
+        .collect();
+    args.push(rule("--filter=H ", OsStr::new(RSYNC_HIDDEN_EXTERNAL)));
     for pattern in tracked_external_rsync_patterns(host_repo)? {
-        let mut arg = OsString::from("--filter=P ");
-        arg.push(&pattern);
-        args.push(arg);
+        args.push(rule("--filter=P ", &pattern));
     }
-    for pattern in nested_worktree_rsync_excludes(host_repo)? {
-        if seen.insert(pattern.clone()) {
-            let mut arg = OsString::from("--exclude=");
-            arg.push(&pattern);
-            args.push(arg);
+    let mut excluded = std::collections::BTreeSet::<OsString>::new();
+    let nested =
+        nested_worktree_rsync_excludes(host_repo, &canonical_host, &untracked.foreign_worktrees)?;
+    let oversized = gitignored_rsync_excludes(host_repo, MAX_SYNCED_GITIGNORED_BYTES)?;
+    for pattern in nested.into_iter().chain(oversized) {
+        if !excluded.contains(&pattern) {
+            args.push(rule("--exclude=", &pattern));
+            excluded.insert(pattern);
         }
     }
-    for pattern in gitignored_rsync_excludes(host_repo, MAX_SYNCED_GITIGNORED_BYTES)? {
-        if seen.insert(pattern.clone()) {
-            let mut arg = OsString::from("--exclude=");
-            arg.push(&pattern);
-            args.push(arg);
+    for link in &untracked.symlinks {
+        // Everything beneath an excluded path is already skipped.
+        if link
+            .ancestors()
+            .any(|ancestor| excluded.contains(&anchored_rsync_pattern(ancestor)))
+        {
+            continue;
+        }
+        if symlink_leaves_mirror(&canonical_host, link, &excluded)? {
+            args.push(rule("--filter=H ", &anchored_rsync_pattern(link)));
         }
     }
     Ok(args)
@@ -4220,6 +4337,14 @@ mod tests {
         );
     }
 
+    /// Nested-worktree patterns exactly as the production filter builder gets them.
+    #[cfg(target_os = "macos")]
+    fn nested_excludes(repo: &Path) -> anyhow::Result<Vec<OsString>> {
+        let canonical = std::fs::canonicalize(repo)?;
+        let untracked = scan_untracked_tree(repo, &canonical)?;
+        nested_worktree_rsync_excludes(repo, &canonical, &untracked.foreign_worktrees)
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn nested_worktree_rsync_excludes_discovers_only_strictly_inner_worktrees() {
@@ -4230,9 +4355,7 @@ mod tests {
         run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "A"]);
 
         // No registered worktrees: no excludes.
-        assert!(nested_worktree_rsync_excludes(&repo)
-            .expect("excludes")
-            .is_empty());
+        assert!(nested_excludes(&repo).expect("excludes").is_empty());
 
         // A linked worktree OUTSIDE the repo must not be excluded.
         let outside = temp.path().join("outside-wt");
@@ -4248,9 +4371,7 @@ mod tests {
             ],
         );
         assert!(
-            nested_worktree_rsync_excludes(&repo)
-                .expect("excludes")
-                .is_empty(),
+            nested_excludes(&repo).expect("excludes").is_empty(),
             "worktrees outside the repo must not be excluded"
         );
 
@@ -4269,12 +4390,12 @@ mod tests {
                 inner.to_str().expect("utf8 path"),
             ],
         );
-        let excludes = nested_worktree_rsync_excludes(&repo).expect("excludes");
+        let excludes = nested_excludes(&repo).expect("excludes");
         assert_eq!(excludes, vec![OsString::from("/nested/inner-wt")]);
 
         // When the host repo is itself a linked worktree, neither its own root
         // nor the main checkout nor sibling worktrees are excluded.
-        let outer_excludes = nested_worktree_rsync_excludes(&outside).expect("excludes");
+        let outer_excludes = nested_excludes(&outside).expect("excludes");
         assert!(
             outer_excludes.is_empty(),
             "linked worktree root must not exclude itself or siblings: {outer_excludes:?}"
@@ -4414,7 +4535,7 @@ mod tests {
         std::fs::write(ignored_parent.join("sibling.txt"), "sibling\n")
             .expect("write sibling file");
 
-        let excludes = nested_worktree_rsync_excludes(&repo_a).expect("excludes");
+        let excludes = nested_excludes(&repo_a).expect("excludes");
         assert_eq!(
             excludes,
             vec![
@@ -4811,7 +4932,152 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn foreign_gitfile_worktree_excludes_prunes_unreadable_excluded_directories() {
+    fn rsync_hides_untracked_links_the_guest_cannot_resolve_in_any_layout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        let dst = temp.path().join("dst");
+        let link = |base: &Path, target: &str, rel: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            std::os::unix::fs::symlink(target, path).expect("symlink");
+        };
+        std::fs::create_dir_all(repo.join("docs")).expect("create repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), "cache/\n").expect("write gitignore");
+        std::fs::write(repo.join("docs/real.md"), "real\n").expect("write real file");
+        let tracked = [
+            ("/host-only/tracked", "links/tracked-absolute"),
+            ("../../outside", "links/tracked-escape"),
+            ("../.agents/storage/x", "links/tracked-excluded"),
+        ];
+        for (target, rel) in tracked {
+            link(&repo, target, rel);
+        }
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let absolute_inside = repo.join("docs/real.md");
+        let hidden = [
+            ("/host-only/tool", "absolute"),
+            (
+                absolute_inside.to_str().expect("utf8 path"),
+                "absolute-inside",
+            ),
+            ("../../../elsewhere/pkg", "vendor/a [1]/escape"),
+            ("../target/debug/app", "bin/app"),
+            ("../node_modules/pkg", "deep/pkg"),
+            (".env.local", "settings"),
+            ("links/tracked-absolute", "through-tracked"),
+            ("absolute", "through-untracked"),
+            ("loop-b", "loop-a"),
+            ("loop-a", "loop-b"),
+            ("/host-only/cache", "cache/ignored-absolute"),
+        ];
+        let kept = [
+            ("docs/real.md", "to-file"),
+            ("../docs", "vendor/to-dir"),
+            ("docs/not-yet-written.md", "dangling-inside"),
+            ("0123abcd", "cache/value"),
+        ];
+        for (target, rel) in hidden.iter().chain(&kept) {
+            link(&repo, target, rel);
+        }
+        // A mirror left by an earlier sync: everything is already there.
+        for (target, rel) in hidden.iter().chain(&kept).chain(&tracked) {
+            link(&dst, target, rel);
+        }
+
+        let args = rsync_exclude_args(&repo).expect("exclude args");
+        let status = std::process::Command::new("rsync")
+            .args(["-a", "--delete", "--chmod=go-w"])
+            .args(&args)
+            .arg("--")
+            .arg(rsync_source_arg(&repo))
+            .arg(&dst)
+            .status()
+            .expect("spawn rsync");
+        assert!(status.success(), "rsync failed");
+
+        for (_, rel) in hidden {
+            assert!(
+                dst.join(rel).symlink_metadata().is_err(),
+                "stale {rel} must be deleted: {args:?}"
+            );
+        }
+        for (target, rel) in kept.iter().chain(&tracked) {
+            assert_eq!(
+                std::fs::read_link(dst.join(rel)).expect("link must survive"),
+                Path::new(target),
+                "{rel}"
+            );
+        }
+        assert!(dst.join("docs/real.md").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rsync_filter_rules_and_static_prune_agree_on_every_base_pattern() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let args = rsync_exclude_args(&repo).expect("exclude args");
+        for pattern in RSYNC_BASE_EXCLUDES {
+            assert!(
+                args.contains(&OsString::from(format!("--exclude={pattern}"))),
+                "{pattern} missing from {args:?}"
+            );
+            let sample = pattern
+                .replace("[gG][iI][tT]", "git")
+                .replace('*', "sample");
+            assert!(statically_excluded_dir(Path::new(&sample)), "{sample}");
+            assert!(
+                statically_excluded_dir(&Path::new("nested").join(&sample)),
+                "nested {sample}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gitignored_size_limit_edge_cases_never_drop_tracked_or_small_content() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        for dir in ["mixed", "small/node_modules", "split", "links"] {
+            std::fs::create_dir_all(repo.join(dir)).expect("create dir");
+        }
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join(".gitignore"),
+            "mixed/*\nsmall/\nsplit/\nlinks/\nexact.bin\nover.bin\n",
+        )
+        .expect("write gitignore");
+        let write = |rel: &str, len: usize| {
+            std::fs::write(repo.join(rel), vec![0u8; len]).expect("write file");
+        };
+        write("mixed/tracked.bin", 4096);
+        run_git(&repo, &["add", "-f", ".gitignore", "mixed/tracked.bin"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        write("mixed/ignored.bin", 4096);
+        write("plain-untracked.bin", 4096);
+        write("small/edit.txt", 8);
+        write("small/node_modules/huge.bin", 4096);
+        write("split/a.bin", 600);
+        write("split/b.bin", 600);
+        write("exact.bin", 1024);
+        write("over.bin", 1025);
+        std::os::unix::fs::symlink("../over.bin", repo.join("links/big")).expect("symlink");
+
+        let excludes = gitignored_rsync_excludes(&repo, 1024).expect("excludes");
+        assert_eq!(
+            excludes,
+            ["/mixed/ignored.bin", "/over.bin", "/split"].map(OsString::from)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_untracked_tree_prunes_unreadable_excluded_directories() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().expect("tempdir");
         let repo = temp.path().join("repo");
@@ -4852,7 +5118,7 @@ mod tests {
         }
 
         let canonical_host = std::fs::canonicalize(&repo).expect("canonicalize repo");
-        let result = foreign_gitfile_worktree_excludes(&repo, &canonical_host);
+        let result = scan_untracked_tree(&repo, &canonical_host);
 
         // Restore permissions immediately so cleanup succeeds even when an
         // assertion below fails.
@@ -4866,7 +5132,7 @@ mod tests {
             "unreadable directories beneath statically excluded roots must be pruned without failing",
         );
         assert!(
-            excludes.is_empty(),
+            excludes.foreign_worktrees.is_empty(),
             "no foreign worktrees exist, so no excludes are expected: {excludes:?}"
         );
     }

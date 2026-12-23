@@ -8674,20 +8674,32 @@ fn external_agent_stdin_mode(
     spec: &ExternalAgentCommand,
     app_server_required: bool,
     prompt: Vec<u8>,
-) -> StdinMode {
-    if app_server_required
+) -> Result<StdinMode> {
+    Ok(if app_server_required
         || grok_acp_stdio_protocol_selected(spec)
         || spec.invocation == ExternalAgentInvocation::Cursor
     {
         StdinMode::Interactive
-    } else if spec
-        .runtime_adapter
-        .as_ref()
-        .is_some_and(|config| !config.feed_prompt_on_stdin)
-    {
-        StdinMode::Null
     } else {
-        StdinMode::Bytes(prompt)
+        match &spec.runtime_adapter {
+            Some(config) if !config.feed_prompt_on_stdin => StdinMode::Null,
+            Some(config) => StdinMode::Bytes(config.stdin_payload(prompt)?),
+            // `runtime_adapter_argv` launches the default descriptor in this case.
+            None if spec.invocation == ExternalAgentInvocation::Antigravity => StdinMode::Bytes(
+                RuntimeAdapterConfig::defaults(RuntimeId::Antigravity).stdin_payload(prompt)?,
+            ),
+            None => StdinMode::Bytes(prompt),
+        }
+    })
+}
+
+/// Stdin bound for one launch. Prompts are read under `MAX_PROMPT_BYTES`; only the
+/// JSON event framing may make the transported payload larger.
+fn external_agent_stdin_limit(invocation: ExternalAgentInvocation) -> usize {
+    if invocation == ExternalAgentInvocation::Antigravity {
+        crate::runtime_adapter::antigravity::max_stdin_payload_bytes(MAX_PROMPT_BYTES)
+    } else {
+        MAX_PROMPT_BYTES
     }
 }
 

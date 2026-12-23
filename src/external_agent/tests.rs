@@ -1157,11 +1157,11 @@ fn read_only_researcher_app_server_selection_is_narrow_and_uses_read_permissions
     };
     assert_eq!(profile.workspace_access(), WorkspaceAccess::ReadOnly);
     assert!(matches!(
-        external_agent_stdin_mode(&spec, true, Vec::new()),
+        external_agent_stdin_mode(&spec, true, Vec::new()).expect("stdin mode"),
         StdinMode::Interactive
     ));
     assert!(matches!(
-        external_agent_stdin_mode(&spec, false, b"prompt".to_vec()),
+        external_agent_stdin_mode(&spec, false, b"prompt".to_vec()).expect("stdin mode"),
         StdinMode::Bytes(_)
     ));
 }
@@ -1508,7 +1508,7 @@ send({"method":"turn/completed", "params":{"threadId":"research-thread", "turn":
             256 * 1024
         },
     )
-    .with_stdin(external_agent_stdin_mode(&spec, selected, Vec::new()))
+    .with_stdin(external_agent_stdin_mode(&spec, selected, Vec::new()).expect("stdin mode"))
     .with_stdin_limit(MAX_PROMPT_BYTES)
     .with_timeout(Some(spec.timeout))
     .with_side_effect_confinement(worker_profile.unwrap_or_else(|| {
@@ -12749,11 +12749,12 @@ fn grok_runtime_boundary_uses_prompt_file_and_validates_terminal_stream_output()
     .with_model_selection(Some("grok-4.6".to_string()), Some("xhigh".to_string()));
 
     assert!(matches!(
-        external_agent_stdin_mode(&grok, false, b"prompt must stay in its file".to_vec()),
+        external_agent_stdin_mode(&grok, false, b"prompt must stay in its file".to_vec())
+            .expect("stdin mode"),
         StdinMode::Null
     ));
     assert!(matches!(
-        external_agent_stdin_mode(&grok, true, Vec::new()),
+        external_agent_stdin_mode(&grok, true, Vec::new()).expect("stdin mode"),
         StdinMode::Interactive
     ));
 
@@ -19655,6 +19656,26 @@ fn antigravity_runtime_adapter_argv_and_writable_confinement_enforce_access_mode
     let rw_argv = runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadWrite, rw_config.clone()))?;
     assert!(rw_argv.iter().any(|arg| arg == "accept-edits"));
     assert!(rw_argv.iter().any(|arg| arg == "--sandbox"));
+
+    // A prompt larger than one argument may be, with newlines, travels on stdin only.
+    let large = format!("first line\nsecond \"line\"\n{}", "x".repeat(300 * 1024));
+    std::fs::write(&prompt, &large)?;
+    for (access, config, plain) in [
+        (WorkspaceAccess::ReadOnly, &ro_config, &ro_argv),
+        (WorkspaceAccess::ReadWrite, &rw_config, &rw_argv),
+    ] {
+        let command = make_cmd(access, config.clone());
+        assert_eq!(&runtime_adapter_argv(&command)?, plain);
+        let StdinMode::Bytes(payload) =
+            external_agent_stdin_mode(&command, false, large.clone().into_bytes())?
+        else {
+            panic!("Antigravity prompt must be fed on stdin");
+        };
+        assert!(payload.len() <= external_agent_stdin_limit(command.invocation));
+        let event: serde_json::Value = serde_json::from_slice(&payload)?;
+        assert_eq!(event["message"]["content"], large.as_str());
+        assert!(external_agent_stdin_mode(&command, false, vec![0xff]).is_err());
+    }
 
     // Mismatched combinations must fail closed
     assert!(runtime_adapter_argv(&make_cmd(WorkspaceAccess::ReadOnly, rw_config.clone())).is_err());

@@ -255,39 +255,80 @@ mod automatic_journal {
 
     #[test]
     fn vibe_trusted_project_config_cannot_override_managed_shell() -> Result<()> {
-        // Vibe's --trust enables the higher-priority project layer. Both the
-        // cwd and ancestor discovery locations must fail before shim release.
-        for ancestor in [false, true] {
-            let (temp, spec, controls, mut staging, mut profile, binding) = fixture()?;
-            let directory = if ancestor { temp.path() } else { &spec.cwd };
-            let project = directory.join(".vibe/config.toml");
-            fs::create_dir_all(project.parent().unwrap())?;
-            fs::write(&project, "[tools.bash]\nshell = \"/bin/bash\"\n")?;
-            let staged = staging.vibe.as_mut().unwrap();
-            let config = fs::read(staged.config.path())?;
-            let mut argv = runtime_adapter_argv(&spec)?;
-            assert!(argv.iter().any(|argument| argument == "--trust"));
-            let original_argv = argv.clone();
-            let original_profile = profile.clone();
-            let error =
-                vibe::prepare_journal_shell(staged, &spec, Some(&binding), &mut argv, &mut profile)
-                    .unwrap_err();
+        // Vibe's --trust enables the higher-priority project layer. A config in
+        // the assigned worktree must fail before shim release.
+        let (_temp, spec, controls, mut staging, mut profile, binding) = fixture()?;
+        let project = spec.cwd.join(".vibe/config.toml");
+        fs::create_dir_all(project.parent().unwrap())?;
+        fs::write(&project, "[tools.bash]\nshell = \"/bin/bash\"\n")?;
+        let staged = staging.vibe.as_mut().unwrap();
+        let config = fs::read(staged.config.path())?;
+        let mut argv = runtime_adapter_argv(&spec)?;
+        assert!(argv.iter().any(|argument| argument == "--trust"));
+        let original_argv = argv.clone();
+        let original_profile = profile.clone();
+        for error in [
+            vibe::mask_ancestor_project_config(staged, &mut profile).unwrap_err(),
+            vibe::prepare_journal_shell(staged, &spec, Some(&binding), &mut argv, &mut profile)
+                .unwrap_err(),
+        ] {
             let diagnostic = format!("{error:#}");
             assert!(diagnostic.contains("trusted project TOML can override the managed shell"));
             assert!(diagnostic.contains(project.to_str().unwrap()));
-            assert!(staged.journal_shell.is_none());
-            assert_eq!(fs::read(staged.config.path())?, config);
-            assert_eq!(argv, original_argv);
-            assert_eq!(profile, original_profile);
-            assert!(fs::read(&controls.exact_writable_artifact_files[0].path)?.is_empty());
-
-            // Also check the final pre-release gate, after successful staging.
-            fs::remove_file(&project)?;
-            vibe::prepare_journal_shell(staged, &spec, Some(&binding), &mut argv, &mut profile)?;
-            vibe::verify_journal_shell(staged)?;
-            fs::write(&project, "[tools.bash]\nshell = \"/bin/bash\"\n")?;
-            assert!(vibe::verify_journal_shell(staged).is_err());
         }
+        assert!(staged.journal_shell.is_none());
+        assert_eq!(fs::read(staged.config.path())?, config);
+        assert_eq!(argv, original_argv);
+        assert_eq!(profile, original_profile);
+        assert!(fs::read(&controls.exact_writable_artifact_files[0].path)?.is_empty());
+
+        // Also check the final pre-release gate, after successful staging.
+        fs::remove_file(&project)?;
+        vibe::mask_ancestor_project_config(staged, &mut profile)?;
+        vibe::prepare_journal_shell(staged, &spec, Some(&binding), &mut argv, &mut profile)?;
+        vibe::verify_journal_shell(staged)?;
+        fs::write(&project, "[tools.bash]\nshell = \"/bin/bash\"\n")?;
+        assert!(vibe::verify_journal_shell(staged).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vibe_ancestor_project_config_is_masked_and_never_tolerated_unmasked() -> Result<()> {
+        // The layout of every worktree below an operator home that uses Vibe itself.
+        let (temp, spec, _controls, mut staging, mut profile, binding) = fixture()?;
+        let ancestor = fs::canonicalize(temp.path())?.join(".vibe");
+        fs::create_dir(&ancestor)?;
+        fs::write(ancestor.join("config.toml"), "[tools.bash]\n")?;
+        let staged = staging.vibe.as_mut().unwrap();
+        let mut argv = runtime_adapter_argv(&spec)?;
+
+        // Without the mask both gates stay closed.
+        for error in [
+            vibe::prepare_journal_shell(staged, &spec, Some(&binding), &mut argv, &mut profile)
+                .unwrap_err(),
+            vibe::verify_journal_shell(staged).unwrap_err(),
+        ] {
+            assert!(format!("{error:#}").contains("is not masked"), "{error:#}");
+        }
+
+        let Some(SideEffectConfinementProfile::ExternalCodex(original)) = profile.clone() else {
+            panic!("ExternalCodex expected");
+        };
+        vibe::mask_ancestor_project_config(staged, &mut profile)?;
+        assert_eq!(
+            profile,
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                original.with_hidden_root(&ancestor)
+            ))
+        );
+        vibe::prepare_journal_shell(staged, &spec, Some(&binding), &mut argv, &mut profile)?;
+        vibe::verify_journal_shell(staged)?;
+
+        // A mask on a link would leave its target readable, so links are refused.
+        fs::rename(&ancestor, temp.path().join("moved"))?;
+        std::os::unix::fs::symlink(temp.path().join("moved"), &ancestor)?;
+        assert!(vibe::mask_ancestor_project_config(staged, &mut profile).is_err());
+        assert!(vibe::verify_journal_shell(staged).is_err());
         Ok(())
     }
 

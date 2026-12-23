@@ -36,6 +36,29 @@ const ANTIGRAVITY_CATALOG_MAX_MODELS: usize = 512;
 /// Bounded timeout for `agy models`.
 const ANTIGRAVITY_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound on the growth of a prompt encoded by [`encode_stdin_prompt`]: JSON
+/// escapes one input byte as at most six (`\u0001`), plus the fixed envelope.
+pub(crate) const fn max_stdin_payload_bytes(max_prompt_bytes: usize) -> usize {
+    max_prompt_bytes.saturating_mul(6).saturating_add(256)
+}
+
+/// Encode one prompt for `agy --input-format stream-json`: a single
+/// newline-terminated user event. The session ends when stdin closes after it.
+pub(crate) fn encode_stdin_prompt(prompt: &[u8]) -> Result<Vec<u8>> {
+    let content =
+        std::str::from_utf8(prompt).context("Antigravity prompt is not valid UTF-8 text")?;
+    if content.trim().is_empty() {
+        bail!("Antigravity prompt is empty");
+    }
+    let mut line = serde_json::to_vec(&serde_json::json!({
+        "event": "user",
+        "message": { "content": content },
+    }))
+    .context("failed to encode the Antigravity prompt event")?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// Exact bounded command request for Antigravity's account-visible catalog (`agy models`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AntigravityCatalogCommandSpec {
@@ -891,6 +914,28 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn stdin_prompt_is_one_lossless_event_line_of_any_size() -> Result<()> {
+        // Larger than Linux MAX_ARG_STRLEN, with content argv refused or mangled.
+        let prompt = format!(
+            "--print \"quoted\"\r\n\ttab \u{1} \u{2028} 日本語\n{}",
+            "x".repeat(300 * 1024)
+        );
+        let line = encode_stdin_prompt(prompt.as_bytes())?;
+        assert_eq!(line.iter().filter(|byte| **byte == b'\n').count(), 1);
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&line)?,
+            json!({ "event": "user", "message": { "content": prompt } })
+        );
+
+        let worst_case = vec![1u8; 4096];
+        assert!(encode_stdin_prompt(&worst_case)?.len() <= max_stdin_payload_bytes(4096));
+        assert!(encode_stdin_prompt(&[0xff, 0xfe]).is_err());
+        assert!(encode_stdin_prompt(b" \n").is_err());
+        Ok(())
     }
 
     #[test]
