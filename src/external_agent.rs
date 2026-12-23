@@ -10639,6 +10639,23 @@ fn run_external_agent_runtime_inner(
                 return report;
             }
         };
+        // Nothing has been started for the target yet, so a refusal here is an
+        // environment failure and not lost containment evidence.
+        let masked = output_staging
+            .vibe
+            .as_mut()
+            .context("Vibe private staging is missing")
+            .and_then(|staged| vibe::mask_ancestor_project_config(staged, &mut profile));
+        if let Err(error) = masked {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_environment_failure(
+                &mut report,
+                EnvironmentFailureCategory::ProbeFailed,
+                None,
+                format!("Vibe project configuration refused: {error:#}"),
+            );
+            return report;
+        }
         let prepared = output_staging
             .vibe
             .as_mut()
@@ -10953,6 +10970,17 @@ fn run_external_agent_runtime_inner(
             custody.declare_inherited_environment(external_environment.keys());
         }
     }
+    let stdin = match external_agent_stdin_mode(&target_spec, app_server_required, prompt) {
+        Ok(stdin) => stdin,
+        Err(error) => {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_external_error(
+                &mut report,
+                format!("failed to encode the external-agent prompt: {error:#}"),
+            );
+            return report;
+        }
+    };
     let process_spec = ProcessSpec::direct(
         "external agent",
         &resolved_program,
@@ -10960,12 +10988,8 @@ fn run_external_agent_runtime_inner(
         &target_spec.cwd,
         OUTPUT_TEE_LIMIT_BYTES,
     )
-    .with_stdin(external_agent_stdin_mode(
-        &target_spec,
-        app_server_required,
-        prompt,
-    ))
-    .with_stdin_limit(MAX_PROMPT_BYTES)
+    .with_stdin(stdin)
+    .with_stdin_limit(external_agent_stdin_limit(target_spec.invocation))
     .with_timeout(Some(timeout))
     .with_stdout(StreamCapture::bounded(OUTPUT_TEE_LIMIT_BYTES));
     let process_spec =

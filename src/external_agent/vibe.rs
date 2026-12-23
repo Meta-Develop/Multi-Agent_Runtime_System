@@ -260,6 +260,9 @@ pub(crate) struct VibeStaging {
     pub(crate) config: ReservedOutputFile,
     #[cfg(target_os = "linux")]
     pub(super) journal_shell: Option<JournalShell>,
+    /// Ancestor `.vibe` directories the sandbox makes inaccessible.
+    #[cfg(target_os = "linux")]
+    pub(super) masked_project_config: Vec<PathBuf>,
     /// Private export directory created before launch and held by inode.
     pub(crate) export: SecureOutputRoot,
     /// Private shell HOME/TMPDIR and XDG directories.
@@ -753,6 +756,8 @@ pub(super) fn stage(
         config,
         #[cfg(target_os = "linux")]
         journal_shell: None,
+        #[cfg(target_os = "linux")]
+        masked_project_config: Vec::new(),
         export,
         shell_directories,
         oidc_staged: false,
@@ -840,45 +845,99 @@ fn journal_shell_document(binding: &BoundWorkerJournalAppend, cwd: &Path) -> Res
     ))
 }
 
+/// Find project configuration that could override the held shell and other fixed
+/// settings of a `--trust` launch, and return the directories to mask.
+///
 /// Vibe 3.1.0's default_orchestrator.py puts project TOML above user TOML.
 /// Match layers/project.py::project_config_candidates: cwd and each ancestor,
-/// stopping BEFORE VIBE_HOME's parent. With --trust these can override the held
-/// shell and other fixed settings. Reject project config rather than merge it.
-/// Independently, agents/registry.py discovers builtin profile overrides via
-/// HarnessFilesManager.project_agents_dirs and paths/_local_config_files.py.
-/// Native argv has no --add-dir: that discovery checks only cwd/.vibe/agents,
-/// without requiring config.toml. Refuse that directory without reading profiles.
+/// stopping BEFORE VIBE_HOME's parent. VIBE_HOME is private staging, normally not
+/// an ancestor of cwd, so that walk reaches the filesystem root and with it
+/// configuration that is not the project's at all, such as the operator's own
+/// `~/.vibe/config.toml`. Refusing the launch for that would refuse every worktree
+/// below the operator's home, so an ancestor's `.vibe` directory is masked instead.
+///
+/// Inside cwd nothing can be masked without altering the assigned worktree, so
+/// configuration there is refused. Independently, agents/registry.py discovers
+/// builtin profile overrides via HarnessFilesManager.project_agents_dirs and
+/// paths/_local_config_files.py. Native argv has no --add-dir: that discovery checks
+/// only cwd/.vibe/agents, without requiring config.toml. No file is ever read.
 #[cfg(target_os = "linux")]
-fn reject_project_config(cwd: &Path, home: &Path) -> Result<()> {
-    let stop = home.parent().context("Vibe home requires a parent")?;
-    let configs = cwd
-        .ancestors()
-        .take_while(|directory| *directory != stop)
-        .map(|directory| {
-            (
-                directory.join(".vibe/config.toml"),
-                "trusted project TOML can override the managed shell and fixed settings",
-            )
-        });
-    let agents = std::iter::once((
-        cwd.join(".vibe/agents"),
-        "project agent profiles can override the managed shell",
-    ));
-    for (path, reason) in configs.chain(agents) {
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).context(format!(
-                    "cannot exclude Vibe project configuration at {}",
-                    path.display()
-                ));
-            }
-            // Conservatively reject links and non-files too; never read or
-            // interpret project-controlled configuration for this managed path.
-            Ok(_) => bail!(
-                "automatic Vibe journal refuses project configuration at {}: {reason}",
+fn screen_project_config(cwd: &Path, home: &Path) -> Result<Vec<PathBuf>> {
+    fn present(path: &Path) -> Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context(format!(
+                "cannot exclude Vibe project configuration at {}",
                 path.display()
-            ),
+            )),
+        }
+    }
+
+    let stop = home.parent().context("Vibe home requires a parent")?;
+    let cwd = fs::canonicalize(cwd)?;
+    let mut masks = Vec::new();
+    for directory in cwd.ancestors().take_while(|directory| *directory != stop) {
+        let root = directory.join(".vibe");
+        let config = root.join("config.toml");
+        // Links and non-files count as well: they are never interpreted here.
+        if present(&config)?.is_none() {
+            continue;
+        }
+        // A link would leave its target readable through another path.
+        let maskable = directory != cwd
+            && !cwd.starts_with(&root)
+            && present(&root)?.is_some_and(|metadata| metadata.is_dir());
+        if !maskable {
+            bail!(
+                "automatic Vibe journal refuses project configuration at {}: \
+                 trusted project TOML can override the managed shell and fixed settings",
+                config.display()
+            );
+        }
+        masks.push(root);
+    }
+    let agents = cwd.join(".vibe/agents");
+    if present(&agents)?.is_some() {
+        bail!(
+            "automatic Vibe journal refuses project configuration at {}: \
+             project agent profiles can override the managed shell",
+            agents.display()
+        );
+    }
+    Ok(masks)
+}
+
+/// Make every ancestor project configuration inaccessible to the child, for
+/// writable and read-only launches alike. Must precede [`prepare_journal_shell`].
+/// Starts no process and changes nothing on refusal.
+#[cfg(target_os = "linux")]
+pub(super) fn mask_ancestor_project_config(
+    staging: &mut VibeStaging,
+    profile: &mut Option<SideEffectConfinementProfile>,
+) -> Result<()> {
+    let masks = screen_project_config(&staging.evidence.cwd, staging.home.path())?;
+    let Some(SideEffectConfinementProfile::ExternalCodex(mounted)) = profile else {
+        bail!("Vibe project configuration masking requires the existing ExternalCodex profile");
+    };
+    for mask in &masks {
+        *mounted = mounted.clone().with_hidden_root(mask);
+    }
+    staging.masked_project_config = masks;
+    Ok(())
+}
+
+/// Refuse project configuration that is neither absent nor masked, including any
+/// that appeared after masking.
+#[cfg(target_os = "linux")]
+fn require_project_config_masked(staging: &VibeStaging) -> Result<()> {
+    for root in screen_project_config(&staging.evidence.cwd, staging.home.path())? {
+        if !staging.masked_project_config.contains(&root) {
+            bail!(
+                "Vibe project configuration at {} is not masked: \
+                 trusted project TOML can override the managed shell and fixed settings",
+                root.join("config.toml").display()
+            );
         }
     }
     Ok(())
@@ -912,7 +971,7 @@ pub(super) fn prepare_journal_shell(
     if cwd != spec.cwd || staging.evidence.cwd != cwd {
         bail!("Vibe journal shell requires the exact canonical assigned worktree");
     }
-    reject_project_config(&cwd, staging.home.path())?;
+    require_project_config_masked(staging)?;
     if staging.journal_shell.is_some() {
         bail!("Vibe journal shell is already staged");
     }
@@ -990,12 +1049,12 @@ pub(super) fn prepare_journal_shell(
 }
 
 /// Recheck held controls immediately before target release for BOTH writable
-/// and read-only Vibe launches (blocking project `.vibe/config.toml` /
+/// and read-only Vibe launches (blocking unmasked project `.vibe/config.toml` /
 /// `.vibe/agents` overrides and verifying staged config integrity).
 #[cfg(target_os = "linux")]
 pub(super) fn verify_journal_shell(staging: &VibeStaging) -> Result<()> {
     staging.home.verify_path_identity()?;
-    reject_project_config(&staging.evidence.cwd, staging.home.path())?;
+    require_project_config_masked(staging)?;
     if let Some(shell) = &staging.journal_shell {
         shell.verify()?;
     }
