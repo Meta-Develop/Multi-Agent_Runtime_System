@@ -710,7 +710,9 @@ fn deterministic_verification_path(
 
 /// Re-derive the complete post-work contract from the requested plan and the
 /// acquired evidence: exact assignments, a task that itself names every file,
-/// clean tracked regular files, and matching error-free risk evidence.
+/// clean tracked regular files, and matching error-free risk evidence. A scope
+/// from a validated live planner instead needs its repository-key tag, and may
+/// create the files that the tag names.
 fn requested_post_work_contract(
     assignment: &OrchestratorAssignment,
     requested_assignments: &[OrchestratorAssignment],
@@ -732,11 +734,32 @@ fn requested_post_work_contract(
     let Some(targets) = contract
         .paths
         .iter()
-        .map(|path| safe_existing_requested_contract_path(path))
+        .map(|path| {
+            if contract.creates(path) {
+                safe_requested_contract_path(path)
+            } else {
+                safe_existing_requested_contract_path(path)
+            }
+        })
         .collect::<Option<Vec<_>>>()
     else {
         return false;
     };
+    if contract.planner().is_some() {
+        return execution.id == assignment.id
+            && unique_requested_assignment(requested_assignments, &assignment.id)
+                == Some(assignment)
+            && post_work_verification::authenticate(&repo_map.root, &contract).is_ok()
+            && risk_report.errors.is_empty()
+            && risk_is_bound_to_assignment(risk_report, &targets)
+            && contract.paths.iter().zip(&targets).all(|(path, target)| {
+                if contract.creates(path) {
+                    absent_new_file_target(repo_map, target)
+                } else {
+                    mapped_git_visible_readable_regular_file(repo_map, target)
+                }
+            });
+    }
     let Ok(mut files) = git2::Repository::open(&repo_map.root)
         .map_err(anyhow::Error::from)
         .and_then(|repository| post_work_verification::tracked_files(&repository))
@@ -764,6 +787,15 @@ fn requested_post_work_contract(
             .all(|target| mapped_git_visible_readable_regular_file(repo_map, target))
 }
 
+/// A file to create: unknown to the map, absent from disk, and below an
+/// existing directory that is neither protected nor reached through a link.
+fn absent_new_file_target(repo_map: &RepoMap, target: &Path) -> bool {
+    !repo_map.entries.iter().any(|entry| entry.path == target)
+        && std::fs::symlink_metadata(repo_map.root.join(target))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && crate::planning::safe_new_file_parent(&repo_map.root, target)
+}
+
 /// Whether a test target, own test module or related test already gives every one
 /// of these freshly lowered assignments a verification path. One without such a
 /// path would park, so it still needs the contract. `None` means the
@@ -781,6 +813,45 @@ pub(in crate::supervise) fn verification_known_before_launch(
         let risk = risk_report_for_paths(&semantic_map, &assignment.assigned_paths);
         test_verification_path(assignment, &is_regular_file, Some(&risk)) == ViabilityFinding::Yes
     }))
+}
+
+/// Pre-claim every assignment of a clean committed repository. Each result says
+/// whether it claims, and whether its verification is deferred to after work.
+#[cfg(test)]
+pub(in crate::supervise) fn preclaim_committed_repository_for_test(
+    repo: &Path,
+    assignments: &[OrchestratorAssignment],
+) -> Result<Vec<(bool, bool)>> {
+    let entries = post_work_verification::tracked_files(&git2::Repository::open(repo)?)?
+        .into_iter()
+        .map(|path| crate::repo_map::RepoMapEntry {
+            size_bytes: std::fs::metadata(repo.join(&path))
+                .ok()
+                .map(|metadata| metadata.len()),
+            path,
+            kind: RepoEntryKind::File,
+            category: "fixture".to_string(),
+            git_status: RepoGitStatus::Clean,
+        })
+        .collect();
+    let evidence = PreclaimRunEvidence::verified_for_test(
+        RepoMap {
+            root: repo.to_path_buf(),
+            entries,
+        },
+        crate::repo_semantic::scan_repository(repo)?,
+        SupervisorRuntime::Codex,
+    );
+    Ok(assignments
+        .iter()
+        .map(|assignment| {
+            let decision = evidence.evaluate(assignment, assignments);
+            (
+                decision.disposition == PreclaimDisposition::Claim,
+                decision.dimensions.clear_verification_path == ViabilityFinding::Deferred,
+            )
+        })
+        .collect())
 }
 
 fn known_verification_path(
@@ -1557,7 +1628,7 @@ fn risk_is_bound_to_assignment(
     recorded == expected
 }
 
-fn is_recognized_test_target(path: &Path) -> bool {
+pub(in crate::supervise) fn is_recognized_test_target(path: &Path) -> bool {
     let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
         return false;
     };

@@ -1184,3 +1184,88 @@ fn authored_plan_cannot_drop_independent_review() {
     plan.review_lenses.clear();
     assert!(validate_plan(&plan).is_err());
 }
+
+/// A planner scope passes the same floor when the Worker edits one file and
+/// creates another, and no weaker one.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn a_planned_new_test_file_passes_only_the_full_floor() {
+    const SOURCE: &str = "tools/report.py";
+    const NEW_TEST: &str = "tools/test_report.py";
+    let fixture = fixture();
+    let run_id = RunId::new("planned-floor").expect("run id");
+    let mut provider = crate::llm::FakeProvider::new("scripted", "configured-default");
+    provider
+        .push_json_response(
+            "planned-floor-planner-proposal",
+            &json!({"assignments": [{
+                "id": "fix",
+                "task": "Fix the report and add its regression test.",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": [SOURCE],
+                "new_files": [NEW_TEST],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+            }]}),
+        )
+        .expect("script reply");
+    let ledger = RunBudgetLedger::new_composed(
+        RunBudgetLimits::default(),
+        RunBudgetLimits::default(),
+        None,
+        None,
+    )
+    .expect("ledger");
+    let goal = "fix the report and add a regression test";
+    let _guard = planning::with_index_inventory_for_test(|| {
+        live_planner::bind_with_provider(&fixture.repo, &run_id, "", goal, &mut provider, &ledger)
+    })
+    .expect("valid plan");
+    let plan = supervisor_plan_from_goal_spec(&fixture.repo, "", goal).expect("bound plan");
+    let execution = &plan.assignments[0];
+    let contract = declaration(execution)
+        .expect("valid declaration")
+        .expect("declared contract");
+    authenticate(&fixture.repo, &contract).expect("authentic contract");
+    let check = |journal: &Journal, changed: &[&str], validations: &[ValidationResult]| {
+        verify_candidate(
+            &contract,
+            &plan.assignments,
+            execution,
+            &journal.repo,
+            &paths(changed),
+            Some(&journal.evidence()),
+            validations,
+        )
+    };
+
+    let pytest = ["pytest", NEW_TEST];
+    let mut journal = Journal::new(&fixture.repo);
+    journal.edit(SOURCE, "print('fixed')\n");
+    journal.edit(NEW_TEST, "def test_report():\n    pass\n");
+    let both = [SOURCE, NEW_TEST];
+    assert!(check(&journal, &both, &[]).is_err());
+    assert!(check(&journal, &both, &passed(&pytest)).is_err());
+    let git = ["git", "diff", "--check"];
+    journal.run(&git, 0);
+    assert!(check(&journal, &both, &passed(&git)).is_err());
+    journal.run(&pytest, 0);
+    check(&journal, &both, &passed(&pytest)).expect("journaled test on the final files");
+
+    assert!(check(&journal, &[], &passed(&pytest)).is_err());
+    assert!(check(&journal, &[SOURCE], &passed(&pytest)).is_err());
+    journal.edit("tools/other.py", "print('other')\n");
+    journal.run(&pytest, 0);
+    let outside = [SOURCE, NEW_TEST, "tools/other.py"];
+    assert!(check(&journal, &outside, &passed(&pytest)).is_err());
+
+    // A contract with an altered new-file list is not authentic.
+    let mut forged = contract.clone();
+    if let Some(planner) = &mut forged.planner {
+        planner.new_files.clear();
+    }
+    assert!(authenticate(&fixture.repo, &forged).is_err());
+}

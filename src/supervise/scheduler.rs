@@ -34,7 +34,11 @@ use active_session::{
 };
 #[cfg(test)]
 use preclaim::evaluate_preclaim_viability;
-pub(super) use preclaim::{assignment_requires_file_change, verification_known_before_launch};
+#[cfg(test)]
+pub(super) use preclaim::preclaim_committed_repository_for_test;
+pub(super) use preclaim::{
+    assignment_requires_file_change, is_recognized_test_target, verification_known_before_launch,
+};
 use preclaim::{
     parked_preclaim_outcome, persist_preclaim_decision, preclaim_assignment, PreclaimDecision,
     PreclaimRunEvidence,
@@ -5867,6 +5871,11 @@ fn prepare_supervisor_run(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
 ) -> Result<PreparedSupervisorRun> {
     assignment_executor::validate_assignment_executors_pre_dispatch(&loaded.assignment_metadata)?;
+    let planner_record = super::live_planner::record_for_run(
+        &discover_repo_root(&options.repo)?,
+        &options.run_id,
+        &loaded,
+    )?;
     let LoadedSupervisorPlan {
         mut plan,
         consultant,
@@ -5968,12 +5977,23 @@ fn prepare_supervisor_run(
     )?;
     super::prior_input::archive_current(&mut artifact_writer, &repo)?;
     super::runtime_executables::archive_current(&mut artifact_writer, &repo, &options.run_id)?;
-    let mut budget_ledger = RunBudgetLedger::new_composed(
-        plan_metadata.run_budget.limits,
-        options.budget_overrides,
-        plan_metadata.run_budget_max_duration_seconds,
-        options.budget_max_duration_seconds,
-    )
+    super::live_planner::archive(&mut artifact_writer, planner_record.as_deref())?;
+    let mut budget_ledger = match super::live_planner::bound_budget(&repo, &options.run_id) {
+        // Live planning already spent from this run's budget.
+        Some(planner) => RunBudgetLedger::from_paused_report(
+            plan_metadata.run_budget.limits,
+            options.budget_overrides,
+            plan_metadata.run_budget_max_duration_seconds,
+            options.budget_max_duration_seconds,
+            &planner,
+        ),
+        None => RunBudgetLedger::new_composed(
+            plan_metadata.run_budget.limits,
+            options.budget_overrides,
+            plan_metadata.run_budget_max_duration_seconds,
+            options.budget_max_duration_seconds,
+        ),
+    }
     .context("failed to initialize the supervise run budget ledger")?;
     super::depth_budget::configure_and_record(
         &mut artifact_writer,
@@ -9030,7 +9050,7 @@ fn freeze_observed_managed_selection_from_registry(
 }
 
 #[cfg(target_os = "linux")]
-fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Result<()> {
+pub(super) fn freeze_selected_codex_launch_binding(run_id: Option<&str>) -> Result<()> {
     if vm_cam_catalog_for_selection()?.is_some() {
         return Ok(());
     }

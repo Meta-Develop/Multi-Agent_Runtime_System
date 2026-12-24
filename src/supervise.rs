@@ -269,6 +269,7 @@ pub use assignment_shape::{
 mod assignment_executor;
 pub mod authored_checks;
 mod bounded_change;
+pub(crate) mod live_planner;
 mod post_work_verification;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;
