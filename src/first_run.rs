@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) mod checkout;
 pub mod store;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -246,9 +247,8 @@ pub struct FirstRunCheckpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl_selection: Option<WslSelection>,
     /// The filesystem identity of the selected checkout when it was verified
-    /// (see [`checkout_identity`]). Doctor requires the checkout at the
-    /// selected path to still have it, so a different checkout later placed
-    /// at the same path is never diagnosed in place of the selection.
+    /// Includes the top level, the .git entry, and resolved Git metadata.
+    /// Doctor verifies this binding before reporting on the checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkout_identity: Option<String>,
     /// A fresh random token written by every persisted transition. A writer
@@ -259,25 +259,32 @@ pub struct FirstRunCheckpoint {
     pub transition: Option<String>,
 }
 
-/// The identity of a checkout: the inode numbers of its top-level directory
-/// and of its `.git` entry. Replacing the checkout, or its Git metadata, at
-/// the same path changes it. Device numbers are excluded because WSL2 drive
-/// mounts receive a new anonymous device number on every boot.
-pub fn checkout_identity(top_level_inode: u64, git_inode: u64) -> String {
-    format!("inode:{top_level_inode}:{git_inode}")
+/// Old checkpoints remain readable, but doctor requires a new binding.
+fn valid_checkout_identity(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix("inode:") {
+        let mut parts = rest.split(':');
+        return (0..2).all(|_| {
+            parts.next().is_some_and(|part| {
+                (1..=20).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        }) && parts.next().is_none();
+    }
+    current_checkout_identity(value)
 }
 
-fn valid_checkout_identity(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("inode:") else {
+pub(crate) fn current_checkout_identity(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("inode-v2:") else {
         return false;
     };
     let mut parts = rest.split(':');
-    let mut number = || {
-        parts.next().is_some_and(|part| {
-            (1..=20).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    (0..4).all(|_| parts.next().is_some_and(|part| part.parse::<u64>().is_ok()))
+        && parts.next().is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
-    };
-    number() && number() && parts.next().is_none()
+        && parts.next().is_none()
 }
 
 fn valid_transition(value: &str) -> bool {
@@ -341,7 +348,7 @@ pub enum FirstRunError {
     InvalidRepositorySelection,
     #[error("a WSL2 selection binding needs a Windows/WSL2 checkpoint with a selected repository, a simple distribution name and an absolute guest path")]
     InvalidWslSelection,
-    #[error("a checkout identity needs a selected repository and the form inode:TOP:GIT")]
+    #[error("a checkout identity needs a selected repository and a valid inode binding")]
     InvalidCheckoutIdentity,
     #[error("the transition token must be 16 to 64 lowercase hexadecimal digits")]
     InvalidTransition,

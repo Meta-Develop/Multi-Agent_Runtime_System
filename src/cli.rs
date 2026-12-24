@@ -418,7 +418,9 @@ impl Cli {
             |command| run_supervise_command(command, state_dir, plan_selection.as_ref());
 
         match self.command {
-            Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
+            Command::Doctor(args) => {
+                crate::doctor::run(&args.repo, args.json, args.expect_checkout.as_deref())
+            }
             Command::RefreshCodexModels(args) => run_codex_model_refresh(args),
             Command::Init(args) => {
                 let info = WorktreeManager::init_repository(args.repo, &args.initial_branch)?;
@@ -1921,6 +1923,9 @@ struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+    /// Internal guard used by routed first-run setup.
+    #[arg(long, hide = true)]
+    expect_checkout: Option<String>,
 }
 
 #[derive(Debug, Args)]

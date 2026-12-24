@@ -13,8 +13,9 @@
 //! the same contained probe.
 
 use super::{
-    console_creation_flags, distributions::decode_output, supervise, LaunchOutcome, LaunchOutput,
-    LaunchSpec, ProbeFailure, RunningLaunch, WslHost, STOP_LIMIT,
+    check_interruption, checked_probe_step, console_creation_flags, distributions::decode_output,
+    supervise, LaunchOutcome, LaunchOutput, LaunchSpec, ProbeFailure, RunningLaunch, WslHost, POLL,
+    STOP_LIMIT,
 };
 use std::{
     ffi::{c_void, OsStr, OsString},
@@ -520,16 +521,17 @@ pub(crate) fn probe_contained(
     until: Instant,
     cancellable: bool,
 ) -> Result<String, ProbeFailure> {
+    let cancelled = || cancellable && CANCELLED.load(Ordering::SeqCst);
+    check_interruption(Some(until), &cancelled)?;
     let (reader, writer) = pipe()?;
-    let child = spawn_contained(
-        argv,
-        [
-            null_device()?,
-            inheritable(OwnedHandle::from(writer))?,
-            null_device()?,
-        ],
-        CREATE_NO_WINDOW,
-    )?;
+    let handles = [
+        null_device()?,
+        inheritable(OwnedHandle::from(writer))?,
+        null_device()?,
+    ];
+    let child = checked_probe_step(until, &cancelled, || {
+        spawn_contained(argv, handles, CREATE_NO_WINDOW).map_err(ProbeFailure::Failed)
+    })?;
     let (sender, receiver) = mpsc::sync_channel(1);
     // Drain concurrently so a full pipe cannot block the child.
     std::thread::spawn(move || {
@@ -538,32 +540,44 @@ pub(crate) fn probe_contained(
         let _ = sender.send(result.map(|_| bytes));
     });
     let code = loop {
-        let ended = match child.try_wait() {
+        match checked_probe_step(until, &cancelled, || {
+            child.try_wait().map_err(ProbeFailure::Failed)
+        }) {
             Ok(Some(code)) => break code,
-            Err(error) => ProbeFailure::Failed(error),
-            Ok(None) if cancellable && CANCELLED.load(Ordering::SeqCst) => ProbeFailure::Cancelled,
-            Ok(None) if Instant::now() >= until => ProbeFailure::TimedOut,
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(25));
-                continue;
+                std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
             }
-        };
-        // Only this probe's private job is terminated.
-        let _ = child.terminate();
-        return Err(ended);
+            Err(error) => {
+                // Only this probe's private job is terminated.
+                let _ = child.terminate();
+                return Err(error);
+            }
+        }
     };
     drop(child);
     if code != 0 {
         return Err(format!("WSL probe exited with status {code}").into());
     }
-    let bytes = receiver
-        .recv_timeout(Duration::from_millis(250))
-        .map_err(|_| "WSL probe output unavailable".to_string())?
-        .map_err(|_| "cannot read WSL probe output".to_string())?;
-    if bytes.len() as u64 > MAX_OUTPUT {
-        return Err("WSL probe exceeded the output limit".to_string().into());
+    let output_until = until.min(Instant::now() + Duration::from_millis(250));
+    loop {
+        let result = checked_probe_step(until, &cancelled, || {
+            let remaining = output_until.saturating_duration_since(Instant::now());
+            Ok(receiver.recv_timeout(POLL.min(remaining)))
+        })?;
+        match result {
+            Ok(bytes) => {
+                let bytes = bytes.map_err(|_| "cannot read WSL probe output".to_string())?;
+                if bytes.len() as u64 > MAX_OUTPUT {
+                    return Err("WSL probe exceeded the output limit".to_string().into());
+                }
+                return checked_probe_step(until, &cancelled, || {
+                    decode_output(&bytes).map_err(ProbeFailure::Failed)
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < output_until => {}
+            Err(_) => return Err("WSL probe output unavailable".to_string().into()),
+        }
     }
-    decode_output(&bytes).map_err(ProbeFailure::Failed)
 }
 
 impl NativeHost {
@@ -588,6 +602,7 @@ impl WslHost for NativeHost {
     }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<LaunchOutcome, String> {
+        let cancelled = || CANCELLED.load(Ordering::SeqCst);
         let (reader, writer) = pipe()?;
         let output = match spec.output {
             LaunchOutput::Inherit => standard(STD_OUTPUT_HANDLE)?,
@@ -596,15 +611,18 @@ impl WslHost for NativeHost {
         // SAFETY: GetConsoleWindow has no preconditions.
         let console_window = !unsafe { GetConsoleWindow() }.is_null();
         let flags = console_creation_flags(console_window);
-        let child = spawn_contained(
-            &spec.argv,
-            [
-                inheritable(OwnedHandle::from(reader))?,
-                output,
-                standard(STD_ERROR_HANDLE)?,
-            ],
-            flags,
-        )?;
+        let handles = [
+            inheritable(OwnedHandle::from(reader))?,
+            output,
+            standard(STD_ERROR_HANDLE)?,
+        ];
+        match check_interruption(spec.deadline, &cancelled) {
+            Err(ProbeFailure::Cancelled) => return Ok(LaunchOutcome::Cancelled),
+            Err(ProbeFailure::TimedOut) => return Ok(LaunchOutcome::TimedOut),
+            Err(error) => return Err(error.to_string()),
+            Ok(()) => {}
+        }
+        let child = spawn_contained(&spec.argv, handles, flags)?;
         let mut running = ContainedLaunch {
             child,
             lifetime: Some(writer),
@@ -615,7 +633,7 @@ impl WslHost for NativeHost {
             &spec.authorization,
             spec.deadline,
             RELEASE_GRACE,
-            &|| CANCELLED.load(Ordering::SeqCst),
+            &cancelled,
             &mut stop_guest,
         )
     }

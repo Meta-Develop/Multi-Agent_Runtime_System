@@ -3,6 +3,8 @@ use std::cell::RefCell;
 
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const GUEST: &str = "/opt/mars tools/bin/mars";
+const CHECKOUT_ID: &str =
+    "inode-v2:101:202:303:404:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn version(package: &str, revision: &str, state: &str) -> String {
     format!(
@@ -91,8 +93,14 @@ impl FakeHost {
         assert_eq!(argv[1..3], ["--distribution", "ExampleLinux"]);
         let tail: Vec<&str> = argv.iter().map(String::as_str).collect();
         match tail.as_slice() {
-            [.., "/usr/bin/git", "rev-parse", "--show-toplevel"] => self.top_level.clone(),
-            [.., "/usr/bin/stat", "-c", "%i", "--", ".", ".git"] => Ok("101\n202\n".into()),
+            [.., "/usr/bin/python3", "-I", "-c", GUEST_CHECKOUT, path] => {
+                let top = self.top_level.as_ref().map_err(Clone::clone)?;
+                if strip_line_ending(top) == *path {
+                    Ok(format!("{CHECKOUT_ID}\r\n"))
+                } else {
+                    Err("not the top level".into())
+                }
+            }
             [.., "/usr/bin/wslpath", "-a", "-u", _] => Ok(self.translated.clone()),
             [.., "/usr/bin/python3", "-I", "-c", script, _] => {
                 assert_eq!(*script, GUEST_MARS_LOOKUP);
@@ -496,19 +504,27 @@ fn checkout_verification_requires_the_guest_git_top_level() {
         verify_checkout(&host, "ExampleLinux", r"C:\projects\example"),
         Ok(VerifiedCheckout {
             path: "/mnt/c/projects/example".into(),
-            identity: "inode:101:202".into(),
+            identity: CHECKOUT_ID.into(),
         })
     );
     let probes = host.probes.borrow();
     assert_eq!(probes[0], ["wsl.exe", "--list", "--verbose"]);
     assert_eq!(probes[2][3..5], ["--cd", "/mnt/c/projects/example"]);
-    assert_eq!(probes[3][3..5], ["--cd", "/mnt/c/projects/example"]);
     assert_eq!(
-        guest_checkout_identity("7\r\n8\r\n"),
-        Ok("inode:7:8".into())
+        probes.len(),
+        3,
+        "one guest discovery binds all Git metadata"
     );
-    for invalid in ["", "7\n", "7\n8\n9\n", "7\nx\n", "-1\n8\n"] {
-        assert!(guest_checkout_identity(invalid).is_err(), "{invalid:?}");
+    for invalid in [
+        "",
+        "inode:7:8",
+        "inode-v2:1:2:3:4",
+        "inode-v2:1:2:3:4:000000000000000000000000000000000000000000000000000000000000000g",
+    ] {
+        assert!(
+            !crate::first_run::current_checkout_identity(invalid),
+            "{invalid:?}"
+        );
     }
     for top_level in [
         Ok("/mnt/c/projects\n".to_string()),
@@ -528,6 +544,133 @@ fn checkout_verification_requires_the_guest_git_top_level() {
         host.probes.borrow().is_empty(),
         "invalid input is never probed"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_git_probe_binds_gitdir_and_common_dir_like_doctor() {
+    use std::{fs, os::unix::fs::MetadataExt, process::Command};
+
+    let root = tempfile::tempdir().expect("fixture");
+    let checkout = root.path().join("worktree");
+    fs::create_dir(&checkout).expect("worktree");
+    let checkout = checkout.canonicalize().expect("canonical worktree");
+    let gitfile = checkout.join(".git");
+    let first = root.path().join("first.git");
+    let second = root.path().join("second.git");
+    for gitdir in [&first, &second] {
+        let repository = git2::Repository::init_bare(gitdir).expect("metadata");
+        let mut config = repository.config().expect("config");
+        config
+            .set_bool("core.bare", false)
+            .expect("worktree config");
+        config
+            .set_str("core.worktree", checkout.to_str().expect("UTF-8"))
+            .expect("worktree config");
+    }
+    let redirect = |gitdir: &std::path::Path| {
+        fs::write(&gitfile, format!("gitdir: {}\n", gitdir.display())).expect("write gitfile");
+    };
+    let verify = || {
+        let probe = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", GUEST_CHECKOUT])
+            .arg(&checkout)
+            .current_dir(&checkout)
+            .output()
+            .expect("run guest checkout probe");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let guest = String::from_utf8(probe.stdout).expect("guest identity");
+        let repository =
+            crate::first_run::checkout::open_exact(&checkout).expect("doctor checkout");
+        let doctor = crate::first_run::checkout::identity(&repository).expect("doctor identity");
+        assert_eq!(guest.trim_end(), doctor);
+        doctor
+    };
+
+    redirect(&first);
+    let selected = verify();
+    let inode = fs::metadata(&gitfile).expect("gitfile").ino();
+    redirect(&second);
+    assert_eq!(fs::metadata(&gitfile).expect("gitfile").ino(), inode);
+    let redirected = verify();
+    assert_ne!(selected, redirected);
+
+    // Retarget only the common directory while the top level, .git entry,
+    // and resolved Git directory all keep the same inode.
+    fs::write(second.join("commondir"), format!("{}\n", first.display())).expect("redirect common");
+    let changed_common = verify();
+    assert_ne!(redirected, changed_common);
+    assert_eq!(
+        redirected.split(':').take(4).collect::<Vec<_>>(),
+        changed_common.split(':').take(4).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn overflowing_route_timeout_is_refused_without_starting_a_probe() {
+    let host = FakeHost::default();
+    let mut routed = request("/srv/example", &["doctor"]);
+    routed.timeout = Some(Duration::MAX);
+    assert!(run(&routed, &host).0.is_err());
+    assert!(plan(&routed).is_err());
+    assert!(host.probes.borrow().is_empty());
+}
+
+#[test]
+fn native_probe_boundaries_prioritize_interruptions() {
+    let until = Instant::now() + Duration::from_secs(60);
+    let never_spawn = || -> std::result::Result<i32, ProbeFailure> {
+        panic!("a pre-interrupted probe must not spawn")
+    };
+    assert_eq!(
+        checked_probe_step(until, &|| true, never_spawn),
+        Err(ProbeFailure::Cancelled)
+    );
+    assert_eq!(
+        checked_probe_step(Instant::now(), &|| false, never_spawn),
+        Err(ProbeFailure::TimedOut)
+    );
+
+    let cancelled = std::cell::Cell::new(false);
+    assert_eq!(
+        checked_probe_step(until, &|| cancelled.get(), || {
+            cancelled.set(true);
+            Ok(Some(0))
+        }),
+        Err(ProbeFailure::Cancelled)
+    );
+    let until = Instant::now() + Duration::from_millis(30);
+    assert_eq!(
+        checked_probe_step(until, &|| false, || {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            Ok(Some(0))
+        }),
+        Err(ProbeFailure::TimedOut)
+    );
+}
+
+#[test]
+fn cancellation_at_child_exit_still_confirms_the_guest_stop() {
+    let mut child = FakeLaunch::new(Some(0), None);
+    let mut stops = 0;
+    let outcome = supervise(
+        &mut child,
+        AUTHORIZATION,
+        None,
+        Duration::from_millis(100),
+        &cancel_after(1),
+        &mut || {
+            stops += 1;
+            Ok(())
+        },
+    );
+    assert_eq!(outcome, Ok(LaunchOutcome::Cancelled));
+    assert_eq!(stops, 1);
+    assert!(child.released_at.is_some());
 }
 
 #[test]
@@ -1124,17 +1267,89 @@ fn guest_wrapper_never_starts_a_launch_released_before_its_scope_exists() {
         return;
     }
     let stubs = GuestStubs::new("255");
-    // Scope registration takes a second; the pipe closes right after the
-    // authorization line.
+    // Release after systemd-run begins a delayed scope registration.
     std::fs::write(stubs.path("delay"), "1").expect("delay");
     let marker = stubs.path("started");
     let touch = format!("touch '{}'", marker.display());
-    let authorized = format!("{TEST_UNIT}\n");
-    let mut released = stubs.route(Input::Then(&authorized), &["/bin/sh", "-c", &touch]);
+    let mut released = stubs.route(Input::Authorized, &["/bin/sh", "-c", &touch]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !stubs.path("run.args").exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stubs.path("run.args").exists(), "registration started");
+    drop(released.stdin.take());
     let status = wait_bounded(&mut released).expect("exits");
     assert_eq!(status.code(), Some(143));
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!marker.exists(), "a released launch never starts late");
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_rejects_buffered_authorization_on_a_preclosed_pipe() {
+    if !ordinary_user() {
+        return;
+    }
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut launches = 0;
+    let mut statuses = Vec::new();
+    for _ in 0..30 {
+        let stubs = GuestStubs::new("255");
+        let (reader, mut writer) = std::io::pipe().expect("lifetime pipe");
+        writeln!(writer, "{TEST_UNIT}").expect("authorize");
+        drop(writer);
+        let mut wrapper = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(stubs.script(ROUTE_SCRIPT))
+            .args(["mars-wsl-route", "/", TEST_UNIT, "/usr/bin/touch"])
+            .arg(stubs.path("started"))
+            .stdin(Stdio::from(reader))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("wrapper");
+        statuses.push(wait_bounded(&mut wrapper).expect("exits").code());
+        launches += usize::from(stubs.path("started").exists());
+    }
+    assert_eq!(launches, 0, "the immediately runnable command started");
+    assert_eq!(statuses, vec![Some(EXIT_NOT_AUTHORIZED); 30]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inaccessible_populated_cgroup_is_not_confirmed_stopped() {
+    if !ordinary_user() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let stubs = GuestStubs::new("255");
+    let ancestor = stubs.path("cgroup/user.slice");
+    let scope = ancestor.join(format!("{TEST_UNIT}.scope"));
+    std::fs::create_dir_all(&scope).expect("scope");
+    std::fs::write(scope.join("cgroup.events"), "populated 1\n").expect("cgroup.events");
+    std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o600))
+        .expect("hide scope");
+    let mut script = stubs.script(STOP_SCRIPT);
+    let start = script
+        .rfind("if stop_scope; then")
+        .expect("stop invocation");
+    script.truncate(start);
+    script.push_str(
+        r#"systemctl() { printf '%s\n' "/user.slice/$unit.scope"; }
+systemctl=systemctl
+scope_stopped
+"#,
+    );
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .args(["mars-wsl-stop", TEST_UNIT])
+        .status();
+    std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700))
+        .expect("restore scope access");
+    assert!(!status.expect("scope check").success());
 }
 
 #[cfg(unix)]

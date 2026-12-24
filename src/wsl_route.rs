@@ -79,35 +79,24 @@ pub(crate) const EXPLICIT_COMMANDS: &[&str] = &[
 /// still holds processes after the bounded wait all fail.
 macro_rules! guest_stop_functions {
     () => {
-        "scope_cgroup=
+        concat!(
+            "scope_cgroup=
 nap() {
     sleep 0.2 2>/dev/null || sleep 1
-}
-cgroup_populated() {
-    for events in \"$cgroup_root$1/cgroup.events\" \"$cgroup_root/unified$1/cgroup.events\"; do
-        if [ -f \"$events\" ]; then
-            populated=$(grep -x 'populated [01]' \"$events\" 2>/dev/null) || return 0
-            [ \"$populated\" != 'populated 0' ]
-            return
-        fi
-    done
-    if [ -d \"$cgroup_root/systemd$1\" ]; then
-        members=$(find \"$cgroup_root/systemd$1\" -name cgroup.procs -exec cat {} + 2>/dev/null) || return 0
-        [ -n \"$members\" ]
-        return
-    fi
-    [ ! -f \"$cgroup_root/cgroup.controllers\" ] && [ ! -d \"$cgroup_root/unified\" ] && [ ! -d \"$cgroup_root/systemd\" ]
 }
 scope_stopped() {
     cgroup=$(\"$systemctl\" --user show -p ControlGroup --value -- \"$unit.scope\" 2>/dev/null) || return 1
     case $cgroup in
         '') ;;
-        *..* | *'\\'*) return 1 ;;
+        / | *..* | *'\\'*) return 1 ;;
         /*) scope_cgroup=$cgroup ;;
         *) return 1 ;;
     esac
     if [ -n \"$scope_cgroup\" ]; then
-        ! cgroup_populated \"$scope_cgroup\"
+        /usr/bin/python3 -I - \"$cgroup_root\" \"$scope_cgroup\" <<'MARS_SCOPE_EMPTY_PY'
+",
+        include_str!("wsl_route/guest_scope_empty.py"),
+        "MARS_SCOPE_EMPTY_PY
         return
     fi
     state=$(\"$systemctl\" --user show -p ActiveState --value -- \"$unit.scope\" 2>/dev/null) || return 1
@@ -143,6 +132,7 @@ stop_scope() {
     done
 }
 "
+        )
     };
 }
 
@@ -153,13 +143,12 @@ stop_scope() {
 /// and cancellation reaches every descendant. Standard input is a pipe held
 /// only by the Windows launcher's Job Object. Nothing starts until the
 /// launcher positively authorizes the launch by writing the unit name as the
-/// first line ([`LaunchSpec::authorization`]); end of input or any other line
-/// exits [`EXIT_NOT_AUTHORIZED`] without starting anything, so a pipe that is
-/// already closed can never let the workload run. After authorization, end
-/// of input means the launcher, its timeout or its cancellation released the
-/// route. A watcher signals the wrapper until it acknowledges, so a release
-/// that arrives before the scope exists prevents a late start, and one that
-/// races the start stops the scope that start created. When the scope leader
+/// first line ([`LaunchSpec::authorization`]). The wrapper checks that the
+/// pipe is still open after reading the line, before any launch is attempted.
+/// An invalid line or an already closed pipe exits [`EXIT_NOT_AUTHORIZED`].
+/// After this gate, end of input means the launcher released the route.
+/// A watcher signals the wrapper so it can interrupt registration or stop
+/// a scope that already exists. When the scope leader
 /// exits by itself, the wrapper still confirms that the scope's cgroup is
 /// empty and otherwise stops the descendants it left behind. The workload
 /// reads `/dev/null`, and `--expand-environment=no` keeps systemd 254 and
@@ -196,7 +185,15 @@ if [ -n \"$version\" ] && [ \"$version\" -lt 254 ]; then
 fi
 authorization=
 IFS= read -r authorization || authorization=
-if [ \"$authorization\" != \"$unit\" ]; then
+# The kernel reports hangup even when authorization was buffered before
+# the writer closed. Check synchronously before a watcher or workload starts.
+if [ \"$authorization\" != \"$unit\" ] || ! /usr/bin/python3 -I -c '
+import select
+import sys
+poll = select.poll()
+poll.register(0, select.POLLIN)
+sys.exit(bool(poll.poll(0)))
+' <&0; then
     printf '%s\\n' 'mars-wsl-route: the launcher released the route before authorizing it; nothing was started' >&2
     exit 120
 fi
@@ -286,7 +283,7 @@ pub fn route_exit_reason(code: i32) -> Option<&'static str> {
             "the guest systemd user manager is unreachable; enable systemd in /etc/wsl.conf, run loginctl enable-linger for the user, restart the distribution and rerun",
         ),
         EXIT_CLEANUP_UNCONFIRMED => Some(
-            "the guest could not confirm that the route's systemd scope stopped and its cgroup is empty; inspect systemctl --user list-units 'mars-wsl-route-*' in the guest and stop any remaining unit",
+            "the guest could not confirm that the route's systemd scope stopped and its cgroup is empty; inspect systemctl --user list-units in the guest and stop only the exact unit named in the wrapper error",
         ),
         _ => None,
     }
@@ -461,6 +458,33 @@ pub trait WslHost {
     }
 }
 
+/// Gives interruption priority over results observed at a process boundary.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_interruption(
+    deadline: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(), ProbeFailure> {
+    if cancelled() {
+        Err(ProbeFailure::Cancelled)
+    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(ProbeFailure::TimedOut)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn checked_probe_step<T>(
+    until: Instant,
+    cancelled: &dyn Fn() -> bool,
+    step: impl FnOnce() -> std::result::Result<T, ProbeFailure>,
+) -> std::result::Result<T, ProbeFailure> {
+    check_interruption(Some(until), cancelled)?;
+    let result = step();
+    check_interruption(Some(until), cancelled)?;
+    result
+}
+
 /// A started, contained launch as seen by [`supervise`].
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) trait RunningLaunch {
@@ -512,25 +536,26 @@ pub(crate) fn supervise(
     cancelled: &dyn Fn() -> bool,
     stop_guest: &mut dyn FnMut() -> std::result::Result<(), String>,
 ) -> std::result::Result<LaunchOutcome, String> {
-    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-    let ending = if cancelled() {
-        Ok(LaunchOutcome::Cancelled)
-    } else if expired() {
-        Ok(LaunchOutcome::TimedOut)
+    let interruption = || match check_interruption(deadline, cancelled) {
+        Err(ProbeFailure::Cancelled) => Some(LaunchOutcome::Cancelled),
+        Err(ProbeFailure::TimedOut) => Some(LaunchOutcome::TimedOut),
+        _ => None,
+    };
+    let ending = if let Some(outcome) = interruption() {
+        Ok(outcome)
     } else if let Err(error) = child.authorize(authorization) {
-        Err(error)
+        Err(format!("a failed launch authorization ({error})"))
     } else {
         loop {
-            if let Some(code) = child.try_wait()? {
-                return Ok(LaunchOutcome::Exited(code));
+            let observed = child.try_wait();
+            if let Some(outcome) = interruption() {
+                break Ok(outcome);
             }
-            if cancelled() {
-                break Ok(LaunchOutcome::Cancelled);
+            match observed {
+                Ok(Some(code)) => return Ok(LaunchOutcome::Exited(code)),
+                Ok(None) => std::thread::sleep(POLL),
+                Err(error) => break Err(format!("a failed launch exit check ({error})")),
             }
-            if expired() {
-                break Ok(LaunchOutcome::TimedOut);
-            }
-            std::thread::sleep(POLL);
         }
     };
     child.release();
@@ -555,7 +580,7 @@ pub(crate) fn supervise(
     let label = match &ending {
         Ok(LaunchOutcome::TimedOut) => "timeout".to_string(),
         Ok(_) => "cancellation".to_string(),
-        Err(error) => format!("a failed launch authorization ({error})"),
+        Err(error) => error.clone(),
     };
     if let Err(error) = confirmed {
         let reported = match wrapper {
@@ -1123,6 +1148,7 @@ fn drvfs_warning(path: &str) -> Option<RouteWarning> {
 /// Builds an offline plan. No host probe runs, so translation and version
 /// parity remain unverified until execution.
 pub fn plan(request: &RouteRequest) -> Result<RoutePlan> {
+    route_deadline(request.timeout)?;
     let validated = validate(request)?;
     let repo = validated.provisional;
     let mars = validated.wsl_mars.as_deref().unwrap_or("mars");
@@ -1251,31 +1277,29 @@ fn guest_repository(
 pub struct VerifiedCheckout {
     /// The guest path of the checkout's top level.
     pub path: String,
-    /// Its [`crate::first_run::checkout_identity`] in the guest.
+    /// Its filesystem and resolved Git metadata identity in the guest.
     pub identity: String,
 }
 
-/// Parses `stat -c %i -- . .git` output into a checkout identity.
-fn guest_checkout_identity(output: &str) -> Result<String> {
-    let lines: Vec<&str> = strip_line_ending(output).split('\n').collect();
-    let inode = |line: &str| line.trim_end_matches('\r').parse::<u64>().ok();
-    match lines.as_slice() {
-        [top, git] => match (inode(top), inode(git)) {
-            (Some(top), Some(git)) => Ok(crate::first_run::checkout_identity(top, git)),
-            _ => Err(Refusal(
-                "the guest returned an invalid checkout identity".into(),
-            )),
-        },
-        _ => Err(Refusal(
-            "the guest returned an invalid checkout identity".into(),
-        )),
-    }
+pub(crate) const GUEST_CHECKOUT: &str = include_str!("wsl_route/guest_checkout.py");
+
+/// Distinguishes cancellation from observations that setup can record.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CheckoutVerificationError {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("checkout verification was cancelled; nothing was recorded")]
+    Cancelled,
 }
 
 /// Verifies that `repo` names the top level of a Git checkout inside the WSL2
 /// guest and reads its identity. Runs only read-only guest probes, each
 /// bounded by [`STARTUP_PROBE_LIMIT`].
-pub fn verify_checkout(host: &dyn WslHost, distro: &str, repo: &str) -> Result<VerifiedCheckout> {
+pub fn verify_checkout(
+    host: &dyn WslHost,
+    distro: &str,
+    repo: &str,
+) -> std::result::Result<VerifiedCheckout, CheckoutVerificationError> {
     require(
         valid_distro(distro),
         "An explicit, simple WSL distro name is required",
@@ -1293,7 +1317,7 @@ pub fn verify_checkout(host: &dyn WslHost, distro: &str, repo: &str) -> Result<V
     let verified = (|| {
         require_wsl2(&preflight, distro)?;
         let path = guest_repository(&preflight, distro, &validated)?;
-        let top = preflight.probe(
+        let output = preflight.probe(
             strings(&[
                 WSL,
                 "--distribution",
@@ -1301,42 +1325,38 @@ pub fn verify_checkout(host: &dyn WslHost, distro: &str, repo: &str) -> Result<V
                 "--cd",
                 &path,
                 "--exec",
-                "/usr/bin/git",
-                "rev-parse",
-                "--show-toplevel",
-            ]),
-            |error| format!("{path} is not an accessible Git checkout in {distro}: {error}"),
-        )?;
-        require(
-            strip_line_ending(&top) == path,
-            format!("{path} is inside a Git checkout but is not its top level"),
-        )?;
-        let identity = preflight.probe(
-            strings(&[
-                WSL,
-                "--distribution",
-                distro,
-                "--cd",
-                &path,
-                "--exec",
-                "/usr/bin/stat",
+                "/usr/bin/python3",
+                "-I",
                 "-c",
-                "%i",
-                "--",
-                ".",
-                ".git",
+                GUEST_CHECKOUT,
+                &path,
             ]),
-            |error| format!("cannot read the identity of the checkout {path} in {distro}: {error}"),
+            |error| {
+                format!("{path} is not an accessible Git checkout top level in {distro}: {error}")
+            },
         )?;
-        let identity = guest_checkout_identity(&identity)?;
+        let identity = strip_line_ending(&output).to_string();
+        require(
+            crate::first_run::current_checkout_identity(&identity),
+            "the guest returned an invalid checkout identity",
+        )?;
         Ok(VerifiedCheckout { path, identity })
     })();
     verified.map_err(|halt| match halt {
-        Halt::Refused(refusal) => refusal,
-        Halt::Ended(_) => {
-            Refusal("checkout verification was cancelled; nothing was recorded".into())
-        }
+        Halt::Refused(refusal) => refusal.into(),
+        Halt::Ended(LaunchOutcome::Cancelled) => CheckoutVerificationError::Cancelled,
+        Halt::Ended(_) => Refusal("checkout verification did not complete".into()).into(),
     })
+}
+
+fn route_deadline(timeout: Option<Duration>) -> Result<Option<Instant>> {
+    timeout
+        .map(|timeout| {
+            Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| Refusal("the WSL route timeout is too large".into()))
+        })
+        .transpose()
 }
 
 /// Validates, translates, checks build parity and launches one command.
@@ -1352,7 +1372,7 @@ pub fn execute(
     native_version: &str,
     warn: &mut dyn FnMut(&RouteWarning),
 ) -> Result<LaunchOutcome> {
-    let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = route_deadline(request.timeout)?;
     let validated = validate(request)?;
     let preflight = Preflight { host, deadline };
     match prepare(request, &validated, &preflight, native_version, warn) {
