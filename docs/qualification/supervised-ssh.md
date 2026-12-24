@@ -120,18 +120,18 @@ or network fetch are used. The candidate process can inspect the isolated Git
 metadata read-only; only its workspace/output roots are writable.
 
 The supervisor stages declared report schemas as read-only inputs and maps
-journal output paths into the assignment directory. Collection returns a bounded
-binary-capable patch and declared candidate outputs. The result, event stream,
-and any collected worker journals remain untrusted candidate artifacts.
+journal output paths into the assignment directory. SSH collection accepts
+bounded text patches and declared candidate outputs. The wire reader rejects
+Git binary patch and binary summary headers. A malformed collection reply leaves
+the exact peer attempt in custody until a valid receipt authorizes cleanup. The
+result, event stream, and any collected worker journals remain untrusted candidate artifacts.
 The coordinator uses its **held immutable staging manifest**, rather than rereading
 mutable source or accepting a peer-reported base, to rebuild that patch. It checks
 both sides of every diff against declared collection paths, applies the complete
 patch to the pinned tree, and independently rejects path escapes, metadata edits,
-symlinks, gitlinks, special modes, conflicts and size/count excesses. Binary
-streams are first inflated into fixed-size buffers using the already locked zlib
-dependency; both declared expansion and delta source/result sizes are checked
-before libgit2 applies them. A compressed patch cannot authorize an unbounded
-allocation.
+symlinks, gitlinks, special modes, conflicts and size/count excesses. The importer
+also checks binary expansion on its input with fixed-size buffers, including
+declared expansion and delta source/result sizes before libgit2 applies a patch.
 
 A successful import publishes the review candidate atomically, without replacement.
 The persisted workspace lives at
@@ -204,12 +204,13 @@ workdir refuses local execution even if the affected source files match the
 frozen base. The original prompt, input receipts, model/account, process grant
 and journal capabilities are preserved. The supervisor binds the separately
 admitted local live-budget grant before the verified runner.
-The remaining shared
-deadline is enforced by an inherited cancellation scope. This is an ordinary
-local assignment continuation from candidate edits, capable of finishing the work
-locally, and still subject to normal local scope, validation, journal,
-independent review and publication gates. A peer refusal or failed exit never
-selects this path.
+The inherited cancellation scope enforces the original assignment deadline
+through local admission, filesystem changes and the native runner. Linux
+suspend counts toward that deadline. If it expires during materialization,
+recapture stops at the next filesystem fence. Already moved originals stay
+in custody and a candidate already published stays tentative. The local
+continuation remains subject to scope, validation, journal, independent review
+and publication gates. A peer refusal or failed exit never selects this path.
 
 Before changing a destination, the coordinator reserves private custody under
 the common Git directory at
@@ -415,9 +416,10 @@ additional tests cover immutable snapshots and serialization/patch bounds.
 It covers completion, bundle/fetch, isolated candidate import with original-source
 preservation, exact-key reentry and cleanup, cancellation, lost launch/collection
 replies, trust tampering/replacement/permissions, strict host-key arguments and
-plan-only refusal. Unit tests also exercise binary patches, deletions, lying path
-lists, traversal/metadata/symlink refusals, private staging, collision preservation,
-safe prelaunch discard and admission expiry across launch reconciliation.
+plan-only refusal. Unit tests also exercise binary patch refusal, text additions
+and deletions, lying path lists, traversal/metadata/symlink refusals, private
+staging, collision preservation, safe prelaunch discard and admission expiry
+across launch reconciliation.
 
 ## Live operator gate (not yet qualified)
 

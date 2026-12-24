@@ -997,6 +997,7 @@ mod tests {
     #[test]
     fn native_command_admits_exact_operator_account_and_keeps_native_profiles() -> Result<()> {
         let (_temp, _dir, _request, spec) = admitted()?;
+        git2::Repository::init(&spec.cwd)?;
         assert_eq!(
             spec.codex_account_observation_for_launch()?,
             Some(CodexRunAccountBinding::Selected(account()))

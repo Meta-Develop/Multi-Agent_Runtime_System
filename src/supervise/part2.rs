@@ -429,6 +429,11 @@ impl DispatchBudgetReservation<'_> {
             record(&local, &command, true)?;
             return Err(anyhow::Error::msg(error));
         }
+        if cancellation.is_cancelled() {
+            local.settle_not_started()?;
+            record(&local, &command, true)?;
+            bail!("SSH local recapture cancelled after account admission before provider release");
+        }
         let mut run = match recapture(&command, &cancellation) {
             Ok(run) => run,
             Err(error) => {

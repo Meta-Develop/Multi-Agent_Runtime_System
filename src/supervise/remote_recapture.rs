@@ -6,10 +6,7 @@ use crate::{
     safe_state::{DirectChildType, FileIdentity, RegularFileBindingGuard},
 };
 use remote_execution::SupervisedSshCoordinator;
-use std::{
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    time::Instant,
-};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const MAX_RECAPTURE_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -241,6 +238,9 @@ fn run_with_runner(
     remaining: Duration,
     runner: &dyn Fn(&ExternalAgentCommand, &ProcessCancellation) -> ExternalAgentRun,
 ) -> Result<ExternalAgentRun> {
+    if remaining.is_zero() || cancellation.is_cancelled() {
+        bail!("SSH native recapture cancelled or assignment deadline exhausted");
+    }
     validate_from_inputs(command, result, manifest)?;
     // The live grant seals prompt/input contents, paths and timeout. Do not
     // mutate or rebind it. The parent already admitted this exact unspent local
@@ -248,18 +248,20 @@ fn run_with_runner(
     command
         .bound_live_token_grant()
         .map_err(anyhow::Error::msg)?;
-    let deadline = Instant::now()
-        .checked_add(remaining)
-        .context("SSH recapture deadline exceeds the monotonic clock range")?;
-    let cancellation = cancellation.child_scope_with_stop_check(move || Instant::now() >= deadline);
-    if cancellation.is_cancelled() {
-        bail!("SSH native recapture cancelled or assignment deadline exhausted");
-    }
     let admitted_root = command
         .admitted_ssh_worktree_root()
         .map_err(anyhow::Error::msg)
         .context("SSH recapture cannot verify the original admitted worktree")?;
-    let verify_worktree = || -> Result<()> {
+    // Cancellation carries the original live deadline from the coordinator.
+    // A converted duration cannot account for suspend on this host.
+    let check_stop = || -> Result<()> {
+        if cancellation.is_cancelled() {
+            bail!("SSH candidate materialization cancelled; tentative state retained");
+        }
+        Ok(())
+    };
+    let fence = || -> Result<()> {
+        check_stop()?;
         let verified = command
             .admitted_ssh_worktree_root()
             .map_err(anyhow::Error::msg)
@@ -279,16 +281,10 @@ fn run_with_runner(
         if fs::canonicalize(workdir)? != fs::canonicalize(admitted_root.path())? {
             bail!("SSH effective Git workdir differs from the original admitted worktree");
         }
-        admitted_root.verify()
+        admitted_root.verify()?;
+        check_stop()
     };
-    materialize_candidate(
-        custody_root,
-        &admitted_root,
-        &verify_worktree,
-        result,
-        manifest,
-        &cancellation,
-    )?;
+    materialize_candidate(custody_root, &admitted_root, &fence, result, manifest)?;
     custody_root.verify()?;
     if cancellation.is_cancelled() {
         bail!("SSH native recapture cancelled before local launch; tentative candidate retained");
@@ -296,21 +292,20 @@ fn run_with_runner(
     command
         .bound_live_token_grant()
         .map_err(anyhow::Error::msg)?;
-    verify_worktree()?;
+    fence()?;
     // The original task prompt, reports, journal capabilities, account/model,
     // managed cwd, process grant and budget seal all remain exact. This is a
     // normal native continuation from a tentative candidate, like the isolated
     // parent candidate route. Its observations alone enter local acceptance.
-    Ok(runner(command, &cancellation))
+    Ok(runner(command, cancellation))
 }
 
 fn materialize_candidate(
     custody_root: &SafeRoot,
     root: &SafeRoot,
-    verify_worktree: &dyn Fn() -> Result<()>,
+    fence: &dyn Fn() -> Result<()>,
     result: &CollectedResult,
     manifest: &InputManifest,
-    cancellation: &ProcessCancellation,
 ) -> Result<()> {
     if manifest.digest() != result.identity().staged_digest() {
         bail!("SSH recapture manifest differs from the frozen execution");
@@ -321,7 +316,7 @@ fn materialize_candidate(
         .find(|entry| entry.path().as_str() == repository::BUNDLE_PATH)
         .and_then(ManifestEntry::input_bytes)
         .context("SSH recapture lacks the frozen source bundle")?;
-    verify_worktree()?;
+    fence()?;
     let observed = repository::committed_snapshot_bundle(root.path());
     #[cfg(test)]
     if let Some(hook) = AFTER_BUNDLE.with(|slot| {
@@ -333,14 +328,16 @@ fn materialize_candidate(
     }) {
         hook();
     }
-    verify_worktree()?;
+    fence()?;
     if observed? != bundle {
         bail!("SSH recapture local HEAD differs from the frozen source");
     }
     let temporary = tempfile::tempdir()?;
     let snapshot = Repository::init_bare(temporary.path())?;
+    fence()?;
     let base_commit = repository::fetch_bundle(&snapshot, bundle)?;
     let base = snapshot.find_commit(base_commit)?.tree()?;
+    fence()?;
     let candidate_id =
         candidate::apply_candidate(&snapshot, &base, result.patch(), result.changed_paths())?;
     let candidate = snapshot.find_tree(candidate_id)?;
@@ -354,10 +351,10 @@ fn materialize_candidate(
     }
     // Check every path before any change, including additions, deletions, modes,
     // symlink ancestors and hard links. Never overwrite preexisting local work.
-    verify_worktree()?;
+    fence()?;
     verify_paths(root, &snapshot, &base, result.changed_paths())?;
     let read_index = || -> Result<Option<Vec<u8>>> {
-        verify_worktree()?;
+        fence()?;
         let read = (|| {
             let local = crate::git_repository::open(root.path())?;
             // Use the worktree's own Git directory, including linked worktrees.
@@ -372,14 +369,12 @@ fn materialize_candidate(
             }
             Ok(bytes)
         })();
-        verify_worktree()?;
+        fence()?;
         read
     };
     let index_before = read_index()?;
     for logical in result.changed_paths() {
-        if cancellation.is_cancelled() {
-            bail!("SSH candidate materialization cancelled; tentative state retained");
-        }
+        fence()?;
         let relative = logical
             .as_str()
             .strip_prefix("workspace/")
@@ -402,10 +397,10 @@ fn materialize_candidate(
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
                 {
-                    verify_worktree()?;
                     parent.verify()?;
+                    fence()?;
                     let created = parent.create_direct_child_directory_pinned(name);
-                    verify_worktree()?;
+                    fence()?;
                     parent.verify()?;
                     created?
                 }
@@ -428,7 +423,7 @@ fn materialize_candidate(
             Err(error) if error.code() == git2::ErrorCode::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        verify_worktree()?;
+        fence()?;
         verify_paths(root, &snapshot, &base, std::slice::from_ref(logical))?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_WRITE.with(|slot| slot.take()) {
@@ -440,10 +435,8 @@ fn materialize_candidate(
             name,
             original.as_ref(),
             desired.as_ref().map(|(blob, mode)| (blob.content(), *mode)),
-            verify_worktree,
+            fence,
         )?;
-        parent.sync_directory_pinned()?;
-        verify_worktree()?;
     }
     verify_paths(root, &snapshot, &candidate, result.changed_paths())?;
     if read_index()? != index_before {
@@ -464,15 +457,16 @@ fn materialize_leaf(
     name: &OsStr,
     original: Option<&RegularFileBindingGuard>,
     desired: Option<(&[u8], i32)>,
-    verify_worktree: &dyn Fn() -> Result<()>,
+    fence: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    verify_worktree()?;
     parent.verify()?;
     let custody_root = custody_root.clone().require_owner_private()?;
+    fence()?;
     let reserved = custody_root.reserve_random_direct_child_directory("ssh-recapture-")?;
     let slot = reserved.bind_owner_private_pinned(&custody_root)?;
-    slot.sync_directory_and_parent_fenced()?;
     let work = (|| -> Result<()> {
+        slot.sync_directory_and_parent_fenced()?;
+        fence()?;
         let source = parent.direct_child(name)?;
         let mut original_mode = None;
         if let Some(original) = original {
@@ -490,9 +484,11 @@ fn materialize_leaf(
             "original_mode": original_mode,
             "retirement": "operator reconciliation and writer quiescence required",
         }))?;
+        fence()?;
         slot.create_private_direct_child_file_held(OsStr::new("custody.json"), &metadata)?
             .sync_all()?;
         slot.sync_directory_pinned()?;
+        fence()?;
         let staged = if let Some((bytes, mode)) = desired {
             let file =
                 slot.create_private_direct_child_file_held(OsStr::new("candidate"), bytes)?;
@@ -506,6 +502,7 @@ fn materialize_leaf(
                 &slot.direct_child("candidate")?,
                 &parent.direct_child(name)?,
             );
+            fence()?;
             // This descriptor was created exclusively above. A substituted name
             // can never redirect chmod to somebody else's generation.
             file.set_permissions(fs::Permissions::from_mode(if mode == 0o100755 {
@@ -514,6 +511,7 @@ fn materialize_leaf(
                 0o600
             }))?;
             file.sync_all()?;
+            fence()?;
             slot.bind_owned_direct_child(
                 "candidate",
                 &identity,
@@ -542,7 +540,7 @@ fn materialize_leaf(
                 &slot.direct_child("original")?,
                 &parent.direct_child(name)?,
             );
-            verify_worktree()?;
+            fence()?;
             let moved =
                 parent.rename_direct_child_noreplace_to(name, &slot, OsStr::new("original"));
             materialize_window(
@@ -550,7 +548,7 @@ fn materialize_leaf(
                 &slot.direct_child("original")?,
                 &parent.direct_child(name)?,
             );
-            verify_worktree()?;
+            fence()?;
             let verified = (|| -> Result<()> {
                 moved?;
                 slot.bind_owned_direct_child(
@@ -589,13 +587,13 @@ fn materialize_leaf(
                 // otherwise retain both entries and their exact inodes.
                 if slot.direct_child_exists("original")? {
                     let restored = (|| {
-                        verify_worktree()?;
+                        fence()?;
                         let restored = slot.rename_direct_child_noreplace_to(
                             OsStr::new("original"),
                             parent,
                             name,
                         );
-                        verify_worktree()?;
+                        fence()?;
                         restored
                     })();
                     if let Err(restore) = restored {
@@ -620,17 +618,17 @@ fn materialize_leaf(
                 &slot.direct_child("candidate")?,
                 &parent.direct_child(name)?,
             );
-            verify_worktree()?;
+            fence()?;
             let published =
                 slot.rename_direct_child_noreplace_to(OsStr::new("candidate"), parent, name);
-            verify_worktree()?;
+            fence()?;
             published?;
             materialize_window(
                 MaterializeWindow::AfterPublish,
                 &slot.direct_child("candidate")?,
                 &parent.direct_child(name)?,
             );
-            verify_worktree()?;
+            fence()?;
             // Never reopen this pathname to chmod, overwrite or roll it back.
             // If somebody replaced it, preserve their file and all held state.
             parent
@@ -651,10 +649,11 @@ fn materialize_leaf(
             &slot.direct_child("original")?,
             &parent.direct_child(name)?,
         );
-        verify_worktree()?;
         slot.verify()?;
         custody_root.verify()?;
-        parent.sync_directory_pinned()
+        fence()?;
+        parent.sync_directory_pinned()?;
+        fence()
     })();
     // Reservation Drop performs no cleanup. Keep provenance and any original,
     // candidate or unknown generation for the assignment's reconciliation.

@@ -7,8 +7,17 @@ pub(crate) struct ReadOnlyInputSnapshot {
     pub(super) path: PathBuf,
     sha256: String,
     bytes: Arc<[u8]>,
-    launch_patch: bool,
+    kind: InputSnapshotKind,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputSnapshotKind {
+    Source,
+    LaunchPatch,
+    #[cfg(target_os = "linux")]
+    SshRecapture,
+}
+
 impl fmt::Debug for ReadOnlyInputSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadOnlyInputSnapshot")
@@ -27,7 +36,7 @@ impl ReadOnlyInputSnapshot {
             path: path.to_path_buf(),
             sha256: expected_hash.to_owned(),
             bytes: bytes.into(),
-            launch_patch: false,
+            kind: InputSnapshotKind::Source,
         })
     }
 
@@ -45,13 +54,52 @@ impl ReadOnlyInputSnapshot {
             ));
         }
         let mut snapshot = Self::capture(path, expected_hash)?;
-        snapshot.launch_patch = true;
+        snapshot.kind = InputSnapshotKind::LaunchPatch;
         Ok(snapshot)
     }
 
+    /// Only an original private SSH payload seal can authorize this snapshot.
+    /// The destination remains the exact, already-declared native input path.
     #[cfg(target_os = "linux")]
-    pub(super) fn is_launch_patch(&self) -> bool {
-        self.launch_patch
+    pub(crate) fn from_ssh_held(
+        command: &crate::external_agent::ExternalAgentCommand,
+        path: &Path,
+    ) -> io::Result<Self> {
+        if command.output_schema.as_deref() != Some(path)
+            && !command
+                .read_only_input_files
+                .iter()
+                .any(|input| input == path)
+        {
+            return Err(io::Error::other(
+                "SSH snapshot target is not a declared read-only input",
+            ));
+        }
+        if !path.is_absolute() || fs::canonicalize(path)? != path {
+            return Err(io::Error::other(
+                "SSH snapshot target is not an exact canonical input",
+            ));
+        }
+        let bytes = command
+            .ssh_held_input_bytes(path)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("SSH snapshot lacks held original payload bytes"))?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(io::Error::other(
+                "SSH snapshot exceeds the source input byte bound",
+            ));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            sha256: crate::artifacts::state_auth::sha256_hex(bytes),
+            bytes: Arc::from(bytes),
+            kind: InputSnapshotKind::SshRecapture,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn kind(&self) -> InputSnapshotKind {
+        self.kind
     }
 
     #[cfg(target_os = "linux")]
@@ -82,7 +130,7 @@ impl ReadOnlyInputSnapshot {
             root,
             file,
             unlinked: AtomicBool::new(false),
-            launch_patch: self.launch_patch,
+            kind: self.kind,
         };
         mounted.verify()?;
         Ok(mounted)
@@ -96,7 +144,7 @@ pub(super) struct MountedInputSnapshot {
     root: tempfile::TempDir,
     file: File,
     unlinked: AtomicBool,
-    pub(super) launch_patch: bool,
+    pub(super) kind: InputSnapshotKind,
 }
 #[cfg(target_os = "linux")]
 impl MountedInputSnapshot {
@@ -180,5 +228,79 @@ fn source_inputs_snapshot_unlinks_backing_and_outlives_source_mutation() -> io::
     .with_containment(ContainmentPolicy::TrustedBestEffort);
     direct.read_only_input_snapshots = vec![snapshot];
     assert!(validate_process_spec_bounds(&direct).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn writable_ssh_schema_mount_uses_original_bytes_and_exact_read_only_destination() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = fs::canonicalize(temp.path())?;
+    let workspace = root.join("worktree");
+    fs::create_dir(&workspace)?;
+    let prompt = root.join("prompt");
+    let schema = root.join("out.schema.json");
+    let inside = workspace.join("inside.schema.json");
+    let original = br#"{"title":"held schema","type":"object"}"#;
+    fs::write(&prompt, b"assignment prompt")?;
+    fs::write(&schema, original)?;
+    fs::write(&inside, original)?;
+    let mut command = crate::external_agent::ExternalAgentCommand::codex(
+        "/bin/true",
+        &workspace,
+        &prompt,
+        root.join("events"),
+        root.join("result"),
+        Duration::from_secs(30),
+    );
+    command.output_schema = Some(schema.clone());
+    command.read_only_input_files = vec![inside.clone()];
+    assert!(ReadOnlyInputSnapshot::from_ssh_held(&command, &schema).is_err());
+    command
+        .freeze_ssh_recapture_inputs()
+        .map_err(io::Error::other)?;
+    assert!(ReadOnlyInputSnapshot::from_ssh_held(&command, &prompt).is_err());
+    fs::write(&schema, br#"{"type":"string"}"#)?;
+    let snapshot = ReadOnlyInputSnapshot::from_ssh_held(&command, &schema)?;
+    assert!(!format!("{snapshot:?}").contains("held schema"));
+    let make_spec = |file: &Path, snapshot| {
+        let profile =
+            ExternalCodexProfile::read_write(&workspace).with_visible_read_only_file(file);
+        let mut spec = ProcessSpec::direct(
+            "SSH schema mount",
+            "/bin/true",
+            std::iter::empty::<&str>(),
+            &workspace,
+            1024,
+        )
+        .with_containment(ContainmentPolicy::Required)
+        .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(profile));
+        spec.read_only_input_snapshots.push(snapshot);
+        spec
+    };
+    let spec = make_spec(&schema, snapshot);
+    validate_process_spec_bounds(&spec)?;
+    let sandbox =
+        resolve_systemd_sandbox(&spec)?.ok_or_else(|| io::Error::other("missing sandbox"))?;
+    fs::write(&schema, original)?;
+    command
+        .verify_ssh_recapture_inputs()
+        .map_err(io::Error::other)?;
+    let mounted = &sandbox.read_only_input_snapshots[0];
+    assert_eq!(fs::read(sandbox.read_only_file_source(&schema))?, original);
+    let (device, inode) = mounted.identity()?;
+    assert!(sandbox.mount_checks.iter().any(|check| check.path == schema
+        && check.device == device
+        && check.inode == inode
+        && check.access == SandboxMountAccess::ReadOnly));
+    mounted.unlink_before_release()?;
+    assert!(!mounted.source().exists());
+    mounted.verify()?;
+    let overlap = make_spec(
+        &inside,
+        ReadOnlyInputSnapshot::from_ssh_held(&command, &inside)?,
+    );
+    assert!(resolve_systemd_sandbox(&overlap).is_err());
     Ok(())
 }
