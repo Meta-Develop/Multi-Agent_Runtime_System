@@ -180,6 +180,7 @@ pub(super) fn validate_assignment_executors_pre_dispatch(
 /// Use the same coordinator route for direct assignments and nested Workers.
 /// The local runner is unreachable for every explicit SSH selection.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn dispatch_assignment_external(
     metadata: &AssignmentMetadata,
     repo: &Path,
@@ -193,6 +194,39 @@ pub(super) fn dispatch_assignment_external(
     review: Option<ExternalPreActionReviewRuntime<'_>>,
     local: &CancellableExternalRunner<'_>,
     before_ssh_launch: &dyn Fn(crate::peer_quota::authority::QuotaAttempt) -> Result<()>,
+) -> Result<ExternalAgentRun> {
+    dispatch_assignment_external_with_recapture_admission(
+        metadata,
+        repo,
+        run_id,
+        assignment_id,
+        worker_id,
+        attempt,
+        assigned_paths,
+        command,
+        cancellation,
+        review,
+        local,
+        before_ssh_launch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_assignment_external_with_recapture_admission(
+    metadata: &AssignmentMetadata,
+    repo: &Path,
+    run_id: &RunId,
+    assignment_id: &str,
+    worker_id: Option<&str>,
+    attempt: usize,
+    assigned_paths: &[PathBuf],
+    command: &ExternalAgentCommand,
+    cancellation: &ProcessCancellation,
+    review: Option<ExternalPreActionReviewRuntime<'_>>,
+    local: &CancellableExternalRunner<'_>,
+    before_ssh_launch: &dyn Fn(crate::peer_quota::authority::QuotaAttempt) -> Result<()>,
+    recapture_admission: Option<&remote_execution::LocalRecaptureAdmission<'_>>,
 ) -> Result<ExternalAgentRun> {
     let selection = metadata.executor(assignment_id, worker_id);
     if selection == ExecutorSelection::Local {
@@ -211,12 +245,13 @@ pub(super) fn dispatch_assignment_external(
         attempt: std::num::NonZeroU32::new(u32::try_from(attempt)?)
             .context("SSH attempt must be nonzero")?,
     };
-    host.dispatch_with_launch_admission(
+    host.dispatch_with_recapture_admission(
         repo,
         identity,
         assigned_paths,
         command,
         cancellation,
         before_ssh_launch,
+        recapture_admission,
     )
 }

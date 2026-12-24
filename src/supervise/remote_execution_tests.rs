@@ -87,7 +87,11 @@ struct Observed {
     lost_discard: bool,
     fail_discard_receipt_write: bool,
     lost_cleanup: bool,
+    cancel_on_collect: Option<ProcessCancellation>,
     cancel_on_wait: Option<ProcessCancellation>,
+    #[cfg(target_os = "linux")]
+    before_wait_reply: Option<Box<dyn FnOnce() + Send>>,
+    wait_delay: Option<Duration>,
     cancel_on_stage: Option<ProcessCancellation>,
     cancel_on_launch: Option<ProcessCancellation>,
     identity: Option<ExecutionIdentity>,
@@ -351,6 +355,15 @@ impl SshTransport for FakeTransport {
     fn wait(&self, request: WaitTransportRequest) -> TransportCall<WaitReceipt> {
         let mut state = self.0.lock().unwrap();
         state.waits.push(request.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(hook) = state.before_wait_reply.take() {
+            drop(state);
+            hook();
+            state = self.0.lock().unwrap();
+        }
+        if let Some(delay) = state.wait_delay.take() {
+            advance_assignment_clock(delay);
+        }
         if std::mem::take(&mut state.not_started_grace_wait) {
             return TransportCall::NotStarted(TransportNotStarted::new(
                 "wait local prerequisite changed".into(),
@@ -400,6 +413,9 @@ impl SshTransport for FakeTransport {
     fn collect(&self, request: CollectionTransportRequest) -> TransportCall<CollectionReceipt> {
         let mut state = self.0.lock().unwrap();
         state.collections.push(request.clone());
+        if let Some(cancellation) = state.cancel_on_collect.take() {
+            cancellation.cancel();
+        }
         if std::mem::take(&mut state.lost_collect) {
             return lost();
         }
@@ -1768,26 +1784,29 @@ fn writable_keyless_collection_after_import_uses_log_adjacent_candidate() -> Res
     let error = dispatch(&current);
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
     assert!(
-        format!("{error:#}")
-            .contains("remote candidate bytes cannot create native runtime evidence"),
+        format!("{error:#}").contains("native admission is held for cleanup-only replay"),
         "{error:#}"
     );
-    let phases = phases(&fixture.repo);
-    for phase in ["candidate_held", "cleanup_receipt"] {
-        assert!(phases.iter().any(|record| record == phase), "{phases:?}");
-    }
+    let after = phases(&fixture.repo);
+    assert!(after.starts_with(&before), "{after:?}");
     assert_eq!(
-        phases
-            .iter()
-            .filter(|phase| *phase == "candidate_imported")
-            .count(),
-        1,
-        "{phases:?}"
+        &after[before.len()..],
+        ["candidate_held", "before_cleanup", "cleanup_receipt"]
     );
-    assert!(!phases.iter().any(|record| record == "candidate_rejected"));
-    assert!(replay_journal(&fixture.journal())?.1.cleaned);
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.imported && replay.cleaned && !replay.rejected);
+    assert!(!replay.recapture_started && !replay.recaptured);
+    assert!(!canonical.exists());
     assert_eq!(fs::read(&candidate_file)?, b"new\n");
-    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 1);
+    assert_eq!(fs::read(command.cwd.join("src/lib.rs"))?, b"old\n");
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.launches.len(), 1);
+    assert_eq!(observed.collections.len(), 1);
+    assert_eq!(observed.cleanups, 1);
+    assert_eq!(
+        observed.cleanup_keys,
+        [CleanupRequest::key_for(&observed.collections[0].identity)]
+    );
     Ok(())
 }
 
@@ -2263,6 +2282,13 @@ fn placement_expiry_blocks_new_launch_but_preserves_submitted_custody() {
 }
 
 fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityReport {
+    peer_capacity_with_activity(role, crate::peer_capacity::HostActivityState::Idle)
+}
+
+fn peer_capacity_with_activity(
+    role: RoleCategory,
+    activity: crate::peer_capacity::HostActivityState,
+) -> crate::peer_capacity::CapacityReport {
     use crate::peer_capacity::*;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2276,7 +2302,7 @@ fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityRe
             qualified_runtimes: Some(vec![crate::runtime_adapter::RuntimeId::Codex]),
             qualified_role_categories: Some(vec![role]),
             sampled_at_unix_secs: Some(now),
-            activity_state: HostActivityState::Idle,
+            activity_state: activity,
             protected_activity: ActivityProbeStatus::Clear,
             other_work: ActivityProbeStatus::Clear,
         },
@@ -2303,9 +2329,14 @@ fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityRe
 fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> Result<()> {
     use crate::{
         peer_quota::PeerQuotaError,
-        supervise::account_quota::tests::{fixture as quota_fixture, prepare_ssh_budget},
+        supervise::account_quota::tests::{budget, fixture as quota_fixture, plan, prepare_ssh_budget},
     };
 
+    let plan = plan();
+    let budget = budget();
+    let record_recapture = |_: &DispatchBudgetReservation<'_>, _: &ExternalAgentCommand, _| {
+        panic!("lost-launch recovery must not admit local recapture")
+    };
     for placed in [false, true] {
         for worker_id in [None, Some("worker")] {
             let (quota_directory, store, mut route) = quota_fixture(10);
@@ -2372,9 +2403,13 @@ fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> 
             let original = RunBudgetLedger::new(RunBudgetLimits::default())?;
             let mut first = prepare_ssh_budget(&original, &fixture.command, &metadata, worker_id);
             let lost = first
-                .with_ssh_launch_admission(placed_runtime, |admit| {
-                    dispatch(&fixture, &metadata, admit)
-                })
+                .with_ssh_launch_admission(
+                    placed_runtime,
+                    &plan,
+                    &budget,
+                    &record_recapture,
+                    |admit, _| dispatch(&fixture, &metadata, admit),
+                )
                 .unwrap_err();
             assert!(launch_may_have_started(&lost), "{lost:#}");
             assert_eq!(
@@ -2403,6 +2438,7 @@ fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> 
                     panic!("submitted recovery must not query fresh capacity")
                 });
             }
+            let placed_runtime = metadata.placed_ssh_runtime(&identity.assignment_id, worker_id);
             let mut recovery =
                 prepare_ssh_budget(&restarted, &fixture.command, &metadata, worker_id);
             {
@@ -2429,11 +2465,17 @@ fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> 
                     },
                     crate::budget_ledger::unix_now()?,
                 )?;
-                let run = recovery.with_ssh_launch_admission(placed_runtime, |_| {
-                    dispatch(&fixture, &metadata, &|_| {
-                        panic!("submitted recovery must not readmit the original claim")
-                    })
-                })?;
+                let run = recovery.with_ssh_launch_admission(
+                    placed_runtime,
+                    &plan,
+                    &budget,
+                    &record_recapture,
+                    |_, _| {
+                        dispatch(&fixture, &metadata, &|_| {
+                            panic!("submitted recovery must not readmit the original claim")
+                        })
+                    },
+                )?;
                 assert!(!run.publishable);
                 recovery.settle_invoked_without_usage()?;
                 assert_eq!(
@@ -2558,6 +2600,8 @@ struct Fixture {
     transport: FakeTransport,
     coordinator: Arc<Coordinator>,
     host: SupervisedSshHost,
+    #[cfg(target_os = "linux")]
+    recapture_budget: Option<(RunBudgetLedger, crate::supervise_budget::BudgetReservation)>,
 }
 
 impl Fixture {
@@ -2598,6 +2642,8 @@ impl Fixture {
             transport,
             coordinator,
             host,
+            #[cfg(target_os = "linux")]
+            recapture_budget: None,
         }
     }
 
@@ -3713,8 +3759,10 @@ fn uncleaned_legacy_rejection_reimports_before_authorizing_cleanup() -> Result<(
         let (_, replay) = replay_journal(&journal)?;
         assert!(replay.rejected && replay.collection_binding.is_none());
         assert!(!replay.imported && !replay.cleaned);
+        assert!(replay.inspection_pending);
         assert_eq!(journal_launch_custody(&journal)?, LaunchCustody::Submitted);
         drop(journal);
+        let before = phases(&fixture.repo);
 
         let key = {
             let observed = fixture.transport.0.lock().unwrap();
@@ -3741,6 +3789,21 @@ fn uncleaned_legacy_rejection_reimports_before_authorizing_cleanup() -> Result<(
             )
             .unwrap_err();
         let after = phases(&fixture.repo);
+        assert!(after.starts_with(&before), "{after:?}");
+        assert_eq!(
+            &after[before.len()..],
+            [
+                "before_import",
+                if invalid_patch {
+                    "candidate_rejected"
+                } else {
+                    "candidate_imported"
+                },
+                "candidate_held",
+                "before_cleanup",
+                "cleanup_receipt",
+            ]
+        );
         assert_eq!(
             error_is_candidate_content_rejection(&error),
             invalid_patch,
@@ -3763,7 +3826,9 @@ fn uncleaned_legacy_rejection_reimports_before_authorizing_cleanup() -> Result<(
             assert!(format!("{error:#}").contains("native acceptance refused"));
             assert_eq!(fs::read(candidate.join("workspace/src/lib.rs"))?, b"new\n");
         }
-        assert!(!after.iter().any(|phase| phase == "candidate_recaptured"));
+        assert!(!after
+            .iter()
+            .any(|phase| phase == "before_native_recapture" || phase == "candidate_recaptured"));
         assert!(after.iter().any(|phase| phase == "cleanup_receipt"));
         assert_eq!(custody.get(), LaunchCustody::Cleaned);
         if !invalid_patch {
@@ -3785,12 +3850,18 @@ fn uncleaned_legacy_rejection_reimports_before_authorizing_cleanup() -> Result<(
                 "{error:#}"
             );
             assert!(!candidate.exists());
+            assert!(terminal_cleanup_confirmed(&error), "{error:#}");
             assert_eq!(phases(&fixture.repo), after);
         }
+        assert_eq!(fs::read(fixture.command.cwd.join("src/lib.rs"))?, b"old\n");
         let observed = fixture.transport.0.lock().unwrap();
         assert_eq!(observed.launches.len(), 1);
         assert_eq!(observed.collections.len(), 1);
         assert_eq!(observed.cleanups, 1);
+        assert_eq!(
+            observed.cleanup_keys,
+            [CleanupRequest::key_for(&observed.collections[0].identity)]
+        );
     }
     Ok(())
 }
@@ -3827,6 +3898,7 @@ fn collection_replay_preserves_candidate_outcomes_and_launch_checkpoint() -> Res
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
         quota_attempt: None,
+        original_admission: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4389,6 +4461,7 @@ fn legacy_not_started_rollbacks_before_collection() -> Result<()> {
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
         quota_attempt: None,
+        original_admission: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -4509,6 +4582,7 @@ fn collection_start_test_intent() -> Result<(String, Value)> {
         scopes: vec![PathBuf::from("src")],
         checkpoint: SupervisedCheckpoint::deserialize(&checkpoint)?,
         quota_attempt: None,
+        original_admission: None,
         termination: DurableTermination {
             term_grace_ms: 100,
             kill_wait_ms: 100,
@@ -5686,8 +5760,18 @@ fn explicit_collection_binding_replay_never_adopts_log_adjacent_candidate_under_
     );
     assert!(!canonical.exists(), "canonical candidate store was created");
     assert_eq!(fs::read(&candidate_file)?, b"new\n");
+    // The committed collection is already cleanup-only on reentry. Refusing
+    // the mismatched store cannot start another inspection or authorize cleanup.
     assert_eq!(phases(&fixture.repo), before);
-    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 0);
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.collection_binding.is_some());
+    assert!(!replay.imported && !replay.cleaned && !replay.recapture_started);
+    assert_eq!(fs::read(command.cwd.join("src/lib.rs"))?, b"old\n");
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.launches.len(), 1);
+    assert_eq!(observed.collections.len(), 1);
+    assert_eq!(observed.cleanups, 0);
+    assert!(observed.cleanup_keys.is_empty());
     Ok(())
 }
 
@@ -5967,6 +6051,7 @@ fn writable_retry_with_matching_stage_and_keyless_collection_refuses_tampered_ad
     rewrite_as_legacy_collection(&fixture)?;
     let (_, replay) = replay_journal(&fixture.journal())?;
     assert!(replay.imported && replay.collection_binding.is_none());
+    assert!(replay.inspection_pending && !replay.recapture_started);
     let before = phases(&fixture.repo);
 
     let candidate_file = {
@@ -5990,12 +6075,18 @@ fn writable_retry_with_matching_stage_and_keyless_collection_refuses_tampered_ad
     );
     assert_eq!(fs::read(&candidate_file)?, b"tampered\n");
     assert_eq!(fs::read(fixture.command.cwd.join("src/lib.rs"))?, b"old\n");
+    // R5 keeps the original unresolved inspection. A failed recheck on a
+    // fresh token must neither complete it nor append a second intent.
     assert_eq!(phases(&fixture.repo), before);
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.inspection_pending && !replay.recapture_started && !replay.cleaned);
+    assert!(!canonical.exists());
     let observed = fixture.transport.0.lock().unwrap();
     assert_eq!(observed.stages.len(), 1);
     assert_eq!(observed.launches.len(), 1);
     assert_eq!(observed.collections.len(), 1);
     assert_eq!(observed.cleanups, 0);
+    assert!(observed.cleanup_keys.is_empty());
     Ok(())
 }
 
@@ -6027,7 +6118,8 @@ fn current_retry_ignores_matching_log_adjacent_candidate() -> Result<()> {
         "{error:#}"
     );
     let before = phases(&fixture.repo);
-    assert!(before.iter().any(|phase| phase == "candidate_imported"));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.imported && replay.inspection_pending && !replay.recapture_started);
 
     // Move the exact publication for this journal, with receipt and tree intact.
     let mars = fixture.repo.join(".git/maco");
@@ -6056,12 +6148,25 @@ fn current_retry_ignores_matching_log_adjacent_candidate() -> Result<()> {
     fs::rename(&adjacent, &canonical)?;
     let error = dispatch();
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("native admission is held for cleanup-only replay"));
     let after = phases(&fixture.repo);
-    assert!(after.iter().any(|phase| phase == "cleanup_receipt"));
-    assert!(!after.iter().any(|phase| phase == "candidate_recaptured"));
+    assert!(after.starts_with(&before), "{after:?}");
+    assert_eq!(
+        &after[before.len()..],
+        ["candidate_held", "before_cleanup", "cleanup_receipt"]
+    );
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.inspection_pending && replay.cleaned);
+    assert!(!replay.recapture_started && !replay.recaptured);
+    assert_eq!(fs::read(command.cwd.join("src/lib.rs"))?, b"old\n");
     let observed = fixture.transport.0.lock().unwrap();
     assert_eq!(observed.launches.len(), 1);
+    assert_eq!(observed.collections.len(), 1);
     assert_eq!(observed.cleanups, 1);
+    assert_eq!(
+        observed.cleanup_keys,
+        [CleanupRequest::key_for(&observed.collections[0].identity)]
+    );
     Ok(())
 }
 
@@ -6388,21 +6493,63 @@ fn candidate_durability_entry_bound_rejects_and_cleans_remote_workspace() -> Res
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
     let journal = fixture.journal();
     let records = journal.records();
-    assert!(records
+    let commit = records
         .iter()
-        .any(|record| record.phase == "candidate_rejected"));
-    assert!(!records
-        .iter()
-        .any(|record| record.phase == "candidate_imported"));
+        .position(|record| record.phase == "collection_committed")
+        .context("expected authenticated collection before rejection")?;
+    assert_eq!(
+        records[commit + 1..]
+            .iter()
+            .map(|record| record.phase.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "before_candidate_inspection",
+            "before_import",
+            "candidate_rejected",
+            "candidate_held",
+            "before_cleanup",
+            "cleanup_receipt",
+        ]
+    );
+    assert!(!records.iter().any(|record| matches!(
+        record.phase.as_str(),
+        "candidate_imported" | "before_native_recapture" | "candidate_recaptured"
+    )));
     let cleanup = records
         .last()
         .context("expected workspace removal receipt")?;
-    assert_eq!(cleanup.phase, "cleanup_receipt");
     assert_eq!(cleanup.payload["workspace"], "workspace-3");
-    assert_eq!(journal_launch_custody(&journal)?, LaunchCustody::Cleaned);
+    let (_, replay) = replay_journal(&journal)?;
+    assert!(replay.inspection_pending && replay.rejected && replay.cleaned);
+    // The authenticated record proves remote removal. Its unresolved inspection
+    // keeps preliminary custody conservative until trusted replay validates it.
+    assert_eq!(journal_launch_custody(&journal)?, LaunchCustody::Submitted);
+    assert_eq!(fs::read(fixture.command.cwd.join("src/lib.rs"))?, b"old\n");
+    assert_eq!(
+        fs::read(fixture.command.cwd.join("src/dir-0000/file"))?,
+        b"old\n"
+    );
+    let key = CleanupRequest::key_for(&fixture.transport.0.lock().unwrap().collections[0].identity);
+    assert_eq!(cleanup.payload["key"], json!(key.as_str()));
+    drop(journal);
+    let before = phases(&fixture.repo);
+    let retry = host
+        .dispatch(
+            &fixture.repo,
+            fixture.identity(),
+            &[PathBuf::from("src")],
+            &fixture.command,
+            &ProcessCancellation::new(),
+        )
+        .unwrap_err();
+    assert!(terminal_cleanup_confirmed(&retry), "{retry:#}");
+    assert!(format!("{retry:#}").contains("candidate import was previously rejected"));
+    assert_eq!(phases(&fixture.repo), before);
     let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.launches.len(), 1);
     assert_eq!(observed.collections.len(), 1);
     assert_eq!(observed.cleanups, 1);
+    assert_eq!(observed.cleanup_keys, [key]);
     Ok(())
 }
 
@@ -6914,7 +7061,7 @@ fn cancelled_modern_candidate_recovers_partial_collection_without_granting_autho
     {
         let journal = fixture.journal();
         let (_, replay) = replay_journal(&journal)?;
-        assert!(replay.cancelled);
+        assert!(replay.cancelled && replay.native_held);
         let binding = replay
             .collection_binding
             .context("durable collection binding")?;
@@ -6936,11 +7083,13 @@ fn cancelled_modern_candidate_recovers_partial_collection_without_granting_autho
 
     let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
     assert!(terminal_cleanup_confirmed(&error));
-    assert!(format!("{error:#}")
-        .contains("remote candidate bytes cannot create native runtime evidence"));
+    assert!(
+        format!("{error:#}").contains("candidate recapture cancelled"),
+        "{error:#}"
+    );
     assert!(!phases(&fixture.repo)
         .iter()
-        .any(|phase| phase == "candidate_recaptured"));
+        .any(|phase| phase == "before_native_recapture" || phase == "candidate_recaptured"));
     assert_eq!(fs::read(fixture.command.cwd.join("src/lib.rs"))?, b"old\n");
     assert!(!fixture.command.output_last_message.exists());
     let state = fixture.transport.0.lock().unwrap();
@@ -6953,7 +7102,10 @@ fn cancelled_modern_candidate_recovers_partial_collection_without_granting_autho
         .windows(2)
         .all(|pair| pair[0].key == pair[1].key));
     assert_eq!(state.cleanups, 2);
-    assert_eq!(state.cleanup_keys[0], state.cleanup_keys[1]);
+    assert_eq!(
+        state.cleanup_keys,
+        vec![CleanupRequest::key_for(&state.collections[0].identity); 2]
+    );
     Ok(())
 }
 
@@ -7539,4 +7691,1742 @@ fn local_refusal_after_term_preserves_uncertain_cancellation() {
     assert_eq!(state.controls.len(), 1);
     assert_eq!(state.controls[0].signal, ControlSignal::Term);
     assert!(!phases(&f.repo).contains(&"not_started".into()));
+}
+
+#[cfg(target_os = "linux")]
+mod native_recapture {
+    use super::*;
+    use crate::mutation_taxonomy::{
+        admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
+        ASSIGNMENT_CHILD_PROCESS_DUTY,
+    };
+    use crate::supervise::remote_cli::recapture::with_test_runner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fixture() -> Result<(Fixture, SupervisedSshHost, RunBudgetLedger)> {
+        fixture_with(|_| Ok(()))
+    }
+
+    fn fixture_with(
+        configure: impl FnOnce(&mut Fixture) -> Result<()>,
+    ) -> Result<(Fixture, SupervisedSshHost, RunBudgetLedger)> {
+        let (mut fixture, host) = candidate_fixture()?;
+        let grant = admit_assignment_child_process_intent(
+            "run-7",
+            "assignment-4",
+            3,
+            Path::new("codex"),
+            Some("model"),
+            ASSIGNMENT_CHILD_PROCESS_DUTY,
+        )?;
+        fixture.command = fixture
+            .command
+            .clone()
+            .with_model_selection(Some("model".into()), Some("high".into()))
+            .with_agent_lifecycle(&fixture.repo, "worker", "run-7", "assignment-4")
+            .with_assignment_process_launch(AssignmentProcessLaunchKind::AssignmentChild, grant);
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(220_000),
+            ..Default::default()
+        })?;
+        let BudgetAdmission::Admitted { reservation, .. } =
+            ledger.reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 100,
+                cost_usd: None,
+            })?
+        else {
+            bail!("test budget refused");
+        };
+        // The peer keeps its own reservation and never receives a local grant.
+        fixture.recapture_budget = Some((ledger.clone(), reservation));
+        configure(&mut fixture)?;
+        fixture
+            .command
+            .freeze_ssh_local_admission()
+            .map_err(anyhow::Error::msg)?;
+        Ok((fixture, host, ledger))
+    }
+
+    fn dispatch(
+        f: &Fixture,
+        host: &SupervisedSshHost,
+        cancellation: &ProcessCancellation,
+    ) -> Result<ExternalAgentRun> {
+        let _binding = bind_supervised_ssh_hosts(vec![host.clone()])?;
+        let mut metadata = AssignmentMetadata::default();
+        assignment_executor::parse_assignment_executor(
+            &json!({"executor":host.selection()}),
+            "assignment-4",
+            None,
+            &mut metadata,
+        )?;
+        assignment_executor::validate_assignment_executors_pre_dispatch(&metadata)?;
+        dispatch_selected(&metadata, f, cancellation)
+    }
+
+    fn dispatch_selected(
+        metadata: &AssignmentMetadata,
+        f: &Fixture,
+        cancellation: &ProcessCancellation,
+    ) -> Result<ExternalAgentRun> {
+        let (ledger, peer) = f
+            .recapture_budget
+            .as_ref()
+            .context("peer budget fixture missing")?;
+        let admission = |command: &ExternalAgentCommand,
+                         cancellation: &ProcessCancellation,
+                         remaining: Duration,
+                         recapture: &mut dyn FnMut(
+            &ExternalAgentCommand,
+            &ProcessCancellation,
+        ) -> Result<ExternalAgentRun>| {
+            // Exercise the actual supervisor-owned admission route: a distinct
+            // reservation/grant, normal account release, and a retained peer row.
+            // This callback is lazy so replay cannot recreate a settled owner.
+            let mut owner = DispatchBudgetReservation {
+                ledger,
+                reservation: peer.clone(),
+                pricing: None,
+                pricing_model: None,
+                state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Codex),
+            };
+            owner.admit_ssh_local_recapture(
+                &serde_json::from_value(json!({}))?,
+                &SupervisorBudgetConfig {
+                    role_token_reservations: BTreeMap::from([(AgentRole::Worker, 100)]),
+                    ..Default::default()
+                },
+                command,
+                cancellation,
+                remaining,
+                &|held, command, settled| {
+                    if !settled {
+                        let invocation = command
+                            .live_budget_invocation()
+                            .map_err(anyhow::Error::msg)?
+                            .context("separate invocation")?;
+                        held.ledger.bind_dispatch(
+                            held.reservation.id,
+                            invocation,
+                            command
+                                .bound_live_token_grant()
+                                .map_err(anyhow::Error::msg)?
+                                .context("separate grant")?,
+                        )?;
+                    }
+                    Ok(())
+                },
+                recapture,
+            )
+        };
+        assignment_executor::dispatch_assignment_external_with_recapture_admission(
+            metadata,
+            &f.repo,
+            &crate::orchestrator::RunId::new("run-7")?,
+            "assignment-4",
+            None,
+            3,
+            &[PathBuf::from("src")],
+            &f.command,
+            cancellation,
+            None,
+            &|_, _, _| panic!("explicit SSH used the Local fallback"),
+            &|_| Ok(()),
+            Some(&admission),
+        )
+    }
+
+    // This calls the actual production runner, whose first check authenticates
+    // the complete live-budget command. Cancellation then refuses before any
+    // executable/account/provider preflight. No mock produces native success.
+    fn production_binding_probe(command: &ExternalAgentCommand) -> ExternalAgentRun {
+        let stopped = ProcessCancellation::new();
+        stopped.cancel();
+        let run = run_external_agent_cancellable_reviewed(command, &stopped, None);
+        assert_eq!(
+            run.error.as_deref(),
+            Some("external agent was cancelled before executable preflight")
+        );
+        assert!(!run.stdout.target_launch_attempted);
+        assert!(run.live_budget_invocation().is_some());
+        let mut changed = command.clone();
+        changed.timeout += Duration::from_secs(1);
+        let refused = run_external_agent_cancellable_reviewed(&changed, &stopped, None);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("SSH original local command inputs changed after dispatch")
+        );
+        assert!(!refused.stdout.target_launch_attempted);
+        run
+    }
+
+    fn candidate_status_paths(command: &ExternalAgentCommand) -> BTreeSet<String> {
+        let repo = Repository::open(&command.cwd).unwrap();
+        let mut options = crate::git_repository::read_only_status_options();
+        options.include_untracked(true).recurse_untracked_dirs(true);
+        let statuses = repo.statuses(Some(&mut options)).unwrap();
+        statuses
+            .iter()
+            .map(|entry| entry.path().unwrap().to_owned())
+            .collect()
+    }
+
+    fn assert_only_candidate_path_changed(
+        command: &ExternalAgentCommand,
+        before: &BTreeSet<String>,
+    ) {
+        let mut expected = before.clone();
+        expected.insert("src/lib.rs".into());
+        assert_eq!(candidate_status_paths(command), expected);
+    }
+
+    fn use_linked_worktree(f: &mut Fixture) -> Result<()> {
+        let primary = f._temp.path().join("source-primary");
+        fs::rename(&f.command.cwd, &primary)?;
+        Repository::open(&primary)?.worktree("admitted", &f.command.cwd, None)?;
+        fs::write(&f.command.prompt, fs::read(primary.join("prompt"))?)?;
+        Ok(())
+    }
+
+    fn matching_foreign_worktree(f: &Fixture) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let foreign = f._temp.path().join("foreign");
+        let repo = Repository::init(&foreign)?;
+        fs::create_dir(foreign.join("src"))?;
+        let leaf = foreign.join("src/lib.rs");
+        fs::write(&leaf, b"old\n")?;
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o640))?;
+        fs::write(foreign.join("prompt"), fs::read(&f.command.prompt)?)?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("src/lib.rs"))?;
+        index.write()?;
+        commit_candidate_fixture_index(&repo, &mut index)?;
+        Ok(foreign)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct HeldFileSnapshot {
+        identity: crate::safe_state::FileIdentity,
+        mode: u32,
+        bytes: Vec<u8>,
+    }
+
+    fn snapshot_file(path: &Path) -> Result<HeldFileSnapshot> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(HeldFileSnapshot {
+            identity: BoundedRegularReader::identity(path)?,
+            mode: fs::metadata(path)?.permissions().mode(),
+            bytes: fs::read(path)?,
+        })
+    }
+
+    // Compare Git metadata bytes, inode and permissions through their original
+    // locations, even when the worktree marker itself now points elsewhere.
+    fn snapshot_git(git: &Path, common: &Path) -> Result<Vec<HeldFileSnapshot>> {
+        let mut snapshot = vec![
+            snapshot_file(&git.join("index"))?,
+            snapshot_file(&git.join("HEAD"))?,
+        ];
+        let head = std::str::from_utf8(&snapshot[1].bytes)?;
+        if let Some(reference) = head.trim_end().strip_prefix("ref: ") {
+            snapshot.push(snapshot_file(&common.join(reference))?);
+        }
+        Ok(snapshot)
+    }
+
+    fn assert_no_replayed_recapture(f: &Fixture, host: &SupervisedSshHost) -> Result<()> {
+        let (ledger, _) = f
+            .recapture_budget
+            .as_ref()
+            .context("peer budget fixture missing")?;
+        let count = ledger.report()?.dispatch_bindings.len();
+        assert_eq!(
+            count, 1,
+            "the first materialization held a separate local admission"
+        );
+        let error = with_test_runner(
+            Box::new(|_, _| panic!("rebound worktree was released on replay")),
+            || dispatch(f, host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{error:#}"
+        );
+        let peer = f.transport.0.lock().unwrap();
+        assert_eq!(peer.launches.len(), 1);
+        assert_eq!(peer.cleanups, 1);
+        assert_eq!(ledger.report()?.dispatch_bindings.len(), count);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HeadDriftWindow {
+        PeerWait,
+        AfterBundle,
+        RunnerEntry,
+    }
+
+    #[test]
+    fn same_tree_head_drift_refuses_at_admission_materialization_and_runner_entry() -> Result<()> {
+        for linked in [false, true] {
+            for window in [
+                HeadDriftWindow::PeerWait,
+                HeadDriftWindow::AfterBundle,
+                HeadDriftWindow::RunnerEntry,
+            ] {
+                assert_same_tree_head_drift_refuses(linked, window)
+                    .with_context(|| format!("linked={linked}, window={window:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_same_tree_head_drift_refuses(linked: bool, window: HeadDriftWindow) -> Result<()> {
+        use crate::external_agent::executor::lifecycle::repository::committed_snapshot_bundle;
+        use crate::supervise::remote_cli::recapture::with_after_bundle;
+
+        const HEAD_REFUSAL: &str = "SSH HEAD commit differs from the original admitted worktree";
+        let (f, host, ledger) = fixture_with(|f| {
+            if linked {
+                use_linked_worktree(f)?;
+            }
+            fs::write(
+                f.command.cwd.join("owner-note"),
+                b"outside assignment scope",
+            )?;
+            Ok(())
+        })?;
+        let cwd = &f.command.cwd;
+        let repo = Repository::open(cwd)?;
+        assert_eq!(repo.is_worktree(), linked);
+        let start_head = repo.head()?.peel_to_commit()?.id();
+        let frozen_bundle = committed_snapshot_bundle(cwd)?;
+        let original_git = snapshot_git(repo.path(), repo.commondir())?;
+        let source = cwd.join("src/lib.rs");
+        let original = snapshot_file(&source)?;
+        let owner_note = cwd.join("owner-note");
+        let owner_before = snapshot_file(&owner_note)?;
+        let before_status = candidate_status_paths(&f.command);
+
+        let auth = repository_auth_writer(&f.repo)?.into_authenticator()?;
+        let custody = candidate_storage_parent(&auth)?
+            .open_or_create_direct_child_directory_pinned(RECAPTURE_CUSTODY_DIRECTORY)?;
+        let foreign = custody.open_or_create_direct_child_directory_pinned("f".repeat(64))?;
+        foreign.create_private_direct_child_file_pinned("original", b"another attempt's bytes")?;
+        let foreign_file = foreign.direct_child("original")?;
+        let foreign_before = snapshot_file(&foreign_file)?;
+        let attempt = custody.direct_child(f.identity().journal_id()?)?;
+        assert_ne!(attempt.as_path(), foreign.path());
+
+        let advance_at = cwd.clone();
+        let observed = Arc::new(Mutex::new(None));
+        let advanced = Arc::clone(&observed);
+        let advance = move || -> Result<()> {
+            let repo = Repository::open(&advance_at)?;
+            let head = repo.head()?;
+            assert!(head.is_branch());
+            let parent = head.peel_to_commit()?;
+            assert_eq!(parent.id(), start_head);
+            let tree = parent.tree()?;
+            let signature = git2::Signature::now("Test", "test@example.invalid")?;
+            let new_head = repo.commit(
+                Some(head.name().context("test branch is not UTF-8")?),
+                &signature,
+                &signature,
+                "Owner advances the branch without changing its tree",
+                &tree,
+                &[&parent],
+            )?;
+            assert_ne!(new_head, start_head);
+            assert_eq!(repo.find_commit(new_head)?.tree_id(), tree.id());
+            assert_eq!(committed_snapshot_bundle(&advance_at)?, frozen_bundle);
+            *advanced.lock().unwrap() = Some((
+                new_head,
+                snapshot_git(repo.path(), repo.commondir())?,
+                snapshot_file(&advance_at.join("src/lib.rs"))?,
+            ));
+            Ok(())
+        };
+        let dispatch_once = || dispatch(&f, &host, &ProcessCancellation::new());
+        let refuse_runner = || {
+            Box::new(
+                |_: &ExternalAgentCommand, _: &ProcessCancellation| -> ExternalAgentRun {
+                    panic!("same-tree HEAD drift reached native runner entry")
+                },
+            )
+        };
+        let outcome = match window {
+            HeadDriftWindow::PeerWait => {
+                f.transport.0.lock().unwrap().before_wait_reply =
+                    Some(Box::new(move || advance().unwrap()));
+                with_test_runner(refuse_runner(), dispatch_once)
+            }
+            HeadDriftWindow::AfterBundle => with_after_bundle(
+                move || advance().unwrap(),
+                || with_test_runner(refuse_runner(), dispatch_once),
+            ),
+            HeadDriftWindow::RunnerEntry => with_test_runner(
+                Box::new(move |command, _| {
+                    advance().unwrap();
+                    // Exercise the real runner after recapture's final fence.
+                    // The HEAD refusal must precede this preflight backstop.
+                    let stopped = ProcessCancellation::new();
+                    stopped.cancel();
+                    run_external_agent_cancellable_reviewed(command, &stopped, None)
+                }),
+                dispatch_once,
+            ),
+        };
+        if window == HeadDriftWindow::RunnerEntry {
+            let run = outcome?;
+            assert!(!run.publishable && !run.stdout.target_launch_attempted);
+            assert!(
+                run.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(HEAD_REFUSAL)),
+                "{:?}",
+                run.error
+            );
+        } else {
+            let error = outcome.unwrap_err();
+            assert!(format!("{error:#}").contains(HEAD_REFUSAL), "{error:#}");
+            let custody = if window == HeadDriftWindow::PeerWait {
+                LaunchCustody::Cleaned
+            } else {
+                LaunchCustody::Submitted
+            };
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&custody),
+                "{error:#}"
+            );
+        }
+        let (advanced_head, advanced_git, observed_source) = observed
+            .lock()
+            .unwrap()
+            .take()
+            .context("HEAD drift hook missing")?;
+        // The owner ref advance is the only Git metadata change.
+        assert_eq!(advanced_git[..2], original_git[..2]);
+        let check_preservation = || -> Result<()> {
+            assert_eq!(
+                Repository::open(cwd)?.head()?.peel_to_commit()?.id(),
+                advanced_head
+            );
+            assert_eq!(snapshot_git(repo.path(), repo.commondir())?, advanced_git);
+            assert_eq!(snapshot_file(&owner_note)?, owner_before);
+            foreign.verify()?;
+            assert_eq!(snapshot_file(&foreign_file)?, foreign_before);
+            if window == HeadDriftWindow::RunnerEntry {
+                assert_eq!(snapshot_file(&source)?, observed_source);
+                assert_eq!(observed_source.bytes, b"new\n");
+                assert_only_candidate_path_changed(&f.command, &before_status);
+                let attempt = SafeRoot::open_existing(&attempt)?;
+                let slots = attempt.direct_child_names_bounded(1)?;
+                assert_eq!(slots.len(), 1);
+                let retained = attempt.direct_child(&slots[0])?.join("original");
+                assert_eq!(snapshot_file(&retained)?, original);
+            } else {
+                assert_eq!(snapshot_file(&source)?, original);
+                assert_eq!(candidate_status_paths(&f.command), before_status);
+                if window == HeadDriftWindow::PeerWait {
+                    assert!(!attempt.exists());
+                } else {
+                    assert!(SafeRoot::open_existing(&attempt)?
+                        .direct_child_names_bounded(1)?
+                        .is_empty());
+                }
+            }
+            Ok(())
+        };
+        check_preservation()?;
+        let history = phases(&f.repo);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|phase| *phase == "before_native_recapture")
+                .count(),
+            usize::from(window != HeadDriftWindow::PeerWait)
+        );
+        assert!(!history.iter().any(|phase| phase == "candidate_recaptured"));
+        assert!(history.iter().any(|phase| phase == "cleanup_receipt"));
+        let admissions = usize::from(window != HeadDriftWindow::PeerWait);
+        assert_eq!(ledger.report()?.dispatch_bindings.len(), admissions);
+        let replay = with_test_runner(refuse_runner(), dispatch_once).unwrap_err();
+        assert_eq!(
+            replay.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{replay:#}"
+        );
+        assert_eq!(ledger.report()?.dispatch_bindings.len(), admissions);
+        assert_eq!(phases(&f.repo), history);
+        check_preservation()?;
+        let peer = f.transport.0.lock().unwrap();
+        assert_eq!(peer.stages.len(), 1);
+        assert_eq!(peer.launches.len(), 1);
+        assert_eq!(peer.collections.len(), 1);
+        assert_eq!(peer.cleanups, 1);
+        assert_eq!(
+            peer.cleanup_keys,
+            [CleanupRequest::key_for(&peer.collections[0].identity)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn original_worktree_rebind_after_bundle_or_quarantine_preserves_both_generations() -> Result<()>
+    {
+        use crate::external_agent::executor::lifecycle::repository::committed_snapshot_bundle;
+        use crate::supervise::remote_cli::recapture::{
+            with_after_bundle, with_materialize_window, MaterializeWindow,
+        };
+        for after_quarantine in [false, true] {
+            let (f, host, _) = fixture()?;
+            let cwd = &f.command.cwd;
+            let admitted = f
+                .command
+                .admitted_ssh_worktree_root()
+                .map_err(anyhow::Error::msg)?;
+            let foreign = matching_foreign_worktree(&f)?;
+            let foreign_git = foreign.join(".git");
+            let original_git = cwd.join(".git");
+            let foreign_root = SafeRoot::open_existing(&foreign)?.identity().clone();
+            assert_ne!(admitted.identity(), &foreign_root);
+            let foreign_before = snapshot_file(&foreign.join("src/lib.rs"))?;
+            let original_before = snapshot_file(&cwd.join("src/lib.rs"))?;
+            assert_eq!(foreign_before.bytes, original_before.bytes);
+            assert_eq!(
+                committed_snapshot_bundle(cwd)?,
+                committed_snapshot_bundle(&foreign)?
+            );
+            let foreign_metadata = snapshot_git(&foreign_git, &foreign_git)?;
+            let original_metadata = snapshot_git(&original_git, &original_git)?;
+            let saved = f._temp.path().join("saved-admitted");
+            let (from, to) = (cwd.clone(), saved.clone());
+            let swap = move || {
+                fs::rename(&from, to).unwrap();
+                fs::rename(foreign, from).unwrap();
+            };
+            let retained = Arc::new(Mutex::new(None));
+            let observed = retained.clone();
+            let run = || {
+                with_test_runner(
+                    Box::new(|_, _| panic!("rebound worktree was released to the native runner")),
+                    || dispatch(&f, &host, &ProcessCancellation::new()),
+                )
+            };
+            let error = if after_quarantine {
+                with_materialize_window(
+                    MaterializeWindow::BeforePublish,
+                    Box::new(move |staged, _| {
+                        *observed.lock().unwrap() = Some(staged.with_file_name("original"));
+                        swap();
+                    }),
+                    run,
+                )
+            } else {
+                with_after_bundle(swap, run)
+            }
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("original admitted worktree"));
+            assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+            assert_no_replayed_recapture(&f, &host)?;
+            assert_eq!(SafeRoot::open_existing(cwd)?.identity(), &foreign_root);
+            assert_eq!(
+                SafeRoot::open_existing(&saved)?.identity(),
+                admitted.identity()
+            );
+            assert_eq!(snapshot_file(&cwd.join("src/lib.rs"))?, foreign_before);
+            assert_eq!(
+                snapshot_git(&original_git, &original_git)?,
+                foreign_metadata
+            );
+            let saved_git = saved.join(".git");
+            assert_eq!(snapshot_git(&saved_git, &saved_git)?, original_metadata);
+            if after_quarantine {
+                let original = retained
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("publication hook missing")?;
+                assert!(!original.starts_with(cwd));
+                assert_eq!(snapshot_file(&original)?, original_before);
+                assert!(!saved.join("src/lib.rs").exists());
+            } else {
+                assert_eq!(snapshot_file(&saved.join("src/lib.rs"))?, original_before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebound_git_association_after_bundle_refuses_normal_and_linked_worktrees() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::with_after_bundle;
+        for linked in [false, true] {
+            let (f, host, _) = fixture_with(|f| {
+                if linked {
+                    use_linked_worktree(f)
+                } else {
+                    Ok(())
+                }
+            })?;
+            let cwd = &f.command.cwd;
+            let root = f
+                .command
+                .admitted_ssh_worktree_root()
+                .map_err(anyhow::Error::msg)?;
+            let original_repo = Repository::open(cwd)?;
+            let foreign = matching_foreign_worktree(&f)?;
+            let foreign_repo = Repository::open(&foreign)?;
+            let foreign_marker = if linked {
+                let path = f._temp.path().join("other-linked");
+                foreign_repo.worktree("foreign", &path, None)?;
+                path.join(".git")
+            } else {
+                foreign.join(".git")
+            };
+            let foreign_git = Repository::open(foreign_marker.parent().unwrap())?
+                .path()
+                .to_path_buf();
+            let original_metadata = snapshot_git(original_repo.path(), original_repo.commondir())?;
+            let foreign_metadata = snapshot_git(&foreign_git, foreign_repo.commondir())?;
+            let original_leaf = snapshot_file(&cwd.join("src/lib.rs"))?;
+            let foreign_leaf = snapshot_file(&foreign.join("src/lib.rs"))?;
+            let original_marker = cwd.join(".git");
+            let saved_marker = f._temp.path().join("saved-git");
+            let (destination, saved) = (original_marker.clone(), saved_marker.clone());
+            let error = with_after_bundle(
+                move || {
+                    fs::rename(&destination, saved).unwrap();
+                    fs::rename(foreign_marker, destination).unwrap();
+                },
+                || {
+                    with_test_runner(
+                        Box::new(|_, _| {
+                            panic!("changed Git association was released to the native runner")
+                        }),
+                        || dispatch(&f, &host, &ProcessCancellation::new()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("original admitted worktree"));
+            assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+            assert_no_replayed_recapture(&f, &host)?;
+            assert_eq!(SafeRoot::open_existing(cwd)?.identity(), root.identity());
+            assert_eq!(snapshot_file(&cwd.join("src/lib.rs"))?, original_leaf);
+            assert_eq!(snapshot_file(&foreign.join("src/lib.rs"))?, foreign_leaf);
+            if linked {
+                assert_eq!(
+                    snapshot_git(original_repo.path(), original_repo.commondir())?,
+                    original_metadata
+                );
+                assert_eq!(
+                    snapshot_git(&foreign_git, foreign_repo.commondir())?,
+                    foreign_metadata
+                );
+            } else {
+                assert_eq!(
+                    snapshot_git(&saved_marker, &saved_marker)?,
+                    original_metadata
+                );
+                assert_eq!(
+                    snapshot_git(&original_marker, &original_marker)?,
+                    foreign_metadata
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_effective_git_workdir_refuses_with_same_directory_bindings() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::with_after_bundle;
+        let (f, host, _) = fixture()?;
+        let cwd = &f.command.cwd;
+        let original_repo = Repository::open(cwd)?;
+        let foreign = matching_foreign_worktree(&f)?;
+        let foreign_git = foreign.join(".git");
+        let original_metadata = snapshot_git(original_repo.path(), original_repo.commondir())?;
+        let foreign_metadata = snapshot_git(&foreign_git, &foreign_git)?;
+        let original_leaf = snapshot_file(&cwd.join("src/lib.rs"))?;
+        let foreign_leaf = snapshot_file(&foreign.join("src/lib.rs"))?;
+        let redirect = foreign.clone();
+        let marker = cwd.join(".git");
+        let held_marker = SafeRoot::open_existing(&marker)?;
+        let error = with_after_bundle(
+            move || {
+                original_repo
+                    .config()
+                    .unwrap()
+                    .set_str("core.worktree", redirect.to_str().unwrap())
+                    .unwrap();
+            },
+            || {
+                with_test_runner(
+                    Box::new(|_, _| {
+                        panic!("changed Git workdir was released to the native runner")
+                    }),
+                    || dispatch(&f, &host, &ProcessCancellation::new()),
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("original admitted worktree"));
+        held_marker.verify()?;
+        assert_no_replayed_recapture(&f, &host)?;
+        assert_eq!(snapshot_file(&cwd.join("src/lib.rs"))?, original_leaf);
+        assert_eq!(snapshot_file(&foreign.join("src/lib.rs"))?, foreign_leaf);
+        assert_eq!(snapshot_git(&marker, &marker)?, original_metadata);
+        assert_eq!(snapshot_git(&foreign_git, &foreign_git)?, foreign_metadata);
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_linked_worktree_reaches_the_production_command_seal() -> Result<()> {
+        let (f, host, _) = fixture_with(use_linked_worktree)?;
+        let repo = Repository::open(&f.command.cwd)?;
+        let index = repo.path().join("index");
+        let original_index = snapshot_file(&index)?;
+        let before = candidate_status_paths(&f.command);
+        let run = with_test_runner(
+            Box::new(move |command, _| {
+                assert_only_candidate_path_changed(command, &before);
+                assert_eq!(fs::read(command.cwd.join("src/lib.rs")).unwrap(), b"new\n");
+                production_binding_probe(command)
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(!run.publishable);
+        assert!(run.ssh_local_recapture().is_some());
+        assert_eq!(snapshot_file(&index)?, original_index);
+        Ok(())
+    }
+
+    #[test]
+    fn shipped_dispatch_preserves_real_command_seal_and_tentatively_materializes() -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        let original = f.command.clone();
+        let before_paths = candidate_status_paths(&f.command);
+        assert!(original
+            .bound_live_token_grant()
+            .map_err(anyhow::Error::msg)?
+            .is_none());
+        let peer_id = f.recapture_budget.as_ref().context("peer")?.1.id.get();
+        let index = fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let transport = f.transport.clone();
+        let repo = f.repo.clone();
+        let run = with_test_runner(
+            Box::new(move |command, cancellation| {
+                assert!(command.bound_live_token_grant().unwrap().is_some());
+                let mut unbound = command.clone();
+                unbound.bind_live_token_grant(None);
+                unbound.live_budget_stop = None;
+                assert_eq!(unbound, original);
+                assert!(!cancellation.is_cancelled());
+                assert_eq!(fs::read(command.cwd.join("src/lib.rs")).unwrap(), b"new\n");
+                assert_only_candidate_path_changed(command, &before_paths);
+                let history = phases(&repo);
+                let at = |phase| history.iter().position(|p| p == phase).unwrap();
+                assert!(at("collection_committed") < at("candidate_imported"));
+                assert!(at("candidate_imported") < at("before_native_recapture"));
+                assert_eq!(transport.0.lock().unwrap().cleanups, 0);
+                observed.fetch_add(1, Ordering::SeqCst);
+                production_binding_probe(command)
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(!run.publishable);
+        let (admitted, local_id) = run
+            .ssh_local_recapture()
+            .context("separate local receipt")?;
+        assert_ne!(local_id, peer_id);
+        assert_eq!(
+            run.live_budget_invocation(),
+            admitted
+                .live_budget_invocation()
+                .map_err(anyhow::Error::msg)?
+                .as_ref()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?,
+            index
+        );
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        assert!(phases(&f.repo).contains(&"terminal_outcome".into()));
+        let error = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("already submitted"));
+        assert!(!terminal_cleanup_confirmed(&error));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn returned_native_observations_survive_receipt_and_cleanup_failure() -> Result<()> {
+        for failure in ["candidate_held", "cleanup"] {
+            let (f, host, _ledger) = fixture()?;
+            let invocation = Arc::new(Mutex::new(None));
+            let observed = invocation.clone();
+            if failure == "cleanup" {
+                f.transport.0.lock().unwrap().lost_cleanup = true;
+            }
+            let run = with_test_runner(
+                Box::new(move |command, _| {
+                    let run = production_binding_probe(command);
+                    *observed.lock().unwrap() = command.live_budget_invocation().unwrap();
+                    if failure == "candidate_held" {
+                        FAIL_PHASE.with(|slot| slot.replace(Some(failure.into())));
+                    }
+                    run
+                }),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )?;
+            assert_eq!(
+                run.live_budget_invocation(),
+                invocation.lock().unwrap().as_ref()
+            );
+            assert!(!run.publishable);
+            assert!(run
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("completion requires reconciliation"));
+            let error = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+            assert!(!terminal_cleanup_confirmed(&error));
+            assert!(format!("{error:#}").contains("already submitted"));
+            assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_call_materialization_failure_keeps_local_custody_after_remote_removal() -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        fs::write(f.command.cwd.join("src/lib.rs"), b"owner work\n")?;
+        let error = with_test_runner(
+            Box::new(|_, _| panic!("local drift launched a provider")),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("local path differs"));
+        assert!(!terminal_cleanup_confirmed(&error));
+        assert!(launch_may_have_started(&error));
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"owner work\n");
+        let retry = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+        assert!(!terminal_cleanup_confirmed(&retry));
+        assert!(format!("{retry:#}").contains("already submitted"));
+        Ok(())
+    }
+
+    #[test]
+    fn nonzero_signal_malformed_and_scope_refuse_without_local_fallback() -> Result<()> {
+        for case in [
+            "nonzero",
+            "signal",
+            "malformed",
+            "array",
+            "scope",
+            "deadline",
+        ] {
+            let _clock = AssignmentTestClock::start();
+            let (f, host, _ledger) = fixture()?;
+            {
+                let mut remote = f.transport.0.lock().unwrap();
+                match case {
+                    "nonzero" => remote.outcomes.push_back(WaitOutcome::Exited { code: 23 }),
+                    "signal" => remote.outcomes.push_back(WaitOutcome::Signaled {
+                        signal: ProcessSignal::new(9)?,
+                    }),
+                    "malformed" => remote.collection_result = Some(b"not-json".to_vec()),
+                    "array" => remote.collection_result = Some(b"[]".to_vec()),
+                    "scope" => remote.terminal_scope_rejection = true,
+                    "deadline" => remote.wait_delay = Some(Duration::from_secs(61)),
+                    _ => unreachable!(),
+                }
+            }
+            let error = with_test_runner(
+                Box::new(|_, _| panic!("failed remote result launched locally")),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )
+            .unwrap_err();
+            assert!(terminal_cleanup_confirmed(&error), "{case}: {error:#}");
+            assert!(
+                !phases(&f.repo).contains(&"before_native_recapture".into()),
+                "{case}"
+            );
+            assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_launch_reply_allows_one_native_continuation_after_uninterrupted_collection(
+    ) -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        f.transport.0.lock().unwrap().lost_launch = true;
+        assert!(dispatch(&f, &host, &ProcessCancellation::new()).is_err());
+        let run = with_test_runner(
+            Box::new(|command, _| production_binding_probe(command)),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(!run.publishable);
+        assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        let retry = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+        assert!(format!("{retry:#}").contains("already submitted"));
+        assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lost_collection_reply_recovers_exact_cleanup_without_native_admission() -> Result<()> {
+        let (f, host, ledger) = fixture()?;
+        f.transport.0.lock().unwrap().lost_collect = true;
+        let error = with_test_runner(
+            Box::new(|_, _| panic!("lost collection released a native invocation")),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted)
+        );
+        let error = with_test_runner(
+            Box::new(|_, _| panic!("collection recovery released a native invocation")),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+        assert!(!phases(&f.repo).contains(&"before_native_recapture".into()));
+        assert!(ledger.report()?.dispatch_bindings.is_empty());
+        assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+        let remote = f.transport.0.lock().unwrap();
+        assert_eq!(remote.launches.len(), 1);
+        assert_eq!(remote.collections.len(), 2);
+        assert_eq!(remote.collections[0], remote.collections[1]);
+        assert_eq!(remote.cleanups, 1);
+        assert_eq!(
+            remote.cleanup_keys,
+            [CleanupRequest::key_for(&remote.collections[0].identity)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_collects_and_cleans_but_never_reimplements_locally() -> Result<()> {
+        for during_collection in [false, true] {
+            let (f, host, _ledger) = fixture()?;
+            let cancellation = ProcessCancellation::new();
+            if during_collection {
+                f.transport.0.lock().unwrap().cancel_on_collect = Some(cancellation.clone());
+            } else {
+                f.transport.0.lock().unwrap().cancel_on_wait = Some(cancellation.clone());
+            }
+            let error = with_test_runner(
+                Box::new(|_, _| panic!("cancelled peer launched local continuation")),
+                || dispatch(&f, &host, &cancellation),
+            )
+            .unwrap_err();
+            assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+            assert!(!phases(&f.repo).contains(&"before_native_recapture".into()));
+            assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+            let retry = with_test_runner(
+                Box::new(|_, _| panic!("restart forgot collection cancellation")),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )
+            .unwrap_err();
+            assert!(terminal_cleanup_confirmed(&retry), "{retry:#}");
+            assert!(format!("{retry:#}").contains("cancelled"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tentative_materialization_is_nofollow_and_preserves_foreign_inodes() -> Result<()> {
+        for case in [
+            "leaf-symlink",
+            "parent-symlink",
+            "hardlink",
+            "parent-replaced",
+        ] {
+            let (f, host, _ledger) = fixture()?;
+            let outside = f._temp.path().join("outside");
+            fs::create_dir(&outside)?;
+            fs::write(outside.join("lib.rs"), b"outside\n")?;
+            let source = f.command.cwd.join("src");
+            if case == "leaf-symlink" {
+                fs::remove_file(source.join("lib.rs"))?;
+                std::os::unix::fs::symlink(outside.join("lib.rs"), source.join("lib.rs"))?;
+            } else if case == "parent-symlink" {
+                fs::rename(&source, f.command.cwd.join("saved-src"))?;
+                std::os::unix::fs::symlink(&outside, &source)?;
+            } else if case == "hardlink" {
+                fs::hard_link(source.join("lib.rs"), outside.join("owner-copy"))?;
+            }
+            let saved = f.command.cwd.join("saved-src");
+            let replace = case == "parent-replaced";
+            let error = crate::supervise::remote_cli::recapture::with_before_write(
+                move || {
+                    assert!(replace);
+                    fs::rename(&source, saved).unwrap();
+                    std::os::unix::fs::symlink(&outside, source).unwrap();
+                },
+                || {
+                    with_test_runner(
+                        Box::new(|_, _| panic!("unsafe candidate launched locally")),
+                        || dispatch(&f, &host, &ProcessCancellation::new()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(!terminal_cleanup_confirmed(&error), "{case}: {error:#}");
+            assert_eq!(
+                fs::read(f._temp.path().join("outside/lib.rs"))?,
+                b"outside\n"
+            );
+            if case == "hardlink" {
+                assert_eq!(
+                    fs::read(f._temp.path().join("outside/owner-copy"))?,
+                    b"old\n"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tentative_materialization_preserves_regular_replacement_before_publication() -> Result<()> {
+        assert_racing_regular_leaf_is_preserved("replacement")
+    }
+
+    #[test]
+    fn tentative_materialization_preserves_new_file_at_an_addition_path() -> Result<()> {
+        assert_racing_regular_leaf_is_preserved("addition")
+    }
+
+    #[test]
+    fn tentative_deletion_preserves_regular_replacement_before_unlink() -> Result<()> {
+        assert_racing_regular_leaf_is_preserved("deletion")
+    }
+
+    fn assert_racing_regular_leaf_is_preserved(case: &str) -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        let relative = if case == "addition" {
+            "src/new.rs"
+        } else {
+            "src/lib.rs"
+        };
+        if case == "addition" {
+            f.transport.0.lock().unwrap().collection_patch = Some((
+                b"diff --git a/workspace/src/new.rs b/workspace/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/workspace/src/new.rs\n@@ -0,0 +1 @@\n+candidate\n".to_vec(),
+                vec!["workspace/src/new.rs".into()],
+            ));
+        } else if case == "deletion" {
+            f.transport.0.lock().unwrap().collection_patch = Some((
+                b"diff --git a/workspace/src/lib.rs b/workspace/src/lib.rs\ndeleted file mode 100644\n--- a/workspace/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n".to_vec(),
+                vec!["workspace/src/lib.rs".into()],
+            ));
+        }
+        let destination = f.command.cwd.join(relative);
+        let original = f._temp.path().join("pre-race-leaf");
+        let index = Repository::open(&f.command.cwd)?.path().join("index");
+        let original_index = fs::read(&index)?;
+        let foreign_identity = Arc::new(Mutex::new(None));
+        let observed = foreign_identity.clone();
+        let target = destination.clone();
+        let addition = case == "addition";
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = local_calls.clone();
+        let error = crate::supervise::remote_cli::recapture::with_before_write(
+            move || {
+                if !addition {
+                    fs::rename(&target, original).unwrap();
+                }
+                fs::write(&target, b"owner bytes introduced after validation\n").unwrap();
+                *observed.lock().unwrap() = Some(BoundedRegularReader::identity(&target).unwrap());
+            },
+            || {
+                with_test_runner(
+                    Box::new(move |_, _| {
+                        observed_calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("foreign regular file launched local continuation")
+                    }),
+                    || dispatch(&f, &host, &ProcessCancellation::new()),
+                )
+            },
+        )
+        .unwrap_err();
+        let foreign_identity = foreign_identity
+            .lock()
+            .unwrap()
+            .clone()
+            .context("publication race hook was not reached")?;
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{case}: {error:#}"
+        );
+        assert_eq!(
+            fs::read(&destination)?,
+            b"owner bytes introduced after validation\n",
+            "{case}"
+        );
+        assert_eq!(
+            BoundedRegularReader::identity(&destination)?,
+            foreign_identity,
+            "{case}"
+        );
+        assert_eq!(fs::read(&index)?, original_index, "{case}");
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0, "{case}");
+        assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        if !addition {
+            assert_eq!(fs::read(f._temp.path().join("pre-race-leaf"))?, b"old\n");
+        }
+        let observed_calls = local_calls.clone();
+        let retry = with_test_runner(
+            Box::new(move |_, _| {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("raced materialization retried local continuation")
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            retry.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{case}: {retry:#}"
+        );
+        assert!(format!("{retry:#}").contains("already submitted"));
+        assert_eq!(
+            fs::read(&destination)?,
+            b"owner bytes introduced after validation\n",
+            "{case}"
+        );
+        assert_eq!(
+            BoundedRegularReader::identity(&destination)?,
+            foreign_identity,
+            "{case}"
+        );
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0, "{case}");
+        Ok(())
+    }
+
+    #[test]
+    fn final_filesystem_windows_keep_submitted_custody_and_never_launch_locally() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::{with_materialize_window, MaterializeWindow};
+        use std::os::unix::fs::PermissionsExt;
+        for window in [
+            MaterializeWindow::BeforeMode,
+            MaterializeWindow::BeforeQuarantine,
+            MaterializeWindow::BeforePublish,
+            MaterializeWindow::AfterPublish,
+        ] {
+            let (f, host, _ledger) = fixture()?;
+            let owner = Arc::new(Mutex::new(None));
+            let observed = owner.clone();
+            let saved = f._temp.path().join("saved-window-generation");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed_calls = calls.clone();
+            let index = Repository::open(&f.command.cwd)?.path().join("index");
+            let before_index = fs::read(&index)?;
+            let error = with_materialize_window(
+                window,
+                Box::new(move |staged, target| {
+                    let path = if window == MaterializeWindow::BeforeMode {
+                        staged
+                    } else {
+                        target
+                    };
+                    if path.exists() {
+                        fs::rename(path, &saved).unwrap();
+                    }
+                    fs::write(path, b"foreign final-window bytes").unwrap();
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+                    *observed.lock().unwrap() = Some((
+                        path.to_path_buf(),
+                        BoundedRegularReader::identity(path).unwrap(),
+                    ));
+                }),
+                || {
+                    with_test_runner(
+                        Box::new(move |_, _| {
+                            observed_calls.fetch_add(1, Ordering::SeqCst);
+                            panic!("final filesystem race released a local provider")
+                        }),
+                        || dispatch(&f, &host, &ProcessCancellation::new()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            let (path, identity) = owner
+                .lock()
+                .unwrap()
+                .clone()
+                .context("final-window hook missing")?;
+            assert_eq!(fs::read(&path)?, b"foreign final-window bytes");
+            assert_eq!(BoundedRegularReader::identity(&path)?, identity);
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o640);
+            assert_eq!(fs::read(&index)?, before_index);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+            let retry = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+            assert_eq!(
+                retry.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted)
+            );
+            assert!(format!("{retry:#}").contains("already submitted"));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn durable_deadline_fences_each_native_materialization_window() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::MaterializeWindow;
+        use crate::supervise::remote_execution::{
+            advance_ssh_deadline_test_clock, with_ssh_deadline_test_clock,
+        };
+        for window in [
+            MaterializeWindow::BeforeMode,
+            MaterializeWindow::BeforeQuarantine,
+            MaterializeWindow::AfterQuarantine,
+            MaterializeWindow::BeforePublish,
+            MaterializeWindow::AfterPublish,
+            MaterializeWindow::BeforeRetain,
+        ] {
+            with_ssh_deadline_test_clock(|| {
+                assert_stop_at_materialization_window(window, &ProcessCancellation::new(), || {
+                    advance_ssh_deadline_test_clock(Duration::from_secs(61));
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parent_stop_predicate_reaches_the_publication_fence() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::MaterializeWindow;
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&stopped);
+        let cancellation = ProcessCancellation::new()
+            .child_scope_with_stop_check(move || observed.load(Ordering::SeqCst));
+        assert_stop_at_materialization_window(
+            MaterializeWindow::BeforePublish,
+            &cancellation,
+            move || stopped.store(true, Ordering::SeqCst),
+        )
+    }
+
+    fn executable_edit_patch_from_pinned_base(cwd: &Path) -> Result<Vec<u8>> {
+        use crate::external_agent::executor::lifecycle::repository::{
+            committed_snapshot_bundle, fetch_bundle,
+        };
+        let scratch = tempfile::tempdir()?;
+        let snapshot = Repository::init_bare(scratch.path())?;
+        let bundle = committed_snapshot_bundle(cwd)?;
+        let base = snapshot
+            .find_commit(fetch_bundle(&snapshot, &bundle)?)?
+            .tree()?;
+        let workspace = base
+            .get_path(Path::new("workspace"))?
+            .to_object(&snapshot)?
+            .peel_to_tree()?;
+        let src = workspace
+            .get_path(Path::new("src"))?
+            .to_object(&snapshot)?
+            .peel_to_tree()?;
+        let mut changed_src = snapshot.treebuilder(Some(&src))?;
+        changed_src.insert("lib.rs", snapshot.blob(b"new\n")?, 0o100755)?;
+        let mut changed_workspace = snapshot.treebuilder(Some(&workspace))?;
+        changed_workspace.insert("src", changed_src.write()?, 0o040000)?;
+        let mut changed_root = snapshot.treebuilder(Some(&base))?;
+        changed_root.insert("workspace", changed_workspace.write()?, 0o040000)?;
+        let desired = snapshot.find_tree(changed_root.write()?)?;
+
+        // Let libgit2 emit the blob index header required when both content
+        // and mode change. Render only the diff from the staged base tree.
+        let diff = snapshot.diff_tree_to_tree(Some(&base), Some(&desired), None)?;
+        let mut patch = Vec::new();
+        diff.print(git2::DiffFormat::Patch, |_, _, line| {
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                patch.push(line.origin() as u8);
+            }
+            patch.extend_from_slice(line.content());
+            true
+        })?;
+        let parsed =
+            git2::Diff::from_buffer(&patch).context("parse generated deadline fixture patch")?;
+        assert_eq!(
+            snapshot
+                .apply_to_tree(&base, &parsed, None)?
+                .write_tree_to(&snapshot)?,
+            desired.id()
+        );
+        Ok(patch)
+    }
+
+    fn assert_stop_at_materialization_window(
+        window: crate::supervise::remote_cli::recapture::MaterializeWindow,
+        cancellation: &ProcessCancellation,
+        expire: impl FnOnce() + 'static,
+    ) -> Result<()> {
+        use crate::supervise::remote_cli::recapture::{with_materialize_window, MaterializeWindow};
+        let _clock = AssignmentTestClock::start();
+        let (f, host, _) = fixture()?;
+        let patch = executable_edit_patch_from_pinned_base(&f.command.cwd)?;
+        f.transport.0.lock().unwrap().collection_patch =
+            Some((patch, vec!["workspace/src/lib.rs".into()]));
+        let before_stop = Instant::now();
+        let source = f.command.cwd.join("src/lib.rs");
+        let original = snapshot_file(&source)?;
+        let repo = Repository::open(&f.command.cwd)?;
+        let index = repo.path().join("index");
+        let original_index = snapshot_file(&index)?;
+        let published = matches!(
+            window,
+            MaterializeWindow::AfterPublish | MaterializeWindow::BeforeRetain
+        );
+        let quarantined = !matches!(
+            window,
+            MaterializeWindow::BeforeMode | MaterializeWindow::BeforeQuarantine
+        );
+        let recorded = Arc::new(Mutex::new(None));
+        let observed = Arc::clone(&recorded);
+        let error = with_materialize_window(
+            window,
+            Box::new(move |stage_path, target| {
+                let slot = stage_path.parent().unwrap();
+                let candidate_path = if published {
+                    target.to_path_buf()
+                } else {
+                    slot.join("candidate")
+                };
+                let candidate = snapshot_file(&candidate_path).unwrap();
+                *observed.lock().unwrap() = Some((slot.to_path_buf(), candidate_path, candidate));
+                expire();
+                assert!(before_stop.elapsed() < Duration::from_secs(60));
+            }),
+            || {
+                with_test_runner(
+                    Box::new(|_, _| panic!("expired materialization reached the native runner")),
+                    || dispatch(&f, &host, cancellation),
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("materialization cancelled"),
+            "{error:#}"
+        );
+        assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+        let (slot, candidate_path, candidate) = recorded
+            .lock()
+            .unwrap()
+            .take()
+            .context("materialization hook missing")?;
+        assert!(!slot.starts_with(&f.command.cwd));
+        assert_eq!(candidate.bytes, b"new\n");
+        assert_eq!(
+            candidate.mode & 0o777,
+            if window == MaterializeWindow::BeforeMode {
+                0o600
+            } else {
+                0o700
+            }
+        );
+        let check_custody = || -> Result<()> {
+            assert_eq!(snapshot_file(&candidate_path)?, candidate);
+            assert_eq!(snapshot_file(&index)?, original_index);
+            let backup = slot.join("original");
+            if quarantined {
+                assert_eq!(snapshot_file(&backup)?, original);
+                if !published {
+                    assert!(!source.exists());
+                }
+            } else {
+                assert!(!backup.exists());
+                assert_eq!(snapshot_file(&source)?, original);
+            }
+            Ok(())
+        };
+        check_custody()?;
+        assert_no_replayed_recapture(&f, &host)?;
+        check_custody()?;
+        Ok(())
+    }
+
+    #[test]
+    fn late_original_fd_writes_survive_native_dispatch_failure_and_replay() -> Result<()> {
+        use crate::supervise::remote_cli::recapture::{with_materialize_window, MaterializeWindow};
+        use std::{
+            io::{Seek, SeekFrom, Write},
+            os::unix::fs::PermissionsExt,
+        };
+        for delete in [false, true] {
+            for fail_flush in [false, true] {
+                let (f, host, _ledger) = fixture()?;
+                if delete {
+                    f.transport.0.lock().unwrap().collection_patch = Some((
+                        b"diff --git a/workspace/src/lib.rs b/workspace/src/lib.rs\ndeleted file mode 100644\n--- a/workspace/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n".to_vec(),
+                        vec!["workspace/src/lib.rs".into()],
+                    ));
+                }
+                let source = f.command.cwd.join("src/lib.rs");
+                let before_paths = candidate_status_paths(&f.command);
+                let expected_paths = before_paths.clone();
+                let original = BoundedRegularReader::identity(&source)?;
+                let mode = fs::metadata(&source)?.permissions().mode();
+                // Open before materialization. No pathname reopen creates the
+                // late write; this is the editor's existing inode capability.
+                let writer = Arc::new(Mutex::new(
+                    fs::OpenOptions::new().write(true).open(&source)?,
+                ));
+                let editor = writer.clone();
+                let retained = Arc::new(Mutex::new(None));
+                let observed = retained.clone();
+                let calls = Arc::new(AtomicUsize::new(0));
+                let local_calls = calls.clone();
+                let index = Repository::open(&f.command.cwd)?.path().join("index");
+                let original_index = fs::read(&index)?;
+                let outcome = with_materialize_window(
+                    MaterializeWindow::BeforeRetain,
+                    Box::new(move |quarantined, target| {
+                        let mut editor = editor.lock().unwrap();
+                        editor.set_len(0).unwrap();
+                        editor.write_all(b"late editor bytes\n").unwrap();
+                        editor.sync_all().unwrap();
+                        *observed.lock().unwrap() = Some(quarantined.to_path_buf());
+                        if fail_flush {
+                            crate::safe_state::fail_next_directory_sync(target.parent().unwrap());
+                        }
+                    }),
+                    || {
+                        with_test_runner(
+                            Box::new(move |command, _| {
+                                assert!(
+                                    !fail_flush,
+                                    "uncertain filesystem effects launched locally"
+                                );
+                                local_calls.fetch_add(1, Ordering::SeqCst);
+                                assert_only_candidate_path_changed(command, &expected_paths);
+                                production_binding_probe(command)
+                            }),
+                            || dispatch(&f, &host, &ProcessCancellation::new()),
+                        )
+                    },
+                );
+                if fail_flush {
+                    let error = outcome.unwrap_err();
+                    assert_eq!(
+                        error.downcast_ref::<LaunchCustody>(),
+                        Some(&LaunchCustody::Submitted),
+                        "{error:#}"
+                    );
+                } else {
+                    assert!(!outcome?.publishable);
+                }
+                let path = retained
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("late-write hook missing")?;
+                let custody = Repository::open(&f.repo)?
+                    .commondir()
+                    .join("maco/ssh-recapture-custody")
+                    .join(f.identity().journal_id()?);
+                assert!(path.starts_with(custody));
+                assert!(!path.starts_with(&f.command.cwd));
+                assert_eq!(fs::read(&path)?, b"late editor bytes\n");
+                assert_eq!(BoundedRegularReader::identity(&path)?, original);
+                assert_eq!(fs::metadata(&path)?.permissions().mode(), mode);
+                assert_eq!(fs::read(&index)?, original_index);
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!fail_flush));
+                assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+                assert_only_candidate_path_changed(&f.command, &before_paths);
+                if delete {
+                    assert!(!source.exists());
+                } else {
+                    assert_eq!(fs::read(&source)?, b"new\n");
+                }
+                let replay = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+                assert_eq!(
+                    replay.downcast_ref::<LaunchCustody>(),
+                    Some(&LaunchCustody::Submitted),
+                    "{replay:#}"
+                );
+                assert!(format!("{replay:#}").contains("already submitted"));
+                assert_eq!(fs::read(&path)?, b"late editor bytes\n");
+                assert_eq!(BoundedRegularReader::identity(&path)?, original);
+                assert_eq!(fs::metadata(&path)?.permissions().mode(), mode);
+                assert_eq!(fs::read(&index)?, original_index);
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!fail_flush));
+                assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+                let mut writer = writer.lock().unwrap();
+                writer.set_len(0)?;
+                writer.seek(SeekFrom::Start(0))?;
+                writer.write_all(b"owner writes after replay\n")?;
+                writer.sync_all()?;
+                assert_eq!(fs::read(path)?, b"owner writes after replay\n");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn schema_invalid_remote_object_refuses_before_native_intent_or_new_admission() -> Result<()> {
+        let (f, host, ledger) = fixture_with(|f| {
+            let schema = f._temp.path().join("required-report.schema.json");
+            fs::write(&schema, br#"{"type":"object","required":["answer"]}"#)?;
+            f.command.output_schema = Some(schema);
+            Ok(())
+        })?;
+        f.transport.0.lock().unwrap().collection_result = Some(b"{}".to_vec());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let error = with_test_runner(
+            Box::new(move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                panic!("schema-invalid peer report released a local provider")
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed the frozen output schema"),
+            "{error:#}"
+        );
+        assert!(!phases(&f.repo).contains(&"before_native_recapture".into()));
+        assert!(terminal_cleanup_confirmed(&error));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(ledger.report()?.dispatch_bindings.is_empty());
+        assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+        Ok(())
+    }
+
+    #[test]
+    fn executable_text_addition_and_deletion_keep_the_index_unchanged() -> Result<()> {
+        let (f, host, _) = fixture()?;
+        const SCRIPT: &[u8] = b"#!/bin/sh\nexit 0\n";
+        let patch = concat!(
+            "diff --git a/workspace/src/lib.rs b/workspace/src/lib.rs\n",
+            "deleted file mode 100644\n--- a/workspace/src/lib.rs\n+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n-old\n",
+            "diff --git a/workspace/src/run.sh b/workspace/src/run.sh\n",
+            "new file mode 100755\n--- /dev/null\n+++ b/workspace/src/run.sh\n",
+            "@@ -0,0 +1,2 @@\n+#!/bin/sh\n+exit 0\n",
+        );
+        f.transport.0.lock().unwrap().collection_patch = Some((
+            patch.as_bytes().to_vec(),
+            vec!["workspace/src/lib.rs".into(), "workspace/src/run.sh".into()],
+        ));
+        let index = Repository::open(&f.command.cwd)?.path().join("index");
+        let original_index = snapshot_file(&index)?;
+        let mut expected_status = candidate_status_paths(&f.command);
+        expected_status.extend(["src/lib.rs", "src/run.sh"].map(str::to_owned));
+        let run = with_test_runner(
+            Box::new(move |command, _| {
+                use std::os::unix::fs::PermissionsExt;
+                let script = command.cwd.join("src/run.sh");
+                assert!(!command.cwd.join("src/lib.rs").exists());
+                assert_eq!(fs::read(&script).unwrap(), SCRIPT);
+                assert_eq!(
+                    fs::metadata(script).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(candidate_status_paths(command), expected_status);
+                production_binding_probe(command)
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(run.ssh_local_recapture().is_some());
+        assert_eq!(snapshot_file(&index)?, original_index);
+        let observed = f.transport.0.lock().unwrap();
+        assert_eq!(observed.launches.len(), 1);
+        assert_eq!(observed.collections.len(), 1);
+        assert_eq!(observed.cleanups, 1);
+        assert_eq!(
+            observed.cleanup_keys,
+            [CleanupRequest::key_for(&observed.collections[0].identity)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn binary_patch_is_refused_on_collect_and_replay_without_releasing_or_cleaning() -> Result<()> {
+        let (f, host, ledger) = fixture()?;
+        let scratch = tempfile::tempdir()?;
+        let snapshot = Repository::init_bare(scratch.path())?;
+        let bundle =
+            crate::external_agent::executor::lifecycle::repository::committed_snapshot_bundle(
+                &f.command.cwd,
+            )?;
+        let base = snapshot
+            .find_commit(
+                crate::external_agent::executor::lifecycle::repository::fetch_bundle(
+                    &snapshot, &bundle,
+                )?,
+            )?
+            .tree()?;
+        let mut src = snapshot.treebuilder(None)?;
+        src.insert("run.bin", snapshot.blob(b"binary\0payload\xff")?, 0o100755)?;
+        let mut workspace = snapshot.treebuilder(None)?;
+        workspace.insert("src", src.write()?, 0o040000)?;
+        let mut root = snapshot.treebuilder(None)?;
+        root.insert("workspace", workspace.write()?, 0o040000)?;
+        let desired = snapshot.find_tree(root.write()?)?;
+        let mut options = git2::DiffOptions::new();
+        options.show_binary(true);
+        let diff = snapshot.diff_tree_to_tree(Some(&base), Some(&desired), Some(&mut options))?;
+        let mut patch = Vec::new();
+        diff.print(git2::DiffFormat::Patch, |_, _, line| {
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                patch.push(line.origin() as u8);
+            }
+            patch.extend_from_slice(line.content());
+            true
+        })?;
+        assert!(patch
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == b"GIT binary patch"));
+        f.transport.0.lock().unwrap().collection_patch = Some((
+            patch,
+            vec![
+                "workspace/src/lib.rs".into(),
+                "workspace/src/run.bin".into(),
+            ],
+        ));
+        let index = Repository::open(&f.command.cwd)?.path().join("index");
+        let source = f.command.cwd.join("src/lib.rs");
+        let original_index = snapshot_file(&index)?;
+        let original = snapshot_file(&source)?;
+        for _ in 0..2 {
+            let error = with_test_runner(
+                Box::new(|_, _| panic!("unsupported binary patch released a native invocation")),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&LaunchCustody::Submitted),
+                "{error:#}"
+            );
+            assert!(
+                matches!(
+                    error.downcast_ref::<ExecutorError>(),
+                    Some(ExecutorError::CollectionRejected { reason })
+                        if reason == "malformed collect receipt: malformed patch: contains an unsupported patch header"
+                ),
+                "{error:#}"
+            );
+            let (_, replay) = replay_journal(&f.journal())?;
+            assert!(replay.collection_pending && replay.native_held);
+            assert!(replay.collection.is_none() && replay.terminal_rejection.is_none());
+            assert!(!replay.imported && !replay.recapture_started && !replay.cleaned);
+            assert_eq!(snapshot_file(&source)?, original);
+            assert_eq!(snapshot_file(&index)?, original_index);
+            assert!(!f.command.cwd.join("src/run.bin").exists());
+            assert!(ledger.report()?.dispatch_bindings.is_empty());
+        }
+        let observed = f.transport.0.lock().unwrap();
+        assert_eq!(observed.launches.len(), 1);
+        assert_eq!(observed.collections.len(), 2);
+        assert_eq!(observed.collections[0], observed.collections[1]);
+        // A malformed reply has no authority to clean the terminal workspace.
+        assert_eq!(observed.cleanups, 0);
+        assert!(observed.cleanup_keys.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_peer_placement_uses_shipped_return_route_and_busy_peer_never_falls_back(
+    ) -> Result<()> {
+        for busy in [false, true] {
+            let (f, host, _ledger) = fixture()?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let role = RoleCategory::NonDelegatingTerminalWorker;
+            let admission = serde_json::from_value(json!({
+                "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea",
+                "key_generation":1,"advertised_at":now,"expires_at":now+30,
+                "effective_capacity":1,"runtimes":["codex"],"role_categories":[role],
+                "qualifications":[{"runtime":"codex","role_category":role,"qualified_at":now,"expires_at":now+3600}],
+            }))?;
+            let host = host
+                .with_peer_admission(admission)
+                .with_peer_capacity_probe(move |_, role| {
+                    Ok(peer_capacity_with_activity(
+                        role,
+                        if busy {
+                            crate::peer_capacity::HostActivityState::BusyOtherWork
+                        } else {
+                            crate::peer_capacity::HostActivityState::Idle
+                        },
+                    ))
+                });
+            let _binding = bind_supervised_ssh_hosts(vec![host])?;
+            let mut metadata = AssignmentMetadata::default();
+            assignment_executor::parse_assignment_executor(
+                &json!({
+                    "runtime":"codex", "role_category":role,
+                    "placement":{"peer_id":target().host_id.as_str(),"runtime":"codex","role_category":role}
+                }),
+                "assignment-4",
+                None,
+                &mut metadata,
+            )?;
+            assignment_executor::validate_assignment_executors_pre_dispatch(&metadata)?;
+            let result = with_test_runner(
+                Box::new(move |command, _| {
+                    assert!(!busy);
+                    production_binding_probe(command)
+                }),
+                || dispatch_selected(&metadata, &f, &ProcessCancellation::new()),
+            );
+            if busy {
+                assert!(result.is_err());
+                assert!(f.transport.0.lock().unwrap().launches.is_empty());
+                assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+            } else {
+                assert!(!result?.publishable);
+                assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+                assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+            }
+        }
+        Ok(())
+    }
 }

@@ -60,6 +60,7 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
     if live_limit.is_some()
         && (role != AgentRole::Worker
             || runtime != SupervisorRuntime::Codex
+            || executor != &ExecutorSelection::Local
             || !command.uses_live_app_server_budget())
     {
         bail!("required Worker live token control is unsupported for this dispatch; no provider release");

@@ -932,6 +932,9 @@ mod tests {
                 cost_usd: None,
             },
         )?;
+        // The grant shares the run ledger's workspace lock.
+        drop(grant);
+        drop(ledger);
         let workspace = crate::budget_ledger::WorkspaceBudgetLedger::open_or_create(&repo)?;
         let usage =
             workspace.usage_in_window(quota.window_seconds, crate::budget_ledger::unix_now()?)?;

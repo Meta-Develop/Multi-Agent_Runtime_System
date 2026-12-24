@@ -2500,6 +2500,10 @@ struct ProtectedWorktreeControls {
     external_read_only_git: Option<ExternalReadOnlyGit>,
     #[cfg(target_os = "linux")]
     managed_git_view: Option<ManagedChildGitView>,
+    #[cfg(target_os = "linux")]
+    ssh_local_admission: Option<std::sync::Arc<SshLocalAdmission>>,
+    #[cfg(target_os = "linux")]
+    peer_native_codex_binding: Option<std::sync::Arc<PeerNativeCodexBinding>>,
     control_hidden_roots: Vec<PathBuf>,
     exact_read_only_input_files: Vec<PathBuf>,
     exact_writable_artifact_files: Vec<ExactWritableArtifactFile>,
@@ -4134,6 +4138,10 @@ fn protected_worktree_controls_with_worker_settings(
 ) -> Result<ProtectedWorktreeControls> {
     let mut controls =
         protected_worktree_controls_for(&spec.cwd, &spec.worktree_control_exceptions)?;
+    #[cfg(target_os = "linux")]
+    {
+        controls.peer_native_codex_binding = spec.peer_native_codex_binding.clone();
+    }
     let state = external_control_state_binding(&spec.cwd)?;
     if let Some(state) = &state {
         controls.control_hidden_roots = state.hidden_roots().to_vec();
@@ -5701,6 +5709,172 @@ fn verify_managed_git_boundary_after_launch(_git: &ManagedWorktreeGitMetadata) -
     bail!("managed child private Git revalidation is unsupported on this platform")
 }
 
+#[derive(Debug)]
+struct SshLocalAdmission {
+    worktree: SshAdmittedWorktree,
+    confinement: Option<WorktreeWritableConfinementProof>,
+    digest: String,
+}
+
+impl PartialEq for SshLocalAdmission {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.confinement == other.confinement
+    }
+}
+
+impl Eq for SshLocalAdmission {}
+
+impl SshLocalAdmission {
+    fn verify_worktree(&self) -> Result<(), String> {
+        self.worktree
+            .verify()
+            .map_err(|error| format!("SSH original admitted worktree binding changed: {error:#}"))
+    }
+}
+
+#[derive(Debug)]
+struct SshAdmittedWorktree {
+    root: crate::safe_state::SafeRoot,
+    git: crate::safe_state::SafeRoot,
+    common: crate::safe_state::SafeRoot,
+    head: Oid,
+    gitfiles: Vec<crate::safe_state::RegularFileBindingGuard>,
+    #[cfg(target_os = "linux")]
+    mounts: [u64; 3],
+}
+
+impl SshAdmittedWorktree {
+    fn bind(path: &Path) -> Result<Self> {
+        use crate::safe_state::{RegularFileBindingGuard, SafeRoot};
+
+        const GITFILE_LIMIT: u64 = 16 * 1024;
+        // Hold the worktree before discovering its Git association.
+        let root = SafeRoot::open_existing(path)?;
+        let canonical = fs::canonicalize(root.path())?;
+        let repository = crate::git_repository::open(root.path())?;
+        if fs::canonicalize(repository.workdir().context("SSH Git workdir is missing")?)?
+            != canonical
+        {
+            bail!("SSH Git workdir differs from the admitted root");
+        }
+        let git = SafeRoot::open_existing(fs::canonicalize(repository.path())?)?;
+        let common = SafeRoot::open_existing(fs::canonicalize(repository.commondir())?)?;
+        let head = Self::resolved_head(&repository)?;
+        let marker = root.direct_child(".git")?;
+        let mut gitfiles = Vec::new();
+        if fs::symlink_metadata(&marker)?.is_dir() {
+            let direct = root.open_direct_child_directory(".git")?;
+            if direct.identity() != git.identity()
+                || git.path() != canonical.join(".git")
+                || git.path() != common.path()
+                || git.identity() != common.identity()
+            {
+                bail!("SSH .git directory differs from the admitted Git association");
+            }
+        } else {
+            let marker = RegularFileBindingGuard::bind(&marker, GITFILE_LIMIT)?;
+            let commondir =
+                RegularFileBindingGuard::bind(git.direct_child("commondir")?, GITFILE_LIMIT)?;
+            let backlink =
+                RegularFileBindingGuard::bind(git.direct_child("gitdir")?, GITFILE_LIMIT)?;
+            let marker_path = canonical.join(".git");
+            for (file, prefix, base, expected) in [
+                (&marker, Some("gitdir: "), canonical.as_path(), git.path()),
+                (&commondir, None, git.path(), common.path()),
+                (&backlink, None, git.path(), marker_path.as_path()),
+            ] {
+                let target = parse_git_path_bytes(file.contents(), prefix, "SSH Git association")?;
+                if canonicalize_git_path(base, &target)? != expected {
+                    bail!("SSH Git link differs from the admitted worktree association");
+                }
+            }
+            if git.path().parent() != Some(common.path().join("worktrees").as_path()) {
+                bail!("SSH linked Git directory is outside the common worktrees directory");
+            }
+            gitfiles.extend([marker, commondir, backlink]);
+        }
+        #[cfg(target_os = "linux")]
+        let mounts = [
+            root.linux_mount_id()?,
+            git.linux_mount_id()?,
+            common.linux_mount_id()?,
+        ];
+        let binding = Self {
+            root,
+            git,
+            common,
+            head,
+            gitfiles,
+            #[cfg(target_os = "linux")]
+            mounts,
+        };
+        binding.verify()?;
+        Ok(binding)
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.verify_held_paths()?;
+        // A config change can redirect Git's effective workdir without
+        // replacing the held directories or gitfiles.
+        let repository = crate::git_repository::open(self.root.path())?;
+        let workdir = repository.workdir().context("SSH Git workdir is missing")?;
+        if fs::canonicalize(workdir)? != fs::canonicalize(self.root.path())?
+            || fs::canonicalize(repository.path())? != self.git.path()
+            || fs::canonicalize(repository.commondir())? != self.common.path()
+        {
+            bail!("SSH Git association differs from the original admitted worktree");
+        }
+        if Self::resolved_head(&repository)? != self.head {
+            bail!("SSH HEAD commit differs from the original admitted worktree");
+        }
+        self.verify_held_paths()
+    }
+
+    fn resolved_head(repository: &git2::Repository) -> Result<Oid> {
+        repository
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .map(|commit| commit.id())
+            .context("SSH HEAD does not resolve to a commit")
+    }
+
+    fn verify_held_paths(&self) -> Result<()> {
+        for root in [&self.root, &self.git, &self.common] {
+            root.verify()?;
+        }
+        for guard in &self.gitfiles {
+            guard.verify()?;
+        }
+        #[cfg(target_os = "linux")]
+        for (root, mount) in [&self.root, &self.git, &self.common]
+            .into_iter()
+            .zip(self.mounts)
+        {
+            root.verify_linux_mount_id(mount)?;
+        }
+        Ok(())
+    }
+
+    fn digest_evidence(&self) -> serde_json::Value {
+        let roots = [&self.root, &self.git, &self.common].map(|root| {
+            (
+                crate::artifacts::state_auth::filesystem_path_bytes(root.path()),
+                root.identity(),
+            )
+        });
+        let gitfiles: Vec<_> = self
+            .gitfiles
+            .iter()
+            .map(|guard| (guard.identity(), sha256_hex(guard.contents())))
+            .collect();
+        #[cfg(target_os = "linux")]
+        let mounts = Some(self.mounts);
+        #[cfg(not(target_os = "linux"))]
+        let mounts: Option<[u64; 3]> = None;
+        serde_json::json!((roots, gitfiles, mounts, self.head.to_string()))
+    }
+}
+
 fn parse_git_path_file(path: &Path, prefix: Option<&str>, label: &str) -> Result<PathBuf> {
     const MAX_GIT_PATH_FILE_BYTES: u64 = 16 * 1024;
     let metadata = fs::symlink_metadata(path).with_context(|| format!("{label} is missing"))?;
@@ -5720,7 +5894,11 @@ fn parse_git_path_file(path: &Path, prefix: Option<&str>, label: &str) -> Result
         bail!("{label} has a hard-link alias");
     }
     let bytes = fs::read(path).with_context(|| format!("failed to read {label}"))?;
-    let text = std::str::from_utf8(&bytes).with_context(|| format!("{label} is not UTF-8"))?;
+    parse_git_path_bytes(&bytes, prefix, label)
+}
+
+fn parse_git_path_bytes(bytes: &[u8], prefix: Option<&str>, label: &str) -> Result<PathBuf> {
+    let text = std::str::from_utf8(bytes).with_context(|| format!("{label} is not UTF-8"))?;
     let text = text.strip_suffix('\n').unwrap_or(text);
     let text = text.strip_suffix('\r').unwrap_or(text);
     let value = match prefix {
@@ -8091,9 +8269,7 @@ impl ValidatedCodexAuth {
     ) -> Result<Option<Self>> {
         #[cfg(not(target_os = "linux"))]
         let _ = deadline;
-        let observed = spec.agent_lifecycle.as_ref().and_then(|identity| {
-            crate::account_authority::codex_run_account_binding(&identity.run_id)
-        });
+        let observed = spec.codex_account_observation_for_launch()?;
         if observed != spec.codex_run_account_binding {
             return Err(CodexAuthValidationFailureCause::ManagedSelectionNotCarried.into());
         }

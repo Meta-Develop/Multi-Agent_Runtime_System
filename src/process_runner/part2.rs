@@ -3463,12 +3463,18 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         ));
     }
 
-    let launch_patches = spec
-        .read_only_input_snapshots
-        .iter()
-        .filter(|input| input.is_launch_patch())
-        .count();
-    if launch_patches > 1 || spec.read_only_input_snapshots.len() - launch_patches > 8 {
+    use input_snapshot::InputSnapshotKind;
+    let mut source_count = 0_usize;
+    let mut launch_patch_count = 0_usize;
+    let mut ssh_count = 0_usize;
+    for input in &spec.read_only_input_snapshots {
+        match input.kind() {
+            InputSnapshotKind::Source => source_count += 1,
+            InputSnapshotKind::LaunchPatch => launch_patch_count += 1,
+            InputSnapshotKind::SshRecapture => ssh_count += 1,
+        }
+    }
+    if source_count > 8 || launch_patch_count > 1 || ssh_count > MAX_SANDBOX_PATHS_PER_CLASS {
         return Err(std::io::Error::other(
             "source input snapshot bound exceeded",
         ));
@@ -3480,9 +3486,25 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         .collect::<io::Result<Vec<_>>>()?;
     let mut snapshot_paths = BTreeSet::new();
     for snapshot in &read_only_input_snapshots {
-        if config.workspace_access != WorkspaceAccess::ReadOnly
+        let workspace_binding = match snapshot.kind {
+            InputSnapshotKind::Source => {
+                config.workspace_access == WorkspaceAccess::ReadOnly
+                    && snapshot.path.starts_with(&workspace_root)
+            }
+            InputSnapshotKind::LaunchPatch => config.workspace_access == WorkspaceAccess::ReadOnly,
+            InputSnapshotKind::SshRecapture => {
+                spec.side_effects.kind() == SideEffectConfinementProfileKind::ExternalCodex
+                    && config.workspace_access == WorkspaceAccess::ReadWrite
+                    && !writable_git_projection::overlaps(&snapshot.path, &workspace_root)
+                    && !writable_artifact_roots
+                        .iter()
+                        .chain(&visible_read_write_roots)
+                        .chain(&visible_read_write_files)
+                        .any(|root| writable_git_projection::overlaps(&snapshot.path, root))
+            }
+        };
+        if !workspace_binding
             || !visible_read_only_files.contains(&snapshot.path)
-            || (!snapshot.launch_patch && !snapshot.path.starts_with(&workspace_root))
             || visible_read_write_files.contains(&snapshot.path)
             || visible_read_write_roots
                 .iter()

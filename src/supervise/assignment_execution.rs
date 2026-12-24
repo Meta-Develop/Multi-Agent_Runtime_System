@@ -5341,11 +5341,16 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 &mut command,
             )?
         };
-        bind_final_dispatch_live_budget(&mut command, &budget_reservation)?;
+        if assignment_metadata.executor(&assignment.id, None) == ExecutorSelection::Local {
+            bind_final_dispatch_live_budget(&mut command, &budget_reservation)?;
+        }
         if let Some(admission) = worktree_writable_admission.take() {
             command = command
                 .clone()
                 .with_worktree_writable_confinement(admission);
+        }
+        if assignment_metadata.executor(&assignment.id, None) != ExecutorSelection::Local {
+            budget_reservation.bind_ssh_dispatch_context(&mut command, context.budget_config)?;
         }
         super::runtime_executables::validate_launch(&command)?;
         checkpoint_dispatch(&budget_reservation, false)?;
@@ -5416,27 +5421,45 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
             }
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let record_recapture = |reservation: &DispatchBudgetReservation<'_>,
+                                    command: &ExternalAgentCommand,
+                                    settled| {
+                if settled {
+                    persist_live_budget_binding(artifacts, reservation, true)
+                } else {
+                    super::runtime_executables::validate_launch(command)?;
+                    record_live_budget_admission(artifacts, reservation, command)
+                }
+            };
+            let dispatch = || {
                 if requires_hosted_pre_action_review(&command) {
                     bail!("SSH dispatch requires an equivalent hosted pre-action review route");
                 }
-                budget_reservation.with_ssh_launch_admission(placed_runtime, |admit_launch| {
-                    assignment_executor::dispatch_assignment_external(
-                        assignment_metadata,
-                        context.repo,
-                        &options.run_id,
-                        &assignment.id,
-                        None,
-                        attempt,
-                        &assignment.assigned_paths,
-                        &command,
-                        cancellation,
-                        None,
-                        *external_runner,
-                        admit_launch,
-                    )
-                })
-            }));
+                budget_reservation.with_ssh_launch_admission(
+                    placed_runtime,
+                    context.plan,
+                    context.budget_config,
+                    &record_recapture,
+                    |admit_launch, recapture_admission| {
+                        assignment_executor::dispatch_assignment_external_with_recapture_admission(
+                            assignment_metadata,
+                            context.repo,
+                            &options.run_id,
+                            &assignment.id,
+                            None,
+                            attempt,
+                            &assignment.assigned_paths,
+                            &command,
+                            cancellation,
+                            None,
+                            *external_runner,
+                            admit_launch,
+                            Some(recapture_admission),
+                        )
+                    },
+                )
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(dispatch));
             match result {
                 Ok(Ok(run)) => Ok(run),
                 Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
@@ -5658,6 +5681,9 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         ),
     };
     if let Ok(run) = &external_run_result {
+        if let Some((admitted, _)) = run.ssh_local_recapture() {
+            command = admitted.clone();
+        }
         record_returned_weekly_exhaustion(
             outcome,
             budget_reservation.ledger,
@@ -8993,7 +9019,7 @@ struct ParentAuditorDispatchFrame<'a> {
 
 // A grant authenticates the exact launch, including the final duration. Parent
 // validation may shorten that duration after preparation; bind only afterward.
-fn bind_final_dispatch_live_budget(
+pub(super) fn bind_final_dispatch_live_budget(
     command: &mut ExternalAgentCommand,
     reservation: &DispatchBudgetReservation<'_>,
 ) -> Result<()> {

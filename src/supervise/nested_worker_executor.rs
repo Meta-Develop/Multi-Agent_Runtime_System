@@ -697,7 +697,13 @@ fn execute_nested_worker_dispatch(
             }
         };
         // Whole-command admission must capture the final immutable live grant.
-        bind_final_dispatch_live_budget(&mut command, &reservation)?;
+        if context
+            .assignment_metadata
+            .executor(&preflight.assignment.id, Some(worker_id))
+            == ExecutorSelection::Local
+        {
+            bind_final_dispatch_live_budget(&mut command, &reservation)?;
+        }
         if runtime == SupervisorRuntime::Grok {
             command = authority.seal_nested_grok_worktree_confinement(
                 preflight,
@@ -705,6 +711,13 @@ fn execute_nested_worker_dispatch(
                 worker_id,
                 command.clone(),
             )?;
+        }
+        if context
+            .assignment_metadata
+            .executor(&preflight.assignment.id, Some(worker_id))
+            != ExecutorSelection::Local
+        {
+            reservation.bind_ssh_dispatch_context(&mut command, context.budget_config)?;
         }
         let admission = authority.admit(worker_id, &command, runtime)?;
         record_shared_orchestration_event(
@@ -772,28 +785,45 @@ fn execute_nested_worker_dispatch(
             node: worker_id,
             parent: Some(&preflight.assignment.id),
         };
+        let recapture_command_admission = RefCell::new(None);
         let run = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            reservation.with_ssh_launch_admission(placed_runtime, |admit_launch| {
-                assignment_executor::dispatch_assignment_external(
-                    context.assignment_metadata,
-                    context.repo,
-                    &context.options.run_id,
-                    &preflight.assignment.id,
-                    Some(worker_id),
-                    parent_attempt,
-                    &subject.assigned_paths,
-                    &command,
-                    cancellation,
-                    requires_hosted_pre_action_review(&command).then_some(
-                        ExternalPreActionReviewRuntime {
-                            context: &review,
-                            journal: &mut review_journal,
-                        },
-                    ),
-                    context.external_runner,
-                    admit_launch,
-                )
-            })
+            reservation.with_ssh_launch_admission(
+                placed_runtime,
+                &budget_plan,
+                context.budget_config,
+                &|reservation, command, settled| {
+                    if settled {
+                        persist_live_budget_binding(context.artifacts, reservation, true)
+                    } else {
+                        *recapture_command_admission.borrow_mut() =
+                            Some(authority.admit(worker_id, command, runtime)?);
+                        super::runtime_executables::validate_launch(command)?;
+                        record_live_budget_admission(context.artifacts, reservation, command)
+                    }
+                },
+                |admit_launch, recapture_admission| {
+                    assignment_executor::dispatch_assignment_external_with_recapture_admission(
+                        context.assignment_metadata,
+                        context.repo,
+                        &context.options.run_id,
+                        &preflight.assignment.id,
+                        Some(worker_id),
+                        parent_attempt,
+                        &subject.assigned_paths,
+                        &command,
+                        cancellation,
+                        requires_hosted_pre_action_review(&command).then_some(
+                            ExternalPreActionReviewRuntime {
+                                context: &review,
+                                journal: &mut review_journal,
+                            },
+                        ),
+                        context.external_runner,
+                        admit_launch,
+                        Some(recapture_admission),
+                    )
+                },
+            )
         })) {
             Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
                 quiescence_verified = true;
@@ -861,6 +891,12 @@ fn execute_nested_worker_dispatch(
                 "nested worker runner panicked; scratches retained because quiescence is unknown"
             ),
         };
+        if let Some((admitted, _)) = run.ssh_local_recapture() {
+            command = admitted.clone();
+        }
+        let admission = recapture_command_admission
+            .into_inner()
+            .unwrap_or(admission);
         // No early return after invocation until accounting and evidence cleanup have
         // both been attempted. Unknown quiescence retains both private scratch roots.
         let observation = run.observed_weekly_allowance_exhaustion();
