@@ -136,7 +136,7 @@ def read_session(root_fd, session, host_id):
         raise
 
 
-def create(root_fd, home, host_id, head, object_format, pack, author=()):
+def create(root_fd, home, host_id, head, object_format, pack, author=(), preview=False):
     session = uuid.uuid4().hex
     os.mkdir(session, 0o700, dir_fd=root_fd)
     # Work relative to the held root so parent path substitution cannot redirect
@@ -145,6 +145,8 @@ def create(root_fd, home, host_id, head, object_format, pack, author=()):
     try:
         record = dict(schema=1, session=session, host_repo_id=host_id, head=head,
                       repo=f'{home.rstrip("/")}/mars-bridge-sessions/{session}/repo')
+        if preview:
+            record['preview'] = True
         repo = f'{session}/repo'
         materialize(repo, head, object_format, pack)
         if author:
@@ -186,16 +188,33 @@ def stage(session_fd, record, name, stream):
     return dict(path=f'{record["repo"]}/.mars/bridge-inputs/{unique_name}')
 
 
+def retire_preview(root_fd, session_fd, record, head):
+    require(record.get('preview') is True and record.get('head') == head,
+            'only the exact preview session can be retired')
+    require(shutil.rmtree.avoids_symlink_attacks, 'safe guest directory cleanup is unavailable')
+    os.fchdir(root_fd)
+    try:
+        live = os.stat(record['session'], follow_symlinks=False)
+        held = os.fstat(session_fd)
+        require((live.st_dev, live.st_ino) == (held.st_dev, held.st_ino),
+                'preview session identity changed')
+        shutil.rmtree(record['session'])
+    finally:
+        os.chdir('/')
+    return dict(retired=True)
+
+
 def main(argv):
     action, home, host_id, *args = argv
     require(re.fullmatch('[0-9a-f]{64}', host_id) is not None, 'invalid host repository identity')
     os.umask(0o077)
     root_fd = open_root(home)
     try:
-        if action == 'create':
+        if action in ('create', 'create-preview'):
             head, object_format, *author = args
             require(len(author) in (0, 2), 'invalid source author identity arguments')
-            result = create(root_fd, home, host_id, head, object_format, sys.stdin.buffer, author)
+            result = create(root_fd, home, host_id, head, object_format, sys.stdin.buffer,
+                            author, preview=action == 'create-preview')
         else:
             session_fd, record = read_session(root_fd, args[0], host_id)
             try:
@@ -203,9 +222,13 @@ def main(argv):
                 require(record['repo'] == expected_repo, 'session repository path changed')
                 if action == 'open':
                     require(len(args) == 1, 'unexpected session arguments')
+                    require(record.get('preview') is not True, 'preview sessions cannot be reopened')
                     result = record
                 elif action == 'stage':
                     result = stage(session_fd, record, args[1], sys.stdin.buffer)
+                elif action == 'retire-preview':
+                    require(len(args) == 2, 'unexpected preview retirement arguments')
+                    result = retire_preview(root_fd, session_fd, record, args[1])
                 else:
                     raise RuntimeError('unknown bridge operation')
             finally:

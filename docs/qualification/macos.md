@@ -1046,13 +1046,80 @@ MARS_LIMA_CAM_PROVIDER=claude-code MARS_LIMA_CAM_NETWORK_PROFILE=egress \
 ```
 
 The `lima_cam` observation reports the provider, a binding digest, selection
-revision, catalog digest when observed, and VM execution readiness. The
-diagnostic passes only the selected account's catalog and binding through
-standard input. An offline profile refuses the attachment. OAuth execution
-still requires a reviewed VM broker for Claude or separate guest-local
-authentication for Codex and the other supported CLI providers. When a host
-provider is explicitly selected, execution refuses at that boundary. For
-separate guest authentication, leave `MARS_LIMA_CAM_PROVIDER` unset.
+revision and the catalog digest when available. `doctor` observes the catalog
+once and checks the metadata channel. Execution separately checks the relay
+at admission and again before releasing a child.
+
+To run from the host Claude account, select a complete managed Claude OAuth
+vendor home with a current CAM model and effort observation. Install the
+reviewed managed Claude executable in the guest. Lima must provide a private
+IPv4 route to the Mac's loopback listener through `host.lima.internal`.
+
+```sh
+MARS_LIMA_CAM_PROVIDER=claude-code MARS_LIMA_CAM_NETWORK_PROFILE=egress \
+  mars run --from-goal /path/to/operator/goal.md --run-id scoped-goal --json
+```
+
+The guest uses the selected host catalog in normal intake. The run's selection
+evidence carries an account-observation digest and the verified host catalog
+digest. The host holds the selected-use lease and forwards only admitted Claude
+inference through a loopback listener. The provider access and refresh tokens
+stay on the host. The relay holds the existing access token for at most one
+hour and refuses expired or replaced material. It leaves refresh to the host
+CAM lifecycle. The guest supervisor receives a session capability in memory
+over the same Lima channel that owns its lifetime. The guest child receives a
+different synthetic grant in its private tmpfs config home.
+
+Offline profiles, lost host selection, unavailable catalogs and unreachable
+relays fail closed. `status`, `steer`, `feedback` and `collect` use the retained
+session without opening a relay. Host-backed execution is scoped to a fresh
+Claude run. For guest-local authentication with Codex and the other supported
+providers, leave `MARS_LIMA_CAM_PROVIDER` unset.
+
+#### Retire retained guest sessions and boot state conservatively
+
+Fresh diagnostics and planning use temporary sessions and retire them after a
+successful exit. Planning reads committed source from its guest checkout.
+Interrupted previews may leave evidence. There is no automatic age-based
+session or boot-state deletion. Keep retained
+`~/mars-bridge-sessions/<session-id>/session.json`, its `repo` (including
+candidate worktrees, staged inputs and `.mars` evidence), and any related state
+until the owner has finished review, integration, collection and follow-up.
+An exited command, a clean candidate, or an old timestamp alone does not prove
+that a session can be retired.
+
+Before retiring one exact session, verify the script-created VM's ownership
+record and live machine ID, the session manifest's host-checkout binding, and
+the directory's canonical guest-native path and ownership. Satisfy all four
+[runtime release conditions](#release-the-runtime), verify that no bridge
+invocation holds the VM lock, and check both user and system systemd managers
+for outstanding MARS units. Preserve running, unresolved, retained, or
+session-follow-up evidence. Obtain explicit owner approval for the enumerated
+paths after checking protected-state policy. Archive any required candidate
+and review evidence and verify it can be read back before removing only the
+approved session directory. Do not prune the sessions root or other sessions
+with a wildcard.
+
+Reboot recovery retains previous `~/mars-state` or
+`~/mars-state-boot-<boot-id>` directories and snapshots their config and runtime
+identity under `~/mars-config/runtime-reprovision-*`. Match each prospective
+retirement to those snapshots, retained sessions, claims, and retention
+records; resolve dependencies through the supported review/release flow.
+Compare against the live `~/mars-config/machine-global.json` and identity
+sidecar. Never retire the currently configured state root, the live runtime,
+or evidence still referenced by another session or recovery operation. A boot
+ID change does not release old claims. If a binding, dependency, ownership, or
+release proof is uncertain, keep the directory and its config/identity evidence
+for operator recovery. Apply the same explicit-path approval and verified
+archive procedure to obsolete boot-state directories and their evidence.
+
+The focused argument-transport check runs a read-only Python probe through
+`limactl shell` against an already-running guest; it does not start a VM:
+
+```sh
+MARS_TEST_LIMA_VM=mars-linux python3 -B -m unittest discover \
+  -s scripts/tests -p test_mars_macos_setup.py -k limactl_shell
+```
 
 #### Tracked source transport measurements
 
@@ -1106,6 +1173,11 @@ Limitations and release rules for script-created VMs:
   A stale active marker from an older setup requires operator recovery. Verify
   the recorded VM and the marker's process identity, then check both systemd
   managers for outstanding MARS units before moving the marker aside.
+  Setup also retains its provisioning marker on failure when either manager
+  has leftover units or clearance cannot be verified (including a query
+  failure or timeout). A failed provisioning step releases its own marker only
+  after fresh checks prove both managers clear; a retry never clears a
+  pre-existing marker automatically.
 
 ## What is prepared and what is qualified
 

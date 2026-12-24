@@ -65,6 +65,19 @@ pub struct VmCamCatalog {
 }
 
 impl VmCamCatalog {
+    /// Models in this observation that may be considered for an execution
+    /// request. Unknown access remains unknown and is verified by the provider.
+    pub fn selectable_model_ids(&self) -> impl Iterator<Item = &str> {
+        self.models
+            .models
+            .iter()
+            .filter(|model| {
+                super::model_has_selectable_efforts(model)
+                    && model.access != super::ModelAccessOutcome::Unavailable
+            })
+            .map(|model| model.model_id.as_str())
+    }
+
     pub fn from_observation(
         authority_id: &str,
         binding: &SelectedAccountBinding,
@@ -259,20 +272,31 @@ impl VmCamSession {
     }
 
     pub fn readiness(&self) -> Result<VmCamReadiness, VmCamError> {
-        let catalog_observed = match self.catalog() {
-            Ok(_) => true,
-            Err(VmCamError::CatalogUnobserved) => false,
+        self.observe_readiness().map(|(readiness, _)| readiness)
+    }
+
+    pub fn observe_readiness(&self) -> Result<(VmCamReadiness, Option<VmCamCatalog>), VmCamError> {
+        let catalog = match self.catalog() {
+            Ok(catalog) => Some(catalog),
+            Err(VmCamError::CatalogUnobserved) => None,
             Err(error) => return Err(error),
         };
-        Ok(VmCamReadiness {
+        let readiness = VmCamReadiness {
             authority_id: self.context.authority_id.clone(),
             binding: self.binding.clone(),
             metadata_bridge_ready: true,
-            catalog_observed,
+            catalog_observed: catalog.is_some(),
             execution_support: execution_support(&self.binding.provider_id),
             // A valid catalog cannot substitute for an attached execution broker.
             vm_execution_ready: false,
-        })
+        };
+        Ok((readiness, catalog))
+    }
+
+    /// Check the live selection under a bounded registry deadline while the
+    /// host retains the original selected-use lease.
+    pub fn verify_active(&self) -> Result<(), VmCamError> {
+        self.revalidate(Instant::now() + self.context.bounds.request_io_deadline)
     }
 
     fn revalidate(&self, deadline: Instant) -> Result<(), VmCamError> {

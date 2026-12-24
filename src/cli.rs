@@ -2750,6 +2750,15 @@ fn run_supervise_command(
             print_query_report(&plan, json)
         }
         SuperviseSubcommand::Run(args) => {
+            #[cfg(target_os = "linux")]
+            let _lima_cam_run_binding = args
+                .lima_cam_run_stdin
+                .then(crate::macos_vm_cam::bind_run_from_stdin)
+                .transpose()?;
+            #[cfg(not(target_os = "linux"))]
+            if args.lima_cam_run_stdin {
+                bail!("Lima CAM run attachments require Linux");
+            }
             // Bind before selection/execution can create a RunBudgetLedger;
             // keep the guard alive across the entire supervised cascade.
             // An explicit empty binding also prevents embedding-only ambient
@@ -2842,6 +2851,9 @@ fn run_supervise_command(
             } else {
                 None
             };
+            if args.lima_cam_run_stdin && (existing.is_some() || goal_spec.is_none()) {
+                bail!("Lima CAM host execution requires a fresh normal-intake goal");
+            }
             if existing.is_some() && args.objective_profile.is_some() {
                 bail!("--objective-profile cannot change an existing supervise run; resume uses its frozen objective profile");
             }
@@ -3033,6 +3045,13 @@ fn run_supervise_command(
                     .runtime(),
                 None => sniff_supervise_runtime_from_plan(&plan_file, &resolved_repo)?,
             };
+            #[cfg(target_os = "linux")]
+            if let Some(catalog) = supervise::vm_cam_catalog_for_selection()? {
+                let (bound_runtime, _) = supervise::vm_cam_observation_from_catalog(&catalog)?;
+                if runtime != bound_runtime {
+                    bail!("run runtime differs from the attached VM CAM runtime");
+                }
+            }
             let json = args.json;
             let objective_profile_override = args.objective_profile.clone();
             if let (Some(document), Some(category)) = (&mut normal_document, role_category_override)
@@ -3905,6 +3924,13 @@ fn validate_supervise_only_runtime(
 
 #[derive(Debug, Args)]
 struct RunSuperviseArgs {
+    /// Private host broker attachment, consumed before account admission.
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["runtime", "only_runtime", "additional_runtime_bin", "cam_authority_socket", "shared_account_trust", "ssh_trust"]
+    )]
+    lima_cam_run_stdin: bool,
     /// Existing canonical directory for managed child worktrees.
     #[arg(long, value_name = "DIR")]
     worktree_root: Option<PathBuf>,
@@ -5165,6 +5191,9 @@ pub(crate) fn discover_installed_non_cam_secondary_runtimes(
     repo: &Path,
     run_id: &str,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    if crate::macos_vm_cam::active_relay().is_some() {
+        return Vec::new();
+    }
     use supervise::SupervisorRuntime;
     const NON_CAM_CANDIDATES: &[SupervisorRuntime] = &[
         SupervisorRuntime::Antigravity,
@@ -5189,6 +5218,9 @@ fn discover_installed_secondary_runtimes(
     run_id: &str,
     primary_runtime: supervise::SupervisorRuntime,
 ) -> Vec<(supervise::SupervisorRuntime, PathBuf)> {
+    if crate::macos_vm_cam::active_relay().is_some() {
+        return Vec::new();
+    }
     use supervise::SupervisorRuntime;
     const CANDIDATES: &[SupervisorRuntime] = &[
         SupervisorRuntime::Antigravity,
@@ -9285,6 +9317,34 @@ mod cli_integration_tests {
         "--machine-global-runtime-root-id",
         "runtime",
     ];
+
+    #[test]
+    fn lima_cam_run_stdin_is_hidden_and_excludes_ambient_runtime_overrides() {
+        let mut argv = vec![
+            "mars",
+            "supervise",
+            "run",
+            "--literal-goal",
+            "create marker.txt",
+        ];
+        argv.extend(LAUNCH_RETENTION);
+        assert!(!supervise_run_args(&argv).lima_cam_run_stdin);
+        argv.push("--lima-cam-run-stdin");
+        assert!(supervise_run_args(&argv).lima_cam_run_stdin);
+        for extra in [
+            vec!["--runtime", "claude-code"],
+            vec!["--additional-runtime-bin", "claude-code=/tmp/claude"],
+            vec!["--cam-authority-socket", "/tmp/cam.sock"],
+        ] {
+            let mut conflicting = argv.clone();
+            conflicting.extend(extra);
+            assert!(Cli::try_parse_from(conflicting).is_err());
+        }
+        let help = Cli::try_parse_from(["mars", "supervise", "run", "--help"])
+            .expect_err("help exits before running intake")
+            .to_string();
+        assert!(!help.contains("--lima-cam-run-stdin"));
+    }
 
     #[test]
     fn supervise_shared_account_trust_is_explicit_for_plan_goal_and_literal_routes() {

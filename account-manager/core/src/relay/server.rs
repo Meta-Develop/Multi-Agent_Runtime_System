@@ -19,6 +19,7 @@ use axum::http::header::{
     CONTENT_TYPE, EXPECT, HOST, RETRY_AFTER, TRANSFER_ENCODING, VIA, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Version};
+use axum::response::IntoResponse;
 use axum::routing::any;
 use axum::Router;
 use futures_util::stream::{self, Stream};
@@ -1085,12 +1086,18 @@ enum RelayModeKind {
 }
 
 struct ServerState {
+    vm_claude: Option<VmClaudeScope>,
     mode: RelayRequestMode,
     translator: Arc<dyn RelayTranslator>,
     client: reqwest::Client,
     direct_client: reqwest::Client,
     relay_auth_token: Option<Secret>,
     via_pseudonym: String,
+}
+
+struct VmClaudeScope {
+    admitted: Box<dyn Fn() -> bool + Send + Sync>,
+    models: HashSet<String>,
 }
 
 impl ServerState {
@@ -1125,6 +1132,43 @@ impl RelayServer {
             RelayRequestMode::Fixed(target),
             RelayModeKind::Fixed,
             translator,
+            None,
+        )
+        .await
+    }
+
+    /// Serve only Claude inference over an authenticated, loopback-only VM
+    /// capability. The caller owns admission and must stop this relay with
+    /// its bridge session. The provider bearer stays on the host.
+    pub async fn start_vm_claude(
+        auth_token: String,
+        provider_bearer: Secret,
+        models: impl IntoIterator<Item = String>,
+        admission: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
+        if auth_token.len() != 64 || !auth_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(relay_error("invalid VM relay capability"));
+        }
+        let config = RelayConfig {
+            bind_address: "127.0.0.1".into(),
+            port: 0,
+            auth_token: Some(auth_token),
+        };
+        let models = models.into_iter().collect::<HashSet<_>>();
+        if models.is_empty() {
+            return Err(relay_error("VM relay requires at least one admitted model"));
+        }
+        let target = RelayTarget::new("https://api.anthropic.com/", WireFormat::AnthropicMessages)?
+            .with_auth(RelayUpstreamAuth::bearer(provider_bearer))?;
+        Self::start_with_mode(
+            config,
+            RelayRequestMode::Fixed(Some(target)),
+            RelayModeKind::Fixed,
+            Arc::new(CoreTranslator),
+            Some(VmClaudeScope {
+                admitted: Box::new(admission),
+                models,
+            }),
         )
         .await
     }
@@ -1174,6 +1218,7 @@ impl RelayServer {
             RelayRequestMode::Routed(routed),
             RelayModeKind::Routed,
             translator,
+            None,
         )
         .await
     }
@@ -1183,6 +1228,7 @@ impl RelayServer {
         mode: RelayRequestMode,
         mode_kind: RelayModeKind,
         translator: Arc<dyn RelayTranslator>,
+        vm_claude: Option<VmClaudeScope>,
     ) -> Result<Self> {
         let bind_address = validate_listener_config(&config)?;
         let listener = TcpListener::bind((bind_address, config.port)).await?;
@@ -1210,6 +1256,7 @@ impl RelayServer {
             .build()
             .map_err(|_| relay_error("relay direct upstream client could not be initialized"))?;
         let state = Arc::new(ServerState {
+            vm_claude,
             mode,
             translator,
             client,
@@ -1424,6 +1471,24 @@ async fn handle_request(State(state): State<Arc<ServerState>>, request: Request)
     if !request_is_authorized(&state, request.headers()) {
         return unauthorized();
     }
+    if let Some(scope) = &state.vm_claude {
+        if !(scope.admitted)() {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "VM relay admission expired",
+            );
+        }
+        match (
+            request.method(),
+            request.uri().path_and_query().map(|path| path.as_str()),
+        ) {
+            (&Method::GET, Some("/mars-vm/ready")) => {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            (&Method::POST, Some("/v1/messages")) => {}
+            _ => return json_error(StatusCode::NOT_FOUND, "VM relay path is not allowed"),
+        }
+    }
     match inspect_inbound_via(request.headers(), &state.via_pseudonym) {
         InboundViaCheck::Ok => {}
         InboundViaCheck::LoopDetected => {
@@ -1472,7 +1537,12 @@ async fn handle_fixed_request(
     };
 
     let (parts, body) = request.into_parts();
-    let body = match to_bytes(body, MAX_REQUEST_BYTES).await {
+    let body_limit = if state.vm_claude.is_some() {
+        8 * 1024 * 1024
+    } else {
+        MAX_REQUEST_BYTES
+    };
+    let body = match to_bytes(body, body_limit).await {
         Ok(body) => body,
         Err(_) => {
             return json_error(
@@ -1481,6 +1551,23 @@ async fn handle_fixed_request(
             )
         }
     };
+    if let Some(scope) = &state.vm_claude {
+        #[derive(serde::Deserialize)]
+        struct RequestedModel<'a> {
+            model: &'a str,
+        }
+        if !serde_json::from_slice::<RequestedModel<'_>>(&body)
+            .is_ok_and(|request| scope.models.contains(request.model))
+        {
+            return json_error(StatusCode::FORBIDDEN, "VM relay model is not allowed");
+        }
+        if !(scope.admitted)() {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "VM relay admission expired",
+            );
+        }
+    }
     let translated = match state.translator.request(
         inbound.dialect,
         target.dialect,
@@ -2918,6 +3005,72 @@ mod tests {
             observed_at + TimeDuration::seconds(60),
             "unknown reset must use the documented conservative fallback"
         );
+    }
+
+    #[tokio::test]
+    async fn vm_claude_requires_the_live_capability_and_refuses_unbound_paths_and_models() {
+        use std::sync::atomic::AtomicBool;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let admitted = Arc::clone(&active);
+        let token = "a".repeat(64);
+        let server = RelayServer::start_vm_claude(
+            token.clone(),
+            Secret::new(b"fixture-provider-bearer".to_vec()),
+            ["claude-fixture".into()],
+            move || admitted.load(Ordering::Acquire),
+        )
+        .await
+        .unwrap();
+        assert_eq!(server.status().bind_address, "127.0.0.1");
+        let url = format!("http://127.0.0.1:{}", server.status().port);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let readiness = || client.get(format!("{url}/mars-vm/ready"));
+        assert_eq!(
+            readiness().send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            readiness()
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        for rejected in ["/v1/responses", "/v1/messages?alternate=1"] {
+            assert_eq!(
+                client
+                    .post(format!("{url}{rejected}"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let wrong_model = client
+            .post(format!("{url}/v1/messages"))
+            .bearer_auth(&token)
+            .json(&json!({"model": "other"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_model.status(), StatusCode::FORBIDDEN);
+        active.store(false, Ordering::Release);
+        assert_eq!(
+            readiness()
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        server.stop().await.unwrap();
+        assert!(readiness().bearer_auth(&token).send().await.is_err());
     }
 
     #[tokio::test]

@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod authority_socket_config;
 #[cfg(target_os = "linux")]
 pub(crate) mod claude;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod claude_credential;
 #[cfg(target_os = "linux")]
 pub(crate) mod codex;
 #[cfg(target_os = "linux")]

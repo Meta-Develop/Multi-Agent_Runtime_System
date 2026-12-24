@@ -265,6 +265,10 @@ fn bind_test_below_floor_review_auditor() -> Result<(
 /// `grok models` observations and retain a private evidence gap when the
 /// optional Cursor catalog cannot be observed.
 pub(super) fn advertised_catalogs_for_launch(repo: &Path) -> Result<AdvertisedCatalogSet> {
+    #[cfg(target_os = "linux")]
+    if super::scheduler::vm_cam_catalog_for_selection()?.is_some() {
+        return Ok(AdvertisedCatalogSet::empty());
+    }
     #[cfg(test)]
     {
         let _ = repo;
@@ -3102,10 +3106,7 @@ pub(super) fn select_authored_review_lens(
             .unwrap_or((0, None));
         pool.pool_pressure_basis_points = pressure_bp;
         pool.reset_remaining_basis_points = reset_bp;
-        pool.observation_revision = format!(
-            "account-observe-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(observation)?)
-        );
+        pool.observation_revision = account_observation_revision(observation)?;
     }
     input.operational_observations = Some(live_operational_observations(&input));
     let mut decision = select_with_live_switch_cost_for_policy(&input, Some(receipt))?;
@@ -3135,15 +3136,15 @@ pub(super) fn select_authored_review_lens(
             )
         })?;
     let authority = match account {
-        ReviewLensAccount::Selected { observation, .. } => ReviewLensAuthority::Selected(Box::new(
-            crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+        ReviewLensAccount::Selected { observation, .. } => {
+            ReviewLensAuthority::Selected(Box::new(selected_launch_from_account_observation(
                 choice.candidate.clone(),
                 observation,
                 &receipt.frozen,
                 receipt.features.clone(),
                 None,
-            )?,
-        )),
+            )?))
+        }
         ReviewLensAccount::LocalAuth { run_id } => ReviewLensAuthority::LocalAuth {
             run_id: run_id.to_string(),
         },
@@ -4264,7 +4265,7 @@ fn select_account_intake_for_role_with_assessment_and_forbidden(
     Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     SelectionProvenance,
 )> {
-    use crate::selection::routing_policy::{RoutingPolicyReceipt, SelectedLaunchRequest};
+    use crate::selection::routing_policy::RoutingPolicyReceipt;
     let receipt = RoutingPolicyReceipt {
         frozen: frozen.clone(),
         role: role.as_str().to_string(),
@@ -4310,7 +4311,7 @@ fn select_account_intake_for_role_with_assessment_and_forbidden(
         .iter()
         .find(|(runtime, _)| runtime_name(*runtime) == candidate.runtime)
         .context("selected runtime has no account observation")?;
-    let selected = SelectedLaunchRequest::from_observation(
+    let selected = selected_launch_from_account_observation(
         candidate,
         observation,
         frozen,
@@ -5884,6 +5885,7 @@ fn catalogs_from_account_observation(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<Vec<RuntimeCatalog>> {
+    let vm_metadata = vm_cam_revision_metadata(observation)?;
     let mapped = runtime_from_account_provider(&observation.binding.provider_id)?;
     if mapped != runtime_name(selected_runtime) {
         bail!(
@@ -5908,14 +5910,16 @@ fn catalogs_from_account_observation(
                 &observation.binding,
             )
             .map_err(|error| anyhow!("account observation models failed validation: {error}"))?;
-            Ok(vec![runtime_catalog_from_observed_models(
+            let mut catalog = runtime_catalog_from_observed_models(
                 mapped,
                 &observation.binding,
                 content,
                 observation.observed_at.clone(),
                 task,
                 priors,
-            )?])
+            )?;
+            catalog.revision.push_str(&vm_metadata);
+            Ok(vec![catalog])
         }
         _ => Ok(vec![RuntimeCatalog {
             runtime: mapped.to_string(),
@@ -5927,6 +5931,50 @@ fn catalogs_from_account_observation(
             models: Vec::new(),
         }]),
     }
+}
+
+/// Keep the ordinary account observation digest and source provenance intact.
+/// The separate envelope digest also binds the authenticated host authority.
+#[cfg(target_os = "linux")]
+fn vm_cam_revision_metadata(observation: &AccountObserveResult) -> Result<String> {
+    let Some(catalog) = super::scheduler::vm_cam_catalog_for_selection()? else {
+        return Ok(String::new());
+    };
+    let (_, expected) = super::scheduler::vm_cam_observation_from_catalog(&catalog)?;
+    if observation != &expected {
+        bail!("selection observation differs from the frozen VM CAM catalog");
+    }
+    Ok(format!(";vm-cam-catalog-sha256={}", catalog.sha256))
+}
+
+#[cfg(target_os = "linux")]
+fn account_observation_revision(observation: &AccountObserveResult) -> Result<String> {
+    Ok(format!(
+        "account-observe-sha256:{}{}",
+        crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(observation)?),
+        vm_cam_revision_metadata(observation)?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn selected_launch_from_account_observation(
+    candidate: CandidateKey,
+    observation: &AccountObserveResult,
+    policy: &crate::selection::routing_policy::FrozenRoutingPolicy,
+    features: crate::selection::routing_policy::TaskRoutingFeatures,
+    control_transport: Option<crate::selection::routing_policy::ControlTransport>,
+) -> Result<crate::selection::routing_policy::SelectedLaunchRequest> {
+    let mut selected = crate::selection::routing_policy::SelectedLaunchRequest::from_observation(
+        candidate,
+        observation,
+        policy,
+        features,
+        control_transport,
+    )?;
+    selected
+        .catalog_revision
+        .push_str(&vm_cam_revision_metadata(observation)?);
+    Ok(selected)
 }
 
 #[cfg(target_os = "linux")]
@@ -6176,8 +6224,6 @@ fn account_observation_primary_pool(
     admission: &SupervisorAdmissionPolicyInput,
     observation: &AccountObserveResult,
 ) -> Result<RuntimePoolState> {
-    let observation_bytes = serde_json::to_vec(observation)
-        .context("failed to normalize account observation for selection")?;
     let (pressure, reset_remaining, provenance) = match observation.quota.as_ref() {
         Some(category) if matches!(category.outcome, ObservationOutcome::Observed) => {
             match category
@@ -6218,10 +6264,7 @@ fn account_observation_primary_pool(
         exhausted: false,
         exhaustion_behavior: None,
         authorized_alternatives: Vec::new(),
-        observation_revision: format!(
-            "account-observe-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&observation_bytes)
-        ),
+        observation_revision: account_observation_revision(observation)?,
         observation_source: None,
         admission_provenance: provenance.to_string(),
         failover_provenance: None,
@@ -15706,6 +15749,156 @@ pub(super) mod tests {
             .unwrap()
             .push("high".into());
         assert_eq!(build(&cache)?, cached_source);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vm_cam_intake_decision_and_preflight_retain_exact_efforts_and_host_digest() -> Result<()> {
+        use crate::selection::routing_policy::{load_routing_policy, RoutingPolicyReceipt};
+        use coding_agent_manager_lib::account_authority::{
+            ModelAccessOutcome, ModelCatalogSourceKind,
+        };
+
+        let mut observation = qualified_account_fixture("claude-code", "claude-sonnet-4-6", "high");
+        let content = observation
+            .models
+            .as_mut()
+            .unwrap()
+            .content
+            .as_mut()
+            .unwrap();
+        content.models[0].access = ModelAccessOutcome::UnknownAccess;
+        content.models[0].default_effort = Some("high".into());
+        let source = content.provenance.as_mut().unwrap();
+        source.source_kind = ModelCatalogSourceKind::ManagedHomeCache;
+        source.principal_binding = None;
+        source.access_basis = None;
+        let catalog = crate::macos_vm_cam::VmCamCatalog::from_observation(
+            "host-authority",
+            &observation.binding,
+            &observation,
+        )?;
+        let _attachment =
+            super::super::scheduler::TestVmCamAttachmentGuard::bind(Some(catalog.clone()));
+        assert_eq!(
+            super::super::scheduler::vm_cam_observation_from_catalog(&catalog)?.1,
+            observation
+        );
+        let accounts = [(SupervisorRuntime::ClaudeCode, observation.clone())];
+        let mut plan = test_plan();
+        plan.task = "Create marker.txt with one line: ready".into();
+        plan.assignments = vec![serde_json::from_value(json!({
+            "id":"marker", "phase":"execution", "role":"worker",
+            "task": &plan.task, "assigned_paths":["marker.txt"]
+        }))?];
+        plan.review_lenses.clear();
+        let root = tempfile::tempdir()?;
+        let frozen = load_routing_policy(root.path())?;
+        let (assessment, features) = fixture_task_assessment_for_policy(&plan, &frozen)?;
+        let admission = test_admission();
+        let objective = default_resolved_profile();
+        let (selected, decision) = select_normal_account_intake_with_assessment(
+            &plan,
+            &frozen,
+            &accounts,
+            &admission,
+            &objective,
+            None,
+            Some(&assessment),
+        )?;
+        let selected = selected.context("attached Claude intake selection")?;
+        assert_eq!(selected.candidate().runtime, "claude-code");
+        assert_eq!(selected.candidate().effort, SelectorEffort::High);
+        assert!(!selected.access_uncertainty.is_empty());
+        let marker = format!(";vm-cam-catalog-sha256={}", catalog.sha256);
+        assert!(selected.catalog_revision.ends_with(&marker));
+        assert_eq!(
+            selected.catalog_digest,
+            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&observation)?)
+        );
+        assert_eq!(decision.normalized_input.catalogs.len(), 1);
+        let observed_catalog = &decision.normalized_input.catalogs[0];
+        assert!(observed_catalog.revision.ends_with(&marker));
+        assert_eq!(
+            observed_catalog.models[0].supported_efforts,
+            vec![SelectorEffort::High]
+        );
+        assert_eq!(
+            observed_catalog.models[0].access,
+            Some(ModelAccessOutcome::UnknownAccess)
+        );
+        assert!(decision.normalized_input.pools[0]
+            .observation_revision
+            .ends_with(&marker));
+
+        let mut roles = BTreeMap::new();
+        for role in required_selector_roles(&plan) {
+            let receipt = RoutingPolicyReceipt {
+                frozen: frozen.clone(),
+                role: role.as_str().into(),
+                features: features.clone(),
+            };
+            let input = build_account_intake_selection_input(
+                &accounts,
+                &admission,
+                &objective,
+                None,
+                role,
+                Some(&assessment),
+                &receipt,
+                &frozen,
+            )?;
+            roles.insert(
+                role,
+                selection_preflight::freeze_role_input(input, Some(receipt)),
+            );
+        }
+        let snapshot = selection_preflight::FrozenSupervisorSelectionInputs {
+            schema_version: 1,
+            plan_sha256: selection_preflight::plan_digest(&plan)?,
+            roles,
+            unavailable: BTreeMap::new(),
+        };
+        let report = selection_preflight::evaluate_supervisor_selection_preflight(
+            &plan,
+            SupervisorRuntime::ClaudeCode,
+            serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?,
+        )?;
+        for entry in report.frozen_inputs.roles.values() {
+            assert_eq!(
+                entry.input.catalogs[0].models[0].supported_efforts,
+                vec![SelectorEffort::High]
+            );
+            assert!(entry.input.catalogs[0].revision.ends_with(&marker));
+        }
+        let worker = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.role == AgentRole::Worker)
+            .context("worker preflight diagnostic")?;
+        assert!(worker
+            .decision
+            .as_ref()
+            .context("worker preflight decision")?
+            .normalized_input
+            .catalogs[0]
+            .revision
+            .ends_with(&marker));
+
+        // A later selector must reuse the complete observation, including the
+        // default effort and source qualification, rather than refresh locally.
+        let mut changed = observation;
+        changed
+            .models
+            .as_mut()
+            .unwrap()
+            .content
+            .as_mut()
+            .unwrap()
+            .models[0]
+            .default_effort = None;
+        assert!(vm_cam_revision_metadata(&changed).is_err());
         Ok(())
     }
 
