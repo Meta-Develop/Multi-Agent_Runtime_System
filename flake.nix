@@ -425,6 +425,7 @@
                 pkgs.python3
                 pkgs.nodejs_22
                 pkgs.git
+                pkgs.tmux
                 cargo-audit
                 cargo-deny
               ]
