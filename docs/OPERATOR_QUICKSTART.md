@@ -76,8 +76,10 @@ before a writable launch.
 
 ### Windows + WSL2 End-to-End Route
 
-Use Python 3.9+ on Windows and an explicitly selected WSL2 distribution with an
-ordinary non-root default user. Check `wsl.exe --list --verbose`: the selected
+Use an explicitly selected WSL2 distribution with an ordinary non-root default
+user. The native `mars wsl` route needs no Python on Windows; Python 3.9+ is
+needed only for the setup helpers and the equivalent `scripts/wsl/mars-wsl-run.py`
+launcher. Check `wsl.exe --list --verbose`: the selected
 distribution must report version **2**. Install matching Windows and Linux MARS
 builds, including revision metadata. Windows account selection, runtime login
 state and executable qualification are separate from those inside WSL2; signing
@@ -107,10 +109,69 @@ steps. Inside WSL2, `python3 /path/to/checkout/scripts/wsl/mars-wsl-bootstrap.py
 --check --repo /mnt/c/projects/example` provides the same prerequisite inspection
 as the ordinary user. Readiness alone does not qualify a live supervised run.
 
-Use the Windows launcher to review an offline plan, then execute diagnostics:
+Review an offline plan, then execute diagnostics with the native Windows
+binary. `--distro` defaults to `MARS_WSL_DISTRO`; the global `--state-dir`
+before `wsl` selects the guest repository-state root:
 
 ```powershell
 $route = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example')
+mars wsl plan @route -- doctor --repo . --json
+mars wsl exec @route -- doctor --repo . --json
+```
+
+`mars wsl` applies the same validation, translation, guest executable lookup,
+version parity and command advertisement as the Python launcher below; a unit
+test keeps the shared lookup script, command sets and scope guards in lockstep.
+The native route adds the following:
+
+- Before any guest command runs, it reads `wsl.exe --list --verbose` and
+  refuses a missing, ambiguous or WSL1 distribution.
+- It resolves `wsl.exe` from the OS system directory (`GetSystemDirectoryW`),
+  never from `PATH` or `SystemRoot`.
+- Every routed command runs in a uniquely named delegated systemd user
+  scope, so doctor observes the containment context that supervised runs use
+  and cancellation reaches every descendant. The guest therefore needs an
+  ordinary default user and a reachable systemd user manager for every
+  routed command. `--expand-environment=no` (systemd 254 and later) keeps the
+  validated executable and arguments literal, including `$` characters.
+- Every `wsl.exe` process is created directly inside a private kill-on-close
+  Windows Job Object (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) and inherits only its
+  three standard handles. This covers the final launch, every preflight
+  probe and native `mars doctor`'s WSL observations. If containment fails,
+  the route refuses the launch.
+- `--timeout SECONDS` bounds the whole route from its start, including the
+  distribution check, translation and guest probes, so a slow cold boot ends
+  as a timeout rather than a probe error. Ctrl+C and console close also
+  cancel preflight probes. Without `--timeout`, each preflight probe may take
+  up to 120 seconds to allow for a cold boot.
+- The guest wrapper starts nothing until the launcher positively authorizes
+  the launch by writing the unit name to a lifetime pipe held only by the
+  launcher. A pipe that is already closed, or that carries anything else,
+  starts nothing (exit 120). After authorization, when the launcher exits,
+  the timeout expires or Ctrl+C or console close cancels it, the wrapper
+  stops the owned scope, escalating to `SIGKILL`. A stop counts as confirmed
+  only once the scope's cgroup is empty; `ActiveState=failed` alone is not
+  enough, because systemd reports it when processes survive `SIGKILL`. When
+  the scope leader exits by itself, the wrapper still stops any descendants
+  left in the scope before it reports the leader's status. The launcher then
+  always runs an explicit, confirming stop for that unit and terminates the
+  job if `wsl.exe` is still running. If the guest workload cannot be
+  confirmed stopped, `mars wsl exec` fails and names the unit. Unrelated WSL
+  sessions and scopes are left alone.
+
+Timeouts exit with status 124 and cancellations with 130. Exits 120 (a
+route released before it was authorized; nothing started), 121 (root guest
+user), 122 (unreachable guest systemd user manager) and 123 (a scope that
+the guest could not confirm stopped with an empty cgroup) are reserved and
+print their remedy. Children never open a new console window: they share an
+attached console window, and otherwise start with `CREATE_NO_WINDOW`, also
+under MSYS/Cygwin pseudoterminals and with redirected output. The native
+identity is this executable's own build identity, so `--windows-mars` does not
+apply. On non-Windows hosts `mars wsl plan` still validates a route and
+`mars wsl exec` refuses. The Python launcher remains supported but has no
+lifetime binding:
+
+```powershell
 python scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
 python scripts/wsl/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ```
@@ -141,14 +202,22 @@ config, account/catalog and trusted executable checks. Set `$goal`, `$config`,
 `$state` and `$worktrees` to the prepared absolute Linux paths:
 
 ```powershell
-$external = $route + @('--state-dir', $state)
 $launch = @('run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
+mars --state-dir $state wsl plan @route -- @launch
+mars --state-dir $state wsl exec @route -- @launch
+mars --state-dir $state wsl exec @route -- collect windows-wsl-example-1 --repo . --json
+```
+
+The equivalent Python launcher form is:
+
+```powershell
+$external = $route + @('--state-dir', $state)
 python scripts/wsl/mars-wsl-run.py @external --plan -- @launch
 python scripts/wsl/mars-wsl-run.py @external --execute -- @launch
 python scripts/wsl/mars-wsl-run.py @external --execute -- collect windows-wsl-example-1 --repo . --json
 ```
 
-The helper starts no visible console and closes child stdin. `run`
+Both routes start no visible console and close child stdin. `run`
 enters a delegated systemd user scope with the guest user's bus environment;
 the user manager and Linux containment/admission gates must already be ready.
 Arguments after `--` retain their boundaries and use Linux paths, relative to
@@ -160,7 +229,10 @@ Pass goals to the wrapper through `run --from-goal` to enter this scope.
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
 canonical repositories and retained payloads on Windows NVMe, with private
-Linux control and managed worktree roots. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
+Linux control roots. Managed worktrees on private Linux storage are an
+**interim** layout: [#1144](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/1144)
+requires guarded managed worktrees on Windows NVMe, which the route currently
+refuses. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
 adds a separate disposable ext4 VHD for Cargo targets. Review the performance warning
 alongside `mars doctor` storage/permission results before a writable run.
 

@@ -2070,6 +2070,10 @@ pub fn discover_repo_root(repo_path: impl AsRef<Path>) -> Result<PathBuf> {
     Ok(discover_artifact_repository(repo_path.as_ref())?.worktree)
 }
 
+pub(crate) fn open_repo_root(repo: &Repository) -> Result<PathBuf> {
+    Ok(artifact_repository_from_open(repo)?.worktree)
+}
+
 pub fn run_root(repo: &Path, family: RunArtifactFamily) -> PathBuf {
     repo.join(family.run_root())
 }

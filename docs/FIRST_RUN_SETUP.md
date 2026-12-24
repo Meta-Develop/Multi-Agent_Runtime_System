@@ -27,25 +27,113 @@ Keep credentials in the provider's supported sign-in storage, never in setup JSO
 
 ## Follow the ordered plan
 
-`first_run::FirstRunCheckpoint::new(platform)` plans these steps:
+`mars setup start` creates the plan for this host (`--platform windows-wsl2`,
+`linux` or `macos-interim` overrides detection); the library entry point is
+`first_run::FirstRunCheckpoint::new(platform)`. The steps are:
 
 1. `DetectPrerequisites`: identify missing prerequisites and required approvals.
 2. `PrepareExecutionBackend`: prepare and verify the selected Linux backend.
 3. `ConnectProvider`: verify the CLI and complete provider sign-in.
-4. `SelectRepository`: record an absolute path in the backend's namespace.
+4. `SelectRepository`: verify and record the top level of a Git checkout by
+   absolute path in the backend's namespace.
 5. `RunDoctorCheck`: run `mars doctor --repo PATH`, resolve failures and review warnings.
 6. `FirstReviewedTask`: follow the [operator quickstart](OPERATOR_QUICKSTART.md)
    for a bounded task and record its independently reviewed result.
 
-This PR supplies an offline library planner, not a setup CLI or installer.
-Its guidance performs no OS changes, process launches, network access or deletion.
-The integrating caller performs each operation and records observed outcomes.
+`mars setup` records observed outcomes; it is not an installer. Apart from the
+read-only checkout verification of `select-repository` and from `mars setup
+doctor`, it performs no OS changes, process launches, network access or
+deletion. The operator (or GUI) performs each operation and records it. Options
+of `setup` itself (`--json`, `--checkpoint FILE`) come before the subcommand:
+
+```text
+mars setup [--json] [--checkpoint FILE] start [--platform PLATFORM]
+mars setup [--json] status
+mars setup record STEP --completed SUMMARY
+mars setup record STEP --needs-user-action os-approval|system-restart|provider-sign-in|repository-selection --instructions TEXT
+mars setup record STEP --blocked REASON
+mars setup confirm STEP --action KIND --summary TEXT
+mars setup clear STEP
+mars setup select-repository [--replace] [--distro NAME] ABSOLUTE_PATH
+mars setup doctor [--distro NAME] [--wsl-mars PATH]
+mars setup check-uninstall-plan PLAN.json
+```
+
+`STEP` is the kebab-case step name, for example `detect-prerequisites` or
+`run-doctor-check`.
+
+`mars setup select-repository` verifies the path in the checkpoint's backend
+before recording it, and must run on that backend's host. On Linux and macOS
+the path must be the top level of a non-bare local Git checkout. On Windows,
+the route first checks that `--distro` (default `MARS_WSL_DISTRO`) is a single
+installed WSL2 distribution. It then translates the path and requires guest
+`git rev-parse --show-toplevel` to name the same directory. Selection also
+binds the top-level directory, its `.git` entry, and the resolved Git and
+Git common directories in the backend. A verified selection completes
+`SelectRepository`. While that step is current, selecting again corrects a
+typo. After completion, `--replace` replaces the selection.
+That resets `RunDoctorCheck` and `FirstReviewedTask` to pending, so doctor
+must run again for the new repository. Replacement is refused once setup is
+complete.
+
+`mars setup doctor` runs doctor against the selected repository and records
+`RunDoctorCheck` as completed when no FAIL row remains, or as blocked with the
+FAIL row ids. Before doctor runs, the selected path must still be the top
+level of a checkout, without searching enclosing directories, and that
+checkout must still have the recorded identity. A path that no longer
+verifies (for example a nested checkout that lost its Git metadata) is
+recorded as blocked, and doctor never falls back to an enclosing
+repository. A different checkout at the same path or a checkpoint with an
+older or missing identity requires `select-repository --replace`. Doctor
+checks the checkout it opens, and setup checks the selection again after
+doctor. If either check detects a change, the checkpoint remains unchanged.
+On Linux and macOS setup runs the local doctor. Native macOS doctor
+fails the `platform` row, so on the interim macOS route run setup inside the
+Linux coordinator instead. On Windows it runs the guest doctor through the
+`mars wsl exec` route. The guest doctor runs inside the same delegated systemd
+user scope as supervised runs, with a 15-minute limit. The following are
+recorded as actionable blocks: route refusals (missing, ambiguous or WSL1
+distribution, translation or version-parity failures), a root guest user, an
+unreachable guest user manager and a timeout. Invalid input and operator
+cancellation record nothing.
 
 ## Resume after interruption
 
-The caller saves `to_json()` output atomically in owner-private persistent
-storage after every successful transition and before handing control to a
-user. Keep the checkpoint outside temporary directories. Reopen it with
+`mars setup` saves the checkpoint atomically after every successful transition
+in owner-private persistent storage: `%LOCALAPPDATA%\MARS\first-run.json` on
+Windows, `~/Library/Application Support/MARS/first-run.json` on macOS, and
+`$XDG_STATE_HOME/mars/first-run.json` (default `~/.local/state/mars`) on Linux.
+`--checkpoint FILE` overrides the path. Every check runs on opened handles,
+never on paths alone:
+
+- On Unix, the directory (`0700`), the checkpoint and its lock file (`0600`)
+  must be owned by the user, with no group or other access, on every load and
+  save.
+- On macOS, mode bits do not bound access, so each opened directory and file
+  must also carry no extended ACL allow entry (deny entries are accepted).
+  Missing directories are created only beneath a parent without inheritable
+  allow entries, so no grant is inherited at creation. Remove a refused ACL
+  with `chmod -N`.
+- On Windows, the checkpoint directory must be strictly inside the per-user
+  `%LOCALAPPDATA%`. This is verified through existing ancestors before
+  anything is created. The directory, the checkpoint, the lock and each staged
+  file must be owned by the current user. Their DACL may grant access only to
+  that user, `SYSTEM`, `Administrators` or `OWNER RIGHTS`. Run setup
+  unelevated so the user owns new files.
+
+Symbolic links, junctions, oversized files and invalid checkpoints are refused
+rather than replaced. Each save is fsynced with its directory. Every
+transition holds an exclusive lock on `first-run.json.lock` for its
+load-change-save, so concurrent commands cannot lose a transition. Every
+write stores a fresh random `transition` token. `doctor` and
+`select-repository` observe without the lock. They record only if the
+checkpoint, including its token, still equals the snapshot they started
+from, so a selection changed from A to B and back to an identical A while
+doctor ran is still detected. Otherwise they refuse
+with "changed while this command ran", so a delayed doctor never overwrites a
+newer recorded block. `mars setup start` resumes an existing checkpoint
+unchanged. Library callers use `first_run::store::CheckpointStore` the same
+way. Keep the checkpoint outside temporary directories. Reopen it with
 `from_json()` after reboot, sign-in or interruption; schema version 1 rejects
 unknown fields, invalid paths, reordered/duplicate steps and inconsistent progress.
 Directly constructed or deserialized public fields require `validate()` too.
@@ -57,7 +145,9 @@ For `NeedsUserAction`, show the saved instructions and confirm the matching
 `complete_user_action()` only after observing completion. That call completes
 the current step, so verify its remaining prerequisites first; if another
 action is still needed, keep it paused. Select the repository with
-`select_repository()` before completing its step. For `Blocked`, resolve the
+`select_repository()` before completing its step; it may be corrected while
+the step is current. `reselect_repository()` replaces a completed selection
+before setup completes and resets the later steps to pending. For `Blocked`, resolve the
 recorded cause and explicitly call `clear_blocked_step()` before retrying.
 Later steps cannot bypass a pause or block. Never recreate a checkpoint just
 to skip a failure. If interruption occurs before the caller saves an outcome,
@@ -65,7 +155,8 @@ reconcile the external operation's actual state before retrying it.
 
 ## Safe upgrade and uninstall
 
-Use `UninstallPlan` to declare MARS-owned runtime, cache and temporary roots in
+`mars setup check-uninstall-plan PLAN.json` validates the plan below and removes
+nothing. Use `UninstallPlan` to declare MARS-owned runtime, cache and temporary roots in
 `managed_paths`. Declare user repositories, user WSL distribution storage roots,
 and unrelated system/home configuration in `preserved_user_assets`. User assets
 are never removal targets. Preserve active control state and unresolved work
