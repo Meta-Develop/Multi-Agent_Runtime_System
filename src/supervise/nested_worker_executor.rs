@@ -613,6 +613,13 @@ fn execute_nested_worker_dispatch(
                 command.clone(),
             )?;
         }
+        if context
+            .assignment_metadata
+            .executor(&preflight.assignment.id, Some(worker_id))
+            != ExecutorSelection::Local
+        {
+            reservation.bind_ssh_dispatch_context(&mut command, context.budget_config)?;
+        }
         let admission = authority.admit(worker_id, &command, runtime)?;
         record_shared_orchestration_event(
             context.artifacts,

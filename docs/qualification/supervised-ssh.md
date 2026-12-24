@@ -206,6 +206,28 @@ locally, and still subject to normal local scope, validation, journal,
 independent review and publication gates. A peer refusal or failed exit never
 selects this path.
 
+Before changing a destination, the coordinator reserves private custody under
+the common Git directory at
+`maco/ssh-recapture-custody/<SSH-journal-instance>/ssh-recapture-*/`.
+This held directory must be outside the writable worktree, on the same filesystem
+and mount. Each reservation records its source path, original inode and mode in
+`custody.json`. Replacement and deletion move the original there without
+replacement, verify the captured inode and generation, and restore a foreign
+generation without replacement when possible. Candidate publication also refuses
+an occupied destination, and candidate modes are set through the owned staging
+descriptor. Custody files never become candidate changed paths; ordinary scope
+checks remain in force.
+
+Originals remain named in that private custody after success, failure and replay.
+Recapture never changes their permissions or deletes them: an editor may still
+write through a descriptor opened before materialization. There is no automatic
+retirement on return or drop. For reconciliation, preserve or export the exact
+retained inode and its latest bytes, resolve competing generations, and establish
+that existing writers have stopped before explicitly authorizing retirement.
+A last content check, an advisory lock or an elapsed delay does not establish
+that condition. Operators must retain unresolved custody; this implementation
+does not provide an automated retirement command.
+
 `before_native_recapture` is durable before any tentative materialization or local
 invocation. Restart after that intent never repeats the local invocation or
 reconstructs native evidence from serialized flags. It may reconcile terminal

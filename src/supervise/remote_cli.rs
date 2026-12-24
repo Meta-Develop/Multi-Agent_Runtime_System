@@ -582,13 +582,32 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
 
     fn recapture_cancellable(
         &self,
+        _command: &ExternalAgentCommand,
+        _result: &CollectedResult,
+        _manifest: &InputManifest,
+        _cancellation: &ProcessCancellation,
+        _remaining: Duration,
+    ) -> Result<ExternalAgentRun> {
+        bail!("SSH native recapture requires a pinned custody root outside its writable worktree")
+    }
+
+    fn recapture_cancellable_in_repo_pinned(
+        &self,
+        custody_root: &SafeRoot,
         command: &ExternalAgentCommand,
         result: &CollectedResult,
         manifest: &InputManifest,
         cancellation: &ProcessCancellation,
         remaining: Duration,
     ) -> Result<ExternalAgentRun> {
-        recapture::run(command, result, manifest, cancellation, remaining)
+        recapture::run(
+            custody_root,
+            command,
+            result,
+            manifest,
+            cancellation,
+            remaining,
+        )
     }
 }
 

@@ -230,6 +230,27 @@ fn set_dispatch_pre_runner_fault(role: AgentRole) {
 }
 
 impl DispatchBudgetReservation<'_> {
+    fn bind_ssh_dispatch_context(
+        &self,
+        command: &mut ExternalAgentCommand,
+        budget: &SupervisorBudgetConfig,
+    ) -> Result<()> {
+        if self.state == DispatchBudgetReservationState::Settled {
+            bail!("SSH dispatch context cannot use a settled reservation");
+        }
+        if command.agent_lifecycle.as_ref().is_some_and(|identity| {
+            budget
+                .worker_live_token_limits
+                .contains_key(&identity.task_id)
+        }) {
+            bail!("required Worker live token control is unsupported by the SSH executor; no provider release");
+        }
+        command.live_budget_stop = self.ledger.live_cost_stop_handle(self.reservation.id);
+        command
+            .freeze_ssh_recapture_inputs()
+            .map_err(anyhow::Error::msg)
+    }
+
     fn mark_invoked_for_runtime(&mut self, launch_runtime: SupervisorRuntime) -> Result<()> {
         self.validate_before_invocation(launch_runtime)?;
         // A completed claim stays charged, but a refused local launch never enters Invoked.
@@ -357,6 +378,9 @@ impl DispatchBudgetReservation<'_> {
         if runtime != SupervisorRuntime::Codex {
             bail!("SSH local recapture requires the native Codex admission route");
         }
+        command
+            .verify_ssh_recapture_inputs()
+            .map_err(anyhow::Error::msg)?;
         if command
             .bound_live_token_grant()
             .map_err(anyhow::Error::msg)?
@@ -389,11 +413,22 @@ impl DispatchBudgetReservation<'_> {
             }
         };
         assignment_execution::bind_final_dispatch_live_budget(&mut command, &local)?;
+        command
+            .verify_ssh_recapture_inputs()
+            .map_err(anyhow::Error::msg)?;
         record(&local, &command, false)?;
+        command
+            .verify_ssh_recapture_inputs()
+            .map_err(anyhow::Error::msg)?;
         if cancellation.is_cancelled() {
             bail!("SSH local recapture cancelled before provider release");
         }
         local.mark_invoked_for_runtime(runtime)?;
+        if let Err(error) = command.verify_ssh_recapture_inputs() {
+            local.settle_not_started()?;
+            record(&local, &command, true)?;
+            return Err(anyhow::Error::msg(error));
+        }
         let mut run = match recapture(&command, &cancellation) {
             Ok(run) => run,
             Err(error) => {

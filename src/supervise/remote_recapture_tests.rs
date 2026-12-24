@@ -1,17 +1,23 @@
 //! Focused final-window custody and closed frozen-schema checks. No provider.
 use super::*;
 
-fn root() -> Result<(tempfile::TempDir, SafeRoot)> {
+fn root() -> Result<(tempfile::TempDir, SafeRoot, SafeRoot)> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().canonicalize()?;
-    let root = SafeRoot::open_existing(path)?.require_owner_private()?;
-    Ok((temp, root))
+    let parent = SafeRoot::open_existing(path)?.require_owner_private()?;
+    let root = parent
+        .create_direct_child_directory_pinned("workspace")?
+        .require_owner_private()?;
+    let custody = parent
+        .create_direct_child_directory_pinned("custody")?
+        .require_owner_private()?;
+    Ok((temp, root, custody))
 }
 
 #[test]
 fn final_quarantine_window_restores_foreign_regular_file_for_replace_and_delete() -> Result<()> {
     for delete in [false, true] {
-        let (_temp, root) = root()?;
+        let (_temp, root, custody) = root()?;
         root.create_private_direct_child_file_pinned("leaf", b"base")?;
         let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
         let saved = root.direct_child("saved-base")?;
@@ -26,6 +32,7 @@ fn final_quarantine_window_restores_foreign_regular_file_for_replace_and_delete(
             }),
             || {
                 materialize_leaf(
+                    &custody,
                     &root,
                     OsStr::new("leaf"),
                     Some(&original),
@@ -50,7 +57,7 @@ fn final_quarantine_window_restores_foreign_regular_file_for_replace_and_delete(
 
 #[test]
 fn failed_noreplace_restoration_preserves_both_foreign_generations() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, custody) = root()?;
     root.create_private_direct_child_file_pinned("leaf", b"base")?;
     let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
     let saved = root.direct_child("saved-base")?;
@@ -72,7 +79,7 @@ fn failed_noreplace_restoration_preserves_both_foreign_generations() -> Result<(
                 )))
             });
         }),
-        || materialize_leaf(&root, OsStr::new("leaf"), Some(&original), None),
+        || materialize_leaf(&custody, &root, OsStr::new("leaf"), Some(&original), None),
     );
     assert!(result.is_err());
     assert_eq!(fs::read(root.direct_child("leaf")?)?, b"second foreign");
@@ -90,7 +97,7 @@ fn failed_noreplace_restoration_preserves_both_foreign_generations() -> Result<(
 #[test]
 fn final_publication_window_never_replaces_an_addition_or_replacement_collision() -> Result<()> {
     for replace in [false, true] {
-        let (_temp, root) = root()?;
+        let (_temp, root, custody) = root()?;
         let original = if replace {
             root.create_private_direct_child_file_pinned("leaf", b"base")?;
             Some(RegularFileBindingGuard::bind(
@@ -111,6 +118,7 @@ fn final_publication_window_never_replaces_an_addition_or_replacement_collision(
             }),
             || {
                 materialize_leaf(
+                    &custody,
                     &root,
                     OsStr::new("leaf"),
                     original.as_ref(),
@@ -133,7 +141,7 @@ fn final_publication_window_never_replaces_an_addition_or_replacement_collision(
 
 #[test]
 fn chmod_uses_owned_staging_descriptor_and_never_a_substituted_name() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, custody) = root()?;
     let observed = Arc::new(Mutex::new(None));
     let changed = observed.clone();
     let result = with_materialize_window(
@@ -151,6 +159,7 @@ fn chmod_uses_owned_staging_descriptor_and_never_a_substituted_name() -> Result<
         }),
         || {
             materialize_leaf(
+                &custody,
                 &root,
                 OsStr::new("leaf"),
                 None,
@@ -174,7 +183,7 @@ fn chmod_uses_owned_staging_descriptor_and_never_a_substituted_name() -> Result<
 
 #[test]
 fn post_publication_rebinding_preserves_foreign_mode_and_inode() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, custody) = root()?;
     root.create_private_direct_child_file_pinned("leaf", b"base")?;
     let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
     let foreign = Arc::new(Mutex::new(None));
@@ -192,6 +201,7 @@ fn post_publication_rebinding_preserves_foreign_mode_and_inode() -> Result<()> {
         }),
         || {
             materialize_leaf(
+                &custody,
                 &root,
                 OsStr::new("leaf"),
                 Some(&original),
@@ -219,7 +229,7 @@ fn post_publication_rebinding_preserves_foreign_mode_and_inode() -> Result<()> {
 
 #[test]
 fn final_publication_source_swap_preserves_foreign_payload_and_owned_staging() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, custody) = root()?;
     let observed = Arc::new(Mutex::new(None));
     let changed = observed.clone();
     let result = with_materialize_window(
@@ -234,6 +244,7 @@ fn final_publication_source_swap_preserves_foreign_payload_and_owned_staging() -
         }),
         || {
             materialize_leaf(
+                &custody,
                 &root,
                 OsStr::new("leaf"),
                 None,
@@ -267,11 +278,12 @@ fn final_publication_source_swap_preserves_foreign_payload_and_owned_staging() -
 }
 
 #[test]
-fn successful_descriptor_publication_and_private_quarantine_retirement() -> Result<()> {
-    let (_temp, root) = root()?;
+fn successful_descriptor_publication_retains_originals_outside_the_worktree() -> Result<()> {
+    let (_temp, root, custody) = root()?;
     root.create_private_direct_child_file_pinned("leaf", b"base")?;
     let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
     materialize_leaf(
+        &custody,
         &root,
         OsStr::new("leaf"),
         Some(&original),
@@ -286,14 +298,14 @@ fn successful_descriptor_publication_and_private_quarantine_retirement() -> Resu
         0o700
     );
     let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
-    materialize_leaf(&root, OsStr::new("leaf"), Some(&original), None)?;
+    materialize_leaf(&custody, &root, OsStr::new("leaf"), Some(&original), None)?;
     assert!(root.direct_child_names_bounded(1)?.is_empty());
     Ok(())
 }
 
 #[test]
 fn quarantine_flush_error_restores_the_original_and_retains_owned_staging() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, custody) = root()?;
     root.create_private_direct_child_file_pinned("leaf", b"base")?;
     let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
     let path = root.path().to_path_buf();
@@ -304,6 +316,7 @@ fn quarantine_flush_error_restores_the_original_and_retains_owned_staging() -> R
         }),
         || {
             materialize_leaf(
+                &custody,
                 &root,
                 OsStr::new("leaf"),
                 Some(&original),
@@ -317,7 +330,7 @@ fn quarantine_flush_error_restores_the_original_and_retains_owned_staging() -> R
         BoundedRegularReader::identity(root.direct_child("leaf")?)?,
         *original.identity()
     );
-    assert!(root
+    assert!(custody
         .direct_child_names_bounded(2)?
         .iter()
         .any(|name| name.to_string_lossy().starts_with("ssh-recapture-")));
@@ -326,7 +339,7 @@ fn quarantine_flush_error_restores_the_original_and_retains_owned_staging() -> R
 
 #[test]
 fn unsupported_noreplace_refuses_without_moving_or_replacing_either_entry() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, _custody) = root()?;
     let reserved = root.reserve_random_direct_child_directory("test-slot-")?;
     let slot = reserved.bind_owner_private_pinned(&root)?;
     root.create_private_direct_child_file_pinned("leaf", b"owner")?;
@@ -353,7 +366,7 @@ fn unsupported_noreplace_refuses_without_moving_or_replacing_either_entry() -> R
 
 #[test]
 fn publication_flush_error_retains_published_candidate_and_quarantined_original() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, custody) = root()?;
     root.create_private_direct_child_file_pinned("leaf", b"base")?;
     let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
     let retained = Arc::new(Mutex::new(None));
@@ -370,6 +383,7 @@ fn publication_flush_error_retains_published_candidate_and_quarantined_original(
         }),
         || {
             materialize_leaf(
+                &custody,
                 &root,
                 OsStr::new("leaf"),
                 Some(&original),
@@ -399,7 +413,7 @@ fn publication_flush_error_retains_published_candidate_and_quarantined_original(
 #[test]
 fn in_place_edit_in_quarantine_is_restored_without_retiring_the_inode() -> Result<()> {
     for delete in [false, true] {
-        let (_temp, root) = root()?;
+        let (_temp, root, custody) = root()?;
         root.create_private_direct_child_file_pinned("leaf", b"base")?;
         let original = RegularFileBindingGuard::bind(root.direct_child("leaf")?, 2 * MAX_INPUT)?;
         let result = with_materialize_window(
@@ -409,6 +423,7 @@ fn in_place_edit_in_quarantine_is_restored_without_retiring_the_inode() -> Resul
             }),
             || {
                 materialize_leaf(
+                    &custody,
                     &root,
                     OsStr::new("leaf"),
                     Some(&original),
@@ -429,6 +444,88 @@ fn in_place_edit_in_quarantine_is_restored_without_retiring_the_inode() -> Resul
             BoundedRegularReader::identity(root.direct_child("leaf")?)?,
             *original.identity()
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn writes_through_preexisting_fd_survive_final_retention_success_and_failure() -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    for delete in [false, true] {
+        for fail_flush in [false, true] {
+            let (_temp, root, custody) = root()?;
+            let source = root.direct_child("leaf")?;
+            fs::write(&source, b"base")?;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o640))?;
+            let writer = Arc::new(Mutex::new(
+                fs::OpenOptions::new().write(true).open(&source)?,
+            ));
+            let original = RegularFileBindingGuard::bind(&source, 2 * MAX_INPUT)?;
+            let observed = Arc::new(Mutex::new(None));
+            let retained = observed.clone();
+            let editor = writer.clone();
+            let parent = root.path().to_path_buf();
+            let result = with_materialize_window(
+                MaterializeWindow::BeforeRetain,
+                Box::new(move |quarantined, _| {
+                    let mut editor = editor.lock().unwrap();
+                    editor.set_len(0).unwrap();
+                    editor.write_all(b"late owner edit").unwrap();
+                    editor.sync_all().unwrap();
+                    *retained.lock().unwrap() = Some(quarantined.to_path_buf());
+                    if fail_flush {
+                        crate::safe_state::fail_next_directory_sync(&parent);
+                    }
+                }),
+                || {
+                    materialize_leaf(
+                        &custody,
+                        &root,
+                        OsStr::new("leaf"),
+                        Some(&original),
+                        if delete {
+                            None
+                        } else {
+                            Some((b"candidate", 0o100644))
+                        },
+                    )
+                },
+            );
+            assert_eq!(result.is_err(), fail_flush, "{result:?}");
+            let path = observed
+                .lock()
+                .unwrap()
+                .clone()
+                .context("retention hook missing")?;
+            assert!(path.starts_with(custody.path()));
+            assert!(!path.starts_with(root.path()));
+            assert_eq!(fs::read(&path)?, b"late owner edit");
+            assert_eq!(BoundedRegularReader::identity(&path)?, *original.identity());
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
+            let provenance: Value =
+                serde_json::from_slice(&fs::read(path.with_file_name("custody.json"))?)?;
+            assert_eq!(provenance["source"], json!(source));
+            assert_eq!(provenance["original_identity"], json!(original.identity()));
+            assert_eq!(
+                provenance["original_mode"].as_u64().context("mode")? & 0o777,
+                0o640
+            );
+            // Even a write after the operation returns must still have a name.
+            let mut writer = writer.lock().unwrap();
+            writer.set_len(0)?;
+            writer.seek(SeekFrom::Start(0))?;
+            writer.write_all(b"later owner edit")?;
+            writer.sync_all()?;
+            assert_eq!(fs::read(&path)?, b"later owner edit");
+            assert_eq!(BoundedRegularReader::identity(&path)?, *original.identity());
+            let names = root.direct_child_names_bounded(1)?;
+            if delete {
+                assert!(names.is_empty());
+            } else {
+                assert_eq!(names, [std::ffi::OsString::from("leaf")]);
+                assert_eq!(fs::read(source)?, b"candidate");
+            }
+        }
     }
     Ok(())
 }
@@ -467,7 +564,7 @@ fn schema_context(
 
 #[test]
 fn frozen_report_schema_refuses_empty_object_despite_weakened_or_missing_live_file() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, _custody) = root()?;
     let schema = json!({"type":"object","required":["status"],"properties":{"status":{"const":"ok"}},"additionalProperties":false});
     let (command, manifest) = schema_context(root.path(), schema, None)?;
     fs::write(command.output_schema.as_ref().context("schema")?, b"{}")?;
@@ -481,7 +578,7 @@ fn frozen_report_schema_refuses_empty_object_despite_weakened_or_missing_live_fi
 
 #[test]
 fn frozen_declared_sibling_refs_resolve_without_mutable_files() -> Result<()> {
-    let (_temp, root) = root()?;
+    let (_temp, root, _custody) = root()?;
     let schema = json!({"$id":"https://schemas.invalid/task/report.schema.json","$ref":"worker-report.schema.json"});
     let dependency = json!({"$id":"https://schemas.invalid/task/worker-report.schema.json","type":"object","required":["status"]});
     let (mut command, manifest) = schema_context(root.path(), schema, Some(dependency))?;
@@ -495,7 +592,7 @@ fn frozen_declared_sibling_refs_resolve_without_mutable_files() -> Result<()> {
 #[test]
 fn frozen_schema_loader_denies_external_file_network_and_missing_manifest_resources() -> Result<()>
 {
-    let (_temp, root) = root()?;
+    let (_temp, root, _custody) = root()?;
     let outside = root.direct_child("outside.schema.json")?;
     fs::write(&outside, b"{}")?;
     for reference in [
