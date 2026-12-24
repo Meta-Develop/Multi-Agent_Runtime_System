@@ -2986,6 +2986,7 @@ fn run_supervise_command(
                         &plan,
                         &frozen,
                         task_routing_assessment.as_ref(),
+                        &document,
                         supervise::NormalIntakeConfig {
                             admission_overrides,
                             max_concurrent_children: args
