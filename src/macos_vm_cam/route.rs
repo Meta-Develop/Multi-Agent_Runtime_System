@@ -237,7 +237,7 @@ mod guest {
             ensure!(
                 crate::account_authority::claude_credential::now_unix_millis()?
                     < self.deadline_unix_millis,
-                "Lima host CAM broker has expired"
+                "Lima host Claude relay has expired (at most one hour from bridge startup, bounded by OAuth expiry)"
             );
             let timeout = Duration::from_secs(2);
             let mut stream = TcpStream::connect_timeout(&self.address, timeout)

@@ -122,3 +122,115 @@ impl Drop for HostRelay {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    use coding_agent_manager_lib::account_authority::{
+        AccountObserveResult, AuthorityContext, CategoryObservation, ModelAccessOutcome,
+        ModelCatalogProvenance, ModelCatalogSourceKind, ModelsObservation, ObservedModel,
+    };
+    use coding_agent_manager_lib::{paths, providers};
+
+    use super::*;
+
+    fn readiness_status(packet: &RunPacket) -> Result<String> {
+        let timeout = Duration::from_secs(5);
+        let mut stream =
+            TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, packet.relay_port).into(), timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        write!(
+            stream,
+            "GET /mars-vm/ready HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            packet.relay_token
+        )?;
+        let mut status = String::new();
+        BufReader::new(stream).read_line(&mut status)?;
+        Ok(status)
+    }
+
+    #[test]
+    fn replacing_managed_credentials_revokes_host_relay_admission() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let provider = CLAUDE_CODE_PROVIDER_ID;
+        let account = "test-account";
+        let registry = StoredAccountRegistry::new(paths::stored_accounts_path(data.path()));
+        registry.begin_add(
+            provider,
+            account,
+            "Test account",
+            AuthKind::OAuth,
+            StoredAccountMaterial::VendorHome,
+        )?;
+        registry.complete_add(provider, account)?;
+        registry.select_complete_revision(provider, account, None)?;
+        let binding = registry
+            .selected_binding(provider)?
+            .context("test account binding")?;
+        let context = AuthorityContext::new(StoredAccountRegistry::new(registry.metadata_path()));
+        let session = Arc::new(super::super::prepare_session(
+            "egress",
+            Arc::new(context),
+            binding.clone(),
+        )?);
+        let catalog = VmCamCatalog::from_observation(
+            &authority_id_for(registry.metadata_path()),
+            &binding,
+            &AccountObserveResult {
+                binding: binding.clone(),
+                observed_at: "2026-12-24T00:00:00Z".into(),
+                auth: None,
+                models: Some(CategoryObservation::observed(ModelsObservation {
+                    models: vec![ObservedModel {
+                        model_id: "claude-fixture".into(),
+                        supported_efforts: Some(vec!["high".into()]),
+                        default_effort: Some("high".into()),
+                        access: ModelAccessOutcome::UnknownAccess,
+                    }],
+                    provenance: Some(ModelCatalogProvenance {
+                        source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+                        fetched_at: Some("2026-12-24T00:00:00Z".into()),
+                        client_version: Some("fixture".into()),
+                        stale: false,
+                        principal_binding: None,
+                        access_basis: None,
+                    }),
+                })),
+                quota: None,
+            },
+        )?;
+        let home = providers::managed_account_dir(data.path(), provider, account);
+        fs::create_dir_all(&home)?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        let credentials = home.join(".credentials.json");
+        let grant = serde_json::json!({"claudeAiOauth": {
+            "accessToken": "synthetic-test-grant",
+            "expiresAt": now_unix_millis()? + MAX_RELAY_LIFETIME_MILLIS,
+        }});
+        let replacement = home.join("replacement.json");
+        for path in [&credentials, &replacement] {
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+            serde_json::to_writer(file, &grant)?;
+        }
+
+        let (_relay, packet) = HostRelay::start(&session, &registry, catalog)?;
+        assert_eq!(readiness_status(&packet)?, "HTTP/1.1 204 No Content\r\n");
+        // Atomic replacement uses identical contents, so only file identity changes.
+        fs::rename(replacement, credentials)?;
+        session.verify_active()?;
+        assert_eq!(
+            readiness_status(&packet)?,
+            "HTTP/1.1 503 Service Unavailable\r\n"
+        );
+        Ok(())
+    }
+}
