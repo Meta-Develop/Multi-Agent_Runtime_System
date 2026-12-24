@@ -111,7 +111,7 @@ class MarsMacosSetupTests(unittest.TestCase):
                            for name, value in defaults.items()}
                 failure = MOD.Refusal('injected failure')
                 if failing == 'check_two_manager_clearance':
-                    patches[failing].side_effect = [None, None, failure]
+                    patches[failing].side_effect = [None, failure, None]
                 else:
                     patches[failing].side_effect = failure
                 rc, _out, err = self._run_cli(['--apply'])
@@ -124,6 +124,30 @@ class MarsMacosSetupTests(unittest.TestCase):
                 self.assertEqual(json.loads(out)['mars_install']['status'], 'built_and_installed')
                 self.assertFalse(os.path.lexists(marker))
 
+        # Final clearance is mandatory on both success and provisioning failure.
+        for provisioning_failed in (False, True):
+            for clearance_error in (MOD.Refusal('Leftover MARS units'),
+                                    MOD.Refusal('Failed to query guest system systemd manager'),
+                                    subprocess.TimeoutExpired('systemctl', 15)):
+                with self.subTest(provisioning_failed=provisioning_failed,
+                                  clearance_error=str(clearance_error)), ExitStack() as stack:
+                    patches = {name: stack.enter_context(mock.patch.object(MOD, name, return_value=value))
+                               for name, value in defaults.items()}
+                    checks = [None, clearance_error] if provisioning_failed else [None, None, clearance_error]
+                    patches['check_two_manager_clearance'].side_effect = checks
+                    if provisioning_failed:
+                        patches['install_guest_apt_packages'].side_effect = MOD.Refusal('provisioning failed')
+                    rc, _out, err = self._run_cli(['--apply'])
+                    self.assertEqual(rc, 1, err)
+                    self.assertIn('Provisioning marker retained', err)
+                    self.assertEqual(json.loads(Path(marker).read_text())['phase'], 'provisioning')
+                    patches['install_guest_apt_packages'].reset_mock(side_effect=True)
+                    rc, _out, err = self._run_cli(['--apply'])
+                    self.assertEqual(rc, 1, err)
+                    self.assertIn('unresolved active', err)
+                    patches['install_guest_apt_packages'].assert_not_called()
+                    os.rename(marker, marker + f'.retained-{provisioning_failed}-{type(clearance_error).__name__}')
+
         # A foreign pre-existing marker must never be removed.
         MOD.write_exclusive_file(marker, 'foreign marker')
         with ExitStack() as stack:
@@ -135,21 +159,29 @@ class MarsMacosSetupTests(unittest.TestCase):
             patches['install_guest_apt_packages'].assert_not_called()
             self.assertEqual(Path(marker).read_text(), 'foreign marker')
         with self.assertRaises(FileExistsError):
-            with MOD.provisioning_marker(marker, {}):
+            with MOD.provisioning_marker(marker, {}, mock.Mock()):
                 self.fail('foreign marker admitted')
         self.assertEqual(Path(marker).read_text(), 'foreign marker')
         os.rename(marker, marker + '.foreign')
         with self.assertRaises(MOD.Refusal):
-            with MOD.provisioning_marker(marker, {}):
+            with MOD.provisioning_marker(marker, {}, mock.Mock()):
                 os.rename(marker, marker + '.owned')
                 MOD.write_exclusive_file(marker, 'replacement marker')
                 raise MOD.Refusal('failed after marker replacement')
         self.assertEqual(Path(marker).read_text(), 'replacement marker')
         os.rename(marker, marker + '.replacement')
         with self.assertRaises(TypeError):
-            with MOD.provisioning_marker(marker, {'invalid': object()}):
+            with MOD.provisioning_marker(marker, {'invalid': object()}, mock.Mock()):
                 self.fail('invalid marker admitted')
         self.assertFalse(os.path.lexists(marker))
+
+        def replace_during_clearance():
+            os.rename(marker, marker + '.cleared-owned')
+            MOD.write_exclusive_file(marker, 'replacement during clearance')
+
+        with MOD.provisioning_marker(marker, {}, replace_during_clearance):
+            pass
+        self.assertEqual(Path(marker).read_text(), 'replacement during clearance')
 
     def test_plan_is_offline_and_enforces_isolated_lima_yaml(self):
         rc, out, err = self._run_cli(
@@ -838,6 +870,19 @@ class MarsMacosSetupTests(unittest.TestCase):
                           capture=True, input_bytes=b'\x00binary-bundle\xff')
         self.assertEqual(res.returncode, 0)
         self.assertEqual(res.stdout, b'\x00binary-bundle\xff')
+
+    @unittest.skipUnless(os.environ.get('MARS_TEST_LIMA_VM'),
+                         'opt in with MARS_TEST_LIMA_VM naming an already-running isolated guest')
+    def test_limactl_shell_preserves_argument_boundaries(self):
+        vm = MOD.validate_vm_name(os.environ['MARS_TEST_LIMA_VM'])
+        arguments = ['', 'two words', "single'quote", 'double"quote',
+                     '$HOME', '$(printf unexpected)', '`printf unexpected`',
+                     'semi;colon', '*?[abc]', 'line\nbreak', 'back\\slash', '--leading-option', '日本語']
+        result = MOD.command(MOD.lima_shell_prefix(vm) + [
+            '/usr/bin/python3', '-I', '-c',
+            'import json, sys; print(json.dumps(sys.argv[1:]))', *arguments], capture=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), arguments)
 
     @unittest.skipIf(os.name != 'posix', 'POSIX /bin/sh required')
     def test_rustup_bootstrap_shell_passes_channel_not_uid(self):
