@@ -1,13 +1,9 @@
-//! Third slice of #830: every emitted supervisor plan carries a coordination
-//! depth decision computed from the plan shape.
+//! Every emitted supervisor plan carries a coordination-depth decision.
 //!
 //! Two modes are recorded. `shadow` means the decision is recorded for
 //! calibration only and does not change the plan shape, the schedule or
-//! execution. `applied` means the decision was computed under the operator's
-//! per-coordinator Worker bound, which goal/spec coordinated lowering applies
-//! to the emitted plan. Other plan shapes record the same decision for
-//! calibration. The work-token estimate is a per-work-unit prior, recorded in
-//! the output.
+//! execution. `applied` identifies a decision used by goal/spec lowering.
+//! The work-token estimate is a per-work-unit prior recorded in the output.
 
 use super::*;
 use crate::optimizer::depth_decision::{
