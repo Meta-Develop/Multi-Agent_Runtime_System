@@ -446,6 +446,7 @@ pub enum DepthLevelRole {
 
 /// Token budget for one level of the selected depth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DepthLevelBudget {
     /// 1-based level index, counted top-down.
     pub level: u8,
@@ -465,6 +466,7 @@ pub struct DepthLevelBudget {
 
 /// A parent token budget split across the levels of a selected depth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DepthBudgetSplit {
     /// The selected depth.
     pub depth: u8,
@@ -648,6 +650,21 @@ mod tests {
             &EvaluationFunction::shipped_default(),
         )
         .expect("valid goal/spec inputs")
+    }
+
+    #[test]
+    fn depth_budget_split_rejects_unknown_fields_at_each_level() {
+        let split = split_budget(&goal_spec_record(1, 2), 460_000).expect("valid split");
+        let encoded = serde_json::to_value(&split).expect("serialize split");
+        for pointer in ["", "/levels/0"] {
+            let mut malformed = encoded.clone();
+            malformed
+                .pointer_mut(pointer)
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("split object")
+                .insert("unknown".to_owned(), serde_json::Value::Null);
+            assert!(serde_json::from_value::<DepthBudgetSplit>(malformed).is_err());
+        }
     }
 
     #[test]

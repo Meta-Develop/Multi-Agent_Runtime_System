@@ -1,27 +1,79 @@
 //! Runtime allocation from trusted goal/spec lowering, never from a plan receipt.
 
 use super::*;
-use crate::optimizer::depth_decision::{split_budget, DepthLevelRole};
+use crate::optimizer::depth_decision::{
+    split_budget, DepthBudgetError, DepthBudgetSplit, DepthDecisionRecord, DepthLevelRole,
+};
 use crate::supervise_budget::{DepthBudgetScope, DepthRuntimeBudget};
 
-pub(super) fn configure(
+const DECISION_ARTIFACT: &str = "evidence/depth_budget_decision.json";
+
+#[derive(Serialize)]
+struct DepthBudgetDecision<'a> {
+    record: &'a DepthDecisionRecord,
+    decision: DepthBudgetOutcome,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DepthBudgetOutcome {
+    Split { split: DepthBudgetSplit },
+    NoHardTokenCeiling,
+    BelowPlanningEstimate {
+        required_tokens: u64,
+        hard_tokens: u64,
+    },
+}
+
+pub(super) fn configure_and_record(
+    writer: &mut ArtifactRunWriter,
     ledger: &RunBudgetLedger,
     plan: &SupervisorPlan,
     metadata: &SupervisorPlanMetadata,
 ) -> Result<()> {
-    let Some(record) = metadata.applied_depth_decision.as_ref() else {
-        return Ok(());
+    if let Some(decision) = configure(ledger, plan, metadata)? {
+        writer.write_json(DECISION_ARTIFACT, &decision, ArtifactFileDisposition::PrivateEvidence)?;
+    }
+    Ok(())
+}
+
+fn configure<'a>(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    metadata: &'a SupervisorPlanMetadata,
+) -> Result<Option<DepthBudgetDecision<'a>>> {
+    let Some(record) = &metadata.applied_depth_decision else {
+        return Ok(None);
     };
+    let decision = configure_scopes(ledger, plan, metadata, record)?;
+    Ok(Some(DepthBudgetDecision { record, decision }))
+}
+
+fn configure_scopes(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    metadata: &SupervisorPlanMetadata,
+    record: &DepthDecisionRecord,
+) -> Result<DepthBudgetOutcome> {
     if !record.fixed_workstreams {
         bail!("runtime depth budgets require trusted goal/spec workstream lowering");
     }
-    // The evaluator's cost is a minimum requirement. A run needs a hard
-    // parent token ceiling before that estimate can partition launch authority.
+    // The uncalibrated estimate is a minimum for proportional allocation.
+    // A lower ceiling still applies to ordinary run-wide budget admission.
     let Some(hard) = ledger.effective_limits().hard_tokens else {
-        return Ok(());
+        return Ok(DepthBudgetOutcome::NoHardTokenCeiling);
     };
     let parent = u64::try_from(hard).context("depth parent token budget overflow")?;
-    let split = split_budget(record, parent)?;
+    let split = match split_budget(record, parent) {
+        Ok(split) => split,
+        Err(DepthBudgetError::InsufficientBudget { required, available }) => {
+            return Ok(DepthBudgetOutcome::BelowPlanningEstimate {
+                required_tokens: required,
+                hard_tokens: available,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
     let flattened = plan
         .assignments
         .iter()
@@ -130,7 +182,7 @@ pub(super) fn configure(
                 // overhead funds that independent pool within the leaf share.
                 let audit = u64::try_from(
                     (u128::from(record.model.per_worker_overhead_tokens)
-                        * u128::from(allocation.tokens_per_node))
+                        * u128::from(split.parent_budget_tokens))
                     .checked_div(u128::from(split.required_tokens))
                     .context("direct depth budget has no required tokens")?,
                 )
@@ -219,13 +271,12 @@ pub(super) fn configure(
     {
         bail!("runtime node counts do not match the trusted depth decision");
     }
-    ledger
-        .configure_depth_budget(DepthRuntimeBudget {
-            split,
-            scopes,
-            reservations: BTreeMap::new(),
-        })
-        .map_err(Into::into)
+    ledger.configure_depth_budget(DepthRuntimeBudget {
+        split: split.clone(),
+        scopes,
+        reservations: BTreeMap::new(),
+    })?;
+    Ok(DepthBudgetOutcome::Split { split })
 }
 
 #[cfg(test)]
@@ -298,6 +349,25 @@ mod tests {
         ))
     }
 
+    fn generated_direct_plan(repo: &Path) -> Result<LoadedSupervisorPlan> {
+        const TASK: &str = "Create marker.txt with one line: ready";
+        super::super::plan_api::supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            TASK,
+            None,
+            serde_json::from_value(json!({
+                "fragments": [{"id": "fragment", "text": TASK}],
+                "assignments": [{
+                    "id": "marker", "task": TASK, "fragment_ids": ["fragment"],
+                    "assigned_paths": ["marker.txt"], "semantic_symbols": [], "semantic_modules": [],
+                }],
+                "diagnostics": {"notes": []},
+                "disjointness": {"disjoint": true},
+            }))?,
+            Some(repo),
+        )
+    }
+
     fn reserve(
         ledger: &RunBudgetLedger,
         role: AgentRole,
@@ -329,9 +399,10 @@ mod tests {
                 hard_tokens: Some(hard_tokens),
                 ..Default::default()
             })?;
-            configure(&ledger, &plan, &metadata)?;
+            let recorded = configure(&ledger, &plan, &metadata)?.context("missing depth decision")?;
             let report = ledger.report()?;
             let allocation = report.depth_budget.context("missing depth allocation")?;
+            assert!(matches!(recorded.decision, DepthBudgetOutcome::Split { split } if split == allocation.split));
             assert_eq!(allocation.split.depth + 1, plan.max_depth);
             assert_eq!(
                 allocation
@@ -341,6 +412,122 @@ mod tests {
                     .sum::<usize>(),
                 report.limits.hard_tokens.unwrap()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_run_below_planning_estimate_records_fallback_and_keeps_hard_ceiling() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        git2::Repository::init(repo.path())?;
+        let loaded = generated_direct_plan(repo.path())?;
+        let record = loaded
+            .plan_metadata
+            .applied_depth_decision
+            .as_ref()
+            .context("direct plan has no applied depth decision")?;
+        let limits = RunBudgetLimits {
+            hard_tokens: Some(200_000),
+            ..Default::default()
+        };
+        let ledger = RunBudgetLedger::new_composed(
+            loaded.plan_metadata.run_budget.limits,
+            limits,
+            None,
+            None,
+        )?;
+        let effective_limits = ledger.effective_limits();
+        assert_eq!(effective_limits.hard_tokens, Some(200_000));
+        #[cfg(target_os = "linux")]
+        let evidence: Value = {
+            let mut writer = ArtifactRunWriter::reserve(
+                repo.path(),
+                RunArtifactFamily::Supervise,
+                RunId::new("depth-budget-fallback")?,
+                "test",
+            )?;
+            configure_and_record(&mut writer, &ledger, &loaded.plan, &loaded.plan_metadata)?;
+            serde_json::from_slice(&fs::read(writer.run_dir().join(DECISION_ARTIFACT))?)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let evidence = serde_json::to_value(
+            configure(&ledger, &loaded.plan, &loaded.plan_metadata)?
+                .context("missing depth decision")?,
+        )?;
+        assert_eq!(evidence["record"], serde_json::to_value(record)?);
+        assert_eq!(
+            evidence["decision"],
+            json!({"kind": "below_planning_estimate", "required_tokens": 460_000, "hard_tokens": 200_000})
+        );
+        let report = ledger.report()?;
+        assert!(report.depth_budget.is_none());
+        assert_eq!(report.limits, effective_limits);
+
+        let worker = reserve(&ledger, AgentRole::Worker, &loaded.plan.assignments[0].id, None)?;
+        ledger.release(worker.id)?;
+        let over_ceiling = ledger.reserve_dispatch_waiting_for_live_grants(
+            BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 200_001,
+                cost_usd: None,
+            },
+            None,
+            Duration::ZERO,
+            || false,
+        )?;
+        assert!(matches!(
+            over_ceiling,
+            BudgetAdmission::Refused {
+                refusal: BudgetAdmissionRefusal::HardTokenCeiling { limit: 200_000, .. },
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_direct_auditor_pool_admits_parent_review_and_all_default_lenses() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        git2::Repository::init(repo.path())?;
+        let loaded = generated_direct_plan(repo.path())?;
+        let [worker] = loaded.plan.assignments.as_slice() else {
+            bail!("expected one terminal Worker");
+        };
+        assert_eq!(loaded.plan.review_lenses.len(), 3);
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(460_000),
+            ..Default::default()
+        })?;
+        configure(&ledger, &loaded.plan, &loaded.plan_metadata)?;
+        let tokens = loaded
+            .plan_metadata
+            .run_budget
+            .reservation_tokens(AgentRole::Auditor)
+            .context("generated plan has no Auditor reservation")?;
+        let reviewers = std::iter::once(parent_auditor_id(worker)).chain(
+            (0..loaded.plan.review_lenses.len()).map(|index| review_lens_auditor_id(worker, index)),
+        );
+        for (index, reviewer) in reviewers.enumerate() {
+            let BudgetAdmission::Admitted { reservation, .. } =
+                ledger.reserve_dispatch_waiting_for_live_grants(
+                    BudgetReservationRequest {
+                        role: AgentRole::Auditor,
+                        tokens,
+                        cost_usd: None,
+                    },
+                    Some((&reviewer, Some(&worker.id))),
+                    Duration::ZERO,
+                    || false,
+                )?
+            else {
+                bail!("reviewer {reviewer} did not fit within the direct auditor share");
+            };
+            let grant = ledger.live_token_grant(reservation.id)?.context("missing grant")?;
+            assert_eq!(grant.tokens(), 60_000 - u64::try_from(index)? * 15_000);
+            ledger.reconcile(reservation.id, UsageMeasurement::Reliable {
+                tokens: 15_000,
+                cost_usd: None,
+            })?;
         }
         Ok(())
     }
@@ -360,6 +547,15 @@ mod tests {
         plan.assignments[1].worker_assignments.pop();
         assert!(configure(&ledger, &plan, &metadata).is_err());
         assert!(ledger.report()?.depth_budget.is_none());
+
+        let record = metadata.applied_depth_decision.as_mut().context("missing fixture record")?;
+        record.model.per_worker_overhead_tokens += 1;
+        let below_estimate = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(1),
+            ..Default::default()
+        })?;
+        let error = configure(&below_estimate, &plan, &metadata).err().context("invalid record accepted")?;
+        assert_eq!(error.downcast_ref(), Some(&DepthBudgetError::InvalidRecord));
         Ok(())
     }
 
@@ -491,7 +687,15 @@ mod tests {
             hard_tokens: Some(30),
             ..Default::default()
         })?;
-        assert!(configure(&ledger, &plan, &metadata).is_err()); // required 31
+        let recorded = configure(&ledger, &plan, &metadata)?.context("missing depth decision")?;
+        assert!(matches!(
+            recorded.decision,
+            DepthBudgetOutcome::BelowPlanningEstimate {
+                required_tokens: 31,
+                hard_tokens: 30,
+            }
+        ));
+        assert!(ledger.report()?.depth_budget.is_none());
         let ledger = RunBudgetLedger::new(RunBudgetLimits {
             hard_tokens: Some(35),
             soft_tokens: Some(30),
@@ -529,7 +733,8 @@ mod tests {
             ..Default::default()
         };
         let ledger = RunBudgetLedger::new(limits)?;
-        configure(&ledger, &plan, &metadata)?;
+        let recorded = configure(&ledger, &plan, &metadata)?.context("missing depth decision")?;
+        assert!(matches!(recorded.decision, DepthBudgetOutcome::NoHardTokenCeiling));
         assert_eq!(ledger.effective_limits(), limits);
         assert!(ledger.report()?.depth_budget.is_none());
         Ok(())
