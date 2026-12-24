@@ -74,11 +74,23 @@ fn entry_exists(path: &Path) -> Result<bool> {
 
 fn sync_stage_entry(root: &SafeRoot, session: &ReservedDirectory) -> Result<()> {
     session.verify(root)?;
+    let held_session = session.bind_owner_private_pinned(root)?;
+    held_session
+        .sync_directory_pinned()
+        .context("failed to flush the session directory for Stage acknowledgement")?;
+    #[cfg(test)]
+    helper_native::observe_stage_publication_sync(
+        session.path(),
+        helper_native::StagePublicationSync::Session,
+    );
     root.sync_directory_fenced()
         .context("failed to flush the helper root for Stage acknowledgement")?;
     session.verify(root)?;
     #[cfg(test)]
-    helper_native::observe_stage_root_sync(session.path());
+    helper_native::observe_stage_publication_sync(
+        session.path(),
+        helper_native::StagePublicationSync::Root,
+    );
     Ok(())
 }
 
@@ -255,8 +267,8 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         native.verify_workspace(&dir)?;
                     }
                 }
-                // A previous helper may have stopped after freezing, before
-                // the session entry reached the filesystem's durability fence.
+                // A previous helper may have stopped after renaming the freeze,
+                // before syncing its directory or the helper root.
                 sync_stage_entry(&owned_root, &existing)?;
                 return Ok(Reply::Stage(old.receipt));
             }

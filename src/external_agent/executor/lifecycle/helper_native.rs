@@ -267,20 +267,27 @@ fn sync_prepared_tree(root: &SafeRoot, remaining: &mut usize, depth: usize) -> R
 thread_local! {
     static PREPARED_SYNCS: std::cell::RefCell<Option<(PathBuf, Vec<PathBuf>)>> =
         const { std::cell::RefCell::new(None) };
-    static STAGE_ROOT_SYNC: std::cell::RefCell<Option<(PathBuf, bool)>> =
+    static STAGE_PUBLICATION_SYNCS: std::cell::RefCell<Option<(PathBuf, Vec<StagePublicationSync>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-pub(super) fn observe_stage_root_sync(session: &Path) {
-    STAGE_ROOT_SYNC.with(|slot| {
-        if let Some((expected, synced)) = slot.borrow_mut().as_mut() {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StagePublicationSync {
+    Session,
+    Root,
+}
+
+#[cfg(test)]
+pub(super) fn observe_stage_publication_sync(session: &Path, sync: StagePublicationSync) {
+    STAGE_PUBLICATION_SYNCS.with(|slot| {
+        if let Some((expected, syncs)) = slot.borrow_mut().as_mut() {
             assert_eq!(session, expected.as_path());
             assert!(
                 session.join(FROZEN).is_file(),
-                "freeze must precede root sync"
+                "freeze must precede Stage publication syncs"
             );
-            *synced = true;
+            syncs.push(sync);
         }
     });
 }
@@ -1948,14 +1955,18 @@ mod account_admission_tests {
         with_synthetic_peer(
             "native_stage_flushes_helper_root_before_ack_and_rolls_back_on_failure",
             |root, _| {
+                use StagePublicationSync::{Root, Session};
+
                 struct StageAck(Vec<u8>);
 
                 impl Write for StageAck {
                     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                        STAGE_ROOT_SYNC.with(|slot| {
+                        STAGE_PUBLICATION_SYNCS.with(|slot| {
                             assert!(
-                                slot.borrow().as_ref().is_some_and(|(_, synced)| *synced),
-                                "root sync must precede the first Stage ACK byte"
+                                slot.borrow().as_ref().is_some_and(|(_, syncs)| {
+                                    syncs.as_slice() == [Session, Root]
+                                }),
+                                "session sync then root sync must precede the first Stage ACK byte"
                             );
                         });
                         self.0.write(bytes)
@@ -2004,34 +2015,76 @@ mod account_admission_tests {
                 assert_eq!(fs::symlink_metadata(&alias)?.ino(), alias_inode);
                 assert_eq!(fs::read_link(&alias)?, unrelated);
 
-                STAGE_ROOT_SYNC.with(|slot| *slot.borrow_mut() = Some((session.clone(), false)));
-                let mut reply = StageAck(Vec::new());
-                let result = serve_request(
-                    &root,
-                    "test-peer",
-                    Request::Stage(request.clone()),
-                    &mut reply,
-                );
-                let (_, synced) = STAGE_ROOT_SYNC
-                    .with(|slot| slot.take())
-                    .context("Stage root sync observation")?;
-                result?;
-                assert!(synced);
-                let receipt: StageTransportReceipt =
-                    read_frame(&mut reply.0.as_slice(), MAX_FRAME)?;
+                let acknowledge = |request| -> Result<StageTransportReceipt> {
+                    STAGE_PUBLICATION_SYNCS.with(|slot| {
+                        *slot.borrow_mut() = Some((session.clone(), Vec::new()));
+                    });
+                    let mut reply = StageAck(Vec::new());
+                    let result =
+                        serve_request(&root, "test-peer", Request::Stage(request), &mut reply);
+                    let (_, syncs) = STAGE_PUBLICATION_SYNCS
+                        .with(|slot| slot.take())
+                        .context("Stage publication sync observation")?;
+                    result?;
+                    assert_eq!(syncs, [Session, Root]);
+                    read_frame(&mut reply.0.as_slice(), MAX_FRAME)
+                };
+                let receipt = acknowledge(request.clone())?;
                 assert_eq!(receipt.key(), request.stage.key());
-                assert!(entry_exists(&session.join(FROZEN))?);
-
+                let freeze_path = session.join(FROZEN);
+                let frozen = fs::read(&freeze_path)?;
                 let staged = SafeRoot::open_existing(&session)?;
-                crate::safe_state::fail_next_directory_sync(&root);
-                let mut replay = Vec::new();
-                let error = serve_request(&root, "test-peer", Request::Stage(request), &mut replay)
+                let workspace = SafeRoot::open_existing(session.join("files/workspace"))?;
+                let source = workspace.path().join("a.txt");
+                let source_bytes = fs::read(&source)?;
+                let stage_path = session.join("stage.json");
+                let stage_bytes = fs::read(&stage_path)?;
+                for (path, reason, completed_syncs) in [
+                    (
+                        root.as_path(),
+                        "failed to flush the helper root for Stage acknowledgement",
+                        &[Session][..],
+                    ),
+                    (
+                        session.as_path(),
+                        "failed to flush the session directory for Stage acknowledgement",
+                        &[][..],
+                    ),
+                ] {
+                    crate::safe_state::fail_next_directory_sync(path);
+                    STAGE_PUBLICATION_SYNCS.with(|slot| {
+                        *slot.borrow_mut() = Some((session.clone(), Vec::new()));
+                    });
+                    let mut replay = Vec::new();
+                    let error = serve_request(
+                        &root,
+                        "test-peer",
+                        Request::Stage(request.clone()),
+                        &mut replay,
+                    )
                     .err()
-                    .context("exact replay must also fence the session name before ACK")?;
-                assert!(format!("{error:#}").contains("injected directory sync failure"));
-                assert!(replay.is_empty());
-                staged.verify()?;
-                assert!(entry_exists(&session.join(FROZEN))?);
+                    .context("exact replay must fence the freeze and session name before ACK")?;
+                    let (_, syncs) = STAGE_PUBLICATION_SYNCS
+                        .with(|slot| slot.take())
+                        .context("Stage replay sync observation")?;
+                    let error = format!("{error:#}");
+                    assert!(error.contains(reason), "{error}");
+                    assert!(error.contains("injected directory sync failure"));
+                    assert!(replay.is_empty());
+                    assert_eq!(syncs.as_slice(), completed_syncs);
+                    staged.verify()?;
+                    workspace.verify()?;
+                    assert_eq!(fs::read(&freeze_path)?, frozen);
+                    assert_eq!(fs::read(&stage_path)?, stage_bytes);
+                    assert_eq!(fs::read(&source)?, source_bytes);
+                    sibling.verify()?;
+                    assert_eq!(fs::read(unrelated.join("kept"))?, b"foreign state");
+                    assert_eq!(fs::symlink_metadata(&alias)?.ino(), alias_inode);
+                    assert_eq!(fs::read_link(&alias)?, unrelated);
+                    assert!(!entry_exists(&session.join("launch-intent.json"))?);
+                    assert!(!entry_exists(&session.join("launch.json"))?);
+                }
+                assert_eq!(acknowledge(request)?, receipt);
                 assert!(!entry_exists(&session.join("launch-intent.json"))?);
                 Ok(())
             },
