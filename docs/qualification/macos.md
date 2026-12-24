@@ -1156,9 +1156,45 @@ resolution, and build performance.
 Scratch qualification on the same Mac verified an absolute staged goal,
 Codex Worker spawn for a scoped goal file and a scoped bare instruction, and
 process exit after closing the host channel. The probes used a guest scratch
-binary and stopped before candidate acceptance. A matching installed
-host/guest pair still needs a reboot re-apply and a full review and integration
-qualification.
+binary and stopped before candidate acceptance.
+
+#### 2026-12-24 physical Mac follow-up
+
+- The arm64 macOS 27.3 host restarted `mars-linux` with Lima 2.3.1 after the
+  setup script verified ownership and clearance in both systemd managers.
+  The guest kernel reported a new boot ID. Setup rebound the runtime device
+  and inode for that boot and retained the previous state root and its config
+  and identity snapshot.
+- An initial compile failure and a later kernel-confirmed out-of-memory kill
+  left the previous executable installed. Both applies released their own
+  provisioning markers after guest unit clearance. The setup build now uses
+  one Cargo job and optimization level 1 for the 8 GiB guest.
+- The next `mars-macos-setup.py --apply --mars-source <worktree>` completed
+  with `built_and_installed`. The guest `/usr/local/bin/mars` and the macOS
+  build printed identical clean `0.4.0` identities for `19bfb5887737`, and the
+  setup check reported no active marker. The automatic bridge exposed a
+  separate version-parser bug. It compared the CLI's `mars ` header with an
+  internal identity string that omits the executable name. The regression
+  test now uses the CLI-rendered version envelope.
+- The live `limactl shell` argument regression passed after restart. It covers
+  a Git author name and guest paths with spaces and shell metacharacters. A
+  guest also reached a loopback-only host listener through the private Lima
+  route. Synthetic Rust relay tests verified authentication, path and model
+  restrictions, and revocation without calling the provider.
+- On the installed pair, `mars-macos-run.py --execute` verified parity and
+  supervised `lima-doc-qualification` in a guest scratch repository. Codex
+  produced candidate `7b5c84cf3f6e`. Its sole change added `Hello from MARS`
+  to `README.md`, and the diff validation passed. The run reached the
+  candidate-review gate. The account exhausted its weekly allowance and the
+  auditor launches were withheld, so the three review lenses recorded
+  procedural failures. `collect` recovered the finalized report and the
+  candidate remained available without changing the scratch checkout's
+  branch tip. Successful candidate review remains to be verified with
+  available reviewer capacity.
+- This Mac had no Desktop CAM registry. Live host-backed Claude inference
+  still needs a selected managed Claude OAuth account with observed model and
+  effort metadata, followed by a fresh goal run through the relay on a
+  matching host and guest build.
 
 Limitations and release rules for script-created VMs:
 
