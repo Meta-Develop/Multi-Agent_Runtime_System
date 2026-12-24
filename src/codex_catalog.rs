@@ -47,17 +47,12 @@ pub(crate) struct RunCatalogGuard {
 impl RunCatalogGuard {
     pub(crate) fn acquire(
         data_dir: &Path,
-        repo: &Path,
-        observe_client: bool,
+        observe_version: impl FnOnce() -> Option<String>,
     ) -> anyhow::Result<Self> {
         let lease = coding_agent_manager_lib::account_authority::ModelCatalogLease::for_supervise(
             data_dir,
         )?;
-        let version = if observe_client {
-            trusted_version(repo)
-        } else {
-            None
-        };
+        let version = observe_version();
         Ok(Self {
             _lease: lease,
             previous: RUN_CLIENT_VERSION.with(|slot| slot.replace(version)),

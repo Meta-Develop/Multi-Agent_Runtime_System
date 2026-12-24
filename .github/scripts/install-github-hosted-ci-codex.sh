@@ -8,19 +8,21 @@ if [[ "$#" -ne 0 ]]; then
   exit 1
 fi
 
-# Provenance: openai/codex release rust-v0.144.4 (native musl binaries, not npm).
-readonly CODEX_VERSION=0.144.4
-readonly RELEASE_TAG=rust-v0.144.4
+# Keep this pin compatible with the model version floors in
+# src/selection/data/runtime-model-policy.json for the Linux dispatch fixtures.
+# Provenance: openai/codex release rust-v0.179.0 (native musl binaries, not npm).
+readonly CODEX_VERSION=0.179.0
+readonly RELEASE_TAG=rust-v0.179.0
 readonly CODEX_DOWNLOAD_URL="https://github.com/openai/codex/releases/download/${RELEASE_TAG}/codex-x86_64-unknown-linux-musl.tar.gz"
-# Asset IDs verified against the official release metadata on 2026-11-09.
-readonly CODEX_ASSET_API_URL=https://api.github.com/repos/openai/codex/releases/assets/476296992
-readonly CODEX_EXPECTED_SHA256=37c985be9d89e8c4f43b3aa0594c1213eac212d30ae2b95221f08fec807515d1
-readonly CODEX_EXPECTED_BYTES=109377995
+# Asset IDs verified against the official release metadata on 2026-12-24.
+readonly CODEX_ASSET_API_URL=https://api.github.com/repos/openai/codex/releases/assets/898230667
+readonly CODEX_EXPECTED_SHA256=8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74
+readonly CODEX_EXPECTED_BYTES=125716598
 readonly CODEX_ARCHIVE_MEMBER=codex-x86_64-unknown-linux-musl
 readonly BWRAP_DOWNLOAD_URL="https://github.com/openai/codex/releases/download/${RELEASE_TAG}/bwrap-x86_64-unknown-linux-musl.tar.gz"
-readonly BWRAP_ASSET_API_URL=https://api.github.com/repos/openai/codex/releases/assets/476297033
-readonly BWRAP_EXPECTED_SHA256=bf821348773e12a8c10b901759679824d0bb96482c9fcf2cc1eb6f866ec614d7
-readonly BWRAP_EXPECTED_BYTES=261563
+readonly BWRAP_ASSET_API_URL=https://api.github.com/repos/openai/codex/releases/assets/898230268
+readonly BWRAP_EXPECTED_SHA256=447fe1c0f86ea4de760c14f1eb05c7c0b085b844e70fc4d6c19bdaef7dfbaab5
+readonly BWRAP_EXPECTED_BYTES=251445
 readonly BWRAP_ARCHIVE_MEMBER=bwrap-x86_64-unknown-linux-musl
 readonly INSTALL_BIN_DIR=/usr/bin
 readonly CODEX_INSTALL_PATH=/usr/bin/codex

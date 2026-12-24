@@ -6188,7 +6188,11 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
 }
 
 #[cfg(all(test, target_os = "linux"))]
+const CAM_FIXTURE_CODEX_VERSION: &str = "0.179.0";
+
+#[cfg(all(test, target_os = "linux"))]
 pub(super) struct CamObserveTestHarness {
+    trusted_codex_version: &'static str,
     registry: StoredAccountRegistry,
     adapter: Box<dyn coding_agent_manager_lib::providers::ProviderAdapter>,
     secondary_adapter: Option<Box<dyn coding_agent_manager_lib::providers::ProviderAdapter>>,
@@ -6341,6 +6345,7 @@ pub(super) fn install_positive_injected_cam_fixture<'a>(
     registry.complete_add("codex-cli", "synthetic-positive-injected")?;
     registry.select_complete_revision("codex-cli", "synthetic-positive-injected", None)?;
     let cam = activate_cam_observe_test_harness(CamObserveTestHarness {
+        trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
         registry,
         secondary_adapter: None,
         adapter: Box::new(ConcurrentFixtureCodexObservation { models }),
@@ -6982,6 +6987,7 @@ pub(super) fn install_selected_grok_review_fixture<'a>(
     coding_agent_manager_lib::account_authority::validate_observed_models(&models)
         .map_err(anyhow::Error::msg)?;
     let cam = activate_cam_observe_test_harness(CamObserveTestHarness {
+        trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
         registry,
         secondary_adapter: None,
         adapter: Box::new(GrokReviewFixtureObservation { models }),
@@ -7452,6 +7458,7 @@ fn install_concurrent_fixture_observations(
     coding_agent_manager_lib::account_authority::validate_observed_models(&models)
         .map_err(anyhow::Error::msg)?;
     let cam = activate_cam_observe_test_harness(CamObserveTestHarness {
+        trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
         registry,
         secondary_adapter: None,
         adapter: Box::new(ConcurrentFixtureCodexObservation { models }),
@@ -9743,6 +9750,38 @@ struct SupervisorRunStartGuards {
     _catalog_guard: crate::codex_catalog::RunCatalogGuard,
 }
 
+#[cfg(target_os = "linux")]
+fn acquire_supervisor_catalog_guard(
+    options: &SupervisorRunOptions,
+) -> Result<crate::codex_catalog::RunCatalogGuard> {
+    #[cfg(test)]
+    let fixture = captured_cam_observe_test_harness();
+    #[cfg(test)]
+    let test_data_dir = fixture
+        .as_ref()
+        .and_then(|harness| harness.registry.metadata_path().parent())
+        .map(Path::to_path_buf);
+    #[cfg(not(test))]
+    let test_data_dir: Option<PathBuf> = None;
+    let data_dir = test_data_dir
+        .or_else(|| project_dirs().map(|dirs| dirs.data_dir().to_path_buf()))
+        .context("catalog exclusion requires the managed account data directory")?;
+
+    crate::codex_catalog::RunCatalogGuard::acquire(&data_dir, || {
+        if options.runtime == SupervisorRuntime::Fake {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            fixture.map(|harness| harness.trusted_codex_version.to_string())
+        }
+        #[cfg(not(test))]
+        {
+            crate::codex_catalog::trusted_version(&options.repo)
+        }
+    })
+}
+
 fn establish_supervisor_run_start_guards(
     options: &SupervisorRunOptions,
     execution_runtime: SupervisorExecutionRuntime,
@@ -9778,28 +9817,7 @@ fn establish_supervisor_run_start_guards(
         None
     };
     #[cfg(target_os = "linux")]
-    let _catalog_guard = {
-        #[cfg(test)]
-        let test_data_dir = CAM_OBSERVE_TEST_OVERRIDE.with(|slot| {
-            slot.borrow().as_ref().and_then(|harness| {
-                harness
-                    .registry
-                    .metadata_path()
-                    .parent()
-                    .map(Path::to_path_buf)
-            })
-        });
-        #[cfg(not(test))]
-        let test_data_dir: Option<PathBuf> = None;
-        let data_dir = test_data_dir
-            .or_else(|| project_dirs().map(|dirs| dirs.data_dir().to_path_buf()))
-            .context("catalog exclusion requires the managed account data directory")?;
-        crate::codex_catalog::RunCatalogGuard::acquire(
-            &data_dir,
-            &options.repo,
-            options.runtime != SupervisorRuntime::Fake,
-        )?
-    };
+    let _catalog_guard = acquire_supervisor_catalog_guard(options)?;
     // Launch still rechecks these conditions on the child workspace.
     // The evaluator opens without searching, so discover the worktree root the same way preparation does.
     if writable {
@@ -16649,11 +16667,20 @@ mod selection_policy_tests {
         }
 
         fn activate_stub(selected: bool, mode: SchedulerObserveStubMode) -> CamObserveTestGuard {
+            activate_stub_with_version(selected, mode, CAM_FIXTURE_CODEX_VERSION)
+        }
+
+        fn activate_stub_with_version(
+            selected: bool,
+            mode: SchedulerObserveStubMode,
+            trusted_codex_version: &'static str,
+        ) -> CamObserveTestGuard {
             let (root, registry) = isolated_registry();
             if selected {
                 seed_complete_account(&registry, true);
             }
             activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version,
                 registry,
                 secondary_adapter: None,
                 adapter: Box::new(SchedulerObserveStub {
@@ -17167,6 +17194,7 @@ mod selection_policy_tests {
                 .context("headless selection")?;
             std::fs::write(home.join("models_cache.json"), br#"{"models":[{"slug":"headless-model","supported_reasoning_levels":[{"effort":"high"}],"default_reasoning_level":"high"}]}"#)?;
             let _cam = activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
                 registry,
                 adapter: Box::new(
                     CodexCliAdapter::with_home(root.path().join("unused-live-home"))
@@ -17253,6 +17281,7 @@ mod selection_policy_tests {
                 .find(|prior| prior.runtime == "grok" && !prior.prohibited)
                 .context("synthetic Grok prior")?;
             let _guard = activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
                 registry,
                 adapter: Box::new(SchedulerObserveStub {
                     id: "codex-cli",
@@ -17494,6 +17523,7 @@ mod selection_policy_tests {
                 b"synthetic-secondary-grok-catalog",
             )?;
             let _guard = activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
                 registry,
                 // Both isolated selected accounts use their exact provider's
                 // nonlive menu through normal Core observation and validation.
@@ -17849,6 +17879,7 @@ mod selection_policy_tests {
                     .context("selected fixture")?;
                 let authority = authority_id_for(registry.metadata_path());
                 let _guard = activate_cam_observe_test_harness(CamObserveTestHarness {
+                    trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
                     registry,
                     secondary_adapter: None,
                     adapter: Box::new(SchedulerObserveStub {
@@ -17946,6 +17977,7 @@ mod selection_policy_tests {
                     StoredAccountMaterial::VendorHome,
                 )?;
                 let _missing = activate_cam_observe_test_harness(CamObserveTestHarness {
+                    trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
                     registry,
                     secondary_adapter: None,
                     adapter: Box::new(SchedulerObserveStub {
@@ -18044,6 +18076,44 @@ mod selection_policy_tests {
         }
 
         #[test]
+        fn trusted_codex_version_below_model_minimum_fails_closed() -> Result<()> {
+            use crate::supervise::selection_bridge::SupervisorSelectionPreflightFailureKind;
+
+            let (temporary, repo, catalog, admission, mut plan, mut metadata) =
+                prepared_selection_fixture()?;
+            plan.assignments = vec![super::terminal_worker_assignment("old-codex-worker")];
+            plan.assignments[0].role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+            let _routing_policy =
+                crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+            let options = super::predispatch_options(&repo, temporary.path(), "old-codex-version");
+            let _cam = activate_stub_with_version(
+                true,
+                SchedulerObserveStubMode::ObservedModels,
+                "0.144.4",
+            );
+            let _catalog_guard = acquire_supervisor_catalog_guard(&options)?;
+            assert_eq!(
+                crate::codex_catalog::current_trusted_version().as_deref(),
+                Some("0.144.4")
+            );
+
+            let resolution = initialize_supervisor_selection_from_prepared_metadata(
+                &mut plan,
+                &mut metadata,
+                prepared_codex_request(&repo, &catalog, &admission),
+            )?;
+            let failure = resolution
+                .selection_preflight_failure
+                .context("outdated trusted Codex must refuse selection")?;
+            assert_eq!(
+                failure.kind,
+                SupervisorSelectionPreflightFailureKind::FailClosed
+            );
+            assert!(failure.message.contains("0.177.0"), "{}", failure.message);
+            Ok(())
+        }
+
+        #[test]
         fn scheduler_account_observe_admits_observed_models() -> Result<()> {
             let _guard = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
             let observation =
@@ -18111,6 +18181,7 @@ mod selection_policy_tests {
             let (root, registry) = isolated_registry();
             seed_complete_account(&registry, false);
             let _guard = activate_cam_observe_test_harness(CamObserveTestHarness {
+                trusted_codex_version: CAM_FIXTURE_CODEX_VERSION,
                 registry,
                 secondary_adapter: None,
                 adapter: Box::new(SchedulerObserveStub {
