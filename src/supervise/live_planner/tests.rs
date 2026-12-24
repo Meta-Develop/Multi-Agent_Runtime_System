@@ -1,0 +1,627 @@
+use super::*;
+use crate::llm::FakeProvider;
+use crate::planning::with_index_inventory_for_test;
+
+const RUN: &str = "planned-run";
+const REQUEST: &str = "planned-run-planner-proposal";
+const BUG_GOAL: &str = "fix the bug in foo.py and add a regression test";
+const REVIEW_GOAL: &str = "fix the minor review issue and authorship check in agent_files";
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+fn fixture(extra: &[(&str, &str)]) -> Fixture {
+    let temp = tempfile::tempdir().expect("temporary repository");
+    let repo = temp.path().join("repo");
+    let repository = Repository::init(&repo).expect("initialize repository");
+    let mut index = repository.index().expect("open index");
+    let files = [
+        ("foo.py", "def foo():\n    return 1\n"),
+        ("bar.py", "def bar():\n    return 2\n"),
+        ("tests/helper.py", "HELPER = 1\n"),
+    ];
+    for (path, contents) in files.iter().chain(extra) {
+        let target = repo.join(path);
+        fs::create_dir_all(target.parent().expect("parent")).expect("create parent");
+        fs::write(target, contents).expect("write file");
+        index.add_path(Path::new(path)).expect("stage file");
+    }
+    index.write().expect("write index");
+    let tree = repository
+        .find_tree(index.write_tree().expect("write tree"))
+        .expect("find tree");
+    let signature =
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
+    repository
+        .commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])
+        .expect("commit baseline");
+    let repo = fs::canonicalize(repo).expect("canonical repository");
+    Fixture { _temp: temp, repo }
+}
+
+fn run_id() -> RunId {
+    RunId::new(RUN).expect("run id")
+}
+
+fn ledger() -> RunBudgetLedger {
+    RunBudgetLedger::new_composed(
+        RunBudgetLimits::default(),
+        RunBudgetLimits::default(),
+        None,
+        None,
+    )
+    .expect("ledger")
+}
+
+fn node(id: &str, paths: &[&str], new_files: &[&str], fragments: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "task": "Fix the reported defect.",
+        "fragment_ids": fragments,
+        "assigned_paths": paths,
+        "new_files": new_files,
+        "semantic_symbols": [],
+        "semantic_modules": [],
+    })
+}
+
+fn reply(paths: &[&str], new_files: &[&str]) -> Value {
+    json!({"assignments": [node("fix", paths, new_files, &["fragment-001"])]})
+}
+
+fn scripted(reply: &Value) -> FakeProvider {
+    let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+    provider
+        .push_json_response(REQUEST, reply)
+        .expect("script reply");
+    provider
+}
+
+fn bind(repo: &Path, goal: &str, provider: &mut FakeProvider) -> Result<LivePlannerGuard> {
+    with_index_inventory_for_test(|| {
+        bind_with_provider(repo, &run_id(), "", goal, provider, &ledger())
+    })
+}
+
+/// A refused plan leaves no binding and no run, so nothing can start a Worker.
+fn assert_refused(repo: &Path, goal: &str, mut provider: FakeProvider, context: &str) -> String {
+    let Err(error) = bind(repo, goal, &mut provider) else {
+        panic!("{context}: the plan must be refused");
+    };
+    assert_eq!(provider.calls().len(), 1, "{context}");
+    assert!(bound().is_none(), "{context}");
+    assert!(
+        !crate::artifacts::run_dir(repo, RunArtifactFamily::Supervise, &run_id()).exists(),
+        "{context}"
+    );
+    refusal(&error, context)
+}
+
+/// The error text of a refusal by validation, not by a missing platform feature.
+fn refusal(error: &anyhow::Error, context: &str) -> String {
+    let text = format!("{error:#}");
+    assert!(!text.contains("unsupported"), "{context}: {text}");
+    text
+}
+
+fn lower(repo: &Path, goal: &str) -> Result<LoadedSupervisorPlan> {
+    with_index_inventory_for_test(|| {
+        plan_api::supervisor_plan_and_consultant_from_goal_spec(repo, "", goal, None)
+    })
+}
+
+fn preclaim(repo: &Path, plan: &SupervisorPlan) -> Vec<(bool, bool)> {
+    scheduler::preclaim_committed_repository_for_test(repo, &plan.assignments)
+        .expect("pre-claim evidence")
+}
+
+fn paths(paths: &[&str]) -> Vec<PathBuf> {
+    paths.iter().map(PathBuf::from).collect()
+}
+
+/// Archive the bound plan as run preparation does.
+fn archive_bound(repo: &Path, loaded: &LoadedSupervisorPlan) -> PathBuf {
+    let record = record_for_run(repo, &run_id(), loaded)
+        .expect("record")
+        .expect("planner run has a record");
+    let mut writer = ArtifactRunWriter::reserve(
+        repo,
+        RunArtifactFamily::Supervise,
+        run_id(),
+        "live-planner-test",
+    )
+    .expect("reserve run");
+    archive(&mut writer, Some(&record)).expect("archive");
+    writer.run_dir().join(ARTIFACT)
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn bug_fix_with_a_new_regression_test_claims_with_deferred_verification() {
+    let fixture = fixture(&[]);
+    let need = with_index_inventory_for_test(|| planning_need(&fixture.repo, "", BUG_GOAL));
+    assert!(need.is_some());
+
+    let mut provider = scripted(&reply(&["foo.py"], &["tests/test_foo.py"]));
+    let _guard = bind(&fixture.repo, BUG_GOAL, &mut provider).expect("valid plan");
+    let plan = lower(&fixture.repo, BUG_GOAL).expect("bound plan").plan;
+    let [assignment] = plan.assignments.as_slice() else {
+        panic!("one Worker expected");
+    };
+    assert_eq!(
+        assignment.assigned_paths,
+        paths(&["foo.py", "tests/test_foo.py"])
+    );
+    assert!(assignment
+        .task
+        .as_deref()
+        .is_some_and(|task| task.contains("Create these new files:\n- tests/test_foo.py")));
+    assert_eq!(preclaim(&fixture.repo, &plan), [(true, true)]);
+    // The file to create must still be absent when the Worker is admitted.
+    fs::write(fixture.repo.join("tests/test_foo.py"), "").expect("write file");
+    assert_eq!(preclaim(&fixture.repo, &plan), [(false, false)]);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn only_the_planner_scope_admits_an_inferred_goal() {
+    let mut extra = vec![
+        ("agent_files/review.py", "print('review')\n"),
+        ("agent_files/authorship.py", "print('authorship')\n"),
+    ];
+    let configs = (0..6)
+        .map(|index| format!("pkg{index}/agent_files.config"))
+        .collect::<Vec<_>>();
+    extra.extend(configs.iter().map(|path| (path.as_str(), "[agent]\n")));
+    let fixture = fixture(&extra);
+    let real = ["agent_files/authorship.py", "agent_files/review.py"];
+
+    // Without a planner result the inferred scope has no contract and parks.
+    assert!(
+        with_index_inventory_for_test(|| planning_need(&fixture.repo, "", REVIEW_GOAL)).is_some()
+    );
+    if let Ok(inferred) = lower(&fixture.repo, REVIEW_GOAL) {
+        assert!(preclaim(&fixture.repo, &inferred.plan)
+            .iter()
+            .all(|(claims, _)| !claims));
+    }
+
+    let mut provider = scripted(&reply(&real, &[]));
+    let _guard = bind(&fixture.repo, REVIEW_GOAL, &mut provider).expect("valid plan");
+    let plan = lower(&fixture.repo, REVIEW_GOAL).expect("bound plan").plan;
+    assert_eq!(plan.assignments[0].assigned_paths, paths(&real));
+    assert_eq!(preclaim(&fixture.repo, &plan), [(true, true)]);
+
+    let mut inferred = plan.clone();
+    inferred.assignments[0].notes = None;
+    assert_eq!(preclaim(&fixture.repo, &inferred), [(false, false)]);
+}
+
+#[test]
+fn a_goal_the_deterministic_plan_covers_needs_no_planner() {
+    let fixture = fixture(&[("tests/test_bar.py", "def test_bar():\n    pass\n")]);
+    for goal in ["Fix the return value in bar.py.", "Fix tests/test_bar.py."] {
+        assert_eq!(
+            with_index_inventory_for_test(|| planning_need(&fixture.repo, "", goal)),
+            None,
+            "{goal}"
+        );
+    }
+}
+
+#[test]
+fn invalid_scopes_are_refused() {
+    let fixture = fixture(&[]);
+    fs::create_dir_all(fixture.repo.join(".agents")).expect("protected directory");
+    let refuse = |paths: &[&str], new_files: &[&str]| {
+        let context = format!("{paths:?} {new_files:?}");
+        assert_refused(
+            &fixture.repo,
+            BUG_GOAL,
+            scripted(&reply(paths, new_files)),
+            &context,
+        )
+    };
+    for path in ["missing.py", "../foo.py", "tests"] {
+        refuse(&[path], &[]);
+    }
+    for new_file in [
+        "bar.py",
+        "tests",
+        ".git/hooks/pre-commit",
+        ".mars/plan.py",
+        ".maco/plan.py",
+        ".agents/rule.md",
+        "../outside.py",
+        "tests/../new.py",
+        "./new.py",
+        "tests\\new.py",
+        "/tmp/new.py",
+        "missing/new.py",
+        "foo.py/new.py",
+        "",
+    ] {
+        refuse(&["foo.py"], &[new_file]);
+    }
+    refuse(&["foo.py"], &["tests/new.py", "tests/new.py"]);
+    refuse(&["foo.py"], &["tests/new.py", "tests/NEW.py"]);
+    refuse(&[], &[]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("nowhere", fixture.repo.join("dangling.py")).expect("link");
+        symlink("tests", fixture.repo.join("linked")).expect("link");
+        refuse(&["foo.py"], &["dangling.py"]);
+        refuse(&["foo.py"], &["linked/new.py"]);
+        refuse(&["dangling.py"], &[]);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn overlapping_deep_and_oversized_plans_are_refused() {
+    const TWO_PARTS: &str = "- Fix foo.py.\n- Fix bar.py.";
+    let many = (0..=MAX_ASSIGNMENT_PATHS)
+        .map(|index| format!("many/file{index}.py"))
+        .collect::<Vec<_>>();
+    let extra = many
+        .iter()
+        .map(|path| (path.as_str(), "X = 1\n"))
+        .collect::<Vec<_>>();
+    let fixture = fixture(&extra);
+    let refuse = |goal: &str, reply: Value, context: &str| {
+        assert_refused(&fixture.repo, goal, scripted(&reply), context)
+    };
+    let two = |left: Value, right: Value| json!({"assignments": [left, right]});
+    refuse(
+        TWO_PARTS,
+        two(
+            node("a", &["foo.py"], &[], &["fragment-001"]),
+            node("b", &["foo.py"], &[], &["fragment-002"]),
+        ),
+        "shared existing file",
+    );
+    refuse(
+        TWO_PARTS,
+        two(
+            node("a", &["foo.py"], &["tests/new.py"], &["fragment-001"]),
+            node("b", &["bar.py"], &["tests/new.py"], &["fragment-002"]),
+        ),
+        "shared new file",
+    );
+    let mut parent = node("parent", &["foo.py"], &[], &["fragment-001"]);
+    parent["child_assignments"] = json!([node("child", &["foo.py"], &[], &["fragment-001"])]);
+    refuse(BUG_GOAL, json!({"assignments": [parent]}), "too deep");
+    let children = (0..=MAX_WORKERS)
+        .map(|index| {
+            node(
+                &format!("n{index}"),
+                &[many[index].as_str()],
+                &[],
+                &["fragment-001"],
+            )
+        })
+        .collect::<Vec<_>>();
+    refuse(
+        BUG_GOAL,
+        json!({"assignments": children}),
+        "too many Workers",
+    );
+    let all = many.iter().map(String::as_str).collect::<Vec<_>>();
+    let error = refuse(BUG_GOAL, reply(&all, &[]), "too many files");
+    assert!(error.contains("more than 16 files"), "{error}");
+
+    // The same two parts with separate files are valid.
+    let mut provider = scripted(&two(
+        node("a", &["foo.py"], &["tests/test_foo.py"], &["fragment-001"]),
+        node("b", &["bar.py"], &["tests/test_bar.py"], &["fragment-002"]),
+    ));
+    let _guard = bind(&fixture.repo, TWO_PARTS, &mut provider).expect("disjoint plan");
+    let plan = lower(&fixture.repo, TWO_PARTS).expect("bound plan").plan;
+    assert_eq!(preclaim(&fixture.repo, &plan), [(true, true); 2]);
+}
+
+#[test]
+fn malformed_replies_and_provider_errors_are_refused() {
+    let fixture = fixture(&[]);
+    let mut flat = reply(&["foo.py"], &["tests/new.py"]);
+    flat["assignments"][0]["unknown"] = json!(true);
+    for (summary, context) in [
+        ("not json".to_string(), "prose"),
+        ("{\"assignments\":".to_string(), "truncated"),
+        ("{\"assignments\":[]}".to_string(), "empty"),
+        (flat.to_string(), "unknown field"),
+    ] {
+        let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+        provider.push_response(REQUEST, WorkProposal::summary(summary));
+        assert_refused(&fixture.repo, BUG_GOAL, provider, context);
+    }
+    let mut provider = FakeProvider::new("scripted", CONFIGURED_MODEL);
+    provider.push_failure(REQUEST, "timed out");
+    let error = assert_refused(&fixture.repo, BUG_GOAL, provider, "provider error");
+    assert!(error.contains("timed out"), "{error}");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn a_huge_inventory_stays_out_of_the_prompt() {
+    let long = "d".repeat(200);
+    let many = (0..1_300)
+        .map(|index| format!("big/{long}/module_{index:04}.py"))
+        .collect::<Vec<_>>();
+    assert!(many.iter().map(String::len).sum::<usize>() > 260 * 1024);
+    let extra = many
+        .iter()
+        .map(|path| (path.as_str(), "X = 1\n"))
+        .collect::<Vec<_>>();
+    let fixture = fixture(&extra);
+    let mut provider = scripted(&reply(
+        &["foo.py", many[7].as_str()],
+        &["tests/test_foo.py"],
+    ));
+    let _guard = bind(&fixture.repo, BUG_GOAL, &mut provider).expect("real paths validate");
+    let prompt = provider.calls()[0].prompt.render();
+    assert!(prompt.len() < 16 * 1024, "prompt is {} bytes", prompt.len());
+    assert!(!prompt.contains("module_0007"));
+    assert!(prompt.contains("big/"));
+
+    // The size of the inventory does not relax validation.
+    let mut unknown = scripted(&reply(&["big/unknown.py"], &[]));
+    assert!(bind(&fixture.repo, BUG_GOAL, &mut unknown).is_err());
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn an_unrelated_broken_or_unsupported_file_does_not_block_a_planned_scope() {
+    let fixture = fixture(&[
+        ("src/broken.rs", "pub fn broken( {\n"),
+        ("legacy/report.cob", "IDENTIFICATION DIVISION.\n"),
+    ]);
+    let mut provider = scripted(&reply(&["foo.py"], &["tests/test_foo.py"]));
+    let _guard = bind(&fixture.repo, BUG_GOAL, &mut provider).expect("valid plan");
+    let loaded = lower(&fixture.repo, BUG_GOAL).expect("bound plan");
+    assert_eq!(preclaim(&fixture.repo, &loaded.plan), [(true, true)]);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn both_launch_routes_and_resume_reuse_one_plan() {
+    let fixture = fixture(&[]);
+    let mut provider = scripted(&reply(&["foo.py"], &["tests/test_foo.py"]));
+    let guard = bind(&fixture.repo, BUG_GOAL, &mut provider).expect("valid plan");
+    let text = |loaded: &LoadedSupervisorPlan| plan_text(loaded).expect("plan text");
+    let explicit = lower(&fixture.repo, BUG_GOAL).expect("explicit runtime route");
+    let intake = with_index_inventory_for_test(|| {
+        plan_api::supervisor_plan_document_from_goal_spec(&fixture.repo, "", BUG_GOAL)
+    })
+    .expect("automatic intake route");
+    let intake = load_plan(&fixture.repo, RUN, &intake.to_string()).expect("intake plan");
+    assert_eq!(text(&explicit), text(&intake));
+    let archived = archive_bound(&fixture.repo, &explicit);
+    drop(guard);
+    assert!(bound().is_none());
+
+    let resume = |goal: &str| archived_plan(&fixture.repo, &run_id(), "", goal);
+    let resumed = resume(BUG_GOAL).expect("resume").expect("archived plan");
+    assert_eq!(text(&resumed), text(&explicit));
+    assert_eq!(provider.calls().len(), 1);
+
+    assert!(resume("another goal").is_err());
+    let record = fs::read(&archived).expect("read record");
+    for (from, to) in [("foo.py", "bar.py"), ("\"tag\": \"", "\"tag\": \"0")] {
+        let altered = String::from_utf8(record.clone())
+            .expect("UTF-8 record")
+            .replace(from, to);
+        assert_ne!(altered.as_bytes(), record);
+        fs::write(&archived, altered).expect("alter record");
+        assert!(resume(BUG_GOAL).is_err(), "{from}");
+    }
+    // The record of one run does not serve another run.
+    fs::write(&archived, &record).expect("restore record");
+    let other = RunId::new("other-run").expect("run id");
+    let other_dir = crate::artifacts::run_dir(&fixture.repo, RunArtifactFamily::Supervise, &other);
+    fs::create_dir_all(other_dir.join("planner")).expect("other run");
+    fs::copy(&archived, other_dir.join(ARTIFACT)).expect("copy record");
+    assert!(archived_plan(&fixture.repo, &other, "", BUG_GOAL).is_err());
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn altered_planner_contracts_park_and_foreign_ones_do_not_start() {
+    let fixture = fixture(&[]);
+    let mut provider = scripted(&reply(&["foo.py"], &["tests/test_foo.py"]));
+    let guard = bind(&fixture.repo, BUG_GOAL, &mut provider).expect("valid plan");
+    let valid = lower(&fixture.repo, BUG_GOAL).expect("bound plan");
+    type Alteration = (&'static str, fn(&mut SupervisorPlan));
+    let alterations: [Alteration; 6] = [
+        ("task", |plan| {
+            plan.assignments[0].task = Some("Do anything.".to_string());
+        }),
+        ("scope", |plan| {
+            plan.assignments[0].assigned_paths.push("bar.py".into());
+        }),
+        ("consistent scope", |plan| {
+            plan.assignments[0].assigned_paths[0] = "bar.py".into();
+            let notes = plan.assignments[0].notes.as_mut().expect("notes");
+            *notes = notes.replace("foo.py\"", "bar.py\"");
+        }),
+        ("run", |plan| {
+            let notes = plan.assignments[0].notes.as_mut().expect("notes");
+            *notes = notes.replace(RUN, "another-run");
+        }),
+        ("copy", |plan| {
+            let mut copy = plan.assignments[0].clone();
+            copy.id = "copy".to_string();
+            plan.assignments.push(copy);
+        }),
+        ("duplicate", |plan| {
+            plan.assignments.push(plan.assignments[0].clone());
+        }),
+    ];
+    for (context, alter) in alterations {
+        let mut plan = valid.plan.clone();
+        alter(&mut plan);
+        assert!(
+            preclaim(&fixture.repo, &plan)
+                .iter()
+                .all(|(claims, _)| !claims),
+            "{context}"
+        );
+    }
+
+    assert!(record_for_run(&fixture.repo, &run_id(), &valid).is_ok());
+    let other = RunId::new("other-run").expect("run id");
+    assert!(record_for_run(&fixture.repo, &other, &valid).is_err());
+    drop(guard);
+    assert!(record_for_run(&fixture.repo, &run_id(), &valid).is_err());
+}
+
+/// Run the Codex provider with `runner` in place of the contained process.
+fn launch_with(
+    repo: &Path,
+    limits: RunBudgetLimits,
+    runner: &dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun,
+) -> (Result<LivePlannerGuard>, RunBudgetReport) {
+    let run_id = run_id();
+    let launch = LivePlannerLaunch {
+        repo,
+        run_id: &run_id,
+        goal: BUG_GOAL,
+        runtime: Some(SupervisorRuntime::Codex),
+        codex_bin: Path::new("codex"),
+        budget_overrides: limits,
+        budget_max_duration_seconds: None,
+        rolling_quota: None,
+        machine_global_retention: MachineGlobalRetentionBinding {
+            config: repo.join("unused-machine-global.json"),
+            root_id: "runtime".to_string(),
+            owner: "mars-supervise-test".to_string(),
+            correction_correlation_id: RUN.to_string(),
+        },
+    };
+    let ledger = RunBudgetLedger::new_composed(RunBudgetLimits::default(), limits, None, None)
+        .expect("ledger");
+    let mut provider = CodexLivePlanner {
+        launch: &launch,
+        ledger: &ledger,
+        runner,
+    };
+    let result = with_index_inventory_for_test(|| {
+        bind_with_provider(repo, &run_id, "", BUG_GOAL, &mut provider, &ledger)
+    });
+    (result, ledger.report().expect("budget report"))
+}
+
+fn completed(command: &ExternalAgentCommand, message: &str) -> ExternalAgentRun {
+    fs::write(&command.output_last_message, message).expect("write reply");
+    super::super::tests::injected_verified_run(command)
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn the_codex_turn_is_read_only_and_charged_to_the_run() {
+    let fixture = fixture(&[]);
+    let message = reply(&["foo.py"], &["tests/test_foo.py"]).to_string();
+    let (result, budget) = launch_with(&fixture.repo, RunBudgetLimits::default(), &|command| {
+        assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+        assert!(command.timeout <= MAX_PLANNING_DURATION);
+        completed(command, &message)
+    });
+    let _guard = result.expect("valid turn");
+    assert!(budget.new_dispatch_allowed);
+    assert!(budget.consumed.tokens > 0, "{budget:?}");
+    assert!(bound_budget(&fixture.repo, &run_id()).is_some());
+}
+
+#[test]
+fn failed_turns_and_an_exhausted_budget_leave_no_plan() {
+    let fixture = fixture(&[]);
+    let message = reply(&["foo.py"], &["tests/test_foo.py"]).to_string();
+    let fenced = format!("```json\n{message}\n```");
+    type Runner<'a> = Box<dyn Fn(&ExternalAgentCommand) -> ExternalAgentRun + 'a>;
+    let runners: [(&str, Runner<'_>); 5] = [
+        (
+            "timeout",
+            Box::new(|command| {
+                let mut run = completed(command, &message);
+                run.timed_out = true;
+                run
+            }),
+        ),
+        (
+            "failure",
+            Box::new(|command| {
+                let mut run = completed(command, &message);
+                run.exit_code = Some(1);
+                run
+            }),
+        ),
+        (
+            "unverified containment",
+            Box::new(|command| {
+                let mut run = completed(command, &message);
+                run.side_effects = None;
+                run
+            }),
+        ),
+        (
+            "fenced reply",
+            Box::new(|command| completed(command, &fenced)),
+        ),
+        ("no reply", Box::new(|command| completed(command, ""))),
+    ];
+    for (context, runner) in &runners {
+        let (result, _) = launch_with(&fixture.repo, RunBudgetLimits::default(), runner);
+        let Err(error) = result else {
+            panic!("{context}: the turn must be refused");
+        };
+        refusal(&error, context);
+        assert!(bound().is_none(), "{context}");
+    }
+
+    let limits = RunBudgetLimits {
+        hard_tokens: Some(RESERVATION_TOKENS / 2),
+        ..RunBudgetLimits::default()
+    };
+    let (result, _) = launch_with(&fixture.repo, limits, &|_| {
+        panic!("an exhausted budget must not launch the planner")
+    });
+    assert!(result.is_err());
+    assert!(
+        !crate::artifacts::run_dir(&fixture.repo, RunArtifactFamily::Supervise, &run_id()).exists()
+    );
+}
+
+#[test]
+fn another_runtime_cannot_use_the_planner() {
+    assert!(require_available(Some(SupervisorRuntime::Grok)).is_err());
+    #[cfg(not(target_os = "linux"))]
+    assert!(require_available(None).is_err());
+}

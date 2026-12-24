@@ -2981,6 +2981,31 @@ fn run_supervise_command(
             {
                 bail!("--additional-runtime-bin requires an explicit --runtime-bin");
             }
+            // Both launch routes below lower the goal to this bound plan.
+            let _live_planner = match goal_spec
+                .as_deref()
+                .filter(|_| args.live_planner && !resume_existing)
+            {
+                Some(goal) => supervise::live_planner::plan_and_bind(
+                    &supervise::live_planner::LivePlannerLaunch {
+                        repo: &resolved_repo,
+                        run_id: &resolved_run_id,
+                        goal,
+                        runtime: args.runtime,
+                        codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
+                        budget_overrides,
+                        budget_max_duration_seconds,
+                        rolling_quota,
+                        machine_global_retention: MachineGlobalRetentionBinding {
+                            config: machine_global_config.clone(),
+                            root_id: machine_global_runtime_root_id.clone(),
+                            owner: "mars-supervise".to_string(),
+                            correction_correlation_id: resolved_run_id.as_str().to_string(),
+                        },
+                    },
+                )?,
+                None => None,
+            };
             let mut normal_document = None;
             let runtime = match args.runtime {
                 Some(runtime) => runtime,
@@ -3983,6 +4008,9 @@ struct RunSuperviseArgs {
         conflicts_with_all = ["supervisor_plan", "from_goal"]
     )]
     literal_goal: Option<String>,
+    /// Allow one read-only Codex planning turn, charged to the run budget, when a goal's files cannot be planned deterministically (Linux).
+    #[arg(long, conflicts_with_all = ["supervisor_plan", "lima_cam_run_stdin"])]
+    live_planner: bool,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
