@@ -8,7 +8,7 @@ use crate::{
     },
     sync::normalize_repo_relative_path,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -754,7 +754,7 @@ fn propose_task_decomposition_from_inventory(
     let files = inventory.files;
     let file_set = files.iter().cloned().collect::<BTreeSet<_>>();
     if let Some(assignment) =
-        authoritative_single_file_assignment(repo, title, body, &fragments, &files, &file_set)
+        authoritative_single_file_assignment(repo, title, body, &fragments, &files, &file_set)?
     {
         diagnostics.notes.push(
             "an explicit single-file-only directive bounded the task before semantic inference"
@@ -942,25 +942,38 @@ fn authoritative_single_file_assignment(
     fragments: &[TaskSpecFragment],
     files: &[PathBuf],
     file_set: &BTreeSet<PathBuf>,
-) -> Option<TaskAssignmentProposal> {
+) -> Result<Option<TaskAssignmentProposal>> {
     let full_text = format!("{title}\n{body}");
-    let named = match_named_paths_in_text(repo, &full_text, files, file_set);
-    if named.resolved.len() != 1 || !named.unresolved.is_empty() {
-        return None;
-    }
-    let only_path = named.resolved.iter().next()?.clone();
+    let only_path = if let Some(path) = explicit_single_file_scope(&full_text)? {
+        ensure!(
+            file_set.contains(&path),
+            "single-file scope '{}' is not an inventoried repository file",
+            path.display()
+        );
+        path
+    } else {
+        let named = match_named_paths_in_text(repo, &full_text, files, file_set);
+        let Some(path) = named.resolved.first() else {
+            return Ok(None);
+        };
+        if named.resolved.len() != 1
+            || !named.unresolved.is_empty()
+            || !(explicit_existing_file_line_edit_target(&full_text).as_ref() == Some(path)
+                || full_text.lines().any(|line| {
+                    is_single_file_only_directive(line)
+                        && match_named_paths_in_text(repo, line, files, file_set)
+                            .resolved
+                            .contains(path)
+                }))
+        {
+            return Ok(None);
+        }
+        path.clone()
+    };
     let literal_edit =
         explicit_existing_file_line_edit_target(&full_text).as_ref() == Some(&only_path);
-    let directive_is_tied_to_path = literal_edit
-        || full_text.lines().any(|line| {
-            let line_named = match_named_paths_in_text(repo, line, files, file_set);
-            line_named.resolved.contains(&only_path) && is_single_file_only_directive(line)
-        });
-    if !directive_is_tied_to_path {
-        return None;
-    }
 
-    Some(TaskAssignmentProposal {
+    Ok(Some(TaskAssignmentProposal {
         id: "assignment-001".to_string(),
         task: if literal_edit {
             // Fragment normalization must not rewrite whitespace in an exact literal.
@@ -980,7 +993,37 @@ fn authoritative_single_file_assignment(
         semantic_symbols: Vec::new(),
         semantic_modules: Vec::new(),
         decision_dependencies: Vec::new(),
-    })
+    }))
+}
+
+fn explicit_single_file_scope(text: &str) -> Result<Option<PathBuf>> {
+    let mut scope = None;
+    for line in text.lines() {
+        let Some((label, declaration)) = line.trim().split_once(':') else {
+            continue;
+        };
+        if !label.eq_ignore_ascii_case("scope") {
+            continue;
+        }
+        let clause = declaration
+            .split_once(". ")
+            .map_or(declaration, |(clause, _)| clause);
+        let clause = clause.trim().trim_end_matches('.');
+        let Some((path, qualifier)) = clause.rsplit_once(char::is_whitespace) else {
+            continue;
+        };
+        if !qualifier.eq_ignore_ascii_case("only") {
+            continue;
+        }
+        let Some((path, "")) = literal_line_edit_path(path.trim()) else {
+            bail!("single-file scope must name one exact repository-relative file");
+        };
+        if scope.as_ref().is_some_and(|previous| previous != &path) {
+            bail!("conflicting single-file scopes");
+        }
+        scope = Some(path);
+    }
+    Ok(scope)
 }
 
 fn is_single_file_only_directive(line: &str) -> bool {
@@ -4655,6 +4698,46 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 .iter()
                 .any(|note| { note.contains("explicit single-file-only directive") }));
         });
+    }
+
+    #[test]
+    fn explicit_scope_uses_the_exact_path_even_with_validation_references() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path();
+        git2::Repository::init(repo)?;
+        let files = [
+            ("flake.nix", "{}"),
+            ("account-manager/flake.nix", "{}"),
+            ("tests/session_cli.rs", "fn tmux() {}"),
+            ("tests/tmux_backend.rs", "fn tmux() {}"),
+        ];
+        for (file, contents) in files {
+            write_file(repo, file, contents);
+        }
+        let inventory = files
+            .iter()
+            .map(|(file, _)| PathBuf::from(file))
+            .collect::<Vec<_>>();
+        let instruction = "Scope: flake.nix only. Add tmux to the default devShell packages in flake.nix so the tests in tests/tmux_backend.rs and tests/session_cli.rs run.";
+        let proposal = decompose_with_test_inventory(repo, "", instruction, inventory.clone())?;
+        let [assignment] = proposal.assignments.as_slice() else {
+            panic!("expected one scoped assignment");
+        };
+        assert_eq!(assignment.assigned_paths, [PathBuf::from("flake.nix")]);
+        assert!(assignment.semantic_symbols.is_empty());
+        assert!(assignment.semantic_modules.is_empty());
+        assert!(proposal.coverage_gaps.is_empty());
+
+        for instruction in [
+            "Scope: missing/flake.nix only. Update flake.nix.",
+            "Scope: flake.nix only.\nScope: tests/session_cli.rs only.",
+            "Scope: ../flake.nix only. Update flake.nix.",
+        ] {
+            assert!(
+                decompose_with_test_inventory(repo, "", instruction, inventory.clone()).is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

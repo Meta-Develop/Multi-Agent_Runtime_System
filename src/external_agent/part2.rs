@@ -7542,11 +7542,8 @@ fn external_side_effect_profile_with_claude_relay(
                     crate::runtime_adapter::deepseek::launch_patch_path(&spec.prompt),
                 );
             }
-            if spec.invocation == ExternalAgentInvocation::Vibe {
-                // Vibe reads its prompt by pathname. Expose only that exact
-                // held input to the contained child, not its parent directory.
-                profile = profile.with_visible_read_only_file(&spec.prompt);
-            }
+            // Vibe receives a private copy of the effective prompt after journal
+            // binding. Its archived source may live under a hidden repository.
             for input in &protected_controls.exact_read_only_input_files {
                 profile = profile.with_visible_read_only_file(input);
             }

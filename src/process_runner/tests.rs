@@ -6941,6 +6941,56 @@ fn systemd_attach_budget_failure_preserves_exited_launcher_status() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn systemd_exited_guardian_retains_proof_the_target_never_started() {
+    let _guard = AttachTestGuard;
+    let temp = tempfile::tempdir().unwrap();
+    let mut unit = systemd_unit_fixture(temp.path(), None);
+    unit.cgroup_path = temp.path().join("absent-cgroup");
+    let prepared = PreparedProcessTree {
+        backend: PreparedContainmentBackend::Systemd(Box::new(unit)),
+        side_effects: SideEffectConfinementEvidence::Unverified(
+            SideEffectConfinementProfileKind::ExternalCodex,
+        ),
+    };
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exit 125"])
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    let mut timings = PhaseTimings::new(
+        Instant::now(),
+        None,
+        SYSTEMD_OPERATION_GRACE,
+        Duration::ZERO,
+        "attachment",
+    );
+    let error = prepared
+        .attach(
+            &mut child,
+            "guardian fixture",
+            "redacted command",
+            None,
+            &ProcessCancellation::new(),
+            &mut timings,
+        )
+        .err()
+        .expect("exited guardian cannot attach");
+    assert!(
+        matches!(
+            &error,
+            ProcessRunError::EnvironmentFailure {
+                failure,
+                target_process_started: false,
+                ..
+            } if failure.category == EnvironmentFailureCategory::SandboxUnavailable
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("exit status: 125"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn systemd_attach_cancellation_redacts_launcher_failure_and_rolls_back() {
     let _guard = AttachTestGuard;
     let temp = tempfile::tempdir().unwrap();
