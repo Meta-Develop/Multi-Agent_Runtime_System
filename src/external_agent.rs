@@ -10896,7 +10896,7 @@ fn run_external_agent_runtime_inner(
         } else {
             binding
         };
-        let upstream_oauth_grant = match session.authority.take_oauth_grant() {
+        let upstream = match session.authority.relay_upstream() {
             Ok(grant) => grant,
             Err(error) => {
                 report.duration_ms = duration_millis(started.elapsed());
@@ -10923,7 +10923,7 @@ fn run_external_agent_runtime_inner(
         match ClaudeManagedRelay::start(
             binding,
             child_oauth_grant,
-            upstream_oauth_grant,
+            upstream,
             session.helper_registration_nonce.clone(),
             session.containment_owner.clone(),
             parent_socket,

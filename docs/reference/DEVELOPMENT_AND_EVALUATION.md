@@ -14,8 +14,8 @@ Native Windows and macOS builds are compile-portability targets; full native
 command runtime qualification remains unverified. On Windows, use a configured
 WSL2 Linux environment for contained execution; the native `mars scope serve`
 command can serve the local monitoring UI at `http://127.0.0.1:7878`.
-On macOS, see the [interim Linux
-route](../qualification/macos.md#interim-supported-route).
+On macOS, submit from the host using the
+[scripted Lima route](../qualification/macos.md#scripted-lima-helpers).
 
 Install `mars` once as a machine-global binary. Do not invoke it through a
 per-repository `cargo run` wrapper around a pinned checkout. See
@@ -1116,10 +1116,11 @@ override, or command-line override surface.
 
 ### Platform boundary
 
-Linux is the fully supported security-sensitive runtime path. macOS and Windows
-adapters cover portable Git, process, and state operations, but commands that
-depend on Linux-only primitives such as `renameat2`, descriptor-confined review
-views, or systemd containment return an explicit unsupported-platform error.
-They do not silently fall back to weaker path or process checks. The Nix flake
+Linux supplies the security-sensitive runtime primitives, including
+`renameat2`, descriptor-confined review views, and systemd containment.
+The macOS Lima bridge runs supervised commands with those Linux checks.
+Portable macOS and Windows commands use their platform-specific Git, process,
+and state adapters and explicitly refuse operations that require unavailable
+native guarantees. The Nix flake
 evaluates Linux and Darwin development shells; Windows builds require a separate
 Rust target/toolchain and are not provided by this flake.
