@@ -1,4 +1,4 @@
-//! First slice of #830: a providerless coordination-depth decision core.
+//! Providerless coordination-depth decisions.
 //!
 //! Depth `d` means `d - 1` delegating coordinator levels above one level of
 //! terminal Workers. Depth 1 is a single terminal Worker with no coordinator.
@@ -12,10 +12,8 @@
 //! Candidate quality and cost come from an uncalibrated prior
 //! ([`DepthCostModel`]) that every record carries, so later calibration can
 //! replace it. Selection is the #157 evaluation function: quality is a hard
-//! floor, then minimum cost. Wiring the decision into planning and autopilot
-//! is a later #830 slice. `split_budget` turns a selected decision into
-//! per-level token shares (second #830 slice) so that each additional level
-//! splits the parent budget and every coordinator level keeps its auditors.
+//! floor, then minimum cost. `split_budget` turns a selected decision into
+//! per-level token shares, including auditors at every coordinator level.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +27,9 @@ pub const DEPTH_DECISION_SCHEMA: &str = "mars.depth_decision.v1";
 /// Emergency backstop that mirrors `MAX_SUPERVISOR_DEPTH` in src/supervise.rs.
 pub const ABSOLUTE_DEPTH_CAP: u8 = 32;
 
+/// Deepest generated goal/spec topology with a supported execution route.
+pub(crate) const MAX_GOAL_SPEC_COORDINATION_DEPTH: u8 = 3;
+
 /// Operator inputs for one depth decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +38,8 @@ pub struct DepthDecisionInput {
     pub work_units: u32,
     /// Tokens to execute the whole task at the leaves.
     pub estimated_work_tokens: u64,
-    /// Fan-out bound per coordinator.
+    /// Fan-out bound per coordinator, or per Execution coordinator for
+    /// fixed-workstream plans.
     pub max_child_assignments: u32,
     /// Operator ceiling the decision never exceeds.
     pub depth_ceiling: u8,
@@ -127,6 +129,10 @@ pub struct DepthDecisionRecord {
     pub input: DepthDecisionInput,
     /// The uncalibrated prior used to build the candidates.
     pub model: DepthCostModel,
+    /// Whether this decision uses the goal/spec topology: one Worker per
+    /// packed workstream and at most one read-only Planning root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_workstreams: bool,
     /// The quality floor applied by the evaluation function.
     pub quality_threshold_bp: u16,
     /// One candidate per depth, in increasing depth order.
@@ -166,6 +172,9 @@ pub enum DepthDecisionError {
         /// The offending base quality.
         observed_bp: u16,
     },
+    /// The candidate policy identity could not be constructed.
+    #[error(transparent)]
+    PolicyId(#[from] super::error::OptimizerError),
 }
 
 /// Decide the coordination depth for one task.
@@ -176,6 +185,26 @@ pub fn decide_depth(
     input: &DepthDecisionInput,
     model: &DepthCostModel,
     evaluation: &EvaluationFunction,
+) -> Result<DepthDecisionRecord, DepthDecisionError> {
+    evaluate_depths(input, model, evaluation, false)
+}
+
+/// Evaluate only the topologies that can preserve the already packed Worker
+/// scopes. The Worker bound applies to Execution coordinators. A read-only
+/// Planning root gates those coordinators without owning any Workers itself.
+pub(crate) fn decide_goal_spec_depth(
+    input: &DepthDecisionInput,
+    model: &DepthCostModel,
+    evaluation: &EvaluationFunction,
+) -> Result<DepthDecisionRecord, DepthDecisionError> {
+    evaluate_depths(input, model, evaluation, true)
+}
+
+fn evaluate_depths(
+    input: &DepthDecisionInput,
+    model: &DepthCostModel,
+    evaluation: &EvaluationFunction,
+    fixed_workstreams: bool,
 ) -> Result<DepthDecisionRecord, DepthDecisionError> {
     if input.work_units == 0 {
         return Err(DepthDecisionError::ZeroWorkUnits);
@@ -208,21 +237,39 @@ pub fn decide_depth(
     );
 
     let mut candidates = Vec::new();
+    let mut evaluated = Vec::new();
+    let mut topology_refusals = Vec::new();
     for depth in 1..=input.depth_ceiling {
-        candidates.push(build_candidate(depth, input, model, fan_out, needed));
-    }
-
-    let evaluated: Vec<EvaluatedPolicy> = candidates
-        .iter()
-        .map(|candidate| EvaluatedPolicy {
+        let work_units = u64::from(input.work_units);
+        let workers = if fixed_workstreams {
+            match depth {
+                1 => 1,
+                2 => work_units.min(fan_out),
+                _ => work_units,
+            }
+        } else {
+            needed
+                .min(work_units)
+                .min(fan_out.saturating_pow(u32::from(depth - 1)))
+                .max(1)
+        };
+        let topology_refusal = if fixed_workstreams {
+            goal_spec_topology_refusal(depth, work_units, fan_out)
+        } else {
+            None
+        };
+        let candidate = build_candidate(depth, input, model, workers, fixed_workstreams)?;
+        evaluated.push(EvaluatedPolicy {
             policy_id: candidate.policy_id.clone(),
             certified_quality: true,
             quality_lower_confidence_bp: candidate.quality_lower_confidence_bp,
             cost_to_certification_micros: i64::try_from(candidate.cost_tokens).unwrap_or(i64::MAX),
-            resource_constraints_satisfied: true,
+            resource_constraints_satisfied: topology_refusal.is_none(),
             effort: CanonicalEffort::ProviderNative("coordination-depth".to_string()),
-        })
-        .collect();
+        });
+        candidates.push(candidate);
+        topology_refusals.push(topology_refusal);
+    }
 
     let outcome = evaluation.evaluate(&evaluated);
 
@@ -256,13 +303,18 @@ pub fn decide_depth(
 
     let reasons = candidates
         .iter()
-        .map(|candidate| reason_for(candidate, &outcome))
+        .zip(topology_refusals)
+        .map(|(candidate, refusal)| match refusal {
+            Some(reason) => format!("depth {}: rejected ({reason})", candidate.depth),
+            None => reason_for(candidate, &outcome),
+        })
         .collect();
 
     Ok(DepthDecisionRecord {
         schema: DEPTH_DECISION_SCHEMA.to_string(),
         input: input.clone(),
         model: model.clone(),
+        fixed_workstreams,
         quality_threshold_bp: evaluation.quality_threshold_bp(),
         candidates,
         evaluation: outcome,
@@ -271,26 +323,55 @@ pub fn decide_depth(
     })
 }
 
+fn goal_spec_topology_refusal(depth: u8, workers: u64, fan_out: u64) -> Option<&'static str> {
+    match depth {
+        1 if workers == 1 => None,
+        1 => Some("one Worker cannot own all the packed workstreams"),
+        2 if (2..=fan_out).contains(&workers) => None,
+        2 => Some("the Execution coordinator needs two or more Workers within its Worker bound"),
+        3 if workers <= fan_out => Some("one Execution coordinator can hold all Workers"),
+        3 if workers / workers.div_ceil(fan_out) < 2 => {
+            Some("a nested Execution coordinator needs at least two Workers")
+        }
+        3 => None,
+        _ => Some("no generated goal/spec topology at this depth"),
+    }
+}
+
+fn coordinator_counts(depth: u8, workers: u64, fan_out: u64, fixed_workstreams: bool) -> Vec<u64> {
+    if fixed_workstreams {
+        return match depth {
+            2 => vec![1],
+            3 => vec![1, workers.div_ceil(fan_out)],
+            _ => Vec::new(),
+        };
+    }
+    let mut nodes = workers;
+    let mut counts = Vec::new();
+    for _ in 1..depth {
+        nodes = nodes.div_ceil(fan_out);
+        counts.push(nodes);
+    }
+    counts.reverse();
+    counts
+}
+
 fn build_candidate(
     depth: u8,
     input: &DepthDecisionInput,
     model: &DepthCostModel,
-    fan_out: u64,
-    needed: u64,
-) -> DepthCandidate {
-    let leaf_capacity = fan_out.saturating_pow((depth - 1) as u32);
-    let workers = needed
-        .min(input.work_units as u64)
-        .min(leaf_capacity)
-        .max(1);
+    workers: u64,
+    fixed_workstreams: bool,
+) -> Result<DepthCandidate, DepthDecisionError> {
     let per_worker_load_tokens = input.estimated_work_tokens.div_ceil(workers);
-
-    let mut n = workers;
-    let mut coordinators = 0_u64;
-    for _ in 0..(depth - 1) {
-        n = n.div_ceil(fan_out);
-        coordinators = coordinators.saturating_add(n);
-    }
+    let coordinators = coordinator_counts(
+        depth,
+        workers,
+        u64::from(input.max_child_assignments),
+        fixed_workstreams,
+    )
+    .into_iter()
+    .fold(0_u64, u64::saturating_add);
     let auditors = coordinators;
 
     let level_loss = (depth as u64 - 1).saturating_mul(model.per_level_quality_loss_bp as u64);
@@ -313,19 +394,16 @@ fn build_candidate(
             ),
         );
 
-    let policy_id =
-        PolicyId::new(format!("depth-{depth}")).expect("depth policy id is always valid");
-
-    DepthCandidate {
+    Ok(DepthCandidate {
         depth,
-        policy_id,
+        policy_id: PolicyId::new(format!("depth-{depth}"))?,
         workers,
         coordinators,
         auditors,
         per_worker_load_tokens,
         quality_lower_confidence_bp,
         cost_tokens,
-    }
+    })
 }
 
 fn reason_for(candidate: &DepthCandidate, outcome: &EvaluationOutcome) -> String {
@@ -465,24 +543,19 @@ pub fn split_budget(
     let bonus = surplus / workers;
     let reserve_tokens = surplus - bonus * workers;
 
-    let mut coordinator_counts = Vec::new();
-    let mut nodes = workers;
-    for _ in 0..depth.saturating_sub(1) {
-        nodes = nodes.div_ceil(fan_out);
-        coordinator_counts.push(nodes);
-    }
-    coordinator_counts.reverse();
-
     let mut levels = Vec::new();
-    for (index, nodes) in coordinator_counts.iter().enumerate() {
+    for (index, nodes) in coordinator_counts(depth, workers, fan_out, record.fixed_workstreams)
+        .into_iter()
+        .enumerate()
+    {
         let level_tokens = nodes
             .saturating_mul(model.per_coordinator_overhead_tokens)
             .saturating_add(nodes.saturating_mul(model.per_auditor_overhead_tokens));
         levels.push(DepthLevelBudget {
             level: index as u8 + 1,
             role: DepthLevelRole::Coordinator,
-            nodes: *nodes,
-            auditors: *nodes,
+            nodes,
+            auditors: nodes,
             tokens_per_node: model.per_coordinator_overhead_tokens,
             tokens_per_auditor: model.per_auditor_overhead_tokens,
             level_tokens,
@@ -524,6 +597,150 @@ mod tests {
             max_child_assignments,
             depth_ceiling,
         }
+    }
+
+    fn goal_spec_record(work_units: u32, fan_out: u32) -> DepthDecisionRecord {
+        let model = DepthCostModel::uncalibrated_prior();
+        decide_goal_spec_depth(
+            &input(
+                work_units,
+                u64::from(work_units) * model.worker_capacity_tokens,
+                fan_out,
+                3,
+            ),
+            &model,
+            &EvaluationFunction::shipped_default(),
+        )
+        .expect("valid goal/spec inputs")
+    }
+
+    #[test]
+    fn goal_spec_topology_enforces_worker_and_coordinator_bounds() {
+        for (depth, workers, fan_out, refusal) in [
+            (1, 1, 2, None),
+            (
+                1,
+                2,
+                2,
+                Some("one Worker cannot own all the packed workstreams"),
+            ),
+            (
+                2,
+                1,
+                2,
+                Some("the Execution coordinator needs two or more Workers within its Worker bound"),
+            ),
+            (2, 2, 2, None),
+            (
+                2,
+                3,
+                2,
+                Some("the Execution coordinator needs two or more Workers within its Worker bound"),
+            ),
+            (
+                3,
+                2,
+                2,
+                Some("one Execution coordinator can hold all Workers"),
+            ),
+            (
+                3,
+                3,
+                2,
+                Some("a nested Execution coordinator needs at least two Workers"),
+            ),
+            (3, 4, 2, None),
+            (
+                4,
+                4,
+                2,
+                Some("no generated goal/spec topology at this depth"),
+            ),
+        ] {
+            assert_eq!(
+                goal_spec_topology_refusal(depth, workers, fan_out),
+                refusal,
+                "depth {depth}, Workers {workers}, bound {fan_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_spec_depth_one_rejects_multiple_workstreams() {
+        let record = goal_spec_record(2, 2);
+        assert!(matches!(
+            record.decision,
+            DepthDecision::Selected {
+                depth: 2,
+                workers: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            record.reasons[0],
+            "depth 1: rejected (one Worker cannot own all the packed workstreams)"
+        );
+    }
+
+    #[test]
+    fn goal_spec_depth_two_rejects_workstreams_above_the_bound() {
+        let record = goal_spec_record(4, 2);
+        assert!(matches!(
+            record.decision,
+            DepthDecision::Selected {
+                depth: 3,
+                workers: 4,
+                coordinators: 3,
+                ..
+            }
+        ));
+        assert_eq!(record.reasons[1], "depth 2: rejected (the Execution coordinator needs two or more Workers within its Worker bound)");
+    }
+
+    #[test]
+    fn goal_spec_depth_three_rejects_workers_that_fit_one_coordinator() {
+        let record = goal_spec_record(2, 2);
+        assert!(matches!(
+            record.decision,
+            DepthDecision::Selected { depth: 2, .. }
+        ));
+        assert_eq!(
+            record.reasons[2],
+            "depth 3: rejected (one Execution coordinator can hold all Workers)"
+        );
+    }
+
+    #[test]
+    fn goal_spec_refuses_a_nested_coordinator_with_only_one_worker() {
+        let record = goal_spec_record(3, 2);
+        assert!(matches!(record.decision, DepthDecision::Refused { .. }));
+        assert!(matches!(
+            record.evaluation,
+            EvaluationOutcome::Infeasible { .. }
+        ));
+        assert_eq!(
+            record.reasons[2],
+            "depth 3: rejected (a nested Execution coordinator needs at least two Workers)"
+        );
+    }
+
+    #[test]
+    fn goal_spec_record_marks_fixed_workstreams_including_refusals() {
+        for work_units in [1, 2, 3, 4] {
+            let record = goal_spec_record(work_units, 2);
+            assert!(record.fixed_workstreams);
+            assert_eq!(
+                serde_json::to_value(record).expect("serialize record")["fixed_workstreams"],
+                true
+            );
+        }
+        let record = decide_depth(
+            &input(1, 100_000, 2, 3),
+            &DepthCostModel::uncalibrated_prior(),
+            &EvaluationFunction::shipped_default(),
+        )
+        .expect("generic decision");
+        assert!(!record.fixed_workstreams);
     }
 
     #[test]

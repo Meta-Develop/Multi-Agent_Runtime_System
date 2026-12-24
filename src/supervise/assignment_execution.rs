@@ -1475,8 +1475,9 @@ fn dispatch_isolated_parent_workers_inner(
     }
     let frozen = routing_policy::current_routing_policy()
         .context("isolated dispatch requires the frozen loaded routing policy")?;
-    if grants.len() > frozen.policy.tree.max_workers {
-        bail!("isolated authored worker set exceeds the loaded tree limit");
+    let worker_bound = frozen.policy.tree.authored_workers_per_coordinator();
+    if grants.len() > worker_bound {
+        bail!("isolated authored Worker set exceeds the frozen per-coordinator limit of {worker_bound}");
     }
     let mut subjects = Vec::new();
     let mut schedule = context.assignment_schedule.to_vec();

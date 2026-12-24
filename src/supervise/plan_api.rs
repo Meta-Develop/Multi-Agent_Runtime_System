@@ -7,7 +7,8 @@ use crate::decision_store::DecisionStore;
 use crate::follow_up_queue::GeneratedFollowUpQueueEntrypoint;
 use crate::hierarchy_ledger::{observe_hierarchy, ObservedHierarchyNode};
 use crate::optimizer::depth_decision::{
-    decide_depth, DepthCostModel, DepthDecision, DepthDecisionInput, DepthDecisionRecord,
+    decide_goal_spec_depth, DepthCostModel, DepthDecision, DepthDecisionInput, DepthDecisionRecord,
+    MAX_GOAL_SPEC_COORDINATION_DEPTH,
 };
 
 pub const SUPERVISOR_COLLECT_ARTIFACT_KIND: &str = "supervisor_collect_report";
@@ -1051,30 +1052,15 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
     if coordinated_workers {
         let frozen =
             resolved_routing_policy.context("coordinated lowering lost its frozen policy")?;
-        let mut lowered = if let Some(max_workers_per_coordinator) =
-            frozen.policy.tree.max_workers_per_coordinator
-        {
-            lower_depth_applied_coordinated_proposal(
-                goal,
-                spec,
-                task_file,
-                proposal,
-                frozen,
-                task_routing_assessment,
-                repo,
-                max_workers_per_coordinator,
-            )
-        } else {
-            lower_coordinated_execution_proposal(
-                goal,
-                spec,
-                task_file,
-                proposal,
-                frozen,
-                task_routing_assessment,
-                repo,
-            )
-        }?;
+        let mut lowered = lower_depth_applied_coordinated_proposal(
+            goal,
+            spec,
+            task_file,
+            proposal,
+            frozen,
+            task_routing_assessment,
+            repo,
+        )?;
         lowered.plan_metadata.applied_fanout_decision = applied_fanout_decision;
         return Ok(lowered);
     }
@@ -1116,6 +1102,16 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
             bail!("validated workstreams exceed the frozen routing tree limits");
         }
     }
+    let applied_depth_decision = if direct_worker {
+        let frozen = resolved_routing_policy
+            .as_ref()
+            .context("direct lowering lost its frozen policy")?;
+        let record = goal_spec_depth_decision(workstream_count, &frozen.policy.tree)?;
+        validate_direct_worker_depth(&record)?;
+        Some(record)
+    } else {
+        None
+    };
     let mut assignments = Vec::with_capacity(assignment_capacity);
     let mut assignment_schedule = Vec::with_capacity(assignment_capacity);
     for assignment in proposal.assignments {
@@ -1269,7 +1265,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         router: SupervisorRouterConfig::default(),
         dynamic_o1_expansion: None,
         resolved_routing_policy,
-        applied_depth_decision: None,
+        applied_depth_decision,
         applied_fanout_decision,
         task_routing_assessment,
         normal_intake_selection: None,
@@ -1403,36 +1399,44 @@ fn lower_coordinated_execution_proposal(
     })
 }
 
-fn coordinated_goal_spec_depth_decision(
+fn validate_direct_worker_depth(record: &DepthDecisionRecord) -> Result<()> {
+    if !matches!(record.decision, DepthDecision::Selected { depth: 1, .. }) {
+        bail!(
+            "direct Worker proposal refused by the coordination-depth decision: {}",
+            record.reasons.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn goal_spec_depth_decision(
     workstream_count: usize,
     tree: &crate::selection::routing_policy::TreeRoutingPolicy,
-    max_workers_per_coordinator: usize,
 ) -> Result<DepthDecisionRecord> {
     let model = DepthCostModel::uncalibrated_prior();
     let work_units = u32::try_from(workstream_count)
-        .context("coordinated workstream count overflowed the depth decision")?;
+        .context("goal/spec workstream count overflowed the depth decision")?;
     let input = DepthDecisionInput {
         work_units,
         estimated_work_tokens: u64::from(work_units).saturating_mul(model.worker_capacity_tokens),
-        max_child_assignments: u32::try_from(max_workers_per_coordinator).unwrap_or(u32::MAX),
-        depth_ceiling: u8::try_from(tree.max_depth.saturating_sub(1))
-            .unwrap_or(3)
-            .clamp(1, 3),
+        max_child_assignments: u32::try_from(tree.authored_workers_per_coordinator())
+            .unwrap_or(u32::MAX),
+        depth_ceiling: u8::try_from(
+            tree.max_depth
+                .saturating_sub(1)
+                .min(usize::from(MAX_GOAL_SPEC_COORDINATION_DEPTH)),
+        )
+        .context("goal/spec depth ceiling overflowed the depth decision")?,
     };
-    Ok(decide_depth(
+    Ok(decide_goal_spec_depth(
         &input,
         &model,
         &crate::optimizer::EvaluationFunction::shipped_default(),
     )?)
 }
 
-/// Goal/spec coordinated lowering under the operator's per-coordinator Worker
-/// bound (#830): the coordination-depth decision selects the plan shape.
-///
-/// Depth 2 keeps the single coordinated Execution parent byte-identical to the
-/// unbounded plan; depth 3 nests Execution coordinators under one read-only
-/// Planning root.
-#[allow(clippy::too_many_arguments)]
+/// Depth 2 emits one Execution coordinator. Depth 3 gates Execution
+/// coordinators under one read-only Planning root.
 fn lower_depth_applied_coordinated_proposal(
     goal: &str,
     spec: &str,
@@ -1441,52 +1445,35 @@ fn lower_depth_applied_coordinated_proposal(
     frozen: crate::selection::routing_policy::FrozenRoutingPolicy,
     task_routing_assessment: Option<TaskRoutingAssessment>,
     repo: Option<&Path>,
-    max_workers_per_coordinator: usize,
 ) -> Result<LoadedSupervisorPlan> {
-    let workstream_count = proposal.assignments.len();
-    let record = coordinated_goal_spec_depth_decision(
-        workstream_count,
-        &frozen.policy.tree,
-        max_workers_per_coordinator,
-    )?;
+    let worker_bound = frozen.policy.tree.authored_workers_per_coordinator();
+    let record = goal_spec_depth_decision(proposal.assignments.len(), &frozen.policy.tree)?;
     let mut lowered = match &record.decision {
         DepthDecision::Refused { reason } => bail!(
-            "coordinated proposal refused by the applied coordination-depth decision: {reason}"
+            "coordinated proposal refused by the applied coordination-depth decision: {reason}; {}",
+            record.reasons.join(", ")
         ),
-        DepthDecision::Selected { depth: 1, .. } => bail!(
-            "coordinated proposal refused by the applied coordination-depth decision: depth 1 cannot hold coordinated workstreams"
+        DepthDecision::Selected { depth: 2, .. } => lower_coordinated_execution_proposal(
+            goal,
+            spec,
+            task_file,
+            proposal,
+            frozen,
+            task_routing_assessment,
+            repo,
         ),
-        DepthDecision::Selected { workers, .. } if *workers != u64::from(record.input.work_units) =>
-        {
-            bail!(
-                "coordinated proposal refused by the applied coordination-depth decision: merging workstreams is not supported (decision holds {workers} Workers for {workstream_count} workstreams)"
-            )
-        }
-        DepthDecision::Selected { depth: 2, .. } => {
-            lower_coordinated_execution_proposal(
-                goal,
-                spec,
-                task_file,
-                proposal,
-                frozen,
-                task_routing_assessment,
-                repo,
-            )
-        }
-        DepthDecision::Selected { depth: 3, .. } => {
-            lower_nested_coordinated_execution_proposal(
-                goal,
-                spec,
-                task_file,
-                proposal,
-                frozen,
-                task_routing_assessment,
-                repo,
-                max_workers_per_coordinator,
-            )
-        }
+        DepthDecision::Selected { depth: 3, .. } => lower_nested_coordinated_execution_proposal(
+            goal,
+            spec,
+            task_file,
+            proposal,
+            frozen,
+            task_routing_assessment,
+            repo,
+            worker_bound,
+        ),
         DepthDecision::Selected { depth, .. } => bail!(
-            "coordinated proposal refused by the applied coordination-depth decision: depth {depth} exceeds the one nested coordinator level"
+            "coordination-depth decision selected unsupported depth {depth} for coordinated Workers"
         ),
     }?;
     lowered.plan_metadata.applied_depth_decision = Some(record);
@@ -2417,6 +2404,57 @@ mod task_routing_lowering_tests {
     }
 
     #[test]
+    fn direct_worker_depth_rejects_refused_and_coordinated_decisions() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut tree = crate::selection::routing_policy::load_routing_policy(repo.path())
+            .unwrap()
+            .policy
+            .tree;
+        tree.max_workers_per_coordinator = Some(2);
+        tree.max_depth = 4;
+        let direct = goal_spec_depth_decision(1, &tree).unwrap();
+        validate_direct_worker_depth(&direct).unwrap();
+        for workstreams in [2, 3] {
+            let record = goal_spec_depth_decision(workstreams, &tree).unwrap();
+            if workstreams == 3 {
+                assert!(matches!(record.decision, DepthDecision::Refused { .. }));
+            } else {
+                assert!(matches!(
+                    record.decision,
+                    DepthDecision::Selected { depth: 2, .. }
+                ));
+            }
+            let error = validate_direct_worker_depth(&record).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "direct Worker proposal refused by the coordination-depth decision: {}",
+                    record.reasons.join(", ")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn direct_worker_checks_frozen_tree_limits_before_deciding_depth() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 2, 1);
+        let error = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "Complete the assigned work",
+            "Complete and verify the fragment",
+            None,
+            proposal(),
+            Some(repo.path()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "validated workstreams exceed the frozen routing tree limits"
+        );
+    }
+
+    #[test]
     fn goal_spec_fanout_packs_only_when_task_features_allow_it() {
         let repo = tempfile::tempdir().unwrap();
         git2::Repository::init(repo.path()).unwrap();
@@ -2479,6 +2517,12 @@ mod task_routing_lowering_tests {
                 );
             }
             let output = SupervisorPlanDocument::from_loaded(&generated).unwrap();
+            assert_eq!(output["depth_decision"]["mode"], "applied");
+            assert_eq!(output["depth_decision"]["record"]["decision"]["depth"], 2);
+            assert_eq!(
+                output["depth_decision"]["record"]["decision"]["workers"],
+                worker_count
+            );
             let receipt = output["fanout_decision"].clone();
             assert_eq!(receipt["task_features"]["independent_groups"], 3);
             assert_eq!(receipt["record"]["input"]["work_units"], 3);
@@ -2572,6 +2616,14 @@ mod task_routing_lowering_tests {
                 planning_gate
             );
             let document = intake_document(&generated);
+            assert_eq!(
+                document["depth_decision"]["mode"],
+                if planning_gate { "shadow" } else { "applied" }
+            );
+            if !planning_gate {
+                assert_eq!(document["depth_decision"]["record"]["decision"]["depth"], 1);
+                assert_eq!(document["depth_decision"]["plan_coordination_depth"], 1);
+            }
             let receipt = &document["fanout_decision"];
             let candidates = receipt["record"]["candidates"].as_array().unwrap();
             let [single, hedge] = candidates.as_slice() else {
@@ -2659,7 +2711,7 @@ mod task_routing_lowering_tests {
     fn applied_goal_spec_depth_survives_in_process_normal_intake() {
         let repo = tempfile::tempdir().unwrap();
         git2::Repository::init(repo.path()).unwrap();
-        for (work_units, depth, coordinators) in [(2, 2, 1), (4, 3, 3)] {
+        for (work_units, depth, coordinators) in [(2, 2, 1), (4, 3, 3), (6, 3, 4)] {
             write_tree_policy(repo.path(), 2, usize::from(depth) + 1);
             let proposal = independent_workstream_proposal(work_units as usize);
             let expected_workers = proposal.assignments.clone();
@@ -2687,7 +2739,7 @@ mod task_routing_lowering_tests {
                 max_child_assignments: 2,
                 depth_ceiling: depth,
             };
-            let expected = decide_depth(
+            let expected = decide_goal_spec_depth(
                 &input,
                 &model,
                 &crate::optimizer::EvaluationFunction::shipped_default(),
@@ -2729,13 +2781,62 @@ mod task_routing_lowering_tests {
                 decision["input_source"],
                 "goal_spec_workstream_capacity_prior"
             );
-            assert_eq!(decision["record"], serde_json::to_value(expected).unwrap());
+            assert_eq!(decision["record"], serde_json::to_value(&expected).unwrap());
             assert_eq!(decision["record"]["decision"]["depth"], depth);
             assert_eq!(decision["record"]["decision"]["coordinators"], coordinators);
+            let budget = crate::optimizer::depth_decision::split_budget(&expected, 4_000_000)
+                .expect("bounded plan budget");
+            assert_eq!(
+                budget
+                    .levels
+                    .iter()
+                    .map(|level| level.auditors)
+                    .sum::<u64>(),
+                coordinators
+            );
+            assert_eq!(
+                budget
+                    .levels
+                    .iter()
+                    .map(|level| level.level_tokens)
+                    .sum::<u64>()
+                    + budget.reserve_tokens,
+                budget.parent_budget_tokens
+            );
             write_tree_policy(repo.path(), 3, 3);
             let reloaded = document.load_normal_intake(repo.path()).unwrap();
             assert_eq!(intake_document(&reloaded)["depth_decision"], decision);
         }
+    }
+
+    #[test]
+    fn frozen_per_coordinator_bound_rejects_oversized_authored_worker_set() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "Delete obsolete behavior",
+            "Keep each workstream independent",
+            None,
+            independent_workstream_proposal(3),
+            Some(repo.path()),
+        )
+        .unwrap();
+        assert_eq!(generated.plan.assignments[0].worker_assignments.len(), 3);
+        let mut document = intake_document(&generated);
+        write_tree_policy(repo.path(), 2, 4);
+        let bounded = crate::selection::routing_policy::load_routing_policy(repo.path()).unwrap();
+        document["resolved_routing_policy"] = json!(bounded);
+        // This authored plan has no task estimate bound to the replacement policy.
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("task_routing_assessment");
+        let error = load_normal_intake_document(document, repo.path()).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("3 authored Workers above its frozen per-coordinator limit of 2"),
+            "{error:#}"
+        );
     }
 
     #[test]
