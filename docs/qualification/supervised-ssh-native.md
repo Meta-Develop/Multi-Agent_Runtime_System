@@ -1,0 +1,99 @@
+# Peer-native supervised SSH Codex execution
+
+This is an opt-in provider path inside the existing supervised SSH lifecycle.
+It does not change the protocol or establish physical two-host qualification.
+The coordinator continues to treat remote output and usage as candidate data.
+
+On the explicitly selected Linux peer, the operator may install
+`ROOT/native-runtime.json` beside the helper's session directories:
+
+```json
+{
+  "version": 1,
+  "host_id": "paired-peer",
+  "runtime": "codex",
+  "account_id": "peer-selected-account",
+  "model": "operator-selected-model",
+  "effort": "high"
+}
+```
+
+`ROOT` must be canonical, current-user-owned and private (`0700`). The file
+must be a single-link regular file, current-user-owned, with no group or other
+permissions (normally `0600`), no symlink components, and at most 16 KiB.
+Unknown fields, unsupported versions/runtimes, mismatched host identity and
+invalid identifiers refuse admission. This file contains no credentials.
+Only this peer-local operator capability enables native execution; plan,
+transport and candidate JSON fields cannot enable it.
+
+The capability applies to new assignments under this root. Without the file,
+new assignments retain the existing strict offline sandbox and private runtime
+home. An invalid file refuses execution. The decision is frozen before launch
+intent in helper-owned `native-launch.json`, before acknowledging a new stage.
+A known configuration/account refusal rolls back that owned partial stage. Removing/changing the operator
+file does not change an already admitted assignment. Use the ordinary typed
+control operation to stop an admitted assignment. A frozen decision is not
+permission to relaunch: the existing write-ahead intent and runner tombstone
+still prohibit duplicate launch after a lost reply or restart.
+
+The peer's CAM authority must already select the configured Codex account.
+The installed authority socket is used when configured; otherwise the peer's
+local CAM registry is consulted. Absence, a different selected account or an
+unavailable authority refuses admission. The helper does not select an account,
+modify authentication, copy coordinator credentials, consult ambient Codex
+authentication as fallback, or try another peer. The selected authority,
+account incarnation and revision remain frozen, and the verified runner
+acquires/revalidates the existing selected-account lease before credential use.
+Normal credential staging, refresh settlement and source revalidation apply.
+
+The supported wire shape is the existing typed `codex exec --json` candidate:
+optional model, reasoning effort, `--disable multi_agent/goals`, the declared
+`input/schema`, `output/result`, and final stdin marker. An explicit model or
+effort must match the operator profile. Other configuration overrides,
+including `model_provider`, are refused. The helper reconstructs the native
+command using the pinned model/effort and hardened native permissions; it does
+not forward arbitrary wire arguments. Codex native delegation is disabled.
+The trusted system Codex executable and Linux native confinement prerequisites
+remain mandatory; a private `ROOT/bin/codex` fixture never gains provider access.
+
+A private, nonserialized capability binds the full transport request, execution
+identity, exact command and input receipts to the frozen helper launch. It does
+not impersonate a coordinator Worker or create coordinator claims, journals,
+process grants, budget grants or selection observations. Command/input mutation
+refuses admission before credential use and is rechecked before target release.
+Ordinary local observation guards are unchanged when this capability is absent.
+Provider access uses the existing `ExternalCodexProfile`, private credential
+home, inner Codex permissions and verified process-tree containment.
+
+Both modes observe the same `cancel.json` control file and pass cancellation
+to their native runner. The native containment owner drains and escalates its
+owned process tree. Uncertain process-tree custody never produces a terminal
+receipt or authorizes collection/cleanup. A quiescent native refusal, timeout
+or error yields a nonzero terminal outcome. Captured events remain bounded;
+truncation is represented as an absent event capture, never reconstructed.
+`native-observation.json` retains the actual peer-native report and accounting
+observations even if later completion fails. It is diagnostic evidence only,
+not trusted shared-account settlement on the coordinator. The ordinary result
+file and bounded event collection remain candidate evidence.
+
+Deterministic tests cover capability/default selection, strict schema/path and
+metadata validation, selected-account refusal, frozen replay, genuine hardened
+command/account admission, command/input/identity mutation, cancellation handoff,
+and output/terminal retention. These tests use synthetic account data and do
+not prove provider execution.
+
+Live qualification remains opt-in and requires existing authorized peer account
+access, the trusted provider runtime, and delegated Linux containment. Record:
+
+1. The selected paired peer, model/effort and account incarnation, with no
+   credentials in reports; demonstrate actual provider work on that peer.
+2. Shipped coordinator selection/dispatch, staged repository transfer, bounded
+   candidate return, durable import, local validation/review, and cleanup on two
+   physical hosts. A loopback, fixture or virtualized transport is insufficient.
+3. Cancellation, nonzero exit, lost replies and restart reconciliation with
+   exactly one launch and no surviving owned processes.
+4. Conservative shared usage settlement through separately trusted account
+   authority. Remote JSON/native observations cannot manufacture that authority.
+
+Keep #717, #1107 and their umbrella qualification open until those live and
+coordinator acceptance gates have independent evidence.

@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "helper_native.rs"]
+mod helper_native;
+
 const EVENTS_OUTPUT: &str = "output/events";
 const RUNNER_EVENTS: &str = "runner-events.json";
 
@@ -341,11 +344,22 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     SessionId::new(stage.key.as_str())?,
                     WorkspaceId::new(stage.key.as_str())?,
                 );
-                atomic(
-                    &dir.join("stage.json"),
-                    &StageState {
-                        request: request.clone(),
-                        receipt: receipt.clone(),
+                let state = StageState {
+                    request: request.clone(),
+                    receipt: receipt.clone(),
+                };
+                atomic(&dir.join("stage.json"), &state)?;
+                // Config/account refusal is still a no-launch effect owned by this reservation.
+                // Freeze before acknowledging staging so partial-stage rollback can remove it.
+                helper_native::prepare(
+                    root,
+                    &dir,
+                    &LaunchTransportRequest {
+                        target: request.target.clone(),
+                        submitted: submitted(&state),
+                        argv: stage.launch_spec.argv().clone(),
+                        stdin: stage.launch_spec.stdin().clone(),
+                        deadline: stage.launch_spec.deadline(),
                     },
                 )?;
                 Ok(Reply::Stage(receipt))
@@ -429,6 +443,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             let intent = dir.join("launch-intent.json");
             if !intent.exists() {
+                helper_native::prepare(root, &dir, &request)?;
                 atomic(&intent, &request)?;
                 let mut command = Command::new(std::env::current_exe()?);
                 command
@@ -500,10 +515,10 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 match status(&dir, &request.identity)? {
                     ExecutionStatus::Exited { code, .. } => break WaitOutcome::Exited { code },
                     ExecutionStatus::Signaled { signal, .. } => {
-                        break WaitOutcome::Signaled { signal }
+                        break WaitOutcome::Signaled { signal };
                     }
                     _ if start.elapsed() >= Duration::from_millis(request.max_wait.get()) => {
-                        break WaitOutcome::RunningAtDeadline
+                        break WaitOutcome::RunningAtDeadline;
                     }
                     _ => thread::sleep(Duration::from_millis(10)),
                 }
@@ -873,6 +888,11 @@ fn runner(dir: &Path) -> Result<()> {
             identity,
         ),
     )?;
+    match helper_native::load(dir, &request) {
+        Ok(Some(native)) => return helper_native::run(&native, dir, &request),
+        Ok(None) => (),
+        Err(error) => return helper_native::refuse_before_provider(dir, &error),
+    }
     let files = dir.join("files");
     let mut args = Vec::new();
     for arg in request.argv.arguments() {
@@ -883,8 +903,8 @@ fn runner(dir: &Path) -> Result<()> {
         });
     }
     use crate::process_runner::{
-        run_process_cancellable, EnvironmentMode, ProcessCancellation, ProcessSpec,
-        SideEffectConfinementProfile, StdinMode, StrictOfflineWorkspaceProfile,
+        run_process_cancellable, EnvironmentMode, ProcessSpec, SideEffectConfinementProfile,
+        StdinMode, StrictOfflineWorkspaceProfile,
     };
     // Operator-installed programs may live in the private root's fixed bin directory.
     // Literal executable names remain distinct from translated manifest paths.
@@ -937,22 +957,9 @@ fn runner(dir: &Path) -> Result<()> {
         profile,
     ))
     .with_private_runtime_home(true);
-    let cancellation = ProcessCancellation::new();
-    let monitor_cancel = cancellation.clone();
-    let cancel_path = dir.join("cancel.json");
-    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let monitor_finished = finished.clone();
-    let monitor = thread::spawn(move || {
-        while !monitor_finished.load(std::sync::atomic::Ordering::SeqCst) {
-            if cancel_path.exists() {
-                monitor_cancel.cancel();
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+    let result = helper_native::cancellable(dir, |cancellation| {
+        run_process_cancellable(spec, cancellation)
     });
-    let result = run_process_cancellable(spec, &cancellation);
-    finished.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = monitor.join();
     let output = match result {
         Ok(output) => output,
         Err(error) => {
@@ -1184,7 +1191,7 @@ mod bound_tests {
                     .context("interrupted discard must return an error")?;
                 assert!(format!("{error:#}").contains("before opening quarantined tree"));
                 assert!(!entry_exists(&files)?);
-                assert_eq!(fs::read_dir(&dir)?.count(), 3, "quarantine must remain");
+                assert_eq!(fs::read_dir(&dir)?.count(), 4, "quarantine must remain");
             }
 
             let Reply::DiscardStage(receipt) = dispatch(&root, Request::DiscardStage(request))?
@@ -1196,8 +1203,8 @@ mod bound_tests {
             assert!(entry_exists(&dir.join("stage.json"))?);
             assert_eq!(
                 fs::read_dir(&dir)?.count(),
-                2,
-                "only stage records may remain"
+                3,
+                "only stage and frozen runtime records may remain"
             );
         }
         Ok(())

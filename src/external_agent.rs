@@ -422,6 +422,9 @@ pub struct ExternalAgentCommand {
     cam_authority_socket_pin: Option<String>,
     /// Explicit initialized Codex selection, including a missing-selection refusal.
     codex_run_account_binding: Option<CodexRunAccountBinding>,
+    /// In-memory peer-operator admission; never restored from wire or reports.
+    #[cfg(target_os = "linux")]
+    peer_native_codex_binding: Option<std::sync::Arc<PeerNativeCodexBinding>>,
     /// Immutable Grok account binding admitted for this run. Launch must not recover
     /// the selected account from process-global observation state.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -681,6 +684,22 @@ enum CodexManagedReadonlyRoute {
     InitialWorkerRequests,
     /// Continuation: same read-only app-server, no dynamic tool and no fresh inbox.
     Continuation,
+}
+
+/// Only the peer helper seals this capability after operator and staged-launch checks.
+/// The exact command is stored without its capability, avoiding a recursive authority chain.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerNativeCodexBinding {
+    session_dir: PathBuf,
+    request: executor::LaunchTransportRequest,
+    execution: executor::ExecutionIdentity,
+    account: FrozenCodexSelectedBinding,
+    command: Box<ExternalAgentCommand>,
+    input_receipts: Vec<(PathBuf, Option<String>)>,
+    prompt_sha256: String,
+    frozen_sha256: String,
+    stage_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4118,6 +4137,8 @@ impl ExternalAgentCommand {
             assignment_messaging_launch: None,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
+            #[cfg(target_os = "linux")]
+            peer_native_codex_binding: None,
             grok_run_account_binding: None,
             codex_native_delegation_disabled: false,
             codex_development_network_enabled: false,
@@ -4190,6 +4211,8 @@ impl ExternalAgentCommand {
             assignment_messaging_launch: None,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
+            #[cfg(target_os = "linux")]
+            peer_native_codex_binding: None,
             grok_run_account_binding: None,
             codex_native_delegation_disabled: false,
             codex_development_network_enabled: false,
@@ -4260,6 +4283,8 @@ impl ExternalAgentCommand {
             assignment_messaging_launch: None,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
+            #[cfg(target_os = "linux")]
+            peer_native_codex_binding: None,
             grok_run_account_binding: None,
             codex_native_delegation_disabled: false,
             codex_development_network_enabled: false,
@@ -5100,6 +5125,29 @@ impl ExternalAgentCommand {
         }
     }
 
+    /// Preserve ordinary local observation guards unless a held peer-operator capability
+    /// authenticates this exact native command and its staged launch.
+    fn codex_account_observation_for_launch(&self) -> Result<Option<CodexRunAccountBinding>> {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.peer_native_codex_binding {
+            binding.validate(self)?;
+            return Ok(Some(CodexRunAccountBinding::Selected(
+                binding.account.clone(),
+            )));
+        }
+        Ok(self.agent_lifecycle.as_ref().and_then(|identity| {
+            crate::account_authority::codex_run_account_binding(&identity.run_id)
+        }))
+    }
+
+    fn validate_peer_native_codex_binding(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.peer_native_codex_binding {
+            binding.validate(self)?;
+        }
+        Ok(())
+    }
+
     pub fn with_model_provider(mut self, model_provider: Option<String>) -> Self {
         self.model_provider = model_provider;
         self
@@ -5841,6 +5889,14 @@ impl ExternalAgentRun {
         evidence: codex_app_server::CommandExecutionEvidence,
     ) {
         self.stdout.run_metadata.codex_command_execution_evidence = Some(evidence);
+    }
+
+    pub(crate) fn retain_ssh_candidate_remote_usage_unknown(&mut self) {
+        self.stdout.run_metadata.ssh_candidate_remote_usage_unknown = true;
+    }
+
+    pub(crate) fn ssh_candidate_remote_usage_unknown(&self) -> bool {
+        self.stdout.run_metadata.ssh_candidate_remote_usage_unknown
     }
 
     pub(crate) fn live_budget_invocation(
@@ -7046,6 +7102,9 @@ impl<'de> Deserialize<'de> for ExternalAgentRun {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ExternalAgentRunMetadata {
+    /// Local recapture cannot settle the preceding SSH invocation's unknown spend.
+    /// Restrictive accounting provenance only; never serialized or acceptance authority.
+    ssh_candidate_remote_usage_unknown: bool,
     /// Live snapshot custody; public launch descriptions never restore this evidence.
     deepseek_launch_patch: Option<deepseek_capture::LaunchPatch>,
     /// Parent-held Vibe launch evidence; never serialized or restored from reports.
@@ -8387,6 +8446,11 @@ fn with_provider_launch_admission<T>(
         .agent_lifecycle
         .as_ref()
         .map(|identity| identity.run_id.as_str())
+        .or_else(|| {
+            spec.peer_native_codex_binding
+                .as_ref()
+                .map(|binding| binding.request.submitted.assignment().run_id().as_str())
+        })
         .unwrap_or(&operation_id);
     construct(crate::account_authority::selected_launch::LaunchAdmission {
         run_id,
@@ -8782,6 +8846,15 @@ fn run_external_agent_runtime_inner(
     mut review_runtime: Option<ExternalPreActionReviewRuntime<'_>>,
 ) -> ExternalAgentRun {
     let started = Instant::now();
+    if let Err(error) = spec.validate_peer_native_codex_binding() {
+        return failed_external_run(
+            spec,
+            started,
+            command_display(&spec.program, &[]),
+            false,
+            format!("peer native Codex admission changed: {error:#}"),
+        );
+    }
     let reservation_check = if spec.uses_live_claude_managed_worker_budget() {
         spec.verified_claude_managed_reservation()
     } else {
@@ -9581,6 +9654,18 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     };
+    #[cfg(target_os = "linux")]
+    if spec
+        .peer_native_codex_binding
+        .as_ref()
+        .is_some_and(|binding| sha256_hex(&prompt) != binding.prompt_sha256)
+    {
+        record_external_error(
+            &mut report,
+            "peer native prompt differs from its sealed input".into(),
+        );
+        return report;
+    }
     if runtime == ExternalExecutionRuntime::Verified
         && spec.codex_run_account_binding.is_some()
         && program_trust != ExternalProgramTrust::TrustedSystemCodex
@@ -11197,6 +11282,15 @@ fn run_external_agent_runtime_inner(
     if let Err(error) = spec.verified_live_token_grant() {
         report.duration_ms = duration_millis(started.elapsed());
         record_external_error(&mut report, error);
+        return report;
+    }
+
+    if let Err(error) = spec.validate_peer_native_codex_binding() {
+        report.duration_ms = duration_millis(started.elapsed());
+        record_external_error(
+            &mut report,
+            format!("peer native Codex admission changed before release: {error:#}"),
+        );
         return report;
     }
 

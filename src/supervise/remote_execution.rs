@@ -221,6 +221,34 @@ pub trait SupervisedSshCoordinator: Send + Sync {
         result: &CollectedResult,
     ) -> Result<ExternalAgentRun>;
 
+    /// A coordinator that starts a new native invocation must journal its intent
+    /// and refuse replay. Serialized reports cannot restore that invocation's
+    /// in-memory evidence or prove that an interrupted invocation never started.
+    fn recapture_starts_native_invocation(&self) -> bool {
+        false
+    }
+
+    /// Refuse missing capabilities or malformed candidate data before recording
+    /// an irreversible native-launch intent.
+    fn validate_recapture(
+        &self,
+        _command: &ExternalAgentCommand,
+        _result: &CollectedResult,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn recapture_cancellable(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        _manifest: &InputManifest,
+        _cancellation: &ProcessCancellation,
+        _remaining: Duration,
+    ) -> Result<ExternalAgentRun> {
+        self.recapture(command, result)
+    }
+
     /// Candidate-only routes may release a terminal remote workspace after
     /// durable collection and completed import or an explicit import refusal.
     /// Native recapture may still refuse acceptance. This never authorizes
@@ -870,6 +898,8 @@ struct SshJournalReplay {
     cleanup_key_verified: bool,
     imported: bool,
     rejected: bool,
+    terminal_outcome: Option<crate::external_agent::executor::ExecutionStatus>,
+    recapture_started: bool,
     recaptured: bool,
     cleanup_ready: bool,
     before_cleanup: bool,
@@ -883,6 +913,11 @@ struct SshJournalReplay {
 
 impl SshJournalReplay {
     fn launch_custody(&self, intent: &Intent) -> LaunchCustody {
+        if self.recapture_started {
+            // Remote removal says nothing about an interrupted local native
+            // invocation. Preserve its reports, budget and worktree custody.
+            return LaunchCustody::Submitted;
+        }
         if self.cleaned {
             return if self.cleanup_key_verified {
                 LaunchCustody::Cleaned
@@ -977,6 +1012,23 @@ fn replay_ssh_history<'a>(
         }
         let mut progress_is_prelaunch_cancellation = false;
         let checkpoint = match phase {
+            "terminal_outcome" => {
+                let observation = TerminalObservation::deserialize(payload)?;
+                observation
+                    .checkpoint
+                    .validate_terminal_status(&target.host_id, &observation.status)?;
+                if replay.collection.is_some()
+                    || collecting
+                    || replay
+                        .terminal_outcome
+                        .as_ref()
+                        .is_some_and(|old| old != &observation.status)
+                {
+                    bail!("SSH terminal observation conflicts with committed execution");
+                }
+                replay.terminal_outcome = Some(observation.status);
+                Some(observation.checkpoint)
+            }
             "before_effect" | "receipt" | "not_started" => {
                 let progress = Progress::deserialize(payload)?;
                 let confirms_stage_discard = progress
@@ -1132,6 +1184,8 @@ fn replay_ssh_history<'a>(
             "before_import"
             | "candidate_imported"
             | "candidate_rejected"
+            | "candidate_cancelled"
+            | "before_native_recapture"
             | "candidate_recaptured"
             | "candidate_held"
             | "before_cleanup"
@@ -1189,6 +1243,12 @@ fn replay_ssh_history<'a>(
                     _ if !replay.imported && !replay.rejected => {
                         bail!("SSH history recapture precedes import");
                     }
+                    "before_native_recapture" => {
+                        if !replay.imported || replay.recapture_started || replay.recaptured {
+                            bail!("SSH native recapture intent is repeated or lacks an import");
+                        }
+                        replay.recapture_started = true;
+                    }
                     "candidate_recaptured" => {
                         if !replay.imported {
                             bail!("native recapture cannot follow a rejected import");
@@ -1197,6 +1257,10 @@ fn replay_ssh_history<'a>(
                         replay.cleanup_ready = true;
                     }
                     "candidate_held" => replay.cleanup_ready = true,
+                    "candidate_cancelled" => {
+                        replay.cancelled = true;
+                        replay.cleanup_ready = true;
+                    }
                     _ if !replay.cleanup_ready => bail!("SSH history cleanup precedes recapture"),
                     "before_cleanup" => replay.before_cleanup = true,
                     _ if !replay.before_cleanup => {
@@ -1452,6 +1516,44 @@ struct Progress {
     checkpoint: SupervisedCheckpoint,
     receipt: String,
     cancelled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalObservation {
+    checkpoint: SupervisedCheckpoint,
+    status: crate::external_agent::executor::ExecutionStatus,
+}
+
+fn terminal_event_status(
+    event: &SupervisedEvent,
+    query: Option<crate::external_agent::executor::ExecutionQuery>,
+) -> Option<crate::external_agent::executor::ExecutionStatus> {
+    use crate::external_agent::executor::{ExecutionQuery, ExecutionStatus, WaitOutcome};
+    if let SupervisedEvent::Reconciled(
+        status @ (ExecutionStatus::Exited { .. } | ExecutionStatus::Signaled { .. }),
+    ) = event
+    {
+        return Some(status.clone());
+    }
+    let outcome = match event {
+        SupervisedEvent::Waited(outcome) => outcome,
+        _ => return None,
+    };
+    let ExecutionQuery::Known(identity) = query? else {
+        return None;
+    };
+    match outcome {
+        WaitOutcome::Exited { code } => Some(ExecutionStatus::Exited {
+            identity,
+            code: *code,
+        }),
+        WaitOutcome::Signaled { signal } => Some(ExecutionStatus::Signaled {
+            identity,
+            signal: *signal,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1741,6 +1843,8 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             cleanup_key_verified: _,
             imported,
             rejected,
+            mut terminal_outcome,
+            recapture_started,
             recaptured,
             cleanup_ready,
             before_cleanup: _,
@@ -1787,7 +1891,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             if cleanup_receipt_key != Some(CleanupRequest::key_for(identity)) {
                 bail!("SSH cleanup receipt key differs from the restored execution");
             }
-            custody.set(LaunchCustody::Cleaned);
+            if !recapture_started {
+                custody.set(LaunchCustody::Cleaned);
+            }
         }
         let mut last_cancelled = cancellation.is_cancelled();
         if used_legacy_recovery && !checkpoint.may_have_launched() {
@@ -2015,6 +2121,25 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 break result;
             }
             let after = attempt.checkpoint();
+            if let Some(status) = terminal_event_status(&event, attempt.execution_query())
+                .filter(|_| self.coordinator.recapture_starts_native_invocation())
+            {
+                if terminal_outcome.as_ref().is_some_and(|old| old != &status) {
+                    bail!("SSH terminal outcome changed during reconciliation");
+                }
+                if terminal_outcome.is_none() {
+                    append_remote(
+                        &mut journal,
+                        "terminal_outcome",
+                        None,
+                        &TerminalObservation {
+                            checkpoint: after.clone(),
+                            status: status.clone(),
+                        },
+                    )?;
+                    terminal_outcome = Some(status);
+                }
+            }
             let receipt = if matches!(event, SupervisedEvent::CancelledBeforeLaunch) {
                 prelaunch_refusal.as_ref().map_or_else(
                     || format!("{event:?}"),
@@ -2248,8 +2373,51 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             }
             append_remote(&mut journal, "candidate_imported", None, &barrier)?;
         }
-        // Always recapture after restart; serialized run flags are not authority.
-        let mut run = match self.coordinator.recapture(command, &result) {
+        // Native invocation evidence cannot be restored from serialized flags.
+        // Reentry may finish remote cleanup, but must never spend another local
+        // invocation or overwrite its reports after a lost recapture reply.
+        let one_shot_recapture = self.coordinator.recapture_starts_native_invocation();
+        if one_shot_recapture && deadline_expired() {
+            cancellation.cancel();
+        }
+        if one_shot_recapture && cancellation.is_cancelled() && !cancelled {
+            // Collection/import may complete concurrently with cancellation.
+            // Persist that observation before returning or a fresh token on
+            // restart could incorrectly turn it into a new local invocation.
+            append_remote(&mut journal, "candidate_cancelled", None, &barrier)?;
+        }
+        let native_intent_written = std::cell::Cell::new(false);
+        let replayed_native_recapture = one_shot_recapture && (recapture_started || recaptured);
+        let recapture = if replayed_native_recapture {
+            custody.set(LaunchCustody::Submitted);
+            Err(anyhow!("SSH native recapture was already submitted; reconcile local invocation and usage with the supervisor; native acceptance refused"))
+        } else if one_shot_recapture && (cancellation.is_cancelled() || deadline_expired()) {
+            Err(anyhow!("SSH candidate recapture cancelled or assignment deadline exhausted; native acceptance refused"))
+        } else if one_shot_recapture
+            && !matches!(
+                &terminal_outcome,
+                Some(crate::external_agent::executor::ExecutionStatus::Exited { identity, code: 0 }) if identity == result.identity()
+            )
+        {
+            Err(anyhow!("SSH candidate lacks an identity-bound successful remote terminal outcome; native acceptance refused"))
+        } else {
+            self.coordinator
+                .validate_recapture(command, &result)
+                .and_then(|()| {
+                    if one_shot_recapture {
+                        append_remote(&mut journal, "before_native_recapture", None, &barrier)?;
+                        native_intent_written.set(true);
+                    }
+                    self.coordinator.recapture_cancellable(
+                        command,
+                        &result,
+                        &frozen_manifest,
+                        cancellation,
+                        deadline.saturating_duration_since(now()),
+                    )
+                })
+        };
+        let mut run = match recapture {
             Ok(run) => run,
             Err(refusal) if self.coordinator.cleanup_after_candidate_import() => {
                 // Import is durable and collection proves terminal custody. Keep
@@ -2262,17 +2430,31 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                         attempt.cleanup_collected()
                     })?;
                 }
-                custody.set(LaunchCustody::Cleaned);
+                if !one_shot_recapture
+                    || (!replayed_native_recapture && !native_intent_written.get())
+                {
+                    custody.set(LaunchCustody::Cleaned);
+                }
                 return Err(refusal.context("SSH candidate imported in isolated local review worktree; remote workspace removed; native acceptance refused"));
             }
             Err(error) => return Err(error),
         };
+        if one_shot_recapture {
+            // Keep actual local evidence, including prelaunch refusals, without
+            // treating it as complete accounting for the preceding peer launch.
+            run.retain_ssh_candidate_remote_usage_unknown();
+        }
         let completion = (|| -> Result<()> {
             if run.cwd != command.cwd {
                 bail!("SSH local recapture returned a different worktree");
             }
             if !recaptured {
-                append_remote(&mut journal, "candidate_recaptured", None, &barrier)?;
+                let phase = if one_shot_recapture && !run.publishable {
+                    "candidate_held"
+                } else {
+                    "candidate_recaptured"
+                };
+                append_remote(&mut journal, phase, None, &barrier)?;
             }
             if !cleaned {
                 append_remote(&mut journal, "before_cleanup", None, &barrier)?;

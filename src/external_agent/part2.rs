@@ -8094,9 +8094,7 @@ impl ValidatedCodexAuth {
     ) -> Result<Option<Self>> {
         #[cfg(not(target_os = "linux"))]
         let _ = deadline;
-        let observed = spec.agent_lifecycle.as_ref().and_then(|identity| {
-            crate::account_authority::codex_run_account_binding(&identity.run_id)
-        });
+        let observed = spec.codex_account_observation_for_launch()?;
         if observed != spec.codex_run_account_binding {
             return Err(CodexAuthValidationFailureCause::ManagedSelectionNotCarried.into());
         }

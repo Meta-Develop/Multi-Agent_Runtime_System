@@ -1,0 +1,397 @@
+use super::*;
+use crate::external_agent::codex_app_server::{CommandExecutionEvidence, TurnTerminalStatus};
+use crate::external_agent::{
+    CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage, CodexPermissionEvidence,
+};
+use crate::process_runner::{CapturedBytes, ContainmentBackend, SideEffectConfinementProfileKind};
+use crate::supervise_budget::{BudgetAccountIdentity, BudgetDispatchInvocation, RunBudgetLimits};
+
+fn command(root: &Path) -> ExternalAgentCommand {
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        root,
+        root.join("prompt"),
+        root.join("log"),
+        root.join("report"),
+        Duration::from_secs(1),
+    );
+    command.model = Some("local-model".into());
+    command.reasoning_effort = Some("medium".into());
+    command
+}
+
+fn ledger() -> RunBudgetLedger {
+    RunBudgetLedger::new(RunBudgetLimits {
+        hard_tokens: Some(1_000),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn reserve(ledger: &RunBudgetLedger) -> DispatchBudgetReservation<'_> {
+    let reservation = ledger
+        .reserve(BudgetReservationRequest {
+            role: AgentRole::Worker,
+            tokens: 40,
+            cost_usd: Some(0.4),
+        })
+        .unwrap()
+        .reservation()
+        .unwrap()
+        .clone();
+    let mut held = DispatchBudgetReservation {
+        ledger,
+        reservation,
+        pricing: None,
+        pricing_model: None,
+        state: DispatchBudgetReservationState::Reserved(SupervisorRuntime::Codex),
+    };
+    held.mark_invoked().unwrap();
+    held
+}
+
+fn native_run(command: &ExternalAgentCommand, tokens: usize) -> ExternalAgentRun {
+    let mut run = deterministic_fake_run(command, b"local report".to_vec());
+    // Explicit held native evidence, independent of public/writable JSONL.
+    run.stdout = crate::external_agent::CapturedOutput::from_captured_bytes_for_test(
+        &CapturedBytes::from_bytes_for_test(
+            format!(
+                "{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":{tokens},\"output_tokens\":0}}}}\n"
+            )
+            .into_bytes(),
+        ),
+    );
+    run.stdout.target_launch_attempted = true;
+    run.process_tree = Some(ProcessTreeEvidence::VerifiedEmpty(
+        ContainmentBackend::SystemdUserService,
+    ));
+    run.side_effects = Some(SideEffectConfinementEvidence::Verified(
+        SideEffectConfinementProfileKind::ExternalCodex,
+    ));
+    run.program_trust = ExternalProgramTrust::TrustedSystemCodex;
+    run.codex_permissions = Some(CodexPermissionEvidence {
+        codex_version: "0.144.4".into(),
+        minimum_version: "0.138.0".into(),
+        permission_profile: "mars_external_codex".into(),
+        workspace_access: command.workspace_access,
+        network_enabled: false,
+        argv_digest: "fixture".into(),
+        executable_identity: "fixture".into(),
+    });
+    run.publishable = true;
+    run.codex_parent_evidence = Some(CodexParentEvidence {
+        codex_version: Some("0.144.4".into()),
+        thread_id: Some("local-thread".into()),
+        requested_model: command.model.clone(),
+        requested_effort: command.reasoning_effort.clone(),
+        rollout_model: CodexParentResolvedField::Unknown,
+        rollout_effort: CodexParentResolvedField::Unknown,
+        observed_model: CodexParentResolvedField::Unknown,
+        observed_effort: CodexParentResolvedField::Unknown,
+        server_rerouted_model: None,
+        model_mismatch: false,
+        turn_usage: CodexParentTurnUsage::Known {
+            input_tokens: tokens as u64,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            reasoning_output_tokens: 0,
+        },
+        resolution_status: "complete".into(),
+    });
+    run.set_codex_command_execution_evidence_for_test(CommandExecutionEvidence {
+        thread_id: "local-thread".into(),
+        turn_id: "local-turn".into(),
+        turn_status: TurnTerminalStatus::Completed,
+        observations: Vec::new(),
+    });
+    run.retain_app_server_parent_evidence_for_test();
+    run
+}
+
+fn assert_uncertain(ledger: &RunBudgetLedger, tokens: usize) {
+    let report = ledger.report().unwrap();
+    assert_eq!(report.consumed.tokens, tokens);
+    assert_eq!(report.reserved.tokens, 0);
+    assert!(!report.usage_complete);
+    assert!(!report.cost_complete);
+    assert_eq!(report.consumed.cost_usd, None);
+    assert!(!report.new_dispatch_allowed);
+    assert!(ledger.dispatch_stopped());
+    assert!(matches!(
+        ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 1,
+                cost_usd: Some(0.0),
+            })
+            .unwrap(),
+        BudgetAdmission::Refused { .. }
+    ));
+}
+
+#[test]
+fn reliable_local_recapture_adds_to_peer_floor_and_stops_sibling_and_new_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let command = command(root.path());
+    let ledger = ledger();
+    let mut held = reserve(&ledger);
+    let mut sibling = reserve(&ledger);
+    let sibling_grant = ledger
+        .live_token_grant(sibling.reservation.id)
+        .unwrap()
+        .unwrap();
+    let mut run = native_run(&command, 24);
+    assert!(external_process_completed(&run, SupervisorRuntime::Codex));
+    assert!(run.authenticated_codex_usage_complete());
+    let before = run.clone();
+    run.retain_ssh_candidate_remote_usage_unknown();
+    assert_eq!(run.stdout_bytes(), before.stdout_bytes());
+    assert_eq!(run.output_last_message(), before.output_last_message());
+    assert_eq!(
+        run.authenticated_codex_evidence(),
+        before.authenticated_codex_evidence()
+    );
+    assert!(external_process_completed(&run, SupervisorRuntime::Codex));
+    let settled = held.settle_bound_runtime(&run, &command).unwrap();
+    assert_eq!(settled.observed_usage.unwrap().total_tokens, 24);
+    assert_eq!(settled.reliability, DispatchUsageReliability::Estimated);
+    assert!(settled.role_sample(AgentRole::Worker, None).is_none());
+    assert!(settled.is_degraded());
+    assert_eq!(settled.cost_usd, None);
+    assert!(held.settle_bound_runtime(&run, &command).is_err());
+    assert!(sibling_grant.stopped());
+    sibling.settle_not_started().unwrap();
+    assert_uncertain(&ledger, 64);
+    let report = ledger.report().unwrap();
+    assert_eq!(report.charges[0].tokens, 64);
+    assert!(!report.charges[0].usage_complete);
+    assert_eq!(
+        report.charges[0].pricing.basis,
+        ChargePricingBasis::ConservativeReservation
+    );
+}
+
+#[test]
+fn local_only_native_settlement_remains_exact_and_allows_more_work() {
+    let root = tempfile::tempdir().unwrap();
+    let command = command(root.path());
+    let run = native_run(&command, 24);
+    assert!(!run.ssh_candidate_remote_usage_unknown());
+    let ledger = ledger();
+    let mut held = reserve(&ledger);
+    let settled = held.settle_bound_runtime(&run, &command).unwrap();
+    assert_eq!(settled.reliability, DispatchUsageReliability::Reliable);
+    assert_eq!(
+        settled
+            .role_sample(AgentRole::Worker, None)
+            .unwrap()
+            .usage
+            .total_tokens,
+        24
+    );
+    let report = ledger.report().unwrap();
+    assert_eq!(report.consumed.tokens, 24);
+    assert!(report.usage_complete && report.new_dispatch_allowed);
+    drop(reserve(&ledger));
+}
+
+#[test]
+fn local_prelaunch_refusal_after_peer_launch_never_refunds_peer_uncertainty() {
+    let root = tempfile::tempdir().unwrap();
+    let command = command(root.path());
+    let mut run = deterministic_fake_run(&command, Vec::new());
+    run.stdout.target_launch_attempted = false;
+    run.error = Some("local launch cancelled before provider release".into());
+    assert!(!external_dispatch_may_have_started(
+        &run,
+        SupervisorRuntime::Codex
+    ));
+    run.retain_ssh_candidate_remote_usage_unknown();
+    assert!(run.authenticated_codex_evidence().is_none());
+    assert!(!external_process_completed(&run, SupervisorRuntime::Codex));
+    let ledger = ledger();
+    let mut held = reserve(&ledger);
+    let settled = held.settle_bound_runtime(&run, &command).unwrap();
+    assert_eq!(settled.reliability, DispatchUsageReliability::Missing);
+    assert!(settled.observed_usage.is_none() && settled.is_degraded());
+    assert_uncertain(&ledger, 40);
+}
+
+#[test]
+fn completion_error_keeps_actual_local_counters_and_combined_charge() {
+    let root = tempfile::tempdir().unwrap();
+    let command = command(root.path());
+    let mut run = native_run(&command, 73);
+    run.retain_ssh_candidate_remote_usage_unknown();
+    run.publishable = false;
+    run.error = Some("SSH completion requires reconciliation: cleanup receipt lost".into());
+    let ledger = ledger();
+    let mut held = reserve(&ledger);
+    let settled = held.settle_bound_runtime(&run, &command).unwrap();
+    assert_eq!(settled.observed_usage.unwrap().total_tokens, 73);
+    assert_eq!(run.authenticated_codex_usage().unwrap().total_tokens, 73);
+    assert!(!external_process_completed(&run, SupervisorRuntime::Codex));
+    assert_uncertain(&ledger, 113);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_recapture_settlement_cannot_release_the_shared_peer_account_hold() {
+    let (root, store, mut route) = account_quota::tests::fixture(10);
+    route.runtime = "codex".into();
+    let _binding = account_quota::bind_shared_account_routes(vec![route]).unwrap();
+    let command = command(root.path());
+    let ledger = ledger();
+    let mut metadata = AssignmentMetadata::new();
+    metadata.executors.insert(
+        ("assignment".into(), None),
+        serde_json::from_value(json!({
+            "kind": "ssh",
+            "target": {"host_id": "test-host", "endpoint": "test.invalid", "user": "runner",
+                       "port": 22, "helper": "/opt/test/helper", "root": "/srv/test/workspaces"}
+        }))
+        .unwrap(),
+    );
+    let mut held = account_quota::tests::prepare_ssh_budget(&ledger, &command, &metadata, None);
+    held.claim_before_ssh_launch([7; 32], Some("codex"))
+        .unwrap();
+    let peer_tokens = held.reservation.tokens;
+    let mut run = native_run(&command, 24);
+    run.retain_ssh_candidate_remote_usage_unknown();
+    held.settle_bound_runtime(&run, &command).unwrap();
+    drop(held);
+    assert_uncertain(&ledger, peer_tokens + 24);
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(crate::peer_quota::PeerQuotaError::QuotaExhausted),
+    );
+}
+
+#[test]
+fn recapture_cost_floor_adds_reserved_and_local_cost_but_never_reports_measured_total() {
+    for (remote, local, expected) in [
+        (Some(0.4), Some(0.25), Some(0.65)),
+        (Some(0.4), None, Some(0.4)),
+        (None, Some(0.25), Some(0.25)),
+        (None, None, None),
+    ] {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(1_000),
+            hard_cost_usd: remote.map(|_| 0.6),
+            ..Default::default()
+        })
+        .unwrap();
+        let reservation = ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 40,
+                cost_usd: remote,
+            })
+            .unwrap()
+            .reservation()
+            .unwrap()
+            .clone();
+        let mut held = DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation,
+            pricing: None,
+            pricing_model: None,
+            state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::Codex),
+        };
+        // Exercise the cost combination independently of selected-account pricing.
+        let measurement = held
+            .ssh_recapture_measurement(
+                Some(Usage {
+                    input_tokens: 24,
+                    output_tokens: 0,
+                    total_tokens: 24,
+                }),
+                local,
+            )
+            .unwrap();
+        assert_eq!(
+            measurement,
+            UsageMeasurement::Estimated {
+                tokens: 64,
+                cost_usd: expected
+            }
+        );
+        ledger
+            .reconcile_for_runtime_if_configured(held.reservation.id, measurement, Some("codex"))
+            .unwrap();
+        held.state = DispatchBudgetReservationState::Settled;
+        assert_uncertain(&ledger, 64);
+        if remote.is_some() && local.is_some() {
+            let report = ledger.report().unwrap();
+            assert!(report
+                .reasons
+                .contains(&crate::supervise_budget::BudgetReason::HardCostCeilingReached));
+        }
+    }
+}
+
+#[test]
+fn recapture_arithmetic_overflow_fails_closed_without_wrapping_or_releasing_peer() {
+    let root = tempfile::tempdir().unwrap();
+    let command = command(root.path());
+    let mut run = native_run(&command, usize::MAX);
+    run.retain_ssh_candidate_remote_usage_unknown();
+    let ledger = ledger();
+    let mut held = reserve(&ledger);
+    assert!(held.settle_bound_runtime(&run, &command).is_err());
+    assert_eq!(held.state, DispatchBudgetReservationState::Settled);
+    assert_eq!(
+        run.authenticated_codex_usage().unwrap().total_tokens,
+        usize::MAX
+    );
+    assert_uncertain(&ledger, 40);
+    held.reservation.cost_usd = Some(f64::MAX);
+    assert!(held
+        .ssh_recapture_measurement(None, Some(f64::MAX))
+        .is_err());
+    assert!(held
+        .ssh_recapture_measurement(None, Some(f64::INFINITY))
+        .is_err());
+    assert!(held.ssh_recapture_measurement(None, Some(-0.1)).is_err());
+}
+
+#[test]
+fn serialized_recapture_cannot_restore_private_provenance_or_upgrade_bound_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let command = command(root.path());
+    let mut run = native_run(&command, 24);
+    run.retain_ssh_candidate_remote_usage_unknown();
+    assert!(run.clone().ssh_candidate_remote_usage_unknown());
+    let mut wire = serde_json::to_value(&run).unwrap();
+    assert!(wire.get("ssh_candidate_remote_usage_unknown").is_none());
+    // Public JSON cannot mint either accounting restriction or native custody.
+    wire["ssh_candidate_remote_usage_unknown"] = json!(true);
+    wire["stdout"]["run_metadata"] = json!({"ssh_candidate_remote_usage_unknown": true});
+    let restored: ExternalAgentRun = serde_json::from_value(wire).unwrap();
+    assert!(!restored.ssh_candidate_remote_usage_unknown());
+    assert!(restored.authenticated_codex_evidence().is_none());
+    assert!(restored.live_budget_invocation().is_none());
+    let ledger = ledger();
+    let mut held = reserve(&ledger);
+    let grant = ledger
+        .live_token_grant(held.reservation.id)
+        .unwrap()
+        .unwrap();
+    ledger
+        .bind_dispatch(
+            held.reservation.id,
+            BudgetDispatchInvocation {
+                run_id: "recapture-run".into(),
+                assignment_id: "worker".into(),
+                parent_id: None,
+                attempt: 1,
+                runtime: "codex".into(),
+                account: BudgetAccountIdentity::LocalAuth,
+                command_sha256: "held-command".into(),
+            },
+            &grant,
+        )
+        .unwrap();
+    assert!(held.settle_bound_runtime(&restored, &command).is_err());
+    assert_uncertain(&ledger, 40);
+}

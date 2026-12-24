@@ -166,6 +166,10 @@ enum DispatchBudgetReservationState {
 #[path = "gemini_usage_tests.rs"]
 mod gemini_usage_tests;
 
+#[cfg(test)]
+#[path = "ssh_recapture_accounting_tests.rs"]
+mod ssh_recapture_accounting_tests;
+
 struct DispatchBudgetReservation<'a> {
     ledger: &'a RunBudgetLedger,
     reservation: BudgetReservation,
@@ -373,6 +377,34 @@ impl DispatchBudgetReservation<'_> {
         Ok(())
     }
 
+    fn ssh_recapture_measurement(
+        &self,
+        usage: Option<Usage>,
+        local_cost_usd: Option<f64>,
+    ) -> Result<UsageMeasurement> {
+        if local_cost_usd.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
+            bail!("SSH local usage cost must be finite and non-negative");
+        }
+        let tokens = self
+            .reservation
+            .tokens
+            .checked_add(usage.map_or(0, |usage| usage.total_tokens))
+            .context("SSH peer reservation plus local usage overflows token accounting")?;
+        let cost_usd = match (self.reservation.cost_usd, local_cost_usd) {
+            (None, None) => None,
+            (remote, local) => {
+                let combined = remote.unwrap_or(0.0) + local.unwrap_or(0.0);
+                if !combined.is_finite() || combined < 0.0 {
+                    bail!("SSH peer reservation plus local usage overflows cost accounting");
+                }
+                Some(combined)
+            }
+        };
+        // Estimated normally charges max(observed, reserved). Supply the sum
+        // explicitly: the peer reservation and the local observation are disjoint.
+        Ok(UsageMeasurement::Estimated { tokens, cost_usd })
+    }
+
     fn settle_bound_runtime(
         &mut self,
         run: &ExternalAgentRun,
@@ -381,7 +413,8 @@ impl DispatchBudgetReservation<'_> {
         let DispatchBudgetReservationState::Invoked(launch_runtime) = self.state else {
             bail!("budget reservation was settled before its dispatch was invoked")
         };
-        if launch_runtime == SupervisorRuntime::GeminiCli {
+        let remote_usage_unknown = run.ssh_candidate_remote_usage_unknown();
+        if launch_runtime == SupervisorRuntime::GeminiCli && !remote_usage_unknown {
             // Complete allocation comes only from the private bridge. Failed or
             // partial attempts retain their lower bound without becoming zero.
             let held = run.gemini_bridge_evidence();
@@ -501,9 +534,9 @@ impl DispatchBudgetReservation<'_> {
                     .and_then(|view| view.price_for(launch_runtime, model))
             }),
         };
-        let cost_usd = usage
-            .and_then(|usage| pricing.map(|pricing| pricing.cost_usd(usage)))
-            .filter(|cost| cost.is_finite());
+        let observed_cost_usd =
+            usage.and_then(|usage| pricing.map(|pricing| pricing.cost_usd(usage)));
+        let cost_usd = observed_cost_usd.filter(|cost| cost.is_finite());
         // Identity acceptance is deliberately separate from complete token accounting.
         // This does not relax external_process_completed or any publication gate.
         let token_process_completed = match launch_runtime {
@@ -571,36 +604,63 @@ impl DispatchBudgetReservation<'_> {
             && !run.timed_out
             && run.exit_code == Some(2)
             && !run.stdout.raw_capture_truncated();
-        let settlement = if external_dispatch_may_have_started(run, launch_runtime) {
-            let (measurement, reliability) = match usage {
-                Some(usage) if capacity_rejection_verified && token_process_completed => (
-                    UsageMeasurement::ProviderCapacityRejected {
-                        reported_tokens: Some(usage.total_tokens),
+        let settlement = if remote_usage_unknown
+            || external_dispatch_may_have_started(run, launch_runtime)
+        {
+            let (measurement, reliability) = if remote_usage_unknown {
+                let measurement = match self.ssh_recapture_measurement(usage, observed_cost_usd) {
+                    Ok(measurement) => measurement,
+                    Err(error) => {
+                        // Arithmetic failure must still latch remote uncertainty
+                        // now, rather than waiting for reservation destruction.
+                        self.ledger.reconcile_for_runtime_if_configured(
+                            self.reservation.id,
+                            self.ssh_recapture_measurement(None, None)?,
+                            Some(runtime_name(launch_runtime)),
+                        )?;
+                        self.state = DispatchBudgetReservationState::Settled;
+                        return Err(error);
+                    }
+                };
+                (
+                    measurement,
+                    if usage.is_some() {
+                        DispatchUsageReliability::Estimated
+                    } else {
+                        DispatchUsageReliability::Missing
                     },
-                    DispatchUsageReliability::Reliable,
-                ),
-                Some(usage)
-                    if token_process_completed
-                        && usage_reliability_verified
-                        && !run.stdout.raw_capture_truncated()
-                        && codex_protocol_usage_verified =>
-                {
-                    (
-                        UsageMeasurement::Reliable {
+                )
+            } else {
+                match usage {
+                    Some(usage) if capacity_rejection_verified && token_process_completed => (
+                        UsageMeasurement::ProviderCapacityRejected {
+                            reported_tokens: Some(usage.total_tokens),
+                        },
+                        DispatchUsageReliability::Reliable,
+                    ),
+                    Some(usage)
+                        if token_process_completed
+                            && usage_reliability_verified
+                            && !run.stdout.raw_capture_truncated()
+                            && codex_protocol_usage_verified =>
+                    {
+                        (
+                            UsageMeasurement::Reliable {
+                                tokens: usage.total_tokens,
+                                cost_usd,
+                            },
+                            DispatchUsageReliability::Reliable,
+                        )
+                    }
+                    Some(usage) => (
+                        UsageMeasurement::Estimated {
                             tokens: usage.total_tokens,
                             cost_usd,
                         },
-                        DispatchUsageReliability::Reliable,
-                    )
+                        DispatchUsageReliability::Estimated,
+                    ),
+                    None => (UsageMeasurement::Missing, DispatchUsageReliability::Missing),
                 }
-                Some(usage) => (
-                    UsageMeasurement::Estimated {
-                        tokens: usage.total_tokens,
-                        cost_usd,
-                    },
-                    DispatchUsageReliability::Estimated,
-                ),
-                None => (UsageMeasurement::Missing, DispatchUsageReliability::Missing),
             };
             self.ledger
                 .reconcile_priced_dispatch(
