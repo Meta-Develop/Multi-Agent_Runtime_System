@@ -464,13 +464,7 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
         execution_support("claude-code"),
         VmCamExecutionSupport::HostBrokerRequired
     );
-    for provider in [
-        "codex-cli",
-        "gemini-cli",
-        "grok-cli",
-        "cursor",
-        "github-copilot",
-    ] {
+    for provider in ["codex-cli", "gemini-cli", "grok-cli", "cursor"] {
         assert_eq!(
             execution_support(provider),
             VmCamExecutionSupport::GuestLoginRequired
@@ -478,6 +472,10 @@ fn runtime_support_is_closed_and_does_not_claim_oauth_execution() {
     }
     assert_eq!(
         execution_support("future-runtime"),
+        VmCamExecutionSupport::UnsupportedProvider
+    );
+    assert_eq!(
+        execution_support("github-copilot"),
         VmCamExecutionSupport::UnsupportedProvider
     );
 }

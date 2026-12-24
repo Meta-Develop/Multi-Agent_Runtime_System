@@ -121,6 +121,7 @@ describe('selected account observation', () => {
 
   it.each([
     ['claude-code', 'host broker integration required'],
+    ['github-copilot', 'unsupported for this provider'],
     ['future-runtime', 'unsupported for this provider'],
   ])(
     'shows the actual VM execution requirement for %s without probing',

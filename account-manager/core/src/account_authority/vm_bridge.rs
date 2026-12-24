@@ -173,7 +173,7 @@ pub enum VmCamExecutionSupport {
 pub fn execution_support(provider_id: &str) -> VmCamExecutionSupport {
     match provider_id {
         "claude-code" => VmCamExecutionSupport::HostBrokerRequired,
-        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" | "github-copilot" => {
+        "codex-cli" | "gemini-cli" | "grok-cli" | "cursor" => {
             VmCamExecutionSupport::GuestLoginRequired
         }
         _ => VmCamExecutionSupport::UnsupportedProvider,
