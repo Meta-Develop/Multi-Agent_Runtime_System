@@ -108,6 +108,8 @@ pub struct RouteRequest {
     pub allow_version_mismatch: bool,
     /// Explicit MARS command and its arguments, forwarded after the separator.
     pub arguments: Vec<String>,
+    /// Destination of the launched command's standard output.
+    pub output: LaunchOutput,
 }
 
 /// One structured warning, emitted as a JSON line before any launch.
@@ -154,13 +156,23 @@ pub struct RoutePlan {
     pub warnings: Vec<RouteWarning>,
 }
 
+/// Where the launched guest command's standard output goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaunchOutput {
+    /// Inherit this process's standard output.
+    #[default]
+    Inherit,
+    /// Send it to this process's standard error, keeping stdout for the caller.
+    Stderr,
+}
+
 /// Host operations needed to execute a route. `argv[0]` is always `wsl.exe`;
 /// implementations must resolve the system WSL executable, never `PATH`.
 pub trait WslHost {
     /// Runs a bounded, hidden, noninteractive probe; returns stdout on exit 0.
     fn probe(&self, argv: &[String]) -> std::result::Result<String, String>;
     /// Launches the final command without a new visible window; returns its exit code.
-    fn launch(&self, argv: &[String]) -> std::result::Result<i32, String>;
+    fn launch(&self, argv: &[String], output: LaunchOutput) -> std::result::Result<i32, String>;
 }
 
 fn clean_text(value: &str, allow_empty: bool) -> bool {
@@ -836,13 +848,10 @@ pub fn execute(
             ),
         )?;
     }
-    host.launch(&launch_command(
-        distro,
-        &path,
-        &wsl_mars,
-        &request.arguments,
-        state_dir,
-    ))
+    host.launch(
+        &launch_command(distro, &path, &wsl_mars, &request.arguments, state_dir),
+        request.output,
+    )
     .map_err(Refusal)
 }
 

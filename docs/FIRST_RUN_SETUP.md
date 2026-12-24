@@ -71,8 +71,10 @@ in owner-private persistent storage: `%LOCALAPPDATA%\MARS\first-run.json` on
 Windows, `~/Library/Application Support/MARS/first-run.json` on macOS, and
 `$XDG_STATE_HOME/mars/first-run.json` (default `~/.local/state/mars`) on Linux.
 `--checkpoint FILE` overrides the path. On Unix the directory must be owned by
-the user with mode `0700`, the file `0600`; symbolic links, oversized files and
-invalid checkpoints are refused rather than replaced. `mars setup start` resumes
+the user with mode `0700`, the file `0600`. On Windows the checkpoint must stay
+inside the per-user `%LOCALAPPDATA%` tree, which relies on its inherited
+per-user ACL. Symbolic links, oversized files and invalid checkpoints are
+refused rather than replaced, and each save is fsynced with its directory. `mars setup start` resumes
 an existing checkpoint unchanged. Library callers save `to_json()` output the
 same way. Keep the checkpoint outside temporary directories. Reopen it with
 `from_json()` after reboot, sign-in or interruption; schema version 1 rejects

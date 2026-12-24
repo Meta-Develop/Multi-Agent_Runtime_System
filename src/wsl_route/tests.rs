@@ -30,6 +30,7 @@ struct FakeHost {
     exit: i32,
     probes: RefCell<Vec<Vec<String>>>,
     launches: RefCell<Vec<Vec<String>>>,
+    outputs: RefCell<Vec<LaunchOutput>>,
 }
 
 impl Default for FakeHost {
@@ -42,6 +43,7 @@ impl Default for FakeHost {
             exit: 0,
             probes: RefCell::default(),
             launches: RefCell::default(),
+            outputs: RefCell::default(),
         }
     }
 }
@@ -64,7 +66,8 @@ impl WslHost for FakeHost {
         }
     }
 
-    fn launch(&self, argv: &[String]) -> std::result::Result<i32, String> {
+    fn launch(&self, argv: &[String], output: LaunchOutput) -> std::result::Result<i32, String> {
+        self.outputs.borrow_mut().push(output);
         self.launches.borrow_mut().push(argv.to_vec());
         Ok(self.exit)
     }
@@ -370,6 +373,11 @@ fn linux_repository_needs_no_translation_and_hidden_supervise_needs_no_advertise
     assert_eq!(result, Ok(0));
     assert!(warnings.is_empty());
     assert_eq!(host.probes.borrow().len(), 1, "version probe only");
+    assert_eq!(*host.outputs.borrow(), [LaunchOutput::Inherit]);
+    let mut diverted = request("/srv/example", &["doctor", "--json"]);
+    diverted.output = LaunchOutput::Stderr;
+    assert_eq!(run(&diverted, &host).0, Ok(0));
+    assert_eq!(host.outputs.borrow()[1], LaunchOutput::Stderr);
 }
 
 #[test]
