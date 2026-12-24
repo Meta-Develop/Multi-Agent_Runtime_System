@@ -124,7 +124,7 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
     "autopilot plan/run is retired; use literal instruction routing: mars <instruction>";
 
 #[derive(Debug, Parser)]
-#[command(about = "Multi-Agent Runtime System")]
+#[command(about = "MARS CLI — Multi-Agent Runtime System")]
 #[command(
     after_help = "Start a run with mars <instruction>, or use mars run for a plan or goal file.\nUse mars -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: mars -- review the parser\nLiteral instructions use the normal account, model, and admission requirements."
 )]

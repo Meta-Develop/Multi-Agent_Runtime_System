@@ -9,7 +9,7 @@ an implemented service; the sections below describe current behavior.
 ```mermaid
 flowchart LR
   User([User])
-  subgraph App["MARS Workbench (Tauri v2)"]
+  subgraph App["MARS Desktop (Tauri v2)"]
     UI["Webview<br/>React + TypeScript"]
     Core["Rust core"]
   end

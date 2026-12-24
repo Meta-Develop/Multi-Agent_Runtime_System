@@ -125,7 +125,7 @@ with open(os.environ['CALLS'], 'a') as calls:
     calls.write(json.dumps(args) + '\n')
 mode = os.environ['MODE']
 if args == ['--help']:
-    print('Multi-Agent Runtime System\n\nUsage: mars <COMMAND>\n\nCommands:')
+    print('MARS CLI — Multi-Agent Runtime System\n\nUsage: mars <COMMAND>\n\nCommands:')
     print('  doctor          Report read-only host prerequisites')
     print('  machine-global  Manage machine-global claims')
     if mode == 'old-binary':
