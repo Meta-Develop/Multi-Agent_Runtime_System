@@ -196,9 +196,14 @@ again against its held bundle, checks every destination against the frozen base,
 and tentatively materializes only the scoped, bounded regular files. Local dirty
 files, hard links, symlink ancestors, changed source HEAD and conflicting modes
 refuse. Writes and deletions use held directory identities and no-follow access;
-the local HEAD and index remain unchanged. The original prompt, input receipts,
-model/account, process grant and journal capabilities are preserved. The supervisor
-binds the separately admitted local live-budget grant before the verified runner.
+the local HEAD and index remain unchanged. Before SSH dispatch, the supervisor
+holds the admitted worktree directory and binds its Git association. Recapture
+rechecks this binding around bundle and index reads, directory creation and
+publication. An exchanged worktree, changed `.git` association or redirected Git
+workdir refuses local execution even if the affected source files match the
+frozen base. The original prompt, input receipts, model/account, process grant
+and journal capabilities are preserved. The supervisor binds the separately
+admitted local live-budget grant before the verified runner.
 The remaining shared
 deadline is enforced by an inherited cancellation scope. This is an ordinary
 local assignment continuation from candidate edits, capable of finishing the work

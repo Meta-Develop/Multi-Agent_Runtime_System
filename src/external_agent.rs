@@ -736,6 +736,7 @@ struct SshRecaptureInputs {
     command: WorktreeConfinementSnapshot,
     native_delegation_disabled: bool,
     managed_readonly_route: CodexManagedReadonlyRoute,
+    local_admission: Option<std::sync::Arc<SshLocalAdmission>>,
 }
 
 fn live_budget_input_receipts(
@@ -1925,11 +1926,91 @@ impl ExternalAgentCommand {
             command: WorktreeConfinementSnapshot::from_command(self, true),
             native_delegation_disabled: self.codex_native_delegation_disabled,
             managed_readonly_route: self.codex_managed_readonly_route,
+            local_admission: None,
         }));
         Ok(())
     }
 
-    pub(crate) fn verify_ssh_recapture_inputs(&self) -> Result<(), String> {
+    pub(crate) fn freeze_ssh_local_admission(&mut self) -> Result<(), String> {
+        self.freeze_ssh_recapture_inputs()?;
+        let original = self
+            .ssh_recapture_inputs
+            .as_ref()
+            .ok_or("SSH local admission lacks frozen inputs")?;
+        if original.local_admission.is_some() {
+            return Ok(());
+        }
+        let worktree =
+            SshAdmittedWorktree::bind(&self.cwd).map_err(|error| format!("{error:#}"))?;
+        let confinement = self.worktree_writable_confinement.clone();
+        // Only stable admission facts enter the digest. The process grant and
+        // messaging bearer remain private and are checked by the native runner.
+        let mut command = original.command.clone();
+        command.assignment_process_launch_grant = None;
+        command.assignment_messaging_launch = None;
+        let placement = confinement.as_ref().map(|proof| match &proof.authority {
+            WorktreeWritableConfinementAuthority::Direct(admission) => serde_json::json!({
+                "version": admission.version, "assignment": admission.assignment_id,
+                "attempt": admission.attempt, "target": admission.target,
+                "worktree": admission.worktree, "claim_paths": admission.claims.paths,
+                "claim_state": admission.claims.state, "sandbox": admission.native_sandbox,
+            }),
+            WorktreeWritableConfinementAuthority::Nested(admission) => serde_json::json!({
+                "worker": admission.worker_id, "owner": admission.resource_owner_id,
+                "run": admission.run_id, "attempt": admission.attempt,
+                "permit_attempt": admission.serial_permit_attempt,
+                "worktree": admission.worktree_id, "path": admission.worktree_path,
+                "branch": admission.lease_worktree_branch, "claim_owner": admission.claim_owner_id,
+                "claim_paths": admission.claim_paths, "worker_paths": admission.worker_paths,
+                "sandbox": admission.native_sandbox,
+            }),
+        });
+        let digest = sha256_hex(
+            &serde_json::to_vec(&serde_json::json!({
+                "version": "ssh-local-admission-v1",
+                "command": format!("{command:?}"),
+                "placement": placement,
+                "input_receipts": original.input_receipts,
+                "native_delegation_disabled": original.native_delegation_disabled,
+                "managed_readonly_route": format!("{:?}", original.managed_readonly_route),
+                "worktree": worktree.digest_evidence(),
+            }))
+            .map_err(|error| error.to_string())?,
+        );
+        self.verify_ssh_recapture_inputs()?;
+        worktree.verify().map_err(|error| format!("{error:#}"))?;
+        let admission = std::sync::Arc::new(SshLocalAdmission {
+            worktree,
+            confinement,
+            digest,
+        });
+        self.ssh_recapture_inputs
+            .as_mut()
+            .ok_or("SSH local admission lacks frozen inputs")?
+            .local_admission = Some(admission);
+        Ok(())
+    }
+
+    pub(crate) fn admitted_ssh_worktree_root(&self) -> Result<crate::safe_state::SafeRoot, String> {
+        let original = self.ssh_recapture_command_binding()?;
+        let admission = original
+            .local_admission
+            .as_deref()
+            .ok_or("SSH local recapture lacks original admitted worktree custody")?;
+        self.verify_ssh_worktree_binding(admission)?;
+        Ok(admission.worktree.root.clone())
+    }
+
+    pub(crate) fn ssh_local_admission_digest(&self) -> Result<&str, String> {
+        self.verify_ssh_recapture_inputs()?;
+        self.ssh_recapture_inputs
+            .as_ref()
+            .and_then(|original| original.local_admission.as_deref())
+            .map(|proof| proof.digest.as_str())
+            .ok_or_else(|| "SSH local recapture lacks original admitted worktree custody".into())
+    }
+
+    fn ssh_recapture_command_binding(&self) -> Result<&SshRecaptureInputs, String> {
         let original = self
             .ssh_recapture_inputs
             .as_ref()
@@ -1937,8 +2018,25 @@ impl ExternalAgentCommand {
         if !original.command.matches_command(self, true)
             || original.native_delegation_disabled != self.codex_native_delegation_disabled
             || original.managed_readonly_route != self.codex_managed_readonly_route
-            || original.input_receipts != live_budget_input_receipts(self)?
         {
+            return Err("SSH original local command inputs changed after dispatch".into());
+        }
+        Ok(original)
+    }
+
+    fn verify_ssh_worktree_binding(&self, proof: &SshLocalAdmission) -> Result<(), String> {
+        if self.worktree_writable_confinement != proof.confinement {
+            return Err("SSH original local worktree confinement changed after dispatch".into());
+        }
+        proof
+            .worktree
+            .verify()
+            .map_err(|error| format!("SSH original admitted worktree binding changed: {error:#}"))
+    }
+
+    pub(crate) fn verify_ssh_recapture_inputs(&self) -> Result<(), String> {
+        let original = self.ssh_recapture_command_binding()?;
+        if original.input_receipts != live_budget_input_receipts(self)? {
             return Err("SSH original local command inputs changed after dispatch".into());
         }
         if let Some(bound) = &self.live_token_grant {
@@ -1947,6 +2045,9 @@ impl ExternalAgentCommand {
             if bound.input_receipts.as_ref().map_err(Clone::clone)? != &original.input_receipts {
                 return Err("SSH local live grant resealed different original inputs".into());
             }
+        }
+        if let Some(proof) = &original.local_admission {
+            self.verify_ssh_worktree_binding(proof)?;
         }
         Ok(())
     }
