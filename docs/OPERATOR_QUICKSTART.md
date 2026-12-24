@@ -687,18 +687,17 @@ default.
 
 Prerequisites:
 
-- Install **codex-cli 0.162.0 or newer** at the trusted path. The selected
-  account's `codex debug models` catalog must advertise `gpt-6.2-sol`
-  (codex-cli 0.169.1 or newer) or `gpt-6.1-sol`. Every Codex
-  runtime role (supervisor, orchestrator, worker, researcher, reviewer, gate
-  classifier and auditor) uses the first of `gpt-6.2-sol` and `gpt-6.1-sol`
-  that the catalog offers as available; assignments differ only by the
-  existing effort selection. Auditor lenses retain the xhigh floor. When
-  neither is available, selection fails closed; older Sol and Luna are not
-  fallbacks. `gpt-6-astra`, `gpt-6.2-astra` and the Terra family remain
-  prohibited for every role. App-server launches retain an exact protocol
-  qualification gate that currently admits 0.144.4, 0.162.0 and 0.169.1; any
-  other version fails closed until it is qualified.
+- Install Codex at the trusted path and check the selected account's
+  `codex debug models` catalog. The
+  [model compatibility policy](../src/selection/data/runtime-model-policy.json)
+  requires **codex-cli 0.177.0 or newer** for `gpt-6.3-astra`, **0.169.1
+  or newer** for `gpt-6.2-sol`, and **0.162.0 or newer** for `gpt-6.1-sol`.
+  The selector ranks available, compatible models and efforts for each role
+  and fails closed when no candidate qualifies. Auditor lenses retain the
+  xhigh floor. `gpt-6-astra`, `gpt-6.2-astra` and the Terra family remain
+  prohibited for every role. The app-server protocol gate admits 0.144.4,
+  0.162.0 and 0.x releases from 0.169.1 onward. Model compatibility still
+  applies to those versions.
   The 0.162.0 adapter validates asynchronous `account/updated` notices during
   startup and inference, timestamped moderation metadata, request-resolution
   notices, and `turn/started` arriving before its response. These notifications
@@ -714,7 +713,7 @@ Prerequisites:
 - To use a newer root-installed CLI for one MARS installation without
   changing the system default, root may write the pin file
   `/etc/mars/trusted-codex` containing exactly one absolute path (for
-  example `/usr/lib/codex-0.169.1/bin/codex`) and one optional trailing
+  example `/usr/lib/codex-0.179.0/bin/codex`) and one optional trailing
   newline. The pin file must be a root-owned, non-symlink regular file of
   at most 4096 bytes that is not group- or world-writable, with
   root-owned, non-writable, non-symlink ancestors. Logical `codex` then
@@ -1365,8 +1364,8 @@ Native token charges survive identity refusal. See the
 [identity qualification gate and mapping receipts](qualification/grok-lower-effort.md).
 
 If selection reports that no accepted Codex model is available, check `codex
---version` at the canonical trusted executable, install at least 0.162.0
-(0.169.1 for `gpt-6.2-sol`), validate the selected account, and rerun `codex
+--version` at the canonical trusted executable, verify the minimum version
+under [Codex runtime](#codex-runtime), validate the selected account, and rerun `codex
 debug models`. An older CLI's catalog is insufficient even when login
 succeeds. Do not select another Codex model to bypass this refusal. The
 mixed plan keeps its `grok-4.6` / `xhigh` worker and uses 6.1 for Codex
