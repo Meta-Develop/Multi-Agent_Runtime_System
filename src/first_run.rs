@@ -245,6 +245,46 @@ pub struct FirstRunCheckpoint {
     /// written before this binding existed lack it and must reselect.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl_selection: Option<WslSelection>,
+    /// The filesystem identity of the selected checkout when it was verified
+    /// (see [`checkout_identity`]). Doctor requires the checkout at the
+    /// selected path to still have it, so a different checkout later placed
+    /// at the same path is never diagnosed in place of the selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_identity: Option<String>,
+    /// A fresh random token written by every persisted transition. A writer
+    /// that observed a snapshot records only while the token is unchanged, so
+    /// a sequence of transitions that returns to identical content is still
+    /// detected as a change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transition: Option<String>,
+}
+
+/// The identity of a checkout: the inode numbers of its top-level directory
+/// and of its `.git` entry. Replacing the checkout, or its Git metadata, at
+/// the same path changes it. Device numbers are excluded because WSL2 drive
+/// mounts receive a new anonymous device number on every boot.
+pub fn checkout_identity(top_level_inode: u64, git_inode: u64) -> String {
+    format!("inode:{top_level_inode}:{git_inode}")
+}
+
+fn valid_checkout_identity(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("inode:") else {
+        return false;
+    };
+    let mut parts = rest.split(':');
+    let mut number = || {
+        parts.next().is_some_and(|part| {
+            (1..=20).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    number() && number() && parts.next().is_none()
+}
+
+fn valid_transition(value: &str) -> bool {
+    (16..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 impl<'de> Deserialize<'de> for FirstRunCheckpoint {
@@ -258,6 +298,10 @@ impl<'de> Deserialize<'de> for FirstRunCheckpoint {
             selected_repository: Option<String>,
             #[serde(default)]
             wsl_selection: Option<WslSelection>,
+            #[serde(default)]
+            checkout_identity: Option<String>,
+            #[serde(default)]
+            transition: Option<String>,
         }
 
         let fields: Fields = deserialize_object(deserializer)?;
@@ -267,6 +311,8 @@ impl<'de> Deserialize<'de> for FirstRunCheckpoint {
             steps: fields.steps,
             selected_repository: fields.selected_repository,
             wsl_selection: fields.wsl_selection,
+            checkout_identity: fields.checkout_identity,
+            transition: fields.transition,
         })
     }
 }
@@ -295,6 +341,10 @@ pub enum FirstRunError {
     InvalidRepositorySelection,
     #[error("a WSL2 selection binding needs a Windows/WSL2 checkpoint with a selected repository, a simple distribution name and an absolute guest path")]
     InvalidWslSelection,
+    #[error("a checkout identity needs a selected repository and the form inode:TOP:GIT")]
+    InvalidCheckoutIdentity,
+    #[error("the transition token must be 16 to 64 lowercase hexadecimal digits")]
+    InvalidTransition,
     #[error(
         "managed removal roots must not be filesystem roots or overlap any preserved user asset"
     )]
@@ -316,6 +366,8 @@ impl FirstRunCheckpoint {
                 .collect(),
             selected_repository: None,
             wsl_selection: None,
+            checkout_identity: None,
+            transition: None,
         }
     }
 
@@ -332,6 +384,8 @@ impl FirstRunCheckpoint {
                 "steps",
                 "selected_repository",
                 "wsl_selection",
+                "checkout_identity",
+                "transition",
             ],
         )?;
         if let Some(selection) = value.get("wsl_selection").filter(|value| !value.is_null()) {
@@ -397,6 +451,18 @@ impl FirstRunCheckpoint {
                 return Err(FirstRunError::InvalidWslSelection);
             }
             binding.validate()?;
+        }
+        if let Some(identity) = &self.checkout_identity {
+            if self.selected_repository.is_none() || !valid_checkout_identity(identity) {
+                return Err(FirstRunError::InvalidCheckoutIdentity);
+            }
+        }
+        if self
+            .transition
+            .as_deref()
+            .is_some_and(|token| !valid_transition(token))
+        {
+            return Err(FirstRunError::InvalidTransition);
         }
         Ok(())
     }
@@ -467,7 +533,8 @@ impl FirstRunCheckpoint {
     }
 
     /// Like [`Self::select_repository`], recording where a Windows/WSL2
-    /// selection was verified. Any earlier binding is replaced.
+    /// selection was verified. Any earlier binding and checkout identity are
+    /// replaced; record the new selection's identity afterwards.
     pub fn select_repository_at(
         &mut self,
         path: String,
@@ -481,6 +548,7 @@ impl FirstRunCheckpoint {
         let mut candidate = self.clone();
         candidate.selected_repository = Some(path);
         candidate.wsl_selection = wsl_selection;
+        candidate.checkout_identity = None;
         candidate.validate()?;
         *self = candidate;
         Ok(())
@@ -515,9 +583,19 @@ impl FirstRunCheckpoint {
         let mut candidate = self.clone();
         candidate.selected_repository = Some(path);
         candidate.wsl_selection = wsl_selection;
+        candidate.checkout_identity = None;
         candidate.steps[3].outcome = StepStatus::Completed { summary };
         candidate.steps[4].outcome = StepStatus::Pending;
         candidate.steps[5].outcome = StepStatus::Pending;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    /// Records the verified identity of the selected checkout.
+    pub fn record_checkout_identity(&mut self, identity: String) -> Result<(), FirstRunError> {
+        let mut candidate = self.clone();
+        candidate.checkout_identity = Some(identity);
         candidate.validate()?;
         *self = candidate;
         Ok(())

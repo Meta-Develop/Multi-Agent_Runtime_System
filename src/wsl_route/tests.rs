@@ -34,6 +34,10 @@ struct FakeHost {
     help: String,
     outcome: LaunchOutcome,
     probes: RefCell<Vec<Vec<String>>>,
+    /// The time limit each probe received.
+    untils: RefCell<Vec<Instant>>,
+    /// The zero-based probe that ends this way instead of answering.
+    interrupt: Option<(usize, ProbeFailure)>,
     launches: RefCell<Vec<Vec<String>>>,
     outputs: RefCell<Vec<LaunchOutput>>,
     specs: RefCell<Vec<LaunchSpec>>,
@@ -50,6 +54,8 @@ impl Default for FakeHost {
             help: help(FLAT_COMMANDS),
             outcome: LaunchOutcome::Exited(0),
             probes: RefCell::default(),
+            untils: RefCell::default(),
+            interrupt: None,
             launches: RefCell::default(),
             outputs: RefCell::default(),
             specs: RefCell::default(),
@@ -58,8 +64,26 @@ impl Default for FakeHost {
 }
 
 impl WslHost for FakeHost {
-    fn probe(&self, argv: &[String]) -> std::result::Result<String, String> {
+    fn probe(&self, argv: &[String], until: Instant) -> std::result::Result<String, ProbeFailure> {
+        let index = self.probes.borrow().len();
         self.probes.borrow_mut().push(argv.to_vec());
+        self.untils.borrow_mut().push(until);
+        if let Some((_, failure)) = self.interrupt.as_ref().filter(|(at, _)| *at == index) {
+            return Err(failure.clone());
+        }
+        self.answer(argv).map_err(ProbeFailure::Failed)
+    }
+
+    fn launch(&self, spec: &LaunchSpec) -> std::result::Result<LaunchOutcome, String> {
+        self.outputs.borrow_mut().push(spec.output);
+        self.launches.borrow_mut().push(spec.argv.clone());
+        self.specs.borrow_mut().push(spec.clone());
+        Ok(self.outcome)
+    }
+}
+
+impl FakeHost {
+    fn answer(&self, argv: &[String]) -> std::result::Result<String, String> {
         assert_eq!(argv[0], "wsl.exe");
         if argv[1..] == ["--list", "--verbose"] {
             return Ok(self.distros.clone());
@@ -68,6 +92,7 @@ impl WslHost for FakeHost {
         let tail: Vec<&str> = argv.iter().map(String::as_str).collect();
         match tail.as_slice() {
             [.., "/usr/bin/git", "rev-parse", "--show-toplevel"] => self.top_level.clone(),
+            [.., "/usr/bin/stat", "-c", "%i", "--", ".", ".git"] => Ok("101\n202\n".into()),
             [.., "/usr/bin/wslpath", "-a", "-u", _] => Ok(self.translated.clone()),
             [.., "/usr/bin/python3", "-I", "-c", script, _] => {
                 assert_eq!(*script, GUEST_MARS_LOOKUP);
@@ -77,13 +102,6 @@ impl WslHost for FakeHost {
             [.., "--help"] => Ok(self.help.clone()),
             other => panic!("unexpected probe {other:?}"),
         }
-    }
-
-    fn launch(&self, spec: &LaunchSpec) -> std::result::Result<LaunchOutcome, String> {
-        self.outputs.borrow_mut().push(spec.output);
-        self.launches.borrow_mut().push(spec.argv.clone());
-        self.specs.borrow_mut().push(spec.clone());
-        Ok(self.outcome)
     }
 }
 
@@ -338,6 +356,7 @@ fn execute_translates_resolves_checks_parity_and_preserves_exit_code() {
     let mut routed = request(r"C:\projects\example", &["status", "--run", "r1"]);
     routed.wsl_mars = None;
     routed.timeout = Some(Duration::from_secs(30));
+    let started = Instant::now();
     let (result, warnings) = run(&routed, &host);
     assert_eq!(result, Ok(LaunchOutcome::Exited(7)));
     assert_eq!(warnings.len(), 1);
@@ -361,7 +380,13 @@ fn execute_translates_resolves_checks_parity_and_preserves_exit_code() {
     assert_eq!(repo, "/mnt/c/projects/example");
     assert!(unit.starts_with("mars-wsl-route-") && unit != PLANNED_UNIT);
     assert_eq!(command, ["/usr/local/bin/mars", "status", "--run", "r1"]);
-    assert_eq!(specs[0].timeout, Some(Duration::from_secs(30)));
+    // One route deadline, fixed before the first probe, bounds every probe
+    // and the launch.
+    let deadline = specs[0].deadline.expect("route deadline");
+    assert!(deadline >= started + Duration::from_secs(30));
+    assert!(deadline <= Instant::now() + Duration::from_secs(30));
+    assert!(host.untils.borrow().iter().all(|until| *until == deadline));
+    assert_eq!(specs[0].authorization, format!("{unit}\n"));
     let stop = &specs[0].stop_argv;
     assert_eq!(stop[stop.len() - 3..], [STOP_SCRIPT, "mars-wsl-stop", unit]);
 }
@@ -397,6 +422,51 @@ fn launches_use_fresh_named_scopes_with_an_explicit_stop() {
 }
 
 #[test]
+fn the_route_deadline_and_cancellation_cover_preflight() {
+    // A cold boot that outlasts the route timeout during translation ends as
+    // a timeout, not a probe error, and launches nothing.
+    for at in 0..5 {
+        let host = FakeHost {
+            interrupt: Some((at, ProbeFailure::TimedOut)),
+            ..FakeHost::default()
+        };
+        let mut routed = request(r"C:\projects\example", &["status"]);
+        routed.wsl_mars = None;
+        routed.timeout = Some(Duration::from_secs(1));
+        assert_eq!(run(&routed, &host).0, Ok(LaunchOutcome::TimedOut), "{at}");
+        assert_eq!(host.probes.borrow().len(), at + 1);
+        assert!(host.launches.borrow().is_empty());
+
+        let host = FakeHost {
+            interrupt: Some((at, ProbeFailure::Cancelled)),
+            ..FakeHost::default()
+        };
+        assert_eq!(run(&routed, &host).0, Ok(LaunchOutcome::Cancelled), "{at}");
+        assert!(host.launches.borrow().is_empty());
+    }
+    // Without a route timeout each probe gets the cold-start allowance, and
+    // reaching it is a refusal.
+    let host = FakeHost {
+        interrupt: Some((1, ProbeFailure::TimedOut)),
+        ..FakeHost::default()
+    };
+    let before = Instant::now();
+    let message = refusal(run(&request(r"C:\projects\example", &["status"]), &host).0);
+    assert!(message.contains("exceeded 120 seconds"), "{message}");
+    assert!(host.untils.borrow()[0] >= before + STARTUP_PROBE_LIMIT);
+    assert!(host.launches.borrow().is_empty());
+    // Checkout verification is never bounded below the cold-start allowance.
+    let host = FakeHost::default();
+    let before = Instant::now();
+    verify_checkout(&host, "ExampleLinux", r"C:\projects\example").expect("verified");
+    assert!(host
+        .untils
+        .borrow()
+        .iter()
+        .all(|until| *until >= before + STARTUP_PROBE_LIMIT));
+}
+
+#[test]
 fn missing_ambiguous_and_wsl1_distributions_are_refused_before_guest_code() {
     for (table, expected) in [
         ("  NAME STATE VERSION\n* Other Running 2\n", "unavailable"),
@@ -424,11 +494,22 @@ fn checkout_verification_requires_the_guest_git_top_level() {
     let host = FakeHost::default();
     assert_eq!(
         verify_checkout(&host, "ExampleLinux", r"C:\projects\example"),
-        Ok("/mnt/c/projects/example".into())
+        Ok(VerifiedCheckout {
+            path: "/mnt/c/projects/example".into(),
+            identity: "inode:101:202".into(),
+        })
     );
     let probes = host.probes.borrow();
     assert_eq!(probes[0], ["wsl.exe", "--list", "--verbose"]);
     assert_eq!(probes[2][3..5], ["--cd", "/mnt/c/projects/example"]);
+    assert_eq!(probes[3][3..5], ["--cd", "/mnt/c/projects/example"]);
+    assert_eq!(
+        guest_checkout_identity("7\r\n8\r\n"),
+        Ok("inode:7:8".into())
+    );
+    for invalid in ["", "7\n", "7\n8\n9\n", "7\nx\n", "-1\n8\n"] {
+        assert!(guest_checkout_identity(invalid).is_err(), "{invalid:?}");
+    }
     for top_level in [
         Ok("/mnt/c/projects\n".to_string()),
         Err("fatal: not a git repository".to_string()),
@@ -471,6 +552,8 @@ struct FakeLaunch {
     polls: usize,
     released_at: Option<usize>,
     terminated: bool,
+    /// Lines written to the lifetime pipe; `None` fails the write.
+    authorized: Option<Vec<String>>,
 }
 
 impl FakeLaunch {
@@ -481,11 +564,22 @@ impl FakeLaunch {
             polls: 0,
             released_at: None,
             terminated: false,
+            authorized: Some(Vec::new()),
         }
     }
 }
 
 impl RunningLaunch for FakeLaunch {
+    fn authorize(&mut self, line: &str) -> std::result::Result<(), String> {
+        match &mut self.authorized {
+            Some(lines) => {
+                lines.push(line.to_string());
+                Ok(())
+            }
+            None => Err("broken pipe".into()),
+        }
+    }
+
     fn try_wait(&mut self) -> std::result::Result<Option<i32>, String> {
         self.polls += 1;
         if self.exits_after.is_some_and(|after| self.polls > after) {
@@ -507,27 +601,48 @@ impl RunningLaunch for FakeLaunch {
     }
 }
 
+/// Reports cancellation from the `after`-th check on.
+fn cancel_after(after: usize) -> impl Fn() -> bool {
+    let checks = std::cell::Cell::new(0);
+    move || {
+        checks.set(checks.get() + 1);
+        checks.get() > after
+    }
+}
+
+const AUTHORIZATION: &str = "mars-wsl-route-test\n";
+
 #[test]
 fn supervision_always_confirms_the_guest_stop_after_release() {
     let grace = Duration::from_millis(200);
+    let soon = |millis| Some(Instant::now() + Duration::from_millis(millis));
     let mut stops = 0;
     let mut child = FakeLaunch::new(Some(2), None);
-    let outcome = supervise(&mut child, None, grace, &|| false, &mut || {
-        stops += 1;
-        Ok(())
-    });
+    let outcome = supervise(
+        &mut child,
+        AUTHORIZATION,
+        None,
+        grace,
+        &|| false,
+        &mut || {
+            stops += 1;
+            Ok(())
+        },
+    );
     assert_eq!(outcome, Ok(LaunchOutcome::Exited(3)));
     assert_eq!(
         (child.released_at, child.terminated, stops),
         (None, false, 0)
     );
+    assert_eq!(child.authorized, Some(vec![AUTHORIZATION.to_string()]));
 
     // Timeout: the wrapper confirms its own cleanup; the explicit stop still
     // confirms independently, and nothing remains to terminate.
     let mut child = FakeLaunch::new(None, Some((1, 143)));
     let outcome = supervise(
         &mut child,
-        Some(Duration::from_millis(50)),
+        AUTHORIZATION,
+        soon(50),
         grace,
         &|| false,
         &mut || {
@@ -541,24 +656,44 @@ fn supervision_always_confirms_the_guest_stop_after_release() {
 
     // Cancellation with an unresponsive wrapper: explicit stop, then terminate.
     let mut child = FakeLaunch::new(None, None);
-    let outcome = supervise(&mut child, None, grace, &|| true, &mut || {
-        stops += 1;
-        Ok(())
-    });
+    let outcome = supervise(
+        &mut child,
+        AUTHORIZATION,
+        None,
+        grace,
+        &cancel_after(3),
+        &mut || {
+            stops += 1;
+            Ok(())
+        },
+    );
     assert_eq!(outcome, Ok(LaunchOutcome::Cancelled));
     assert_eq!((child.terminated, stops), (true, 2));
+    assert_eq!(child.authorized, Some(vec![AUTHORIZATION.to_string()]));
 
     // The wrapper reports an unconfirmed cleanup but the explicit stop
     // confirms it: the outcome stands.
     let mut child = FakeLaunch::new(None, Some((1, EXIT_CLEANUP_UNCONFIRMED)));
-    let outcome = supervise(&mut child, None, grace, &|| true, &mut || Ok(()));
+    let outcome = supervise(
+        &mut child,
+        AUTHORIZATION,
+        None,
+        grace,
+        &cancel_after(2),
+        &mut || Ok(()),
+    );
     assert_eq!(outcome, Ok(LaunchOutcome::Cancelled));
 
     // Neither the wrapper nor the explicit stop confirms: report failure.
     let mut child = FakeLaunch::new(None, Some((1, EXIT_CLEANUP_UNCONFIRMED)));
-    let error = supervise(&mut child, None, grace, &|| true, &mut || {
-        Err("scope still active".into())
-    })
+    let error = supervise(
+        &mut child,
+        AUTHORIZATION,
+        None,
+        grace,
+        &cancel_after(2),
+        &mut || Err("scope still active".into()),
+    )
     .expect_err("unconfirmed cleanup is reported");
     assert!(error.contains("after cancellation"), "{error}");
     assert!(error.contains("could not be confirmed stopped"), "{error}");
@@ -570,13 +705,59 @@ fn supervision_always_confirms_the_guest_stop_after_release() {
     let mut child = FakeLaunch::new(None, None);
     let error = supervise(
         &mut child,
-        Some(Duration::from_millis(20)),
+        AUTHORIZATION,
+        soon(20),
         grace,
         &|| false,
         &mut || Err("user manager unreachable".into()),
     )
     .expect_err("unconfirmed cleanup is reported");
     assert!(error.contains("after timeout"), "{error}");
+    assert!(child.terminated);
+}
+
+#[test]
+fn supervision_withholds_authorization_after_an_early_release() {
+    let grace = Duration::from_millis(100);
+    // Cancelled, or past the deadline, before the guest was authorized: the
+    // guest is never authorized, yet the explicit stop still confirms.
+    for (deadline, cancelled, expected) in [
+        (None, true, LaunchOutcome::Cancelled),
+        (Some(Instant::now()), false, LaunchOutcome::TimedOut),
+    ] {
+        let mut stops = 0;
+        let mut child = FakeLaunch::new(None, Some((0, EXIT_NOT_AUTHORIZED)));
+        let outcome = supervise(
+            &mut child,
+            AUTHORIZATION,
+            deadline,
+            grace,
+            &|| cancelled,
+            &mut || {
+                stops += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, Ok(expected));
+        assert_eq!(child.authorized, Some(Vec::new()), "never authorized");
+        assert!(child.released_at.is_some());
+        assert_eq!(stops, 1);
+    }
+    // A failed authorization write is a failure, after a confirmed stop.
+    let mut child = FakeLaunch::new(None, None);
+    child.authorized = None;
+    let error = supervise(
+        &mut child,
+        AUTHORIZATION,
+        None,
+        grace,
+        &|| false,
+        &mut || Ok(()),
+    )
+    .expect_err("authorization failure is reported");
+    assert!(error.contains("failed launch authorization"), "{error}");
+    assert!(error.contains("broken pipe"), "{error}");
+    assert!(error.contains("confirmed stopped"), "{error}");
     assert!(child.terminated);
 }
 
@@ -610,11 +791,30 @@ fn guest_scripts_disable_expansion_and_confirm_the_stop() {
 
 /// Guest wrapper runs against recorded stand-ins for `systemctl` and
 /// `systemd-run`, which model scope registration, `$` expansion on systemd
-/// 254 and later, and the scope's active state.
+/// 254 and later, the scope's members and active state, and the kernel's
+/// recursive `populated` flag under a stand-in cgroup root. Members are the
+/// scope leader plus any PID a test workload appends to `scope.pids`.
+/// `stuck` makes members unkillable; `failed` reports `ActiveState=failed`
+/// regardless of members, as systemd does after a `SIGKILL` timeout.
 #[cfg(unix)]
 struct GuestStubs {
     dir: tempfile::TempDir,
 }
+
+/// Standard input given to the guest wrapper.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    /// The launcher writes the authorization line and keeps the pipe open.
+    Authorized,
+    /// The pipe is already closed before the wrapper starts.
+    Closed,
+    /// The launcher writes exactly these bytes, then closes the pipe.
+    Then(&'a str),
+}
+
+#[cfg(unix)]
+const TEST_UNIT: &str = "mars-wsl-route-test";
 
 #[cfg(unix)]
 impl GuestStubs {
@@ -639,7 +839,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ -e "$d/delay" ]; then sleep "$(cat "$d/delay")"; fi
-printf '%s\n' $$ > "$d/scope.pid"
+printf '%s\n' $$ >> "$d/scope.pids"
 release=$(cat "$d/version")
 case $release in *[!0-9]* | '') release=999 ;; esac
 if [ "$release" -ge 254 ] && [ "$expand" = yes ]; then
@@ -657,20 +857,34 @@ exec "$@"
         let systemctl = format!(
             r#"#!/bin/sh
 d='{root}'
+cg=/user.slice/{TEST_UNIT}.scope
 printf '%s\n' "$*" >> "$d/systemctl.log"
 alive() {{
-    pid=$(cat "$d/scope.pid" 2>/dev/null) || return 1
-    state=$(ps -o stat= -p "$pid" 2>/dev/null) || return 1
-    case $state in Z* | '') return 1 ;; esac
+    [ -e "$d/stuck" ] && return 0
+    [ -f "$d/scope.pids" ] || return 1
+    for pid in $(cat "$d/scope.pids"); do
+        state=$(ps -o stat= -p "$pid" 2>/dev/null) || continue
+        case $state in Z* | '') ;; *) return 0 ;; esac
+    done
+    return 1
 }}
-case $2 in
-    show-environment) exit 0 ;;
-    show)
-        if [ -e "$d/stuck" ] || alive; then echo active; else echo inactive; fi ;;
-    stop)
-        if [ ! -e "$d/stuck" ] && alive; then kill -TERM "$pid"; fi ;;
-    kill)
-        if [ ! -e "$d/stuck" ] && alive; then kill -KILL "$pid"; fi ;;
+signal() {{
+    [ -e "$d/stuck" ] && return 0
+    [ -f "$d/scope.pids" ] || return 0
+    for pid in $(cat "$d/scope.pids"); do kill "-$1" "$pid" 2>/dev/null || :; done
+}}
+case "$2 $4" in
+    'show-environment '*) exit 0 ;;
+    'show ControlGroup')
+        if [ -f "$d/scope.pids" ]; then
+            mkdir -p "$d/cgroup$cg"
+            if alive; then echo 'populated 1'; else echo 'populated 0'; fi > "$d/cgroup$cg/cgroup.events"
+            echo "$cg"
+        fi ;;
+    'show ActiveState')
+        if [ -e "$d/failed" ]; then echo failed; elif alive; then echo active; else echo inactive; fi ;;
+    'stop '*) signal TERM ;;
+    'kill '*) signal KILL ;;
 esac
 exit 0
 "#
@@ -682,6 +896,9 @@ exit 0
                 .expect("chmod stub");
         }
         std::fs::write(dir.path().join("version"), version).expect("version");
+        std::fs::create_dir(dir.path().join("cgroup")).expect("cgroup root");
+        std::fs::write(dir.path().join("cgroup").join("cgroup.controllers"), "")
+            .expect("cgroup controllers");
         Self { dir }
     }
 
@@ -695,41 +912,83 @@ exit 0
 
     fn script(&self, script: &str) -> String {
         let root = self.dir.path().display();
-        let stubbed = script
-            .replacen(
+        let mut stubbed = script.to_string();
+        for (original, replacement) in [
+            (
                 "systemctl=/usr/bin/systemctl\n",
-                &format!("systemctl='{root}/systemctl'\n"),
-                1,
-            )
-            .replacen(
+                format!("systemctl='{root}/systemctl'\n"),
+            ),
+            (
                 "systemd_run=/usr/bin/systemd-run\n",
-                &format!("systemd_run='{root}/systemd-run'\n"),
-                1,
-            );
+                format!("systemd_run='{root}/systemd-run'\n"),
+            ),
+            (
+                "cgroup_root=/sys/fs/cgroup\n",
+                format!("cgroup_root='{root}/cgroup'\n"),
+            ),
+        ] {
+            stubbed = stubbed.replacen(original, &replacement, 1);
+        }
         assert!(
-            !stubbed.contains("=/usr/bin/systemctl"),
-            "stubbed systemctl"
+            !stubbed.contains("=/usr/bin/systemctl") && !stubbed.contains("=/sys/fs/cgroup"),
+            "stubbed systemctl and cgroup root"
         );
         stubbed
     }
 
-    /// Starts the wrapper with a held lifetime pipe, or none at all.
-    fn route(&self, held: bool, command: &[&str]) -> std::process::Child {
-        std::process::Command::new("/bin/sh")
+    /// Starts the wrapper with the given standard input.
+    fn route(&self, input: Input<'_>, command: &[&str]) -> std::process::Child {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(self.script(ROUTE_SCRIPT))
-            .args(["mars-wsl-route", "/", "mars-wsl-route-test"])
+            .args(["mars-wsl-route", "/", TEST_UNIT])
             .args(command)
-            .stdin(if held {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
+            .stdin(match input {
+                Input::Closed => std::process::Stdio::null(),
+                _ => std::process::Stdio::piped(),
             })
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("spawn sh")
+            .expect("spawn sh");
+        match input {
+            Input::Authorized => {
+                let stdin = child.stdin.as_mut().expect("stdin");
+                stdin
+                    .write_all(format!("{TEST_UNIT}\n").as_bytes())
+                    .expect("authorize");
+                stdin.flush().expect("flush");
+            }
+            Input::Then(bytes) => {
+                let mut stdin = child.stdin.take().expect("stdin");
+                stdin.write_all(bytes.as_bytes()).expect("write");
+            }
+            Input::Closed => {}
+        }
+        child
     }
+}
+
+#[cfg(unix)]
+fn stderr_of(child: &mut std::process::Child) -> String {
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().expect("stderr"), &mut stderr)
+        .expect("read stderr");
+    stderr
+}
+
+#[cfg(unix)]
+fn process_alive(pid: &str) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .map(|output| {
+            let state = String::from_utf8_lossy(&output.stdout);
+            let state = state.trim();
+            output.status.success() && !state.is_empty() && !state.starts_with('Z')
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -777,7 +1036,10 @@ fn guest_wrapper_preserves_literal_dollars_through_the_scope() {
                 .expect("chmod");
         }
         let executable = record.to_str().expect("UTF-8");
-        let mut child = stubs.route(true, &[executable, "$HOME", "${PATH}", "a$(id)b", "$"]);
+        let mut child = stubs.route(
+            Input::Authorized,
+            &[executable, "$HOME", "${PATH}", "a$(id)b", "$"],
+        );
         let status = wait_bounded(&mut child).expect("exits");
         assert_eq!(status.code(), Some(0), "{version}");
         assert_eq!(
@@ -806,7 +1068,7 @@ fn guest_wrapper_preserves_exit_status_and_confirms_the_stop_on_release() {
         return;
     }
     let stubs = GuestStubs::new("255");
-    let mut finished = stubs.route(true, &["/bin/sh", "-c", "exit 7"]);
+    let mut finished = stubs.route(Input::Authorized, &["/bin/sh", "-c", "exit 7"]);
     assert_eq!(wait_bounded(&mut finished).expect("exits").code(), Some(7));
     assert!(
         !stubs.read("systemctl.log").contains(" stop "),
@@ -814,7 +1076,7 @@ fn guest_wrapper_preserves_exit_status_and_confirms_the_stop_on_release() {
     );
 
     let stubs = GuestStubs::new("255");
-    let mut held = stubs.route(true, &["sleep", "60"]);
+    let mut held = stubs.route(Input::Authorized, &["sleep", "60"]);
     std::thread::sleep(Duration::from_millis(500));
     assert!(held.try_wait().expect("wait").is_none(), "pipe still held");
     // Closing the pipe models launcher exit, timeout or cancellation.
@@ -826,7 +1088,33 @@ fn guest_wrapper_preserves_exit_status_and_confirms_the_stop_on_release() {
         log.contains("--user stop --no-block -- mars-wsl-route-test.scope"),
         "{log}"
     );
-    assert!(log.contains("--user show -p ActiveState --value -- mars-wsl-route-test.scope"));
+    assert!(log.contains("--user show -p ControlGroup --value -- mars-wsl-route-test.scope"));
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_never_starts_without_a_positive_authorization() {
+    if !ordinary_user() {
+        return;
+    }
+    let wrong = format!("{TEST_UNIT}-other\n");
+    let partial = TEST_UNIT.to_string();
+    for input in [
+        Input::Closed,
+        Input::Then(""),
+        Input::Then(&wrong),
+        Input::Then(&partial),
+    ] {
+        let stubs = GuestStubs::new("255");
+        let marker = stubs.path("started");
+        let touch = format!("touch '{}'", marker.display());
+        let mut released = stubs.route(input, &["/bin/sh", "-c", &touch]);
+        let status = wait_bounded(&mut released).expect("exits");
+        assert_eq!(status.code(), Some(EXIT_NOT_AUTHORIZED));
+        assert!(stderr_of(&mut released).contains("nothing was started"));
+        assert!(!stubs.path("run.args").exists(), "systemd-run never ran");
+        assert!(!marker.exists(), "an unauthorized launch never starts");
+    }
 }
 
 #[cfg(unix)]
@@ -836,15 +1124,97 @@ fn guest_wrapper_never_starts_a_launch_released_before_its_scope_exists() {
         return;
     }
     let stubs = GuestStubs::new("255");
-    // Scope registration takes a second; the pipe is already closed.
+    // Scope registration takes a second; the pipe closes right after the
+    // authorization line.
     std::fs::write(stubs.path("delay"), "1").expect("delay");
     let marker = stubs.path("started");
     let touch = format!("touch '{}'", marker.display());
-    let mut released = stubs.route(false, &["/bin/sh", "-c", &touch]);
+    let authorized = format!("{TEST_UNIT}\n");
+    let mut released = stubs.route(Input::Then(&authorized), &["/bin/sh", "-c", &touch]);
     let status = wait_bounded(&mut released).expect("exits");
     assert_eq!(status.code(), Some(143));
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!marker.exists(), "a released launch never starts late");
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_wrapper_stops_descendants_that_outlive_the_scope_leader() {
+    if !ordinary_user() {
+        return;
+    }
+    let stubs = GuestStubs::new("255");
+    let pids = stubs.path("scope.pids");
+    let orphan = format!(
+        "sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\" >> '{}'; exit 5",
+        pids.display()
+    );
+    let mut leader = stubs.route(Input::Authorized, &["/bin/sh", "-c", &orphan]);
+    let status = wait_bounded(&mut leader).expect("exits");
+    assert_eq!(status.code(), Some(5), "the leader's status is preserved");
+    assert!(stderr_of(&mut leader).contains("stopped processes left"));
+    let log = stubs.read("systemctl.log");
+    assert!(
+        log.contains(&format!("--user stop --no-block -- {TEST_UNIT}.scope")),
+        "{log}"
+    );
+    let members = stubs.read("scope.pids");
+    let survivor = members.lines().last().expect("descendant pid");
+    let started = Instant::now();
+    while process_alive(survivor) && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!process_alive(survivor), "no scope member survives");
+
+    // A surviving descendant that cannot be stopped is reported.
+    let stubs = GuestStubs::new("255");
+    let stuck = stubs.path("stuck");
+    let exit = format!("touch '{}'; exit 0", stuck.display());
+    let mut leader = stubs.route(Input::Authorized, &["/bin/sh", "-c", &exit]);
+    let status = wait_bounded(&mut leader).expect("exits after bounded retries");
+    assert_eq!(status.code(), Some(EXIT_CLEANUP_UNCONFIRMED));
+    assert!(stderr_of(&mut leader).contains("cannot confirm"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_scope_that_still_holds_processes_is_not_stopped() {
+    if !ordinary_user() {
+        return;
+    }
+    // systemd reports `failed` after a SIGKILL timeout although processes
+    // remain; only an empty cgroup confirms the stop.
+    let stubs = GuestStubs::new("255");
+    let mut held = stubs.route(Input::Authorized, &["sleep", "60"]);
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(stubs.path("failed"), "").expect("failed");
+    std::fs::write(stubs.path("stuck"), "").expect("stuck");
+    drop(held.stdin.take());
+    let status = wait_bounded(&mut held).expect("exits after bounded retries");
+    assert_eq!(status.code(), Some(EXIT_CLEANUP_UNCONFIRMED));
+    let stop = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(stubs.script(STOP_SCRIPT))
+        .args(["mars-wsl-stop", TEST_UNIT])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run stop");
+    assert_eq!(stop.code(), Some(1), "the explicit stop also refuses");
+    std::fs::remove_file(stubs.path("stuck")).expect("unstick");
+    std::fs::remove_file(stubs.path("failed")).expect("unfail");
+    let stopped = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(stubs.script(STOP_SCRIPT))
+        .args(["mars-wsl-stop", TEST_UNIT])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run stop");
+    assert!(stopped.success(), "an empty cgroup confirms the stop");
+    // Both scripts judge a stop by the cgroup, not by ActiveState alone.
+    for script in [ROUTE_SCRIPT, STOP_SCRIPT] {
+        assert!(script.contains("--user show -p ControlGroup --value"));
+        assert!(script.contains("cgroup.events"));
+    }
 }
 
 #[cfg(unix)]
@@ -855,14 +1225,12 @@ fn guest_cleanup_failure_is_reported_not_ignored() {
     }
     let stubs = GuestStubs::new("255");
     std::fs::write(stubs.path("stuck"), "").expect("stuck");
-    let mut held = stubs.route(true, &["sleep", "60"]);
+    let mut held = stubs.route(Input::Authorized, &["sleep", "60"]);
     std::thread::sleep(Duration::from_millis(300));
     drop(held.stdin.take());
     let status = wait_bounded(&mut held).expect("exits after bounded retries");
     assert_eq!(status.code(), Some(EXIT_CLEANUP_UNCONFIRMED));
-    let mut stderr = String::new();
-    std::io::Read::read_to_string(&mut held.stderr.take().expect("stderr"), &mut stderr)
-        .expect("read stderr");
+    let stderr = stderr_of(&mut held);
     assert!(stderr.contains("cannot confirm"), "{stderr}");
     assert!(stubs
         .read("systemctl.log")
@@ -872,7 +1240,7 @@ fn guest_cleanup_failure_is_reported_not_ignored() {
         std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(stubs.script(STOP_SCRIPT))
-            .args(["mars-wsl-stop", "mars-wsl-route-test"])
+            .args(["mars-wsl-stop", TEST_UNIT])
             .stderr(std::process::Stdio::null())
             .status()
             .expect("run stop")

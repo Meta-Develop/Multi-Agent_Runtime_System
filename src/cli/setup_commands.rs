@@ -6,7 +6,9 @@ use crate::first_run::{
     FirstRunCheckpoint, HostPlatform, SetupStep, StepStatus, UninstallPlan, UserActionKind,
     WslSelection,
 };
-use crate::wsl_route::{self, LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning};
+use crate::wsl_route::{
+    self, LaunchOutcome, LaunchOutput, Refusal, RouteRequest, RouteWarning, VerifiedCheckout,
+};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use std::{
@@ -282,7 +284,9 @@ fn require_backend_host(checkpoint: &FirstRunCheckpoint, action: &str) -> Result
     Ok(())
 }
 
-/// Accepts only the top level of a non-bare local Git checkout.
+/// Accepts only the top level of a non-bare local Git checkout and returns
+/// its identity. Enclosing directories are never searched, so a nested
+/// checkout that lost its Git metadata never resolves to its parent.
 fn verify_local_checkout(path: &str) -> Result<String> {
     let requested = Path::new(path);
     let repository = git2::Repository::open_ext(
@@ -297,10 +301,30 @@ fn verify_local_checkout(path: &str) -> Result<String> {
     let canonical = |value: &Path| {
         std::fs::canonicalize(value).with_context(|| format!("cannot resolve {}", value.display()))
     };
-    if canonical(workdir)? != canonical(requested)? {
+    let top = canonical(requested)?;
+    if canonical(workdir)? != top {
         bail!("{path} is not the top level of its Git checkout");
     }
-    Ok(format!("verified Git checkout at {path}"))
+    local_checkout_identity(&top)
+}
+
+#[cfg(unix)]
+fn local_checkout_identity(top: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let inode = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.ino())
+            .with_context(|| format!("cannot read the identity of {}", path.display()))
+    };
+    Ok(crate::first_run::checkout_identity(
+        inode(top)?,
+        inode(&top.join(".git"))?,
+    ))
+}
+
+#[cfg(not(unix))]
+fn local_checkout_identity(_top: &Path) -> Result<String> {
+    bail!("local checkout selection requires a Linux or macOS backend")
 }
 
 /// A checkout verified in the checkpoint's backend.
@@ -309,6 +333,8 @@ struct VerifiedSelection {
     summary: String,
     /// Where a Windows/WSL2 selection resolved; doctor is bound to it.
     wsl: Option<WslSelection>,
+    /// The checkout's identity in its backend; doctor is bound to it.
+    identity: Option<String>,
 }
 
 /// Verifies the checkout in the checkpoint's backend before recording it.
@@ -322,21 +348,24 @@ fn verify_selection(
             .distro
             .clone()
             .context("select the WSL2 distribution with --distro or MARS_WSL_DISTRO")?;
-        let guest = verify_wsl_checkout(&distro, &args.path)?;
+        let checkout = verify_wsl_checkout(&distro, &args.path)?;
         return Ok(VerifiedSelection {
             summary: format!(
-                "verified Git checkout {} (guest {guest}) in {distro}",
-                args.path
+                "verified Git checkout {} (guest {}) in {distro}",
+                args.path, checkout.path
             ),
             wsl: Some(WslSelection {
                 distro,
-                guest_path: guest,
+                guest_path: checkout.path,
             }),
+            identity: Some(checkout.identity),
         });
     }
+    let identity = verify_local_checkout(&args.path)?;
     Ok(VerifiedSelection {
-        summary: verify_local_checkout(&args.path)?,
+        summary: format!("verified Git checkout at {}", args.path),
         wsl: None,
+        identity: Some(identity),
     })
 }
 
@@ -347,6 +376,7 @@ fn select_repository(store: &CheckpointStore, args: SetupSelectArgs) -> Result<F
     let pending = VerifiedSelection {
         summary: "verification pending".into(),
         wsl: None,
+        identity: None,
     };
     apply_selection(&mut candidate, &args, &pending)?;
     let verified = verify_selection(&snapshot, &args)?;
@@ -368,6 +398,9 @@ fn apply_selection(
     if current == Some(SetupStep::SelectRepository) {
         let mut candidate = checkpoint.clone();
         candidate.select_repository_at(args.path.clone(), verified.wsl.clone())?;
+        if let Some(identity) = &verified.identity {
+            candidate.record_checkout_identity(identity.clone())?;
+        }
         let summary = summary.to_string();
         match candidate.next_resumable_step().map(|step| &step.outcome) {
             Some(StepStatus::NeedsUserAction { .. }) => candidate.complete_user_action(
@@ -395,11 +428,16 @@ fn apply_selection(
             "a repository is already selected; pass --replace to change it, which invalidates the doctor result for the old selection"
         );
     }
-    checkpoint.reselect_repository_at(
+    let mut candidate = checkpoint.clone();
+    candidate.reselect_repository_at(
         args.path.clone(),
         verified.wsl.clone(),
         format!("replaced selection; {summary}"),
     )?;
+    if let Some(identity) = &verified.identity {
+        candidate.record_checkout_identity(identity.clone())?;
+    }
+    *checkpoint = candidate;
     Ok(())
 }
 
@@ -424,19 +462,107 @@ fn require_doctor_step(checkpoint: &FirstRunCheckpoint) -> Result<String> {
 }
 
 /// Runs doctor where the checkpoint's backend lives and maps it to an outcome.
+/// The selected checkout's identity is verified before doctor and again
+/// after it, so doctor never diagnoses another checkout in its place.
 fn run_setup_doctor(checkpoint: &FirstRunCheckpoint, args: SetupDoctorArgs) -> Result<StepStatus> {
     let repository = require_doctor_step(checkpoint)?;
     require_backend_host(checkpoint, "doctor")?;
     if checkpoint.platform == HostPlatform::WindowsWsl2 {
         return match prepare_wsl_doctor(checkpoint, &repository, args, &verify_wsl_checkout)? {
-            WslDoctor::Run(request) => route_doctor_outcome(execute_route(&request)),
+            WslDoctor::Run(request) => {
+                let outcome = route_doctor_outcome(execute_route(&request))?;
+                let after =
+                    verify_wsl_checkout(&request.distro, &repository).and_then(|checkout| {
+                        if checkout.path == request.repo {
+                            Ok(checkout.identity)
+                        } else {
+                            bail!("{repository} now resolves to {}", checkout.path)
+                        }
+                    });
+                require_unchanged_after_doctor(checkpoint, &repository, after)?;
+                Ok(outcome)
+            }
             WslDoctor::Record(outcome) => Ok(outcome),
         };
+    }
+    if let Some(blocked) = prepare_local_doctor(checkpoint, &repository, &verify_local_checkout)? {
+        return Ok(blocked);
     }
     // The report goes to stderr so stdout stays the setup status (or its JSON).
     let mut stderr = std::io::stderr();
     let failures = crate::doctor::report_failures(Path::new(&repository), false, &mut stderr)?;
+    require_unchanged_after_doctor(checkpoint, &repository, verify_local_checkout(&repository))?;
     Ok(doctor_outcome(&failures))
+}
+
+/// How to bind the checkout again after a refused revalidation.
+fn reselect_hint(checkpoint: &FirstRunCheckpoint, repository: &str) -> String {
+    let distro = if checkpoint.platform == HostPlatform::WindowsWsl2 {
+        " --distro DISTRO"
+    } else {
+        ""
+    };
+    format!(
+        "run mars setup select-repository --replace{distro} {repository} to verify and bind the checkout"
+    )
+}
+
+/// Requires the checkout now at the selected path to be the verified one.
+/// A refusal records nothing and requires an explicit reselection.
+fn require_selected_identity(
+    checkpoint: &FirstRunCheckpoint,
+    repository: &str,
+    identity: &str,
+) -> Result<()> {
+    let reselect = reselect_hint(checkpoint, repository);
+    match checkpoint.checkout_identity.as_deref() {
+        None => bail!(
+            "the selected repository {repository} has no recorded checkout identity (it was selected before identities were recorded); {reselect}"
+        ),
+        Some(stored) if stored != identity => bail!(
+            "the checkout now at {repository} is not the verified selection (identity {identity}, selected {stored}); {reselect}"
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Refuses to record a doctor result when the checkout changed while doctor
+/// ran.
+fn require_unchanged_after_doctor(
+    checkpoint: &FirstRunCheckpoint,
+    repository: &str,
+    after: Result<String>,
+) -> Result<()> {
+    after
+        .and_then(|identity| require_selected_identity(checkpoint, repository, &identity))
+        .with_context(|| {
+            format!(
+                "the selected checkout {repository} changed while doctor ran; nothing was recorded"
+            )
+        })
+}
+
+/// Revalidates a local selection before doctor runs: the path must still be
+/// the top level of a checkout, without searching enclosing directories,
+/// and that checkout must still be the verified one. A path that no longer
+/// verifies is an observation and is returned as a block to record.
+fn prepare_local_doctor(
+    checkpoint: &FirstRunCheckpoint,
+    repository: &str,
+    verify: &dyn Fn(&str) -> Result<String>,
+) -> Result<Option<StepStatus>> {
+    let identity = match verify(repository) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return Ok(Some(StepStatus::Blocked {
+                reason: format!(
+                    "the selected checkout {repository} no longer verifies: {error:#}; restore it or reselect with --replace"
+                ),
+            }))
+        }
+    };
+    require_selected_identity(checkpoint, repository, &identity)?;
+    Ok(None)
 }
 
 /// The Windows route's next action for setup doctor.
@@ -450,18 +576,17 @@ enum WslDoctor {
 
 /// Binds setup doctor to the selection's verified WSL2 checkout. The stored
 /// distribution and Windows path are revalidated first; a missing binding, a
-/// different distribution or a checkout that now resolves elsewhere requires
-/// an explicit `select-repository --replace` and records nothing. Doctor then
-/// runs against the verified guest path, so nothing is translated again.
+/// different distribution, a checkout that now resolves elsewhere or a
+/// different checkout at the same path requires an explicit
+/// `select-repository --replace` and records nothing. Doctor then runs
+/// against the verified guest path, so nothing is translated again.
 fn prepare_wsl_doctor(
     checkpoint: &FirstRunCheckpoint,
     repository: &str,
     args: SetupDoctorArgs,
-    verify: &dyn Fn(&str, &str) -> Result<String>,
+    verify: &dyn Fn(&str, &str) -> Result<VerifiedCheckout>,
 ) -> Result<WslDoctor> {
-    let reselect = format!(
-        "run mars setup select-repository --replace --distro DISTRO {repository} to verify and bind the checkout"
-    );
+    let reselect = reselect_hint(checkpoint, repository);
     let binding = checkpoint.wsl_selection.as_ref().with_context(|| {
         format!(
             "the selected repository {repository} has no verified WSL2 binding (it was selected before bindings were recorded); {reselect}"
@@ -477,8 +602,8 @@ fn prepare_wsl_doctor(
             binding.distro
         );
     }
-    let guest = match verify(&binding.distro, repository) {
-        Ok(guest) => guest,
+    let checkout = match verify(&binding.distro, repository) {
+        Ok(checkout) => checkout,
         Err(error) => {
             return Ok(WslDoctor::Record(StepStatus::Blocked {
                 reason: format!(
@@ -488,13 +613,15 @@ fn prepare_wsl_doctor(
             }))
         }
     };
-    if guest != binding.guest_path {
+    if checkout.path != binding.guest_path {
         bail!(
-            "the selected repository {repository} now resolves to {guest} in {}, not the verified {}; {reselect}",
+            "the selected repository {repository} now resolves to {} in {}, not the verified {}; {reselect}",
+            checkout.path,
             binding.distro,
             binding.guest_path
         );
     }
+    require_selected_identity(checkpoint, repository, &checkout.identity)?;
     let request = setup_doctor_request(
         binding.distro.clone(),
         binding.guest_path.clone(),
@@ -780,21 +907,19 @@ impl WslCommand {
 #[cfg(all(target_os = "windows", not(test)))]
 fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
     let native = format!("mars {}", crate::build_identity::LONG_VERSION);
+    let host = wsl_route::native_host().map_err(anyhow::Error::msg)?;
     Ok(wsl_route::execute(
         request,
-        &wsl_route::native_host(),
+        &host,
         &native,
         &mut emit_warning,
     )?)
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn verify_wsl_checkout(distro: &str, repo: &str) -> Result<String> {
-    Ok(wsl_route::verify_checkout(
-        &wsl_route::native_host(),
-        distro,
-        repo,
-    )?)
+fn verify_wsl_checkout(distro: &str, repo: &str) -> Result<VerifiedCheckout> {
+    let host = wsl_route::native_host().map_err(anyhow::Error::msg)?;
+    Ok(wsl_route::verify_checkout(&host, distro, repo)?)
 }
 
 #[cfg(not(all(target_os = "windows", not(test))))]
@@ -805,7 +930,7 @@ fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
 }
 
 #[cfg(not(all(target_os = "windows", not(test))))]
-fn verify_wsl_checkout(_distro: &str, _repo: &str) -> Result<String> {
+fn verify_wsl_checkout(_distro: &str, _repo: &str) -> Result<VerifiedCheckout> {
     bail!("verifying a WSL2 repository selection requires Windows")
 }
 
@@ -914,9 +1039,14 @@ mod tests {
         format!("mars 0.4.0\npackage_version=0.4.0\nsource_revision={REVISION}\nsource_state=clean")
     }
 
+    /// The identity [`Guest`] reports for the selected checkout.
+    const IDENTITY: &str = "inode:101:202";
+
     /// A healthy WSL2 host whose final launch reports `outcome`.
     struct Guest {
         distros: &'static str,
+        /// `stat -c %i -- . .git` output for the checkout.
+        inodes: &'static str,
         outcome: std::result::Result<LaunchOutcome, String>,
         launches: std::cell::RefCell<Vec<wsl_route::LaunchSpec>>,
     }
@@ -925,6 +1055,7 @@ mod tests {
         fn new(outcome: std::result::Result<LaunchOutcome, String>) -> Self {
             Self {
                 distros: "  NAME STATE VERSION\n* ExampleLinux Running 2\n",
+                inodes: "101\n202\n",
                 outcome,
                 launches: Default::default(),
             }
@@ -932,7 +1063,11 @@ mod tests {
     }
 
     impl WslHost for Guest {
-        fn probe(&self, argv: &[String]) -> std::result::Result<String, String> {
+        fn probe(
+            &self,
+            argv: &[String],
+            _until: std::time::Instant,
+        ) -> std::result::Result<String, wsl_route::ProbeFailure> {
             let words: Vec<&str> = argv.iter().map(String::as_str).collect();
             match words.as_slice() {
                 [_, "--list", "--verbose"] => Ok(self.distros.into()),
@@ -940,6 +1075,7 @@ mod tests {
                 [.., "/usr/bin/git", "rev-parse", "--show-toplevel"] => {
                     Ok("/mnt/c/src/app\n".into())
                 }
+                [.., "/usr/bin/stat", "-c", "%i", "--", ".", ".git"] => Ok(self.inodes.into()),
                 [.., "--version"] => Ok(identity()),
                 other => panic!("unexpected probe {other:?}"),
             }
@@ -965,6 +1101,7 @@ mod tests {
                 distro: "ExampleLinux".into(),
                 guest_path: "/mnt/c/src/app".into(),
             }),
+            identity: Some(IDENTITY.into()),
         };
         apply_selection(
             &mut checkpoint,
@@ -986,7 +1123,7 @@ mod tests {
     fn windows_doctor(host: &Guest) -> Result<StepStatus> {
         let checkpoint = bound_checkpoint();
         let repository = require_doctor_step(&checkpoint)?;
-        let verify = |distro: &str, repo: &str| -> Result<String> {
+        let verify = |distro: &str, repo: &str| -> Result<VerifiedCheckout> {
             Ok(wsl_route::verify_checkout(host, distro, repo)?)
         };
         match prepare_wsl_doctor(&checkpoint, &repository, doctor_args(None), &verify)? {
@@ -1027,7 +1164,11 @@ mod tests {
             ["/usr/local/bin/mars", "doctor", "--repo", ".", "--json"]
         );
         assert_eq!(spec.output, LaunchOutput::Stderr);
-        assert_eq!(spec.timeout, Some(SETUP_DOCTOR_TIMEOUT));
+        let deadline = spec.deadline.expect("doctor deadline");
+        assert!(deadline <= std::time::Instant::now() + SETUP_DOCTOR_TIMEOUT);
+        assert!(
+            deadline + Duration::from_secs(60) > std::time::Instant::now() + SETUP_DOCTOR_TIMEOUT
+        );
         assert!(
             spec.stop_argv.contains(&spec.argv[11]),
             "the stop names the scope"
@@ -1061,14 +1202,18 @@ mod tests {
         let checkpoint = bound_checkpoint();
         let repository = require_doctor_step(&checkpoint).unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
-        let resolves_to = |guest: &'static str| {
+        let resolves_to_checkout = |guest: &'static str, identity: &'static str| {
             let seen = &seen;
-            move |distro: &str, repo: &str| -> Result<String> {
+            move |distro: &str, repo: &str| -> Result<VerifiedCheckout> {
                 seen.borrow_mut()
                     .push((distro.to_string(), repo.to_string()));
-                Ok(guest.to_string())
+                Ok(VerifiedCheckout {
+                    path: guest.to_string(),
+                    identity: identity.to_string(),
+                })
             }
         };
+        let resolves_to = |guest: &'static str| resolves_to_checkout(guest, IDENTITY);
         // Unchanged: doctor runs against the verified guest path and distro.
         let WslDoctor::Run(request) = prepare_wsl_doctor(
             &checkpoint,
@@ -1107,8 +1252,33 @@ mod tests {
             assert!(message.contains("--replace"), "{message}");
         }
 
+        // Another checkout placed at the same path, or a binding recorded
+        // before identities existed, requires explicit reselection.
+        let error = prepare_wsl_doctor(
+            &checkpoint,
+            &repository,
+            doctor_args(None),
+            &resolves_to_checkout("/mnt/c/src/app", "inode:303:404"),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("not the verified selection"), "{message}");
+        assert!(message.contains("--replace --distro DISTRO"), "{message}");
+        let mut unidentified = checkpoint.clone();
+        unidentified.checkout_identity = None;
+        unidentified.validate().unwrap();
+        let error = prepare_wsl_doctor(
+            &unidentified,
+            &repository,
+            doctor_args(None),
+            &resolves_to("/mnt/c/src/app"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("no recorded checkout identity"));
+
         // A checkout that no longer verifies is an observation and is recorded.
-        let failing = |_: &str, _: &str| -> Result<String> { bail!("not a Git checkout") };
+        let failing =
+            |_: &str, _: &str| -> Result<VerifiedCheckout> { bail!("not a Git checkout") };
         match prepare_wsl_doctor(&checkpoint, &repository, doctor_args(None), &failing).unwrap() {
             WslDoctor::Record(StepStatus::Blocked { reason }) => {
                 assert!(reason.contains("not a Git checkout"), "{reason}")
@@ -1134,9 +1304,11 @@ mod tests {
                 distro: "OtherLinux".into(),
                 guest_path: "/srv/app".into(),
             }),
+            identity: Some("inode:5:6".into()),
         };
         apply_selection(&mut legacy, &select_args(r"C:\src\app", true), &rebound).unwrap();
         assert_eq!(legacy.wsl_selection, rebound.wsl);
+        assert_eq!(legacy.checkout_identity.as_deref(), Some("inode:5:6"));
         assert_eq!(
             legacy.next_resumable_step().map(|step| step.step),
             Some(SetupStep::RunDoctorCheck)
@@ -1155,6 +1327,7 @@ mod tests {
         VerifiedSelection {
             summary: summary.into(),
             wsl: None,
+            identity: Some("inode:1:2".into()),
         }
     }
 
@@ -1224,6 +1397,86 @@ mod tests {
             Some(&StepStatus::Pending),
             "the old doctor block is invalidated"
         );
+    }
+
+    #[test]
+    fn windows_doctor_refuses_another_checkout_at_the_selected_path() {
+        let mut replaced = Guest::new(Ok(LaunchOutcome::Exited(0)));
+        replaced.inodes = "303\n404\n";
+        let error = windows_doctor(&replaced).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not the verified selection"),
+            "{error:#}"
+        );
+        assert!(replaced.launches.borrow().is_empty(), "doctor never ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_doctor_is_bound_to_the_selected_checkout_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let text = |path: &Path| path.to_str().unwrap().to_string();
+        git2::Repository::init(root.path()).unwrap();
+        let nested = root.path().join("nested");
+        git2::Repository::init(&nested).unwrap();
+        let repository = text(&nested);
+        let mut checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
+        complete_prefix(&mut checkpoint);
+        let selection = VerifiedSelection {
+            summary: "verified".into(),
+            wsl: None,
+            identity: Some(verify_local_checkout(&repository).unwrap()),
+        };
+        apply_selection(
+            &mut checkpoint,
+            &select_args(&repository, false),
+            &selection,
+        )
+        .unwrap();
+        assert_eq!(checkpoint.checkout_identity, selection.identity);
+        assert_eq!(
+            prepare_local_doctor(&checkpoint, &repository, &verify_local_checkout).unwrap(),
+            None,
+            "the verified checkout proceeds to doctor"
+        );
+        // Changing nothing while doctor runs is accepted.
+        require_unchanged_after_doctor(
+            &checkpoint,
+            &repository,
+            verify_local_checkout(&repository),
+        )
+        .unwrap();
+
+        // The nested checkout loses its Git metadata: doctor must not fall
+        // back to the enclosing repository; the observation is recorded.
+        std::fs::rename(nested.join(".git"), root.path().join("moved.git")).unwrap();
+        match prepare_local_doctor(&checkpoint, &repository, &verify_local_checkout).unwrap() {
+            Some(StepStatus::Blocked { reason }) => {
+                assert!(reason.contains("no longer verifies"), "{reason}")
+            }
+            other => panic!("expected a recorded block, got {other:?}"),
+        }
+        let error = require_unchanged_after_doctor(
+            &checkpoint,
+            &repository,
+            verify_local_checkout(&repository),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("changed while doctor ran"));
+
+        // A different checkout at the same path is refused without recording.
+        git2::Repository::init(&nested).unwrap();
+        let error =
+            prepare_local_doctor(&checkpoint, &repository, &verify_local_checkout).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("not the verified selection"), "{message}");
+        assert!(message.contains("--replace"), "{message}");
+        assert!(!message.contains("--distro"), "{message}");
+        let mut unidentified = checkpoint.clone();
+        unidentified.checkout_identity = None;
+        let error =
+            prepare_local_doctor(&unidentified, &repository, &verify_local_checkout).unwrap_err();
+        assert!(format!("{error:#}").contains("no recorded checkout identity"));
     }
 
     #[test]

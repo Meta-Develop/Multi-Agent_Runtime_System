@@ -20,7 +20,14 @@
 //! entries and the final rename are flushed to disk. Updates hold an
 //! exclusive lock for load-change-save and can require that the checkpoint
 //! is unchanged since a snapshot, so a delayed writer never overwrites a
-//! newer transition.
+//! newer transition. Every write stores a fresh random transition token, so
+//! transitions that return to identical content still count as a change.
+//!
+//! On macOS, mode bits do not bound access: an extended ACL can grant other
+//! principals access regardless of them. Every opened directory and file
+//! must carry no ACL allow entry, and a directory is created only beneath a
+//! parent without inheritable allow entries, so no grant is inherited at
+//! creation.
 
 use super::{FirstRunCheckpoint, HostPlatform};
 use anyhow::{bail, Context, Result};
@@ -317,16 +324,15 @@ impl CheckpointStore {
     pub fn create(&self, checkpoint: &FirstRunCheckpoint) -> Result<FirstRunCheckpoint> {
         self.locked(|directory| match self.load_file(directory)? {
             Some(existing) => Ok(existing),
-            None => {
-                self.write(directory, checkpoint)?;
-                Ok(checkpoint.clone())
-            }
+            None => self.write(directory, checkpoint),
         })
     }
 
     /// Serialized load-change-save. With `expected`, the stored checkpoint
-    /// must still equal that snapshot, so a writer whose observation took a
-    /// long time (for example doctor) never overwrites a newer transition.
+    /// must still equal that snapshot, including its transition token, so a
+    /// writer whose observation took a long time (for example doctor) never
+    /// overwrites a newer transition, even one that restored identical
+    /// content. Returns the checkpoint as stored, with its new token.
     pub fn update(
         &self,
         expected: Option<&FirstRunCheckpoint>,
@@ -346,15 +352,22 @@ impl CheckpointStore {
                 );
             }
             change(&mut checkpoint)?;
-            self.write(directory, &checkpoint)?;
-            Ok(checkpoint)
+            self.write(directory, &checkpoint)
         })
     }
 
     /// Atomically and durably replaces the checkpoint inside the anchored
-    /// directory; the caller holds the lock.
-    fn write(&self, directory: &Anchored, checkpoint: &FirstRunCheckpoint) -> Result<()> {
-        let mut bytes = checkpoint.to_json()?.into_bytes();
+    /// directory with a fresh transition token; the caller holds the lock.
+    /// Returns the checkpoint as written.
+    fn write(
+        &self,
+        directory: &Anchored,
+        checkpoint: &FirstRunCheckpoint,
+    ) -> Result<FirstRunCheckpoint> {
+        let mut written = checkpoint.clone();
+        let token = crate::artifacts::state_auth::random_identifier()?;
+        written.transition = Some(token[..token.len().min(32)].to_string());
+        let mut bytes = written.to_json()?.into_bytes();
         bytes.push(b'\n');
         // Never publish a checkpoint that load would refuse.
         if bytes.len() as u64 > MAX_CHECKPOINT_BYTES {
@@ -369,7 +382,8 @@ impl CheckpointStore {
                     "cannot publish first-run checkpoint {}",
                     self.path.display()
                 )
-            })
+            })?;
+        Ok(written)
     }
 }
 
@@ -423,6 +437,14 @@ impl Anchored {
         for (index, name) in names.into_iter().enumerate() {
             let name = c_name(name)?;
             if index >= first_missing {
+                // Never create a directory that would inherit an ACL grant.
+                #[cfg(target_os = "macos")]
+                macos_acl::refuse_inheritable_grants(&current).with_context(|| {
+                    format!(
+                        "cannot create the checkpoint directory {} without inheriting an ACL grant",
+                        target.display()
+                    )
+                })?;
                 // SAFETY: descriptor and NUL-terminated name are valid.
                 if unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
                     // Make the new entry durable before using it.
@@ -638,7 +660,7 @@ pub fn load(path: &Path) -> Result<Option<FirstRunCheckpoint>> {
 /// Atomically replaces the checkpoint at `path` under the store lock.
 pub fn save(path: &Path, checkpoint: &FirstRunCheckpoint) -> Result<()> {
     let store = CheckpointStore::new(path)?;
-    store.locked(|directory| store.write(directory, checkpoint))
+    store.locked(|directory| store.write(directory, checkpoint).map(drop))
 }
 
 /// Is `candidate` strictly inside `base` (component-wise)?
@@ -658,7 +680,113 @@ fn require_private(path: &Path, handle: &File) -> Result<()> {
             path.display()
         );
     }
+    #[cfg(target_os = "macos")]
+    macos_acl::require_no_grants(handle).with_context(|| {
+        format!(
+            "first-run checkpoint storage {} must not grant access through an extended ACL; remove it with chmod -N",
+            path.display()
+        )
+    })?;
     Ok(())
+}
+
+/// Extended ACL inspection for opened macOS objects. Mode bits do not bound
+/// access there: an ACL allow entry grants its principal access regardless
+/// of them, and a directory's inheritable entries are copied to new objects.
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use anyhow::{bail, Context, Result};
+    use std::{ffi::c_void, fs::File, os::fd::AsRawFd, ptr::null_mut};
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_ALLOW: libc::c_int = 1;
+    const ACL_ENTRY_FILE_INHERIT: libc::c_int = 1 << 5;
+    const ACL_ENTRY_DIRECTORY_INHERIT: libc::c_int = 1 << 6;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut c_void;
+        fn acl_get_entry(
+            acl: *mut c_void,
+            entry_id: libc::c_int,
+            entry: *mut *mut c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_get_flagset_np(object: *mut c_void, flagset: *mut *mut c_void) -> libc::c_int;
+        fn acl_get_flag_np(flagset: *mut c_void, flag: libc::c_int) -> libc::c_int;
+        fn acl_free(object: *mut c_void) -> libc::c_int;
+    }
+
+    /// An ACL returned by `acl_get_fd_np`, freed on drop.
+    struct Acl(*mut c_void);
+
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // SAFETY: allocated by acl_get_fd_np and freed exactly once.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    /// Allow entries of the object's effective extended ACL:
+    /// (any allow entry, any allow entry inherited by new children).
+    fn allow_entries(object: &File) -> Result<(bool, bool)> {
+        // SAFETY: the descriptor is live for the call.
+        let raw = unsafe { acl_get_fd_np(object.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if raw.is_null() {
+            let error = std::io::Error::last_os_error();
+            return match error.raw_os_error() {
+                // No extended ACL, or a filesystem that cannot store one.
+                Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok((false, false)),
+                _ => Err(error).context("cannot read the extended ACL"),
+            };
+        }
+        let acl = Acl(raw);
+        let (mut any, mut inheritable) = (false, false);
+        let mut which = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry = null_mut();
+            // SAFETY: the ACL is live; entry receives a pointer into it.
+            if unsafe { acl_get_entry(acl.0, which, &mut entry) } != 0 {
+                break;
+            }
+            which = ACL_NEXT_ENTRY;
+            let mut tag = 0;
+            // SAFETY: entry points into the live ACL.
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                bail!("cannot read an extended ACL entry");
+            }
+            if tag != ACL_EXTENDED_ALLOW {
+                continue;
+            }
+            any = true;
+            let mut flags = null_mut();
+            // SAFETY: entry points into the live ACL.
+            if unsafe { acl_get_flagset_np(entry, &mut flags) } != 0 {
+                bail!("cannot read extended ACL entry flags");
+            }
+            // SAFETY: flags points into the live ACL.
+            let has = |flag| unsafe { acl_get_flag_np(flags, flag) } == 1;
+            inheritable |= has(ACL_ENTRY_FILE_INHERIT) || has(ACL_ENTRY_DIRECTORY_INHERIT);
+        }
+        Ok((any, inheritable))
+    }
+
+    /// Refuses an object whose extended ACL grants any principal access.
+    pub(super) fn require_no_grants(object: &File) -> Result<()> {
+        if allow_entries(object)?.0 {
+            bail!("an extended ACL allow entry grants access");
+        }
+        Ok(())
+    }
+
+    /// Refuses a parent directory whose new children would inherit a grant.
+    pub(super) fn refuse_inheritable_grants(directory: &File) -> Result<()> {
+        if allow_entries(directory)?.1 {
+            bail!("the parent directory has an inheritable ACL allow entry; remove it with chmod -N or pass --checkpoint FILE elsewhere");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
