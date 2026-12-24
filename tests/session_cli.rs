@@ -597,6 +597,8 @@ fn the_default_tmux_socket_is_refused() -> Result<()> {
     let output = fixture
         .command(&["list"])?
         .env("MARS_TMUX_SOCKET", "default")
+        .env("PATH", "")
+        .env_remove("MARS_TMUX_BIN")
         .output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("not MARS-owned"));
