@@ -76,7 +76,9 @@ impl HostRelay {
             "Lima relay account catalog admits no selectable model"
         );
         // The pinned native client may issue this auxiliary request alongside
-        // the selected primary. The guest's existing broker verifies its shape.
+        // the selected primary. This relay's model allowlist does not validate
+        // auxiliary request shape: it relies on the guest broker to reject
+        // Haiku requests with tools before forwarding them here.
         models.push(CLAUDE_MANAGED_AUXILIARY_MODEL.into());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

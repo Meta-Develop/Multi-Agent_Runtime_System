@@ -1073,7 +1073,9 @@ Claude Code's version header, capability header and native Messages query
 through both hops. The relay also allows `claude-haiku-4-5-20251001` even when
 it is absent from the host catalog, so the pinned native client can make its
 tool-free auxiliary request. The guest broker checks the auxiliary request's
-shape, and primary model selection uses the observed catalog. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
+shape (including refusing tools); the host relay's model allowlist relies on
+that guest check and does not independently enforce the auxiliary shape.
+Primary model selection uses the observed catalog. [Claude Code gateway compatibility](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers)
 
 The guest supervisor receives a session capability in memory
 over the same Lima channel that owns its lifetime. The guest child receives a
@@ -1202,13 +1204,28 @@ binary and stopped before candidate acceptance.
 #### 2026-12-24 native CLI dispatch check for #1221
 
 On the arm64 Mac (macOS 27.3, Lima 2.3.1), the native `mars` and the Linux
-guest `mars` reported identical clean `0.4.0` build identities. The Linux
-binary was cross-compiled on the Mac with Rust 1.94.1 after guest compilation
-ran out of memory. The host binary and the fixture repository were in scratch
+guest `mars` initially reported identical clean `0.4.0` build identities at
+source commit `2ff97faebda9caa44055bc9321c7aaec8b7f66c6`. The final replay
+reported `dd1cf6fc5f26e18445221015929b7dcdd200e013` on both binaries;
+`dd1cf6fc` changes only documentation relative to `2ff97fae`. The saved
+replay checked equality of host and guest `--version` output, including the
+clean source identity, before dispatching either command.
+
+The Linux binary was cross-compiled on the Mac with Rust 1.94.1 after guest
+compilation ran out of memory. This is a known limitation of the 8 GiB guest:
+one build job and release opt-level 1 did not prevent OOM, and a subsequent
+opt-level 0 attempt was also killed with SIGKILL. The qualification fallback
+used an `aarch64-unknown-linux-gnu` cross build with the guest-compatible
+sysroot and native libraries, checked its ELF architecture and SHA-256 after
+staging, and verified its clean source identity. This fallback is qualification
+evidence, not an automatic setup fallback; normal guest builds may still need
+more memory. The host binary and the fixture repository were in scratch
 directories. The fixture had a repository-local Git identity and one tracked
 file, `README.md`.
 
-The bridge used a guest wrapper that executed the matching Linux binary with
+The bridge selected the guest wrapper through `MARS_LIMA_GUEST_BIN`, rather
+than using the provisioned `/usr/local/bin/mars`. That wrapper executed the
+matching scratch Linux binary with
 a private, process-scoped home and the existing guest CAM data directory.
 This kept Codex's managed account available while excluding other ambient CLI
 logins from automatic selection. Default guest selection in exploratory runs
