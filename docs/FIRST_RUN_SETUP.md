@@ -68,10 +68,10 @@ the path must be the top level of a non-bare local Git checkout. On Windows,
 the route first checks that `--distro` (default `MARS_WSL_DISTRO`) is a single
 installed WSL2 distribution. It then translates the path and requires guest
 `git rev-parse --show-toplevel` to name the same directory. Selection also
-records the checkout's identity: the inode numbers of its top-level
-directory and its `.git` entry, read in the backend. A verified
-selection completes `SelectRepository`; while that step is current, selecting
-again corrects a typo. After completion, `--replace` replaces the selection.
+binds the top-level directory, its `.git` entry, and the resolved Git and
+Git common directories in the backend. A verified selection completes
+`SelectRepository`. While that step is current, selecting again corrects a
+typo. After completion, `--replace` replaces the selection.
 That resets `RunDoctorCheck` and `FirstReviewedTask` to pending, so doctor
 must run again for the new repository. Replacement is refused once setup is
 complete.
@@ -83,10 +83,11 @@ level of a checkout, without searching enclosing directories, and that
 checkout must still have the recorded identity. A path that no longer
 verifies (for example a nested checkout that lost its Git metadata) is
 recorded as blocked, and doctor never falls back to an enclosing
-repository. A different checkout at the same path, or a selection recorded
-before identities existed, is refused without recording and requires
-`select-repository --replace`. The identity is checked again after doctor;
-if it changed while doctor ran, nothing is recorded. On Linux and macOS it runs the local doctor. Native macOS doctor
+repository. A different checkout at the same path or a checkpoint with an
+older or missing identity requires `select-repository --replace`. Doctor
+checks the checkout it opens, and setup checks the selection again after
+doctor. If either check detects a change, the checkpoint remains unchanged.
+On Linux and macOS setup runs the local doctor. Native macOS doctor
 fails the `platform` row, so on the interim macOS route run setup inside the
 Linux coordinator instead. On Windows it runs the guest doctor through the
 `mars wsl exec` route. The guest doctor runs inside the same delegated systemd

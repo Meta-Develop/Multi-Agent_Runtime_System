@@ -110,16 +110,14 @@ cargo test --locked --test setup_cli
 
 On Unix hosts the guest wrapper tests run the real wrapper script against
 recorded `systemctl` and `systemd-run` stand-ins and a stand-in cgroup
-root. They cover literal `$` handling on systemd 253 and 255, a pipe that is
-already closed or carries no valid authorization (nothing starts), a
-release right after authorization and before the scope exists, a confirmed
-stop after release, descendants that outlive the scope leader, a scope
-reported `failed` while its cgroup still holds processes, and a reported
-cleanup failure. Offline route tests also cover the route deadline and
-cancellation during every preflight probe. Setup tests cover a different
-checkout at the selected path (WSL2 and local), a nested local checkout
-that loses its Git metadata, and a selection changed from A to B and back
-to A while doctor runs. On macOS, store tests cover refused ACL grants on
+root. They cover literal `$` handling on systemd 253 and 255, an already
+closed pipe with a buffered authorization line, release before scope
+registration, descendant cleanup after the leader exits, and refusal to
+confirm a stop when a cgroup is populated or inaccessible. Route tests
+also cover deadline and cancellation at process boundaries. Setup tests
+cover checkout replacement, in-place redirection of Git metadata, a
+nested checkout that loses its metadata, and a selection changed from A
+to B and back to A while doctor runs. On macOS, store tests cover refused ACL grants on
 the checkpoint, the lock and the directory, and refused creation beneath an
 inheritable grant. The Windows-only process code is in
 `src/wsl_route/native.rs`. It covers creation inside the Job Object for the
@@ -129,8 +127,9 @@ cancellation, console window selection and system-directory resolution.
 The anchored checkpoint storage and ACL checks are in
 `src/first_run/store.rs`. These need native validation on a Windows 10 or
 11 host with an ordinary (non-root) default guest user, systemd enabled in
-`/etc/wsl.conf`, lingering enabled, and a release build of the same
-revision installed in the guest. Use a dedicated fixture checkout on a
+`/etc/wsl.conf`, lingering enabled, Git with `rev-parse --path-format`,
+`/usr/bin/python3`, and a release build of the same revision installed in
+the guest. Use a dedicated fixture checkout on a
 Windows drive, for example `C:\fixtures\mars-qualification`, that the
 guest reaches as `/mnt/c/fixtures/mars-qualification`.
 
@@ -177,19 +176,49 @@ Remove only that directory when qualification ends.
    cargo test --locked --test setup_cli windows_wsl2_selection_and_doctor_qualification -- --nocapture
    ~~~
 
-   Repeat by hand with the installed binary and the isolated checkpoint:
-   `mars setup --json --checkpoint $checkpoint start`, record the
-   first three steps, then `select-repository --distro $distro $fixture`
-   and `doctor`. Confirm that the checkpoint records `wsl_selection` with
-   the distribution and guest path, a `checkout_identity` and a completed
-   `RunDoctorCheck`. Then confirm each refusal. A non-checkout path, a
-   nested directory and a WSL1 distribution are refused at selection.
-   Doctor with another `--distro` is refused. Move the fixture aside and
-   place a fresh clone at the same Windows path: doctor is refused as "not
-   the verified selection" and requires `select-repository --replace`.
-   A stopped user manager is recorded as an actionable block. Edit a copy
-   of the checkpoint without `wsl_selection` or without
-   `checkout_identity` and confirm that doctor requires `--replace`.
+   Repeat by hand with the installed binary. Use a separate checkpoint for
+   each doctor case. The helper below starts each case and leaves
+   `RunDoctorCheck` pending. Supply an absolute path for each checkpoint.
+
+   ~~~powershell
+   function Initialize-SetupCheckpoint($path) {
+       mars setup --json --checkpoint $path start
+       if ($LASTEXITCODE) { throw 'Setup start failed' }
+       foreach ($step in 'detect-prerequisites', 'prepare-execution-backend', 'connect-provider') {
+           mars setup --checkpoint $path record $step --completed 'Observed for qualification'
+           if ($LASTEXITCODE) { throw "Setup record failed for $step" }
+       }
+   }
+   function New-DoctorCheckpoint($path, $linux, $repo) {
+       Initialize-SetupCheckpoint $path
+       mars setup --json --checkpoint $path select-repository --distro $linux $repo
+       if ($LASTEXITCODE) { throw 'Setup selection failed' }
+   }
+   New-DoctorCheckpoint $checkpoint $distro $fixture
+   mars setup --json --checkpoint $checkpoint doctor
+   ~~~
+
+   Confirm that the successful checkpoint records `wsl_selection` with the
+   distribution and guest path, a `checkout_identity` and a completed
+   `RunDoctorCheck`.
+
+   - Test a non-checkout path, a nested directory and a WSL1 distribution
+     at selection. Use `Initialize-SetupCheckpoint` with a separate path
+     to start with `SelectRepository` pending.
+   - For each doctor refusal, use `New-DoctorCheckpoint` with a fresh path
+     next to `$checkpoint`. Confirm that the case starts at
+     `RunDoctorCheck`, compare the checkpoint bytes before and after doctor,
+     and require them to match. Test doctor with another `--distro`. In a
+     separate case, move only the disposable fixture aside and put a fresh
+     clone at its path before running doctor. Require the "not the verified
+     selection" refusal and the `select-repository --replace` remedy, then
+     restore the fixture. In two more cases, remove either `wsl_selection`
+     or `checkout_identity` from that case's JSON before taking the
+     before snapshot and require the `--replace` remedy.
+   - To test an unreachable user manager, use the disposable distribution
+     from step 9 and select its fixture into its own pending checkpoint
+     before fault injection. Run doctor while the manager is unreachable
+     and confirm an actionable block. Restore the manager as in step 9.
 3. **ACL refusal and private creation.** Step 2 created the isolated
    checkpoint directory. Run `icacls` on that directory, `first-run.json`
    and `first-run.json.lock`. Each must show the user as owner and only the
@@ -250,30 +279,55 @@ Remove only that directory when qualification ends.
    124), with Ctrl+C (exit status 130), with console window close, and by
    ending the launcher from Task Manager. Then check a scope leader that
    exits before its descendant. In the guest, save the wrapper script, which
-   is element 8 of the `argv` printed by `mars wsl plan`, as
-   `~/route.sh`, and run:
+   is element 8 of the `argv` printed by `mars wsl plan`, in a new guest
+   scratch file. Run `route=$(mktemp "${TMPDIR:-/tmp}/mars-route.XXXXXXXX")`
+   and paste the full script into that file. Then run the following in the
+   same guest shell:
 
    ~~~sh
-   { printf 'mars-wsl-route-manual\n'; sleep 30; } |
-     sh ~/route.sh / mars-wsl-route-manual /bin/sh -c 'sleep 600 & exit 3'
+   unit="mars-wsl-route-manual-${route##*.}"
+   { printf '%s\n' "$unit"; sleep 30; } |
+     sh "$route" / "$unit" /bin/sh -c 'sleep 600 & exit 3'
+   status=$?
+   rm -- "$route"
+   printf 'wrapper exit status: %s\n' "$status"
    ~~~
 
    It must exit 3, report that it stopped processes left in the scope, and
    leave no `sleep 600` process.
 
-   After each run in steps 7 and 8, check the guest with
-   `systemctl --user list-units --all 'mars-wsl-route-*'`; it must list no
-   unit. Confirm that no process from the fixture command remains, using
+   Compare the guest unit listing before and after each run in steps 7 and
+   8 with `systemctl --user list-units --all 'mars-wsl-route-*'`. Require
+   that none of the run's units remain and that pre-existing units are
+   untouched. Confirm that no process from the fixture command remains, using
    `ps -ef` in the guest, and that no `wsl.exe` child of the launcher
    remains. In step 8 the unrelated `sleep 3600` session must still be
    running, as `wsl.exe --list --running` and `ps -ef` show; end it
    yourself afterwards.
-9. **Reported cleanup failure.** Start the long command, then make the
-   guest user manager unreachable with
-   `systemctl --user stop dbus.socket dbus.service`. Press Ctrl+C and
-   confirm that `mars wsl exec` fails with "could not be confirmed stopped"
-   instead of reporting a clean cancellation. Restore the user manager
-   afterwards and stop any remaining `mars-wsl-route-*` unit by hand.
+9. **Reported cleanup failure.** Use a dedicated disposable WSL2
+   distribution with a private test user, fixture, and no unrelated sessions
+   or workloads. Keep a second guest shell open for fault injection and
+   recovery. Before the launch, confirm that
+   `systemctl --user list-units --all --plain --no-legend 'mars-wsl-route-*.scope'`
+   returns no units. Start one long route in this distribution, repeat the
+   listing, and record its single full unit name (including `.scope`).
+   Stop here if you cannot identify exactly one unit created by the launch.
+
+   In the second shell, record which of `dbus.socket` and `dbus.service`
+   are active, then run `systemctl --user stop dbus.socket dbus.service`.
+   Confirm that `systemctl --user show-environment` fails. Press Ctrl+C
+   in the launcher and require the error "could not be confirmed stopped".
+   Wait for the launcher to return before restoring the bus. For an
+   isolated systemd distribution, recover via a root shell in that same
+   distribution, for example `wsl.exe -d $faultDistro -u root` where
+   `$faultDistro` names the disposable distribution. Run
+   `systemctl restart "user@$test_uid.service"` with the test user's numeric
+   UID recorded before injection, then verify `systemctl --user show-environment`
+   from the test user's shell and restore any previously active bus units.
+   If the recorded scope still exists, stop it by its exact recorded name,
+   `systemctl --user stop -- "$unit"`. Check that the exact scope and
+   fixture processes are gone. For the doctor case in step 2, use the same
+   injection and recovery with its own checkpoint and no long route.
 
 ## Evidence and remaining qualification
 

@@ -284,47 +284,10 @@ fn require_backend_host(checkpoint: &FirstRunCheckpoint, action: &str) -> Result
     Ok(())
 }
 
-/// Accepts only the top level of a non-bare local Git checkout and returns
-/// its identity. Enclosing directories are never searched, so a nested
-/// checkout that lost its Git metadata never resolves to its parent.
+/// Verifies the local checkout and binds the metadata it actually resolves.
 fn verify_local_checkout(path: &str) -> Result<String> {
-    let requested = Path::new(path);
-    let repository = git2::Repository::open_ext(
-        requested,
-        git2::RepositoryOpenFlags::NO_SEARCH,
-        std::iter::empty::<&std::ffi::OsStr>(),
-    )
-    .with_context(|| format!("{path} is not the top level of a Git checkout"))?;
-    let workdir = repository
-        .workdir()
-        .with_context(|| format!("{path} is a bare repository; select a checkout"))?;
-    let canonical = |value: &Path| {
-        std::fs::canonicalize(value).with_context(|| format!("cannot resolve {}", value.display()))
-    };
-    let top = canonical(requested)?;
-    if canonical(workdir)? != top {
-        bail!("{path} is not the top level of its Git checkout");
-    }
-    local_checkout_identity(&top)
-}
-
-#[cfg(unix)]
-fn local_checkout_identity(top: &Path) -> Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let inode = |path: &Path| {
-        std::fs::symlink_metadata(path)
-            .map(|metadata| metadata.ino())
-            .with_context(|| format!("cannot read the identity of {}", path.display()))
-    };
-    Ok(crate::first_run::checkout_identity(
-        inode(top)?,
-        inode(&top.join(".git"))?,
-    ))
-}
-
-#[cfg(not(unix))]
-fn local_checkout_identity(_top: &Path) -> Result<String> {
-    bail!("local checkout selection requires a Linux or macOS backend")
+    let repository = crate::first_run::checkout::open_exact(Path::new(path))?;
+    crate::first_run::checkout::identity(&repository)
 }
 
 /// A checkout verified in the checkpoint's backend.
@@ -468,31 +431,55 @@ fn run_setup_doctor(checkpoint: &FirstRunCheckpoint, args: SetupDoctorArgs) -> R
     let repository = require_doctor_step(checkpoint)?;
     require_backend_host(checkpoint, "doctor")?;
     if checkpoint.platform == HostPlatform::WindowsWsl2 {
-        return match prepare_wsl_doctor(checkpoint, &repository, args, &verify_wsl_checkout)? {
-            WslDoctor::Run(request) => {
-                let outcome = route_doctor_outcome(execute_route(&request))?;
-                let after =
-                    verify_wsl_checkout(&request.distro, &repository).and_then(|checkout| {
-                        if checkout.path == request.repo {
-                            Ok(checkout.identity)
-                        } else {
-                            bail!("{repository} now resolves to {}", checkout.path)
-                        }
-                    });
-                require_unchanged_after_doctor(checkpoint, &repository, after)?;
-                Ok(outcome)
-            }
-            WslDoctor::Record(outcome) => Ok(outcome),
-        };
+        return with_native_wsl_host(|host| {
+            run_wsl_doctor(
+                checkpoint,
+                &repository,
+                args,
+                host,
+                &format!("mars {}", crate::build_identity::LONG_VERSION),
+            )
+        });
     }
     if let Some(blocked) = prepare_local_doctor(checkpoint, &repository, &verify_local_checkout)? {
         return Ok(blocked);
     }
     // The report goes to stderr so stdout stays the setup status (or its JSON).
     let mut stderr = std::io::stderr();
-    let failures = crate::doctor::report_failures(Path::new(&repository), false, &mut stderr)?;
+    let expected = checkpoint
+        .checkout_identity
+        .as_deref()
+        .context("missing checkout identity")?;
+    let failures =
+        crate::doctor::report_bound_failures(Path::new(&repository), expected, false, &mut stderr)?;
     require_unchanged_after_doctor(checkpoint, &repository, verify_local_checkout(&repository))?;
     Ok(doctor_outcome(&failures))
+}
+
+fn run_wsl_doctor(
+    checkpoint: &FirstRunCheckpoint,
+    repository: &str,
+    args: SetupDoctorArgs,
+    host: &dyn wsl_route::WslHost,
+    native_version: &str,
+) -> Result<StepStatus> {
+    // One console cancellation guard covers the checkout probes and launch.
+    let verify = |distro: &str, path: &str| Ok(wsl_route::verify_checkout(host, distro, path)?);
+    let request = match prepare_wsl_doctor(checkpoint, repository, args, &verify)? {
+        WslDoctor::Run(request) => request,
+        WslDoctor::Record(outcome) => return Ok(outcome),
+    };
+    let result = wsl_route::execute(&request, host, native_version, &mut emit_warning);
+    let outcome = route_doctor_outcome(result.map_err(Into::into))?;
+    let after = verify(&request.distro, repository).and_then(|checkout| {
+        if checkout.path == request.repo {
+            Ok(checkout.identity)
+        } else {
+            bail!("{repository} now resolves to {}", checkout.path)
+        }
+    });
+    require_unchanged_after_doctor(checkpoint, repository, after)?;
+    Ok(outcome)
 }
 
 /// How to bind the checkout again after a refused revalidation.
@@ -518,6 +505,9 @@ fn require_selected_identity(
     match checkpoint.checkout_identity.as_deref() {
         None => bail!(
             "the selected repository {repository} has no recorded checkout identity (it was selected before identities were recorded); {reselect}"
+        ),
+        Some(stored) if !crate::first_run::current_checkout_identity(stored) => bail!(
+            "the selected repository {repository} has an older checkout identity; {reselect}"
         ),
         Some(stored) if stored != identity => bail!(
             "the checkout now at {repository} is not the verified selection (identity {identity}, selected {stored}); {reselect}"
@@ -604,6 +594,11 @@ fn prepare_wsl_doctor(
     }
     let checkout = match verify(&binding.distro, repository) {
         Ok(checkout) => checkout,
+        Err(error)
+            if error.downcast_ref() == Some(&wsl_route::CheckoutVerificationError::Cancelled) =>
+        {
+            return Err(error);
+        }
         Err(error) => {
             return Ok(WslDoctor::Record(StepStatus::Blocked {
                 reason: format!(
@@ -622,11 +617,14 @@ fn prepare_wsl_doctor(
         );
     }
     require_selected_identity(checkpoint, repository, &checkout.identity)?;
-    let request = setup_doctor_request(
+    let mut request = setup_doctor_request(
         binding.distro.clone(),
         binding.guest_path.clone(),
         args.wsl_mars,
     );
+    request
+        .arguments
+        .extend(["--expect-checkout".into(), checkout.identity]);
     // Input errors are refused without recording; observations are recorded.
     wsl_route::plan(&request)?;
     Ok(WslDoctor::Run(request))
@@ -670,6 +668,9 @@ fn route_doctor_outcome(result: Result<LaunchOutcome>) -> Result<StepStatus> {
     let blocked = |reason: String| Ok(StepStatus::Blocked { reason });
     match result {
         Ok(LaunchOutcome::Exited(0)) => Ok(doctor_outcome(&[])),
+        Ok(LaunchOutcome::Exited(crate::doctor::EXIT_CHECKOUT_CHANGED)) => {
+            bail!("the guest opened a different checkout for doctor; nothing was recorded")
+        }
         Ok(LaunchOutcome::Exited(code)) => match wsl_route::route_exit_reason(code) {
             Some(reason) => blocked(format!("WSL route precondition failed: {reason}")),
             None => blocked(format!(
@@ -905,21 +906,35 @@ impl WslCommand {
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
-    let native = format!("mars {}", crate::build_identity::LONG_VERSION);
+fn with_native_wsl_host<T>(
+    operation: impl FnOnce(&dyn wsl_route::WslHost) -> Result<T>,
+) -> Result<T> {
     let host = wsl_route::native_host().map_err(anyhow::Error::msg)?;
-    Ok(wsl_route::execute(
-        request,
-        &host,
-        &native,
-        &mut emit_warning,
-    )?)
+    operation(&host)
+}
+
+#[cfg(not(all(target_os = "windows", not(test))))]
+fn with_native_wsl_host<T>(
+    _operation: impl FnOnce(&dyn wsl_route::WslHost) -> Result<T>,
+) -> Result<T> {
+    bail!("verifying a WSL2 repository selection requires Windows")
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
+fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
+    let native = format!("mars {}", crate::build_identity::LONG_VERSION);
+    with_native_wsl_host(|host| {
+        Ok(wsl_route::execute(
+            request,
+            host,
+            &native,
+            &mut emit_warning,
+        )?)
+    })
+}
+
 fn verify_wsl_checkout(distro: &str, repo: &str) -> Result<VerifiedCheckout> {
-    let host = wsl_route::native_host().map_err(anyhow::Error::msg)?;
-    Ok(wsl_route::verify_checkout(&host, distro, repo)?)
+    with_native_wsl_host(|host| Ok(wsl_route::verify_checkout(host, distro, repo)?))
 }
 
 #[cfg(not(all(target_os = "windows", not(test))))]
@@ -927,11 +942,6 @@ fn execute_route(request: &RouteRequest) -> Result<LaunchOutcome> {
     // Validate first so operators get the same refusal on any host.
     wsl_route::plan(request)?;
     bail!("mars wsl exec requires Windows; on Linux run the command directly, or use mars wsl plan to inspect the route")
-}
-
-#[cfg(not(all(target_os = "windows", not(test))))]
-fn verify_wsl_checkout(_distro: &str, _repo: &str) -> Result<VerifiedCheckout> {
-    bail!("verifying a WSL2 repository selection requires Windows")
 }
 
 #[cfg(test)]
@@ -1040,13 +1050,15 @@ mod tests {
     }
 
     /// The identity [`Guest`] reports for the selected checkout.
-    const IDENTITY: &str = "inode:101:202";
+    const IDENTITY: &str =
+        "inode-v2:101:202:303:404:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REPLACED_IDENTITY: &str =
+        "inode-v2:101:202:405:406:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     /// A healthy WSL2 host whose final launch reports `outcome`.
     struct Guest {
         distros: &'static str,
-        /// `stat -c %i -- . .git` output for the checkout.
-        inodes: &'static str,
+        checkout_identity: &'static str,
         outcome: std::result::Result<LaunchOutcome, String>,
         launches: std::cell::RefCell<Vec<wsl_route::LaunchSpec>>,
     }
@@ -1055,7 +1067,7 @@ mod tests {
         fn new(outcome: std::result::Result<LaunchOutcome, String>) -> Self {
             Self {
                 distros: "  NAME STATE VERSION\n* ExampleLinux Running 2\n",
-                inodes: "101\n202\n",
+                checkout_identity: IDENTITY,
                 outcome,
                 launches: Default::default(),
             }
@@ -1072,10 +1084,9 @@ mod tests {
             match words.as_slice() {
                 [_, "--list", "--verbose"] => Ok(self.distros.into()),
                 [.., "/usr/bin/wslpath", "-a", "-u", _] => Ok("/mnt/c/src/app\n".into()),
-                [.., "/usr/bin/git", "rev-parse", "--show-toplevel"] => {
-                    Ok("/mnt/c/src/app\n".into())
+                [.., "/usr/bin/python3", "-I", "-c", wsl_route::GUEST_CHECKOUT, "/mnt/c/src/app"] => {
+                    Ok(self.checkout_identity.into())
                 }
-                [.., "/usr/bin/stat", "-c", "%i", "--", ".", ".git"] => Ok(self.inodes.into()),
                 [.., "--version"] => Ok(identity()),
                 other => panic!("unexpected probe {other:?}"),
             }
@@ -1123,15 +1134,13 @@ mod tests {
     fn windows_doctor(host: &Guest) -> Result<StepStatus> {
         let checkpoint = bound_checkpoint();
         let repository = require_doctor_step(&checkpoint)?;
-        let verify = |distro: &str, repo: &str| -> Result<VerifiedCheckout> {
-            Ok(wsl_route::verify_checkout(host, distro, repo)?)
-        };
-        match prepare_wsl_doctor(&checkpoint, &repository, doctor_args(None), &verify)? {
-            WslDoctor::Run(request) => route_doctor_outcome(
-                wsl_route::execute(&request, host, &identity(), &mut |_| {}).map_err(Into::into),
-            ),
-            WslDoctor::Record(outcome) => Ok(outcome),
-        }
+        run_wsl_doctor(
+            &checkpoint,
+            &repository,
+            doctor_args(None),
+            host,
+            &identity(),
+        )
     }
 
     fn reason(status: StepStatus) -> String {
@@ -1161,7 +1170,15 @@ mod tests {
         );
         assert_eq!(
             spec.argv[12..],
-            ["/usr/local/bin/mars", "doctor", "--repo", ".", "--json"]
+            [
+                "/usr/local/bin/mars",
+                "doctor",
+                "--repo",
+                ".",
+                "--json",
+                "--expect-checkout",
+                IDENTITY
+            ]
         );
         assert_eq!(spec.output, LaunchOutput::Stderr);
         let deadline = spec.deadline.expect("doctor deadline");
@@ -1193,6 +1210,11 @@ mod tests {
         assert!(reason(broken).contains("cannot contain WSL"));
         // Cancellation and invalid input are not observations; nothing is recorded.
         assert!(windows_doctor(&Guest::new(Ok(LaunchOutcome::Cancelled))).is_err());
+        let changed = windows_doctor(&Guest::new(Ok(LaunchOutcome::Exited(
+            crate::doctor::EXIT_CHECKOUT_CHANGED,
+        ))))
+        .unwrap_err();
+        assert!(format!("{changed:#}").contains("nothing was recorded"));
         let invalid = setup_doctor_request("ExampleLinux".into(), "relative".into(), None);
         assert!(wsl_route::plan(&invalid).is_err());
     }
@@ -1258,7 +1280,7 @@ mod tests {
             &checkpoint,
             &repository,
             doctor_args(None),
-            &resolves_to_checkout("/mnt/c/src/app", "inode:303:404"),
+            &resolves_to_checkout("/mnt/c/src/app", REPLACED_IDENTITY),
         )
         .unwrap_err();
         let message = format!("{error:#}");
@@ -1288,6 +1310,16 @@ mod tests {
 
         // Checkpoints from before bindings existed must reselect explicitly.
         let mut legacy = checkpoint.clone();
+        legacy.checkout_identity = Some("inode:5:6".into());
+        legacy.validate().unwrap();
+        let error = prepare_wsl_doctor(
+            &legacy,
+            &repository,
+            doctor_args(None),
+            &resolves_to("/mnt/c/src/app"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("older checkout identity"));
         legacy.wsl_selection = None;
         legacy.validate().unwrap();
         let error = prepare_wsl_doctor(
@@ -1400,9 +1432,41 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_setup_doctor_checkout_verification_records_nothing() {
+        struct CancelledHost;
+        impl WslHost for CancelledHost {
+            fn probe(
+                &self,
+                _: &[String],
+                _: std::time::Instant,
+            ) -> std::result::Result<String, wsl_route::ProbeFailure> {
+                Err(wsl_route::ProbeFailure::Cancelled)
+            }
+
+            fn launch(
+                &self,
+                _: &wsl_route::LaunchSpec,
+            ) -> std::result::Result<LaunchOutcome, String> {
+                panic!("cancelled verification must not launch doctor")
+            }
+        }
+
+        let checkpoint = bound_checkpoint();
+        let repository = require_doctor_step(&checkpoint).unwrap();
+        let error = prepare_wsl_doctor(
+            &checkpoint,
+            &repository,
+            doctor_args(None),
+            &|distro, repo| Ok(wsl_route::verify_checkout(&CancelledHost, distro, repo)?),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("cancelled"));
+    }
+
+    #[test]
     fn windows_doctor_refuses_another_checkout_at_the_selected_path() {
         let mut replaced = Guest::new(Ok(LaunchOutcome::Exited(0)));
-        replaced.inodes = "303\n404\n";
+        replaced.checkout_identity = REPLACED_IDENTITY;
         let error = windows_doctor(&replaced).unwrap_err();
         assert!(
             format!("{error:#}").contains("not the verified selection"),

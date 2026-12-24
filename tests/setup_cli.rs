@@ -358,6 +358,85 @@ fn setup_doctor_records_the_local_doctor_outcome() {
     assert_eq!(replaced["next_step"]["outcome"]["status"], "Pending");
 }
 
+#[cfg(unix)]
+#[test]
+fn setup_doctor_refuses_gitfile_redirection_that_preserves_inodes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let checkpoint = root.path().join("state/first-run.json");
+    let checkout = root.path().join("checkout");
+    std::fs::create_dir(&checkout).expect("checkout");
+    let gitfile = checkout.join(".git");
+    let first = root.path().join("first.git");
+    let second = root.path().join("second.git");
+    // Two valid, separate metadata directories for the same worktree.
+    for metadata in [&first, &second] {
+        let repo = git2::Repository::init_bare(metadata).expect("metadata");
+        let mut config = repo.config().expect("config");
+        config.set_bool("core.bare", false).expect("non-bare");
+        config
+            .set_str("core.worktree", checkout.to_str().expect("UTF-8"))
+            .expect("worktree");
+    }
+    let redirect = |metadata: &Path| {
+        std::fs::write(&gitfile, format!("gitdir: {}\n", metadata.display())).expect("gitfile");
+    };
+    redirect(&first);
+    let inodes = || {
+        [&checkout, &gitfile].map(|path| std::fs::symlink_metadata(path).expect("identity").ino())
+    };
+    let before = inodes();
+
+    assert!(setup(&checkpoint, &["start"]).0);
+    for step in [
+        "detect-prerequisites",
+        "prepare-execution-backend",
+        "connect-provider",
+    ] {
+        assert!(setup(&checkpoint, &["record", step, "--completed", "observed"]).0);
+    }
+    let path = checkout.to_str().expect("UTF-8");
+    let (success, selected, stderr) = setup(&checkpoint, &["select-repository", path]);
+    assert!(success, "{stderr}");
+    let identity = selected["checkpoint"]["checkout_identity"]
+        .as_str()
+        .expect("bound identity");
+    let snapshot = std::fs::read(&checkpoint).expect("checkpoint");
+    redirect(&second);
+    assert_eq!(inodes(), before);
+    assert_eq!(
+        git2::Repository::open(&checkout)
+            .expect("valid replacement")
+            .path()
+            .canonicalize()
+            .unwrap(),
+        second.canonicalize().unwrap()
+    );
+    // Simulate a change after host preflight. The in-guest doctor
+    // entry point must refuse the checkout it actually opens.
+    let output = Command::new(BIN)
+        .args([
+            "doctor",
+            "--repo",
+            path,
+            "--json",
+            "--expect-checkout",
+            identity,
+        ])
+        .output()
+        .expect("run bound doctor");
+    assert_eq!(output.status.code(), Some(119));
+    assert!(
+        output.stdout.is_empty(),
+        "the wrong checkout was not diagnosed"
+    );
+    let (success, _, stderr) = setup(&checkpoint, &["doctor"]);
+    assert!(!success, "{stderr}");
+    assert!(stderr.contains("not the verified selection"), "{stderr}");
+    assert_eq!(std::fs::read(&checkpoint).expect("checkpoint"), snapshot);
+}
+
 /// On Windows the checkpoint must stay inside the per-user `%LOCALAPPDATA%`;
 /// the boundary is checked before any directory is created.
 #[cfg(target_os = "windows")]

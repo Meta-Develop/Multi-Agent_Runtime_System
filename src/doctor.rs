@@ -31,8 +31,12 @@ struct Snapshot {
     macos_route: Option<crate::host_storage::MacOsRoute>,
 }
 
-fn collect(repo: &Path) -> Snapshot {
-    let repository = crate::artifacts::discover_repo_root(repo).map_err(first_line_reason);
+fn collect(repo: &Path, bound: Option<&git2::Repository>) -> Snapshot {
+    let repository = match bound {
+        Some(open) => crate::artifacts::open_repo_root(open),
+        None => crate::artifacts::discover_repo_root(repo),
+    }
+    .map_err(first_line_reason);
     let runtime_executable =
         crate::external_agent::resolve_trusted_system_codex_executable_for_catalog(repo)
             .map_err(first_line_reason);
@@ -60,7 +64,7 @@ fn collect(repo: &Path) -> Snapshot {
         helpers_available,
         delegated_cgroup,
         runtime_directory,
-        storage: crate::host_storage::collect(repo),
+        storage: crate::host_storage::collect(repo, bound),
         windows_wsl: {
             #[cfg(target_os = "windows")]
             {
@@ -534,18 +538,49 @@ fn write_report(snapshot: &Snapshot, json: bool, output: &mut impl Write) -> Res
     Ok(())
 }
 
-pub(crate) fn run(repo: &Path, json: bool) -> Result<()> {
-    write_report(&collect(repo), json, &mut std::io::stdout())
+/// Guest exit reserved for an identity mismatch during setup doctor.
+pub(crate) const EXIT_CHECKOUT_CHANGED: i32 = 119;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the checkout opened for doctor does not match the verified selection; nothing was recorded"
+)]
+struct CheckoutChanged;
+
+fn open_bound_checkout(repo: &Path, expected: &str) -> Result<git2::Repository> {
+    use anyhow::Context;
+
+    let checkout = crate::first_run::checkout::open_exact(repo).context(CheckoutChanged)?;
+    let actual = crate::first_run::checkout::identity(&checkout).context(CheckoutChanged)?;
+    ensure!(actual == expected, CheckoutChanged);
+    Ok(checkout)
 }
 
-/// Renders the same report as [`run`] but returns the FAIL row ids instead of
-/// failing, so first-run setup can record an observed outcome.
-pub(crate) fn report_failures(
+pub(crate) fn run(repo: &Path, json: bool, expected: Option<&str>) -> Result<()> {
+    let bound = match expected
+        .map(|identity| open_bound_checkout(repo, identity))
+        .transpose()
+    {
+        Ok(bound) => bound,
+        Err(error) if error.is::<CheckoutChanged>() => {
+            eprintln!("mars doctor: {error:#}");
+            std::process::exit(EXIT_CHECKOUT_CHANGED);
+        }
+        Err(error) => return Err(error),
+    };
+    write_report(&collect(repo, bound.as_ref()), json, &mut std::io::stdout())
+}
+
+/// Renders the report for the verified checkout and returns the FAIL row IDs
+/// so first-run setup can record an observed outcome.
+pub(crate) fn report_bound_failures(
     repo: &Path,
+    expected: &str,
     json: bool,
     output: &mut impl Write,
 ) -> Result<Vec<&'static str>> {
-    let report = evaluate(&collect(repo));
+    let bound = open_bound_checkout(repo, expected)?;
+    let report = evaluate(&collect(repo, Some(&bound)));
     render(&report, json, output)?;
     output.flush()?;
     Ok(failing_ids(&report))
@@ -1033,8 +1068,8 @@ pub(crate) mod tests {
         let mut before = Tree::new();
         tree(root, root, &mut before);
         // Both output modes run even when host prerequisites fail.
-        let _ = run(root, true);
-        let _ = run(root, false);
+        let _ = run(root, true, None);
+        let _ = run(root, false, None);
         let mut after = Tree::new();
         tree(root, root, &mut after);
         assert_eq!(
