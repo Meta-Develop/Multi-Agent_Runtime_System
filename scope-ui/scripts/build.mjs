@@ -149,7 +149,7 @@ const documentHtml = `<!doctype html>
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>MARS Desktop · Scope</title>
+    <title>MARS Scope</title>
     <style>
 ${liveStyle}
 ${read("src/views/app.css")}
@@ -159,7 +159,7 @@ ${read("src/views/app.css")}
     <!-- Stable marker: MARS_SCOPE_LIVE_MULTIPROJECT_UI -->
     <main class="shell">
       <header class="masthead">
-        <h1 class="brand"><span>MARS Desktop</span> · Scope</h1>
+        <h1 class="brand"><span>MARS</span> Scope</h1>
         <div id="connection" class="connection" data-state="loading" role="status" aria-live="polite">DISCOVERING</div>
       </header>
 ${nav}
