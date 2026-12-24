@@ -6012,3 +6012,72 @@ fn persist_skips_retirement_when_artifact_finalize_or_checkpoint_fails() {
 #[cfg(unix)]
 #[path = "authored_check_tests.rs"]
 mod authored_check_tests;
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn preparation_archives_the_live_plan_and_keeps_its_charge() {
+    let (_temp, repo) = test_repository();
+    let options = test_options(&repo, "planned-preparation");
+    let goal = "fix the defect and add a regression test";
+    let reply = serde_json::json!({"assignments": [{
+        "id": "fix",
+        "task": "Fix the defect.",
+        "fragment_ids": ["fragment-001"],
+        "assigned_paths": ["README.md"],
+        "new_files": ["tests/added.rs"],
+        "semantic_symbols": [],
+        "semantic_modules": [],
+    }]})
+    .to_string();
+    let turns = std::cell::Cell::new(0);
+    let (planned, charged) = crate::supervise::live_planner::tests::launch_goal(
+        &repo,
+        &options.run_id,
+        goal,
+        RunBudgetLimits::default(),
+        &|command| {
+            turns.set(turns.get() + 1);
+            crate::supervise::live_planner::tests::completed(command, &reply)
+        },
+    );
+    let guard = planned.expect("valid plan");
+    assert!(charged.consumed.tokens > 0, "{charged:?}");
+    let loaded = crate::supervise::plan_api::supervisor_plan_and_consultant_from_goal_spec(
+        &repo, "", goal, None,
+    )
+    .expect("bound plan");
+    let prepared = prepare_supervisor_run(
+        loaded.clone(),
+        &options,
+        1,
+        SupervisorExecutionRuntime::NonpublishableSimulation,
+        SupervisorWorktreeCreation::TestOnly,
+        Ok(RuntimeModelCatalog::LocalDeterministicFake),
+    )
+    .expect("prepare planned run");
+    assert!(prepared.run_dir.join("planner/plan.json").is_file());
+    // The run ledger starts from the settled charge of the planner turn.
+    let ledger = prepared.budget_ledger.report().expect("run budget");
+    assert_eq!(ledger.consumed, charged.consumed);
+    drop(guard);
+    let resumed = crate::supervise::live_planner::archived_plan(&repo, &options.run_id, "", goal)
+        .expect("archived plan")
+        .expect("planner run");
+    assert_eq!(resumed.plan.assignments, loaded.plan.assignments);
+    assert_eq!(turns.get(), 1);
+
+    // The same plan without its binding cannot start another run.
+    let other = test_options(&repo, "planned-elsewhere");
+    assert!(prepare_supervisor_run(
+        loaded,
+        &other,
+        1,
+        SupervisorExecutionRuntime::NonpublishableSimulation,
+        SupervisorWorktreeCreation::TestOnly,
+        Ok(RuntimeModelCatalog::LocalDeterministicFake),
+    )
+    .is_err());
+}

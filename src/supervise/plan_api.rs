@@ -713,12 +713,17 @@ fn narrow_proposal_assignments_for_goal(
     }
 }
 
-fn supervisor_plan_and_consultant_from_goal_spec(
+pub(super) fn supervisor_plan_and_consultant_from_goal_spec(
     repo: &Path,
     goal: &str,
     spec: &str,
     task_file: Option<PathBuf>,
 ) -> Result<LoadedSupervisorPlan> {
+    if task_file.is_none() {
+        if let Some(loaded) = live_planner::bound_plan(repo, goal, spec)? {
+            return Ok(loaded);
+        }
+    }
     let mut proposal = planning::propose_task_decomposition(repo, goal, spec)
         .context("failed to decompose goal/spec into repository workstreams")?;
     narrow_proposal_assignments_for_goal(&mut proposal, goal, spec);
@@ -1301,7 +1306,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
     })
 }
 
-fn bind_generated_assignment_shapes(
+pub(super) fn bind_generated_assignment_shapes(
     mut loaded: LoadedSupervisorPlan,
 ) -> Result<LoadedSupervisorPlan> {
     let metadata = &loaded.plan_metadata;
@@ -4707,7 +4712,7 @@ fn conservative_generated_role_budget() -> SupervisorBudgetConfig {
     }
 }
 
-fn supervisor_plan_and_consultant_from_provider_session(
+pub(super) fn supervisor_plan_and_consultant_from_provider_session(
     goal: &str,
     spec: &str,
     task_file: Option<PathBuf>,
@@ -4881,7 +4886,7 @@ fn lower_provider_assignment_tree(
         role,
         role_category: Some(role.authority_category()),
         selection_source: None,
-        assigned_paths: node.assigned_paths.clone(),
+        assigned_paths: node.owned_paths(),
         semantic_symbols: node.semantic_symbols.clone(),
         semantic_modules: node.semantic_modules.clone(),
         task: Some(node.task.clone()),
@@ -5599,7 +5604,7 @@ fn collect_provider_feedback_assignments(
         parent_assignment_id: parent_assignment_id.map(str::to_string),
         depth,
         flattened_index: *flattened_index,
-        assigned_paths: node.assigned_paths.clone(),
+        assigned_paths: node.owned_paths(),
         semantic_symbols: node.semantic_symbols.clone(),
         semantic_modules: node.semantic_modules.clone(),
         fragment_ids: node.fragment_ids.iter().cloned().collect(),
@@ -7882,7 +7887,10 @@ pub fn resume_supervisor_goal_spec_cascade_with_concurrency_policy(
     concurrency_policy: SupervisorConcurrencyPolicy,
 ) -> Result<SupervisorCascadeOutcome> {
     let repo = discover_repo_root(&options.repo)?;
-    let loaded = supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?;
+    let loaded = match live_planner::archived_plan(&repo, &options.run_id, goal, spec)? {
+        Some(loaded) => loaded,
+        None => supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?,
+    };
     validate_execution_target_pre_dispatch(&loaded, false)?;
     resume_generated_follow_up_cascade(repo, loaded, options, concurrency_policy)
 }

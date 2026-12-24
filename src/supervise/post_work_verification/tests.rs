@@ -1184,3 +1184,184 @@ fn authored_plan_cannot_drop_independent_review() {
     plan.review_lenses.clear();
     assert!(validate_plan(&plan).is_err());
 }
+
+/// A planner scope passes the same floor when the Worker edits one file and
+/// creates another, and no weaker one.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "creating the repository key needs Linux"
+)]
+fn a_planned_new_test_file_passes_only_the_full_floor() {
+    const SOURCE: &str = "tools/report.py";
+    const NEW_TEST: &str = "tools/test_report.py";
+    let fixture = fixture();
+    let run_id = RunId::new("planned-floor").expect("run id");
+    let mut provider = crate::llm::FakeProvider::new("scripted", "configured-default");
+    provider
+        .push_json_response(
+            "planned-floor-planner-proposal",
+            &json!({"assignments": [{
+                "id": "fix",
+                "task": "Fix the report and add its regression test.",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": [SOURCE],
+                "new_files": [NEW_TEST],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+            }]}),
+        )
+        .expect("script reply");
+    let ledger = RunBudgetLedger::new_composed(
+        RunBudgetLimits::default(),
+        RunBudgetLimits::default(),
+        None,
+        None,
+    )
+    .expect("ledger");
+    let goal = "fix the report and add a regression test";
+    let _guard = planning::with_index_inventory_for_test(|| {
+        live_planner::bind_with_provider(&fixture.repo, &run_id, "", goal, &mut provider, &ledger)
+    })
+    .expect("valid plan");
+    let plan = supervisor_plan_from_goal_spec(&fixture.repo, "", goal).expect("bound plan");
+    let execution = &plan.assignments[0];
+    let contract = declaration(execution)
+        .expect("valid declaration")
+        .expect("declared contract");
+    authenticate(&fixture.repo, &contract).expect("authentic contract");
+    let check = |journal: &Journal, changed: &[&str], validations: &[ValidationResult]| {
+        verify_candidate(
+            &contract,
+            &plan.assignments,
+            execution,
+            &journal.repo,
+            &paths(changed),
+            Some(&journal.evidence()),
+            validations,
+        )
+    };
+
+    let pytest = ["pytest", NEW_TEST];
+    let mut journal = Journal::new(&fixture.repo);
+    journal.edit(SOURCE, "print('fixed')\n");
+    journal.edit(NEW_TEST, "def test_report():\n    pass\n");
+    let both = [SOURCE, NEW_TEST];
+    assert!(check(&journal, &both, &[]).is_err());
+    assert!(check(&journal, &both, &passed(&pytest)).is_err());
+    let git = ["git", "diff", "--check"];
+    journal.run(&git, 0);
+    assert!(check(&journal, &both, &passed(&git)).is_err());
+    journal.run(&pytest, 0);
+    check(&journal, &both, &passed(&pytest)).expect("journaled test on the final files");
+
+    assert!(check(&journal, &[], &passed(&pytest)).is_err());
+    assert!(check(&journal, &[SOURCE], &passed(&pytest)).is_err());
+    journal.edit("tools/other.py", "print('other')\n");
+    journal.run(&pytest, 0);
+    let outside = [SOURCE, NEW_TEST, "tools/other.py"];
+    assert!(check(&journal, &outside, &passed(&pytest)).is_err());
+
+    // A contract with an altered new-file list is not authentic.
+    let mut forged = contract.clone();
+    if let Some(planner) = &mut forged.planner {
+        planner.new_files.clear();
+    }
+    assert!(authenticate(&fixture.repo, &forged).is_err());
+}
+
+/// One planner Worker that edits `tools/report.py` and creates a test. The tag
+/// is empty because the floor does not authenticate; `check_candidate` does.
+fn planned_scope(repo: &Path) -> (Vec<OrchestratorAssignment>, Contract) {
+    let plan = lower(repo, "tools/report.py", "Fix tools/report.py.");
+    let mut execution = plan
+        .assignments
+        .into_iter()
+        .find(|assignment| assignment.phase == AssignmentPhase::Execution)
+        .expect("execution Worker");
+    execution.assigned_paths = paths(&["tools/report.py", "tools/test_report.py"]);
+    execution.notes = None;
+    let contract = Contract {
+        paths: words(&["tools/report.py", "tools/test_report.py"]),
+        execution_assignment: AssignmentBinding::from_assignment(&execution).expect("binding"),
+        planning_assignment: None,
+        planner: Some(PlannerBinding {
+            run_id: "planned-floor".to_string(),
+            new_files: words(&["tools/test_report.py"]),
+            assignment_set_sha256: assignment_set_sha256(std::slice::from_ref(&execution))
+                .expect("assignment set"),
+            tag: String::new(),
+        }),
+    };
+    execution.notes = Some(format!(
+        "{PREFIX}{}",
+        json!({"verification_contract": {"kind": KIND, "contract": contract}})
+    ));
+    (vec![execution], contract)
+}
+
+#[test]
+fn a_planned_new_file_must_exist_as_a_regular_file() {
+    const SOURCE: &str = "tools/report.py";
+    const NEW_TEST: &str = "tools/test_report.py";
+    const COMPILE: [&str; 4] = ["python3", "-m", "py_compile", SOURCE];
+    let check = |journal: &Journal, changed: &[&str]| {
+        let (assignments, contract) = planned_scope(&journal.repo);
+        verify_candidate(
+            &contract,
+            &assignments,
+            &assignments[0],
+            &journal.repo,
+            &paths(changed),
+            Some(&journal.evidence()),
+            &passed(&COMPILE),
+        )
+    };
+    let edited = |repo: &Path| {
+        let mut journal = Journal::new(repo);
+        journal.edit(SOURCE, "print('fixed')\n");
+        journal
+    };
+
+    // The journal never mentions the missing file, and every other rule holds.
+    let missing = fixture();
+    let mut journal = edited(&missing.repo);
+    journal.run(&COMPILE, 0);
+    floor(&journal, &[SOURCE, NEW_TEST], &[SOURCE], &passed(&COMPILE))
+        .expect("only the planned new file is missing");
+    let message = error(check(&journal, &[SOURCE]));
+    assert!(
+        message.contains("does not create the planned new file 'tools/test_report.py'"),
+        "{message}"
+    );
+    // A path reported as changed but absent from the candidate is not created.
+    let message = error(check(&journal, &[SOURCE, NEW_TEST]));
+    assert!(
+        message.contains("'tools/test_report.py' is not a regular file"),
+        "{message}"
+    );
+
+    // Neither a directory nor a link replaces the file after its journal record.
+    let mut journal = edited(&missing.repo);
+    journal.edit(NEW_TEST, "def test_report():\n    pass\n");
+    journal.run(&COMPILE, 0);
+    let created = missing.repo.join(NEW_TEST);
+    check(&journal, &[SOURCE, NEW_TEST]).expect("edited source and created test");
+    fs::remove_file(&created).expect("remove test");
+    fs::create_dir(&created).expect("directory in place of the test");
+    let message = error(check(&journal, &[SOURCE, NEW_TEST]));
+    assert!(
+        message.contains("'tools/test_report.py' is not a regular file"),
+        "{message}"
+    );
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&created).expect("remove directory");
+        std::os::unix::fs::symlink("report.py", &created).expect("link in place of the test");
+        let message = error(check(&journal, &[SOURCE, NEW_TEST]));
+        assert!(
+            message.contains("'tools/test_report.py' is not a regular file"),
+            "{message}"
+        );
+    }
+}
