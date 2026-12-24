@@ -6982,7 +6982,7 @@ fn systemd_exited_guardian_retains_proof_the_target_never_started() {
                 failure,
                 target_process_started: false,
                 ..
-            } if failure.category == EnvironmentFailureCategory::SandboxUnavailable
+            } if failure.category == crate::external_agent::EnvironmentFailureCategory::SandboxUnavailable
         ),
         "{error}"
     );
