@@ -233,8 +233,15 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 if old.request != request {
                     bail!("stage key collision");
                 }
-                helper_native::load(&dir, &staged_launch(&old))
+                let native = helper_native::load(&dir, &staged_launch(&old))
                     .context("stage replay requires its matching frozen runtime decision")?;
+                if let Some(native) = native {
+                    if !entry_exists(&dir.join("launch-intent.json"))?
+                        && !entry_exists(&dir.join("discard-stage.json"))?
+                    {
+                        native.verify_workspace(&dir)?;
+                    }
+                }
                 return Ok(Reply::Stage(old.receipt));
             }
             // Reserve atomically: never acquire ownership of a collided directory.
@@ -435,10 +442,13 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             // Only the new-stage reservation may select an operator profile. Missing or
             // corrupt predecessor decisions require explicit reconciliation, never reselection.
-            helper_native::load(&dir, &request)
+            let native = helper_native::load(&dir, &request)
                 .context("launch requires its matching frozen runtime decision")?;
             let intent = dir.join("launch-intent.json");
-            if !intent.exists() {
+            if !entry_exists(&intent)? {
+                if let Some(native) = native {
+                    native.verify_workspace(&dir)?;
+                }
                 atomic(&intent, &request)?;
                 let mut command = Command::new(std::env::current_exe()?);
                 command
@@ -567,19 +577,45 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 return Ok(Reply::Collect(read::<CollectionReceipt>(&path)?));
             }
             let files = dir.join("files");
-            bound_candidate_tree(&files.join("workspace"))?;
+            let native = helper_native::collection_workspace(&dir, &request.identity)?;
+            bound_candidate_tree(&files.join("workspace"), native.as_ref())?;
             let repo = git2::Repository::open(&files)?;
+            let baseline = repo.head()?.peel_to_tree()?;
             let mut options = crate::git_repository::read_only_diff_options();
             options
-                .pathspec("workspace")?
                 .include_untracked(true)
                 .recurse_untracked_dirs(true)
                 .show_untracked_content(true)
                 .show_binary(true);
-            let diff = repo.diff_tree_to_workdir_with_index(
-                Some(&repo.head()?.peel_to_tree()?),
-                Some(&mut options),
-            )?;
+            let mut relative_to_workspace = false;
+            let diff = if let Some(native) = &native {
+                let tree = native.repository.head()?.peel_to_tree()?;
+                match baseline.get_name("workspace") {
+                    Some(entry) if entry.id() == tree.id() => {}
+                    None if baseline.is_empty() && tree.is_empty() => {}
+                    _ => bail!("native peer Git view differs from the outer collection baseline"),
+                }
+                if tree.is_empty() {
+                    if !repo.index()?.is_empty() {
+                        bail!("empty native baseline differs from the outer collection index");
+                    }
+                    // libgit2 won't recurse into an untracked outer directory containing
+                    // .git. Both indices describe the same empty baseline in this case.
+                    relative_to_workspace = true;
+                    options
+                        .old_prefix("a/workspace/")?
+                        .new_prefix("b/workspace/")?;
+                    native
+                        .repository
+                        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?
+                } else {
+                    options.pathspec("workspace")?;
+                    repo.diff_tree_to_workdir_with_index(Some(&baseline), Some(&mut options))?
+                }
+            } else {
+                options.pathspec("workspace")?;
+                repo.diff_tree_to_workdir_with_index(Some(&baseline), Some(&mut options))?
+            };
             let mut patch = Vec::new();
             diff.print(git2::DiffFormat::Patch, |_, _, line| {
                 append_patch_line(
@@ -596,7 +632,12 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     .path()
                     .or_else(|| delta.old_file().path())
                     .context("diff path missing")?;
-                paths.push(p.to_str().context("non-UTF8 candidate path")?.to_string());
+                let path = p.to_str().context("non-UTF8 candidate path")?;
+                paths.push(if relative_to_workspace {
+                    format!("workspace/{path}")
+                } else {
+                    path.to_string()
+                });
             }
             paths.sort();
             paths.dedup();
@@ -744,7 +785,10 @@ fn append_patch_line(patch: &mut Vec<u8>, origin: char, bytes: &[u8], maximum: u
     true
 }
 
-fn bound_candidate_tree(root: &Path) -> Result<()> {
+fn bound_candidate_tree(
+    root: &Path,
+    native: Option<&helper_native::BoundNativeWorkspace>,
+) -> Result<()> {
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0usize;
     let mut total = 0u64;
@@ -763,10 +807,19 @@ fn bound_candidate_tree(root: &Path) -> Result<()> {
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.is_dir() {
             for entry in fs::read_dir(path)? {
+                let path = entry?.path();
+                if let Some(bound) = native.and_then(|workspace| {
+                    std::iter::once(&workspace.git)
+                        .chain(&workspace.empty_controls)
+                        .find(|bound| bound.path() == path)
+                }) {
+                    bound.verify()?;
+                    continue;
+                }
                 if pending.len() + count >= max_entries {
                     bail!("candidate tree exceeds entry limit");
                 }
-                pending.push(entry?.path());
+                pending.push(path);
             }
         } else if metadata.is_file() && metadata.nlink() == 1 {
             total = total

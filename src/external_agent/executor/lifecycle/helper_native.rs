@@ -4,8 +4,10 @@ use crate::{
     account_authority::{
         CodexRunAccountBinding, FrozenCodexSelectedBinding, CODEX_CLI_PROVIDER_ID,
     },
+    artifacts::state_auth::sha256_hex,
     external_agent::{run_external_agent_cancellable, ExternalAgentCommand, ExternalAgentRun},
     process_runner::ProcessCancellation,
+    safe_state::{FileIdentity, SafeRoot},
 };
 use coding_agent_manager_lib::{
     account_authority::{authority_id_for, StoredAccountRegistry},
@@ -14,6 +16,7 @@ use coding_agent_manager_lib::{
 
 const CONFIG: &str = "native-runtime.json";
 const FROZEN: &str = "native-launch.json";
+const GIT_STATE_ROOTS: [&str; 2] = ["maco", "maco-state-migration-v1"];
 // This capability contains identifiers only, never account material or arbitrary argv.
 const MAX_CONFIG: u64 = 16 * 1024;
 
@@ -46,6 +49,184 @@ struct FrozenLaunch {
 pub(super) struct NativeSelection {
     config: NativeConfig,
     account: FrozenCodexSelectedBinding,
+    #[serde(default)]
+    workspace: Option<NativeWorkspace>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeWorkspace {
+    files: FileIdentity,
+    workspace: FileIdentity,
+    git: FileIdentity,
+    head: String,
+    git_config: String,
+    git_index: String,
+    git_state: [FileIdentity; GIT_STATE_ROOTS.len()],
+    controls: Vec<NativeControlRoot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeControlRoot {
+    identity: FileIdentity,
+    generated: bool,
+}
+
+pub(super) struct BoundNativeWorkspace {
+    pub(super) repository: git2::Repository,
+    pub(super) git: SafeRoot,
+    pub(super) empty_controls: Vec<SafeRoot>,
+}
+
+fn required_control_roots() -> impl Iterator<Item = &'static str> {
+    crate::external_agent::PERMANENT_CONTROL_ROOTS
+        .iter()
+        .chain(crate::external_agent::POLICY_CONTROL_ROOTS)
+        .copied()
+}
+
+fn private_files(dir: &Path) -> Result<SafeRoot> {
+    let session = SafeRoot::open_existing(dir)?.require_owner_private()?;
+    private_child(&session, "files")
+}
+
+fn private_child(parent: &SafeRoot, name: &str) -> Result<SafeRoot> {
+    let child = parent
+        .open_direct_child_directory(name)?
+        .require_owner_private()?;
+    child.verify_linux_mount_id(parent.linux_mount_id()?)?;
+    Ok(child)
+}
+
+fn git_file_digest(git: &SafeRoot, name: &str, limit: u64) -> Result<String> {
+    Ok(sha256_hex(&BoundedRegularReader::read_tree_no_follow(
+        git.path().join(name),
+        limit,
+    )?))
+}
+
+impl NativeWorkspace {
+    fn prepare(dir: &Path) -> Result<Self> {
+        let files = private_files(dir)?;
+        let workspace = private_child(&files, "workspace")?;
+        let reservation = workspace.reserve_direct_child_directory(".git")?;
+        let head = super::super::repository::prepare_native_git(files.path(), workspace.path())?;
+        reservation.verify(&workspace)?;
+        let git = private_child(&workspace, ".git")?;
+        let git_state = [
+            git.reserve_direct_child_directory(GIT_STATE_ROOTS[0])?
+                .identity()
+                .clone(),
+            git.reserve_direct_child_directory(GIT_STATE_ROOTS[1])?
+                .identity()
+                .clone(),
+        ];
+        let controls = required_control_roots()
+            .map(|name| {
+                let generated = !workspace.direct_child_exists(name)?;
+                if generated {
+                    workspace.reserve_direct_child_directory(name)?;
+                }
+                let control = private_child(&workspace, name)?;
+                Ok(NativeControlRoot {
+                    identity: control.identity().clone(),
+                    generated,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            files: files.identity().clone(),
+            workspace: workspace.identity().clone(),
+            git: git.identity().clone(),
+            head: head.to_string(),
+            git_config: git_file_digest(&git, "config", MAX_CONFIG)?,
+            git_index: git_file_digest(&git, "index", MAX_FRAME)?,
+            git_state,
+            controls,
+        })
+    }
+
+    fn bind(&self, dir: &Path) -> Result<BoundNativeWorkspace> {
+        let files = private_files(dir)?;
+        let workspace = private_child(&files, "workspace")?;
+        let git = private_child(&workspace, ".git")?;
+        if files.identity() != &self.files
+            || workspace.identity() != &self.workspace
+            || git.identity() != &self.git
+        {
+            bail!("native peer workspace or Git directory was replaced");
+        }
+        for (name, identity) in GIT_STATE_ROOTS.into_iter().zip(&self.git_state) {
+            let state = private_child(&git, name)?;
+            if state.identity() != identity || fs::read_dir(state.path())?.next().is_some() {
+                bail!("native peer private Git state root changed");
+            }
+        }
+        if self.controls.len() != required_control_roots().count() {
+            bail!("native peer frozen control roots are incomplete");
+        }
+        let mut empty_controls = Vec::new();
+        for (name, control) in required_control_roots().zip(&self.controls) {
+            let bound = private_child(&workspace, name)?;
+            if bound.identity() != &control.identity {
+                bail!("native peer workspace control root was replaced");
+            }
+            if control.generated {
+                if fs::read_dir(bound.path())?.next().is_some() {
+                    bail!("native peer generated workspace control root changed");
+                }
+                empty_controls.push(bound);
+            }
+        }
+        for path in [
+            "commondir",
+            "gitdir",
+            "config.worktree",
+            "objects/info/alternates",
+            "objects/info/http-alternates",
+        ] {
+            if entry_exists(&git.path().join(path))? {
+                bail!("native peer Git view contains foreign storage metadata");
+            }
+        }
+        crate::external_agent::reject_git_read_only_tree_aliases(
+            git.path(),
+            "native peer Git view",
+        )?;
+        if git_file_digest(&git, "config", MAX_CONFIG)? != self.git_config
+            || git_file_digest(&git, "index", MAX_FRAME)? != self.git_index
+        {
+            bail!("native peer Git config or index changed");
+        }
+        let repository = crate::git_repository::open(workspace.path())?;
+        if repository.workdir() != Some(workspace.path())
+            || repository.path() != git.path()
+            || repository.commondir() != git.path()
+            || repository.head()?.peel_to_commit()?.id() != git2::Oid::from_str(&self.head)?
+        {
+            bail!("native peer Git view differs from its staged baseline");
+        }
+        git.verify()?;
+        Ok(BoundNativeWorkspace {
+            repository,
+            git,
+            empty_controls,
+        })
+    }
+}
+
+impl NativeSelection {
+    fn bind_workspace(&self, dir: &Path) -> Result<BoundNativeWorkspace> {
+        self.workspace
+            .as_ref()
+            .context("native peer frozen decision lacks a prepared workspace")?
+            .bind(dir)
+    }
+
+    pub(super) fn verify_workspace(&self, dir: &Path) -> Result<()> {
+        self.bind_workspace(dir).map(|_| ())
+    }
 }
 
 fn validate_config(config: &NativeConfig, host: &HostId) -> Result<()> {
@@ -146,7 +327,11 @@ fn prepare_with_account(
         .map(|config| -> Result<NativeSelection> {
             let account = select(&config)?;
             require_account(&config, &account)?;
-            let selected = NativeSelection { config, account };
+            let selected = NativeSelection {
+                config,
+                account,
+                workspace: Some(NativeWorkspace::prepare(dir)?),
+            };
             command(&selected, dir, request)?;
             Ok(selected)
         })
@@ -164,7 +349,15 @@ pub(super) fn load(
     dir: &Path,
     request: &LaunchTransportRequest,
 ) -> Result<Option<NativeSelection>> {
-    let frozen: FrozenLaunch = read(&dir.join(FROZEN))?;
+    let frozen: FrozenLaunch = serde_json::from_slice(
+        &BoundedRegularReader::read_tree_no_follow_validated(dir.join(FROZEN), MAX_FRAME, |m| {
+            // SAFETY: geteuid has no preconditions.
+            if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+                bail!("native runtime decision must be owner-private");
+            }
+            Ok(())
+        })?,
+    )?;
     if &frozen.request != request {
         bail!("native runtime launch identity mismatch");
     }
@@ -175,6 +368,51 @@ pub(super) fn load(
     Ok(frozen.native)
 }
 
+pub(super) fn collection_workspace(
+    dir: &Path,
+    execution: &ExecutionIdentity,
+) -> Result<Option<BoundNativeWorkspace>> {
+    // Legacy and offline collections had no nested Git. If one is present,
+    // only this session's exact staged and launched decision can authorize it.
+    let workspace = dir.join("files/workspace");
+    if !fs::symlink_metadata(&workspace)?.is_dir() || !entry_exists(&workspace.join(".git"))? {
+        return Ok(None);
+    }
+    let state: StageState = read(&dir.join("stage.json"))?;
+    let intent: LaunchTransportRequest = read(&dir.join("launch-intent.json"))?;
+    if intent != staged_launch(&state) {
+        bail!("native collection launch intent differs from its staged request");
+    }
+    verify_execution(&intent, execution)?;
+    let selected =
+        load(dir, &intent)?.context("collection found unexpected workspace Git metadata")?;
+    Ok(Some(selected.bind_workspace(dir)?))
+}
+
+fn verify_execution(request: &LaunchTransportRequest, execution: &ExecutionIdentity) -> Result<()> {
+    let submitted = &request.submitted;
+    let assignment = submitted.assignment();
+    let expected = ExecutionIdentity::from_wire(
+        assignment.host_id().clone(),
+        assignment.run_id().clone(),
+        assignment.assignment_id().clone(),
+        assignment.nonce().clone(),
+        submitted.staged_digest().clone(),
+        submitted.session_id().clone(),
+        submitted.workspace_id().clone(),
+        submitted.launch_spec_digest().clone(),
+        submitted.collection_authority().clone(),
+        execution.pid(),
+        execution.pgid(),
+        execution.start_token().clone(),
+        submitted.launch_key().clone(),
+    )?;
+    if &expected != execution {
+        bail!("peer native execution identity differs from its submitted launch");
+    }
+    Ok(())
+}
+
 /// Rebuild the supported candidate command; never pass wire policy/credential flags to Codex.
 fn command(
     native: &NativeSelection,
@@ -183,6 +421,7 @@ fn command(
 ) -> Result<ExternalAgentCommand> {
     validate_config(&native.config, request.submitted.assignment().host_id())?;
     require_account(&native.config, &native.account)?;
+    native.verify_workspace(dir)?;
     let files = dir.join("files");
     if request.stdin.as_str() != "input/prompt" {
         bail!("native peer runtime requires the declared input/prompt");
@@ -381,24 +620,7 @@ impl crate::external_agent::PeerNativeCodexBinding {
         {
             bail!("peer native staged input authority changed");
         }
-        let expected_execution = ExecutionIdentity::from_wire(
-            request.submitted.assignment().host_id().clone(),
-            request.submitted.assignment().run_id().clone(),
-            request.submitted.assignment().assignment_id().clone(),
-            request.submitted.assignment().nonce().clone(),
-            request.submitted.staged_digest().clone(),
-            request.submitted.session_id().clone(),
-            request.submitted.workspace_id().clone(),
-            request.submitted.launch_spec_digest().clone(),
-            request.submitted.collection_authority().clone(),
-            self.execution.pid(),
-            self.execution.pgid(),
-            self.execution.start_token().clone(),
-            request.submitted.launch_key().clone(),
-        )?;
-        if expected_execution != self.execution {
-            bail!("peer native execution identity differs from its submitted launch");
-        }
+        verify_execution(request, &self.execution)?;
         let intent: LaunchTransportRequest = read(&self.session_dir.join("launch-intent.json"))?;
         let launch: LaunchReceipt = read(&self.session_dir.join("launch.json"))?;
         let state: StageState = read(&self.session_dir.join("stage.json"))?;
@@ -543,11 +765,7 @@ mod tests {
         atomic(&root.join(CONFIG), value)
     }
 
-    pub(super) fn fixture() -> Result<(tempfile::TempDir, PathBuf, LaunchTransportRequest)> {
-        let temp = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let root = temp.path().canonicalize()?;
+    pub(super) fn fixture_request(root: &Path) -> Result<StageTransportRequest> {
         let target = serde_json::from_value(serde_json::json!({
             "host_id":"test-peer", "endpoint":"test.invalid", "port":22,
             "user":"test", "root":root, "helper":"/usr/bin/unused-test-helper"
@@ -616,21 +834,22 @@ mod tests {
                 8192,
             )?,
         )?;
-        let request = StageTransportRequest { target, stage };
+        Ok(StageTransportRequest { target, stage })
+    }
+
+    pub(super) fn fixture() -> Result<(tempfile::TempDir, PathBuf, LaunchTransportRequest)> {
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let request = fixture_request(&root)?;
         dispatch(&root, Request::Stage(request.clone()))?;
         let dir = root.join(request.stage.key().as_str());
         // This fixture owns its offline stage and explicitly tests fresh profile admission.
         // Production never removes/reselects a frozen decision.
         fs::remove_file(dir.join(FROZEN))?;
         let state: StageState = read(&dir.join("stage.json"))?;
-        let launch = LaunchTransportRequest {
-            target: request.target,
-            submitted: submitted(&state),
-            argv: request.stage.launch_spec().argv().clone(),
-            stdin: input,
-            deadline: request.stage.launch_spec().deadline(),
-        };
-        Ok((temp, dir, launch))
+        Ok((temp, dir, staged_launch(&state)))
     }
 
     pub(super) fn install_launch(dir: &Path, request: &LaunchTransportRequest) -> Result<()> {
@@ -804,6 +1023,7 @@ mod tests {
                 selected.map(|selection| selection.account),
                 native.then(account)
             );
+            assert_eq!(entry_exists(&dir.join("files/workspace/.git"))?, native);
             assert!(!entry_exists(&dir.join("launch-intent.json"))?);
         }
         Ok(())
@@ -811,7 +1031,7 @@ mod tests {
 
     #[test]
     fn absent_corrupt_or_mismatched_predecessor_decisions_refuse_without_repair() -> Result<()> {
-        for predecessor in ["absent", "corrupt", "mismatched"] {
+        for predecessor in ["absent", "corrupt", "mismatched", "legacy-native"] {
             let (_temp, dir, request) = fixture()?;
             let root = dir.parent().context("root")?;
             let state: StageState = read(&dir.join("stage.json"))?;
@@ -829,6 +1049,13 @@ mod tests {
                         },
                     )?;
                 }
+                "legacy-native" => atomic(
+                    &dir.join(FROZEN),
+                    &serde_json::json!({
+                        "request": request,
+                        "native": {"config": config()?, "account": account()},
+                    }),
+                )?,
                 _ => (),
             }
             let before = if entry_exists(&dir.join(FROZEN))? {
@@ -994,42 +1221,41 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn native_command_admits_exact_operator_account_and_keeps_native_profiles() -> Result<()> {
-        let (_temp, _dir, _request, spec) = admitted()?;
-        let repository = git2::Repository::init(&spec.cwd)?;
-        for name in ["maco", "maco-state-migration-v1"] {
-            crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
-        }
-        for root in crate::external_agent::PERMANENT_CONTROL_ROOTS
-            .iter()
-            .chain(crate::external_agent::POLICY_CONTROL_ROOTS)
-        {
-            fs::create_dir_all(spec.cwd.join(root))?;
-        }
+    pub(super) fn assert_native_profile(
+        spec: &ExternalAgentCommand,
+        expected_account: &FrozenCodexSelectedBinding,
+    ) -> Result<()> {
         assert_eq!(
             spec.codex_account_observation_for_launch()?,
-            Some(CodexRunAccountBinding::Selected(account()))
+            Some(CodexRunAccountBinding::Selected(expected_account.clone()))
         );
         assert!(spec.agent_lifecycle.is_none());
         assert!(spec.assignment_process_launch_kind.is_none());
         assert_eq!(spec.invocation, ExternalAgentInvocation::CodexSupervisor);
         assert!(
-            !crate::external_agent::classify_managed_worker_app_server_for_test(&spec)
+            !crate::external_agent::classify_managed_worker_app_server_for_test(spec)
                 .map_err(anyhow::Error::msg)?
         );
-        let controls = crate::external_agent::protected_worktree_controls(&spec)?;
+        let controls = crate::external_agent::protected_worktree_controls(spec)?;
         let profile = crate::external_agent::external_side_effect_profile(
-            &spec,
+            spec,
             Path::new("/usr/bin/codex"),
             ExternalProgramTrust::TrustedSystemCodex,
             &controls,
         )?;
-        assert!(matches!(
-            profile,
-            crate::process_runner::SideEffectConfinementProfile::ExternalCodex(_)
-        ));
-        let argv = crate::external_agent::command_argv(&spec);
+        let crate::process_runner::SideEffectConfinementProfile::ExternalCodex(profile) = profile
+        else {
+            bail!("expected the native Codex profile");
+        };
+        for name in std::iter::once(".git").chain(required_control_roots()) {
+            assert!(profile
+                .visible_read_only_roots()
+                .contains(&spec.cwd.join(name)));
+        }
+        spec.validate_peer_native_codex_binding()?;
+        crate::external_agent::verify_managed_codex_release(None, &controls)
+            .map_err(anyhow::Error::msg)?;
+        let argv = crate::external_agent::command_argv(spec);
         assert!(argv
             .iter()
             .any(|a| a == "default_permissions=\"mars_external_codex\""));
@@ -1141,11 +1367,8 @@ mod tests {
 
     #[test]
     fn arbitrary_wire_flags_and_nonliteral_policy_are_refused() -> Result<()> {
-        let (_temp, dir, request) = fixture()?;
-        let native = NativeSelection {
-            config: config()?,
-            account: account(),
-        };
+        let (_temp, dir, request, _spec) = admitted()?;
+        let native = load(&dir, &request)?.context("native selection")?;
         for replacement in [
             "--dangerously-bypass-approvals-and-sandbox",
             "--model-provider",
@@ -1332,29 +1555,40 @@ mod account_admission_tests {
         Ok((dir, launch))
     }
 
-    // Isolate HOME/XDG overrides in a fresh, awaited test process. All material is synthetic.
-    #[test]
-    fn selected_native_account_lease_admits_only_the_frozen_peer_account() -> Result<()> {
+    // Isolate HOME/XDG overrides in a fresh, awaited test process.
+    fn with_synthetic_peer(
+        test_name: &str,
+        exercise: impl FnOnce(&Path, &StoredAccountRegistry) -> Result<()>,
+    ) -> Result<()> {
         const CHILD: &str = "MARS_SSH_NATIVE_ACCOUNT_TEST_ROOT";
-        const NAME: &str = "external_agent::executor::lifecycle::helper::helper_native::account_admission_tests::selected_native_account_lease_admits_only_the_frozen_peer_account";
         let Some(root) = std::env::var_os(CHILD) else {
             let temp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir()?;
             let root = temp.path().canonicalize()?;
+            for name in ["home", "state", "config"] {
+                create_dir(&root.join(name))?;
+            }
+            let (_, module) = module_path!()
+                .split_once("::")
+                .context("test module path")?;
+            let name = format!("{module}::{test_name}");
             let output = Command::new(std::env::current_exe()?)
-                .args(["--exact", NAME, "--nocapture"])
+                .args(["--exact", &name, "--nocapture"])
                 .env(CHILD, &root)
                 .env("HOME", root.join("home"))
                 .env("CODEX_HOME", root.join("ambient-codex"))
                 .env("XDG_DATA_HOME", root.join("cam-data"))
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env("XDG_CONFIG_HOME", root.join("config"))
                 .env_remove(
                     crate::account_authority::authority_socket_config::CAM_AUTHORITY_SOCKET_ENV,
                 )
                 .output()?;
             assert!(
                 output.status.success(),
-                "synthetic peer admission child failed: {}",
+                "synthetic peer admission child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
@@ -1379,6 +1613,19 @@ mod account_admission_tests {
             registry.complete_add(CODEX_CLI_PROVIDER_ID, id)?;
         }
         registry.select_complete_revision(CODEX_CLI_PROVIDER_ID, "test-account", None)?;
+        exercise(&root, &registry)
+    }
+
+    #[test]
+    fn selected_native_account_lease_admits_only_the_frozen_peer_account() -> Result<()> {
+        with_synthetic_peer(
+            "selected_native_account_lease_admits_only_the_frozen_peer_account",
+            check_native_lease,
+        )
+    }
+
+    fn check_native_lease(root: &Path, registry: &StoredAccountRegistry) -> Result<()> {
+        let dirs = project_dirs().context("synthetic peer CAM path")?;
         let home = coding_agent_manager_lib::providers::managed_account_dir(
             dirs.data_dir(),
             CODEX_CLI_PROVIDER_ID,
@@ -1443,6 +1690,202 @@ mod account_admission_tests {
             .is_err(),
             "missing selected peer auth cannot use existing ambient auth"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_command_admits_exact_operator_account_and_keeps_native_profiles() -> Result<()> {
+        with_synthetic_peer(
+            "native_command_admits_exact_operator_account_and_keeps_native_profiles",
+            |root, _| {
+                check_native_stage_round_trip(&root.join("loose"), false, true, false)?;
+                check_native_stage_round_trip(&root.join("bundle"), true, true, false)?;
+                check_native_stage_round_trip(&root.join("empty"), true, false, false)?;
+                check_native_stage_round_trip(&root.join("scoped"), false, true, true)
+            },
+        )
+    }
+
+    fn stage_bundle(root: &Path, tracked: bool) -> Result<Vec<u8>> {
+        create_dir(root)?;
+        let repo = git2::Repository::init(root)?;
+        let mut index = repo.index()?;
+        if tracked {
+            fs::write(root.join("a.txt"), b"before\n")?;
+            fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o700))?;
+            index.add_path(Path::new("a.txt"))?;
+        }
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let signature = git2::Signature::new("test", "test@invalid", &git2::Time::new(0, 0))?;
+        repo.commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])?;
+        super::super::super::repository::committed_snapshot_bundle(root)
+    }
+
+    fn lifecycle_reply<T: DeserializeOwned>(root: &Path, request: Request) -> Result<T> {
+        let mut reply = Vec::new();
+        serve_request(root, "test-peer", request, &mut reply)?;
+        read_frame(&mut reply.as_slice(), MAX_FRAME)
+    }
+
+    fn check_native_stage_round_trip(
+        root: &Path,
+        bundled: bool,
+        tracked: bool,
+        outside_scope: bool,
+    ) -> Result<()> {
+        create_dir(root)?;
+        tests::write_config(root, &tests::config()?)?;
+        let mut stage = tests::fixture_request(root)?;
+        let mut target = serde_json::to_value(&stage.target)?;
+        target["helper"] = serde_json::to_value(std::env::current_exe()?.canonicalize()?)?;
+        stage.target = serde_json::from_value(target)?;
+        let mut entries = stage.stage.manifest().entries().to_vec();
+        if bundled {
+            entries.retain(|entry| entry.purpose() != ManifestPurpose::WorkspaceInput);
+            entries.push(ManifestEntry::input_file(
+                LogicalPath::new(super::super::super::repository::BUNDLE_PATH)?,
+                ManifestPurpose::Schema,
+                stage_bundle(&root.join("source"), tracked)?,
+            )?);
+        }
+        let original_policy = stage.stage.collection_authority().policy();
+        let policy = if outside_scope {
+            OutputPolicy::new(
+                4096,
+                8,
+                vec![LogicalPath::new("workspace/a.txt")?],
+                original_policy.declared_outputs().to_vec(),
+                8192,
+            )?
+        } else {
+            original_policy.clone()
+        };
+        stage.stage = StageRequest::new(
+            stage.stage.identity().clone(),
+            InputManifest::new(entries)?,
+            stage.stage.launch_spec().clone(),
+            policy,
+        )?;
+        let receipt: StageTransportReceipt = lifecycle_reply(root, Request::Stage(stage.clone()))?;
+        let dir = root.join(receipt.session_id().as_str());
+        let state: StageState = read(&dir.join("stage.json"))?;
+        let launch = staged_launch(&state);
+        let native = load(&dir, &launch)?.context("native selection from real Stage")?;
+        assert_eq!(native.account.account_id, "test-account");
+
+        let frozen = fs::read(dir.join(FROZEN))?;
+        let mut other = tests::config()?;
+        other.account_id = "other-account".into();
+        tests::write_config(root, &other)?;
+        let replay: StageTransportReceipt = lifecycle_reply(root, Request::Stage(stage))?;
+        assert_eq!(replay, receipt);
+        assert_eq!(fs::read(dir.join(FROZEN))?, frozen);
+        assert!(!entry_exists(&dir.join("launch-intent.json"))?);
+
+        // Synthetic terminal custody. The sealed command runs through production
+        // controls and release validation without an executable or credential launch.
+        tests::install_launch(&dir, &launch)?;
+        let spec = seal_command(&native, &dir, &launch)?;
+        tests::assert_native_profile(&spec, &native.account)?;
+        let files = dir.join("files");
+        let outer = git2::Repository::open(&files)?;
+        let outer_head = outer.head()?.peel_to_commit()?.id();
+        let outer_index = fs::read(outer.path().join("index"))?;
+        let bound = native.bind_workspace(&dir)?;
+        assert_ne!(outer.path(), bound.repository.path());
+        assert_ne!(outer_head, bound.repository.head()?.peel_to_commit()?.id());
+        let index = bound.repository.index()?;
+        if tracked {
+            let entry = index
+                .get_path(Path::new("a.txt"), 0)
+                .context("native index entry")?;
+            assert_eq!(entry.mode, if bundled { 0o100755 } else { 0o100644 });
+            assert_eq!(bound.repository.find_blob(entry.id)?.content(), b"before\n");
+        } else {
+            assert!(index.is_empty());
+        }
+        drop(bound);
+
+        let launch_receipt: LaunchReceipt = read(&dir.join("launch.json"))?;
+        let replay: LaunchReceipt = lifecycle_reply(root, Request::Launch(launch.clone()))?;
+        assert_eq!(replay, launch_receipt);
+        let identity = launch_receipt.identity().clone();
+        atomic(&dir.join("terminal.json"), &WaitOutcome::Exited { code: 0 })?;
+        let authority = identity.collection_authority();
+        let collect = CollectionTransportRequest {
+            target: launch.target.clone(),
+            key: authority.collection_key().clone(),
+            identity: identity.clone(),
+            policy: authority.policy().clone(),
+            policy_digest: authority.policy_digest().clone(),
+            read_limits: TransportReadLimits::for_policy(authority.policy())?,
+        };
+        fs::write(spec.cwd.join("a.txt"), b"after\n")?;
+        if !tracked || outside_scope {
+            fs::write(spec.cwd.join("extra.txt"), b"added\n")?;
+        }
+        if tracked && !bundled && !outside_scope {
+            let nested = spec.cwd.join("nested");
+            fs::create_dir(&nested)?;
+            fs::create_dir(nested.join(".git"))?;
+            let error =
+                lifecycle_reply::<CollectionReceipt>(root, Request::Collect(collect.clone()))
+                    .err()
+                    .context("unexpected nested Git metadata must refuse collection")?;
+            assert!(error
+                .to_string()
+                .contains("candidate contains reserved Git metadata"));
+            fs::remove_dir(nested.join(".git"))?;
+            fs::remove_dir(nested)?;
+
+            let marker = spec.cwd.join(".git");
+            let saved = files.join("saved-native-git");
+            fs::rename(&marker, &saved)?;
+            create_dir(&marker)?;
+            assert!(spec.validate_peer_native_codex_binding().is_err());
+            assert!(
+                lifecycle_reply::<CollectionReceipt>(root, Request::Collect(collect.clone()))
+                    .is_err()
+            );
+            fs::remove_dir(&marker)?;
+            fs::rename(&saved, &marker)?;
+        }
+        let collected: CollectionReceipt = lifecycle_reply(root, Request::Collect(collect))?;
+        if outside_scope {
+            assert!(collected.rejection.is_some());
+            assert!(collected.changed_paths().is_empty());
+        } else {
+            let candidate =
+                super::super::super::super::ssh::restore_collection_receipt(&identity, collected)?;
+            let paths: Vec<_> = candidate
+                .changed_paths()
+                .iter()
+                .map(LogicalPath::as_str)
+                .collect();
+            let patch = std::str::from_utf8(candidate.patch())?;
+            assert!(patch.contains("diff --git a/workspace/a.txt b/workspace/a.txt"));
+            assert!(patch.contains("+after\n"));
+            if tracked {
+                assert_eq!(paths, ["workspace/a.txt"]);
+                assert!(patch.contains("-before\n"));
+            } else {
+                assert_eq!(paths, ["workspace/a.txt", "workspace/extra.txt"]);
+                assert!(patch.contains("+++ b/workspace/extra.txt"));
+            }
+        }
+        assert_eq!(outer.head()?.peel_to_commit()?.id(), outer_head);
+        assert_eq!(fs::read(outer.path().join("index"))?, outer_index);
+        let cleanup = CleanupTransportRequest {
+            target: launch.target,
+            key: CleanupRequest::key_for(&identity),
+            workspace_id: identity.workspace_id().clone(),
+            identity,
+        };
+        for _ in 0..2 {
+            let receipt: CleanupReceipt = lifecycle_reply(root, Request::Cleanup(cleanup.clone()))?;
+            assert!(receipt.workspace_removed());
+        }
+        assert!(!entry_exists(&files)?);
         Ok(())
     }
 }

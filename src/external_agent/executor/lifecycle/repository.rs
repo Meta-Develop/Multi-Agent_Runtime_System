@@ -132,9 +132,18 @@ pub(crate) fn committed_snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
     validate_tree_from(&source, &tree, "workspace/")?;
     let temporary = tempfile::tempdir()?;
     let snapshot = Repository::init_bare(temporary.path())?;
+    copy_tree(&source, tree.id(), &snapshot)?;
+    let mut root = snapshot.treebuilder(None)?;
+    if !tree.is_empty() {
+        root.insert("workspace", tree.id(), 0o040000)?;
+    }
+    finish_snapshot(&snapshot, root.write()?)
+}
+
+fn copy_tree(source: &Repository, tree: Oid, destination: &Repository) -> Result<()> {
     let source_odb = source.odb()?;
-    let snapshot_odb = snapshot.odb()?;
-    let mut pending = vec![tree.id()];
+    let destination_odb = destination.odb()?;
+    let mut pending = vec![tree];
     let mut copied = std::collections::HashSet::new();
     while let Some(id) = pending.pop() {
         if !copied.insert(id) {
@@ -144,15 +153,49 @@ pub(crate) fn committed_snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
         if object.kind() == git2::ObjectType::Tree {
             pending.extend(source.find_tree(id)?.iter().map(|entry| entry.id()));
         }
-        if snapshot_odb.write(object.kind(), object.data())? != id {
+        if destination_odb.write(object.kind(), object.data())? != id {
             bail!("source snapshot object identity mismatch");
         }
     }
-    let mut root = snapshot.treebuilder(None)?;
-    if !tree.is_empty() {
-        root.insert("workspace", tree.id(), 0o040000)?;
-    }
-    finish_snapshot(&snapshot, root.write()?)
+    Ok(())
+}
+
+/// The outer stage already admitted this tree. Copy the workspace subtree into
+/// a standalone Git view without applying filters or sharing Git storage.
+pub(super) fn prepare_native_git(outer: &Path, workspace: &Path) -> Result<Oid> {
+    let source = Repository::open(outer)?;
+    let baseline = source.head()?.peel_to_tree()?;
+    let mut options = git2::RepositoryInitOptions::new();
+    options
+        .external_template(false)
+        .no_reinit(true)
+        .initial_head("assignment");
+    let native = Repository::init_opts(workspace, &options)?;
+    let tree_id = match baseline.get_name("workspace") {
+        Some(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+            copy_tree(&source, entry.id(), &native)?;
+            entry.id()
+        }
+        None if baseline.is_empty() => native.treebuilder(None)?.write()?,
+        _ => bail!("native peer stage has no valid workspace baseline"),
+    };
+    let tree = native.find_tree(tree_id)?;
+    let mut index = native.index()?;
+    index.read_tree(&tree)?;
+    index.write()?;
+    let signature = git2::Signature::new(
+        "mars lifecycle",
+        "lifecycle@invalid",
+        &git2::Time::new(0, 0),
+    )?;
+    Ok(native.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "native peer workspace baseline",
+        &tree,
+        &[],
+    )?)
 }
 
 fn finish_snapshot(snapshot: &Repository, tree_id: Oid) -> Result<Vec<u8>> {
