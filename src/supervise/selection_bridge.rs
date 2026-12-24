@@ -1557,6 +1557,7 @@ fn initialize_supervisor_selection_with_task_binding(
                         .collect();
                 }
             }
+            constrain_depth_budget_runtimes(&mut input, role, quota_ledger)?;
             ensure_configured_secondary_quota_parity(&mut input, role, quota_context)?;
             role_base_forbidden = Some(input.constraints.forbidden_runtimes.clone());
             role_base_pools = Some(input.pools.clone());
@@ -2042,7 +2043,10 @@ impl SupervisorAutomaticSelectionState {
             if event_id == root_assignment_id && event.parent_assignment_id.is_none() {
                 root_events.push(event);
             } else if event.role == AgentRole::Worker
-                && event.primary_cause == SupervisorSelectionEventCause::Retry
+                && matches!(
+                    event.primary_cause,
+                    SupervisorSelectionEventCause::Initial | SupervisorSelectionEventCause::Retry
+                )
                 && event.parent_assignment_id.as_deref() == Some(root_assignment_id)
                 && self
                     .assignment_shapes
@@ -2153,11 +2157,21 @@ impl SupervisorAutomaticSelectionState {
             .and_then(|decision| decision.choice.as_ref())
             .map(|choice| &choice.candidate);
         for (child_assignment_id, mut child_events) in child_chains {
-            child_events.sort_by_key(|event| (event.attempt, event.role));
+            child_events.sort_by_key(|event| {
+                (
+                    event.attempt,
+                    event.role,
+                    event.primary_cause == SupervisorSelectionEventCause::Retry,
+                )
+            });
             let mut child_previous: Option<CandidateKey> = None;
             let mut child_previous_key = None;
             for event in child_events {
-                let key = (event.attempt, event.role);
+                let key = (
+                    event.attempt,
+                    event.role,
+                    event.primary_cause == SupervisorSelectionEventCause::Retry,
+                );
                 if child_previous_key == Some(key) {
                     bail!(
                         "completed automatic-selection events duplicate attempt {} for child worker '{}'",
@@ -2237,6 +2251,13 @@ impl SupervisorAutomaticSelectionState {
                         supplied_previous.effort,
                     );
                 }
+                // A recorded fail-closed decision is useful evidence and has
+                // no binding to commit to the manager or to a sibling.
+                if event.provenance.status == DecisionStatus::FailClosed
+                    && event.provenance.choice.is_none()
+                {
+                    continue;
+                }
                 let choice = match executable_choice(&event.provenance, runtime, event.role)? {
                     ExecutableChoiceResolution::Executable(choice) => choice,
                     ExecutableChoiceResolution::PreflightFailure(failure) => {
@@ -2258,7 +2279,9 @@ impl SupervisorAutomaticSelectionState {
                         .is_none_or(|root_attempt| event.attempt >= root_attempt)
                     && latest_applied_child_worker_attempt
                         .is_none_or(|applied_attempt| event.attempt >= applied_attempt);
-                if applies_to_current_cycle {
+                if applies_to_current_cycle
+                    && event.primary_cause == SupervisorSelectionEventCause::Retry
+                {
                     latest_applied_child_worker_attempt = Some(event.attempt);
                     bindings
                         .model_overrides
@@ -2599,6 +2622,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
             }
         }
         merge_this_run_outcomes_into_input(&mut input, &state.this_run_outcomes);
+        constrain_depth_budget_runtimes(&mut input, role, state.quota_ledger.as_ref())?;
 
         let routing_policy = previous.routing_policy.as_ref();
         let mut decision = select_with_live_switch_cost_for_policy(&input, routing_policy)
@@ -2614,10 +2638,11 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         let choice = match executable_choice(&decision, runtime, role)? {
             ExecutableChoiceResolution::Executable(choice) => choice,
             ExecutableChoiceResolution::PreflightFailure(failure) => {
-                bail!(
-                    "automatic selector replay failed preflight: {}",
-                    failure.message
-                )
+                return Err(SelectorReplayRefusal {
+                    provenance: Box::new(decision),
+                    message: failure.message,
+                }
+                .into());
             }
         };
         crate::selection::routing_policy::seal_selected_candidate(role.as_str(), &decision)?;
@@ -2640,6 +2665,96 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot_with_parent(
         overrides,
         runtime_overrides,
         decisions,
+    })
+}
+
+fn constrain_depth_budget_runtimes(
+    input: &mut SelectionInput,
+    role: AgentRole,
+    ledger: Option<&RunBudgetLedger>,
+) -> Result<()> {
+    let Some(ledger) = ledger else { return Ok(()) };
+    if ledger.has_depth_budget()? {
+        input.constraints.forbidden_runtimes.extend(
+            input
+                .catalogs
+                .iter()
+                .filter(|catalog| {
+                    let runtime = runtime_from_name(&catalog.runtime).ok();
+                    !depth_budget_runtime_supported(role, runtime)
+                })
+                .map(|catalog| catalog.runtime.clone()),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn depth_budget_runtime_supported(
+    role: AgentRole,
+    runtime: Option<SupervisorRuntime>,
+) -> bool {
+    match role {
+        AgentRole::ChildOrchestrator => runtime == Some(SupervisorRuntime::Codex),
+        AgentRole::Auditor | AgentRole::Worker => matches!(
+            runtime,
+            Some(SupervisorRuntime::Codex | SupervisorRuntime::GeminiCli)
+        ),
+        _ => true,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("automatic selector replay failed preflight: {message}")]
+pub(super) struct SelectorReplayRefusal {
+    provenance: Box<SelectionProvenance>,
+    message: String,
+}
+
+pub(super) fn nested_worker_selection_refusal(
+    error: &anyhow::Error,
+    parent_id: &str,
+    worker_id: &str,
+    attempt: usize,
+    primary_cause: SupervisorSelectionEventCause,
+) -> Option<SupervisorSelectionEvent> {
+    let refusal = error.downcast_ref::<SelectorReplayRefusal>()?;
+    (refusal.provenance.status == DecisionStatus::FailClosed && refusal.provenance.choice.is_none())
+        .then(|| SupervisorSelectionEvent {
+            assignment_id: Some(worker_id.to_string()),
+            parent_assignment_id: Some(parent_id.to_string()),
+            attempt,
+            role: AgentRole::Worker,
+            primary_cause,
+            provenance: refusal.provenance.as_ref().clone(),
+        })
+}
+
+pub(super) fn write_launch_selection_receipt(
+    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    relative: &Path,
+    selection: std::result::Result<&[SupervisorSelectionEvent], &anyhow::Error>,
+) -> Result<()> {
+    let receipt = match selection {
+        Ok([]) => return Ok(()),
+        Ok(events) => json!({
+            "schema": "mars.launch_selection_receipt.v1",
+            "decisions": events
+        }),
+        Err(error) => json!({
+            "schema": "mars.launch_selection_receipt.v1",
+            "error": error.to_string(),
+            "provenance": error.downcast_ref::<SelectorReplayRefusal>()
+                .map(|refusal| refusal.provenance.as_ref()),
+        }),
+    };
+    with_supervisor_artifacts(artifacts, |writer, _| {
+        write_artifact_json(
+            writer,
+            relative,
+            &receipt,
+            MAX_SUPERVISOR_REPORT_BYTES,
+            ArtifactFileDisposition::PrivateEvidence,
+        )
     })
 }
 
@@ -7061,7 +7176,7 @@ pub(super) fn build_assignment_selection_ledger(
         for role in assignment_ledger_roles(assignment) {
             if role == AgentRole::Worker && !assignment.worker_assignments.is_empty() {
                 if let Some(sibling_entries) =
-                    mixed_nested_worker_ledger_entries(assignment, decisions, runtime, plan)
+                    nested_worker_ledger_entries(assignment, decisions, runtime, plan)
                 {
                     entries.extend(sibling_entries);
                     continue;
@@ -7834,7 +7949,7 @@ fn current_cycle_nested_worker_event<'a>(
     })
 }
 
-fn mixed_nested_worker_ledger_entries(
+fn nested_worker_ledger_entries(
     assignment: &OrchestratorAssignment,
     decisions: &[SupervisorSelectionEvent],
     runtime: SupervisorRuntime,
@@ -7848,12 +7963,17 @@ fn mixed_nested_worker_ledger_entries(
         .iter()
         .filter(|worker| worker.role == AgentRole::Worker)
         .collect();
-    if authored_workers.len() < 2 {
-        return None;
-    }
     let latest_parent_cycle_start =
         latest_parent_cycle_start_for_worker(decisions, assignment.id.as_str());
-    let baseline = baseline_worker_event_for_parent(decisions, assignment.id.as_str());
+    let per_worker_selection = decisions.iter().any(|event| {
+        event.primary_cause == SupervisorSelectionEventCause::Initial
+            && event.role == AgentRole::Worker
+            && event.parent_assignment_id.as_deref() == Some(assignment.id.as_str())
+            && latest_parent_cycle_start.is_none_or(|cycle_start| event.attempt >= cycle_start)
+    });
+    let baseline = (!per_worker_selection)
+        .then(|| baseline_worker_event_for_parent(decisions, assignment.id.as_str()))
+        .flatten();
     let resolved: Vec<(&WorkerAssignment, Option<&SupervisorSelectionEvent>)> = authored_workers
         .into_iter()
         .map(|worker| {
@@ -7878,7 +7998,7 @@ fn mixed_nested_worker_ledger_entries(
             ))
         })
         .collect();
-    if distinct_bindings.len() < 2 {
+    if !per_worker_selection && distinct_bindings.len() < 2 {
         return None;
     }
     Some(
@@ -7935,7 +8055,7 @@ fn category_override_from_plan(
         .assignments
         .iter()
         .find(|assignment| assignment.id == assignment_id)?;
-    if role == AgentRole::Worker {
+    if role == AgentRole::Worker && assignment.role != AgentRole::Worker {
         return assignment
             .worker_assignments
             .iter()

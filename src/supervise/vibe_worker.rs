@@ -9,6 +9,7 @@
 //! than from `assignment.runtime`.
 
 use anyhow::{bail, Result};
+use std::path::PathBuf;
 
 use super::{AssignmentPhase, OrchestratorAssignment, RoleCategory, SupervisorRuntime};
 
@@ -246,14 +247,38 @@ pub(super) fn reselect_capacity_worker(
     worker_id: &str,
     attempt: usize,
 ) -> Result<()> {
-    let decisions = reselect_capacity_worker_with_policy(
+    let selection = reselect_capacity_worker_with_policy(
         context.options.runtime,
         context.runtime_model_catalog,
         policy,
         parent_id,
         worker_id,
         attempt,
+    );
+    let relative = PathBuf::from("selection-decisions/nested")
+        .join(super::normalize_agent_id(parent_id)?)
+        .join(super::normalize_agent_id(worker_id)?)
+        .join(format!("attempt-{attempt}-capacity-retry.json"));
+    super::selection_bridge::write_launch_selection_receipt(
+        context.artifacts,
+        &relative,
+        selection.as_deref(),
     )?;
+    if let Err(error) = &selection {
+        outcome.selection_decisions.extend(
+            super::selection_bridge::nested_worker_selection_refusal(
+                error,
+                parent_id,
+                worker_id,
+                attempt,
+                super::SupervisorSelectionEventCause::Retry,
+            ),
+        );
+    }
+    let decisions = selection?;
+    policy
+        .selector_decisions
+        .splice(0..0, decisions.iter().cloned());
     outcome.selection_decisions.extend(decisions);
     Ok(())
 }

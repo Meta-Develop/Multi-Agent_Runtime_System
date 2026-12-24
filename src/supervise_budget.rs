@@ -217,6 +217,10 @@ pub struct RunBudgetSources {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunBudgetReport {
+    /// Trusted lowering allocation and reservation membership, authenticated by
+    /// the same checkpoint as the ordinary charges and dispatch bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_budget: Option<DepthRuntimeBudget>,
     /// None explicitly identifies execution without an operator pricing contract.
     #[serde(default)]
     pub pricing_contract: Option<PricingContractProvenance>,
@@ -250,6 +254,25 @@ pub struct RunBudgetReport {
     pub reasons: Vec<BudgetReason>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthRuntimeBudget {
+    pub split: crate::optimizer::depth_decision::DepthBudgetSplit,
+    pub scopes: Vec<DepthBudgetScope>,
+    /// Membership survives settlement, including dispatches without live grants.
+    pub reservations: BTreeMap<u64, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthBudgetScope {
+    pub level: u8,
+    pub role: AgentRole,
+    pub task_ids: Vec<String>,
+    pub parent_id: Option<String>,
+    pub tokens: usize,
+}
+
 impl RunBudgetReport {
     /// Terminal recovery only: never creates an executable ledger or fabricates
     /// observed usage. Use the same missing-usage floor as ordinary settlement.
@@ -266,19 +289,10 @@ impl RunBudgetReport {
         only: Option<u64>,
     ) -> Result<Self> {
         let mut recovered = self.clone();
-        for binding in &mut recovered.dispatch_bindings {
-            if binding.state != BudgetDispatchState::Admitted
-                || only.is_some_and(|id| id != binding.reservation_id)
-            {
-                continue;
-            }
-            if recovered
-                .charges
-                .iter()
-                .any(|charge| charge.reservation_id == binding.reservation_id)
-            {
-                return Err(BudgetError::InconsistentState);
-            }
+        for binding in self.dispatch_bindings.iter().filter(|binding| {
+            binding.state == BudgetDispatchState::Admitted
+                && only.is_none_or(|id| id == binding.reservation_id)
+        }) {
             let reservation = reservations
                 .get(&binding.reservation_id)
                 .cloned()
@@ -290,89 +304,152 @@ impl RunBudgetReport {
                 });
             if reservation.role != AgentRole::Worker
                 || reservation.tokens != binding.estimate_tokens
+                || recovered
+                    .charges
+                    .iter()
+                    .any(|charge| charge.reservation_id == binding.reservation_id)
             {
                 return Err(BudgetError::InconsistentState);
             }
-            let charge = reconciliation_charge(&reservation, &UsageMeasurement::Missing)?;
-            let grant =
-                usize::try_from(binding.grant_tokens).map_err(|_| BudgetError::TokenOverflow)?;
-            recovered.reserved.tokens = recovered
-                .reserved
-                .tokens
-                .checked_sub(grant)
-                .ok_or(BudgetError::InconsistentState)?;
-            recovered.active_reservations = recovered
-                .active_reservations
-                .checked_sub(1)
-                .ok_or(BudgetError::InconsistentState)?;
-            recovered.consumed.tokens = recovered
-                .consumed
-                .tokens
-                .checked_add(charge.tokens)
-                .ok_or(BudgetError::TokenOverflow)?;
-            recovered.consumed.cost_usd = None;
-            recovered.reserved.cost_usd = remaining_reserved_cost(
-                recovered.reserved.cost_usd,
-                reservation.cost_usd,
-                recovered.active_reservations,
+            recovered.recover_interrupted_reservation(
+                &reservation,
+                usize::try_from(binding.grant_tokens).map_err(|_| BudgetError::TokenOverflow)?,
+                Some(&binding.invocation.runtime),
             )?;
-            let role = recovered
-                .roles
-                .iter_mut()
-                .find(|role| role.role == AgentRole::Worker)
-                .ok_or(BudgetError::InconsistentState)?;
-            role.reserved.tokens = role
-                .reserved
-                .tokens
-                .checked_sub(grant)
-                .ok_or(BudgetError::InconsistentState)?;
-            role.active_reservations = role
-                .active_reservations
-                .checked_sub(1)
-                .ok_or(BudgetError::InconsistentState)?;
-            role.consumed.tokens = role
-                .consumed
-                .tokens
-                .checked_add(charge.tokens)
-                .ok_or(BudgetError::TokenOverflow)?;
-            role.consumed.cost_usd = None;
-            role.reserved.cost_usd = remaining_reserved_cost(
-                role.reserved.cost_usd,
-                reservation.cost_usd,
-                role.active_reservations,
-            )?;
-            role.usage_complete = false;
-            recovered.charges.push(BudgetChargeReport {
-                reservation_id: binding.reservation_id,
-                role: reservation.role,
-                tokens: charge.tokens,
-                cost_usd: None,
-                usage_complete: false,
-                pricing: ChargePricing {
-                    basis: if reservation.cost_usd.is_some() {
-                        ChargePricingBasis::ConservativeReservation
-                    } else {
-                        ChargePricingBasis::Unpriced
-                    },
-                    contract: recovered.pricing_contract.clone(),
-                    runtime: Some(binding.invocation.runtime.clone()),
-                    model: None,
+        }
+        recovered.finish_interrupted_recovery()?;
+        Ok(recovered)
+    }
+
+    /// Accounting-only depth recovery. These reservations never authorize a
+    /// provider replay and may overlap the existing Codex Worker receipts.
+    pub(super) fn reconcile_interrupted_depth_dispatches(
+        &self,
+        reservations: &[(BudgetReservation, usize, String)],
+    ) -> Result<Self> {
+        let mut recovered = self.clone();
+        for (reservation, held, runtime) in reservations {
+            if !recovered
+                .depth_budget
+                .as_ref()
+                .is_some_and(|depth| depth.reservations.contains_key(&reservation.id.get()))
+            {
+                return Err(BudgetError::InconsistentState);
+            }
+            if recovered
+                .charges
+                .iter()
+                .any(|charge| charge.reservation_id == reservation.id.get())
+                || recovered.dispatch_bindings.iter().any(|binding| {
+                    binding.reservation_id == reservation.id.get()
+                        && binding.state == BudgetDispatchState::NotStarted
+                })
+            {
+                continue;
+            }
+            recovered.recover_interrupted_reservation(reservation, *held, Some(runtime))?;
+        }
+        if recovered == *self {
+            return Ok(recovered);
+        }
+        recovered.finish_interrupted_recovery()?;
+        Ok(recovered)
+    }
+
+    fn recover_interrupted_reservation(
+        &mut self,
+        reservation: &BudgetReservation,
+        held: usize,
+        runtime: Option<&str>,
+    ) -> Result<()> {
+        if held < reservation.tokens {
+            return Err(BudgetError::InconsistentState);
+        }
+        let charge = reconciliation_charge(reservation, &UsageMeasurement::Missing)?;
+        self.reserved.tokens = self
+            .reserved
+            .tokens
+            .checked_sub(held)
+            .ok_or(BudgetError::InconsistentState)?;
+        self.active_reservations = self
+            .active_reservations
+            .checked_sub(1)
+            .ok_or(BudgetError::InconsistentState)?;
+        self.consumed.tokens = self
+            .consumed
+            .tokens
+            .checked_add(charge.tokens)
+            .ok_or(BudgetError::TokenOverflow)?;
+        self.consumed.cost_usd = None;
+        self.reserved.cost_usd = remaining_reserved_cost(
+            self.reserved.cost_usd,
+            reservation.cost_usd,
+            self.active_reservations,
+        )?;
+        let role = self
+            .roles
+            .iter_mut()
+            .find(|role| role.role == reservation.role)
+            .ok_or(BudgetError::InconsistentState)?;
+        role.reserved.tokens = role
+            .reserved
+            .tokens
+            .checked_sub(held)
+            .ok_or(BudgetError::InconsistentState)?;
+        role.active_reservations = role
+            .active_reservations
+            .checked_sub(1)
+            .ok_or(BudgetError::InconsistentState)?;
+        role.consumed.tokens = role
+            .consumed
+            .tokens
+            .checked_add(charge.tokens)
+            .ok_or(BudgetError::TokenOverflow)?;
+        role.consumed.cost_usd = None;
+        role.reserved.cost_usd = remaining_reserved_cost(
+            role.reserved.cost_usd,
+            reservation.cost_usd,
+            role.active_reservations,
+        )?;
+        role.usage_complete = false;
+        self.charges.push(BudgetChargeReport {
+            reservation_id: reservation.id.get(),
+            role: reservation.role,
+            tokens: charge.tokens,
+            cost_usd: None,
+            usage_complete: false,
+            pricing: ChargePricing {
+                basis: if reservation.cost_usd.is_some() {
+                    ChargePricingBasis::ConservativeReservation
+                } else {
+                    ChargePricingBasis::Unpriced
                 },
-            });
+                contract: self.pricing_contract.clone(),
+                runtime: runtime.map(str::to_owned),
+                model: None,
+            },
+        });
+        if let Some(binding) = self
+            .dispatch_bindings
+            .iter_mut()
+            .find(|binding| binding.reservation_id == reservation.id.get())
+        {
             binding.state = BudgetDispatchState::Settled;
             binding.charged_tokens = Some(charge.tokens);
             binding.usage_complete = Some(false);
-            recovered.usage_complete = false;
-            recovered.cost_complete = false;
-            recovered.new_dispatch_allowed = false;
-            recovered.action = BudgetAction::OwnerEscalation;
-            if !recovered
-                .reasons
-                .contains(&BudgetReason::MissingProviderUsage)
-            {
-                recovered.reasons.push(BudgetReason::MissingProviderUsage);
-            }
         }
+        self.usage_complete = false;
+        self.cost_complete = false;
+        self.new_dispatch_allowed = false;
+        self.action = BudgetAction::OwnerEscalation;
+        if !self.reasons.contains(&BudgetReason::MissingProviderUsage) {
+            self.reasons.push(BudgetReason::MissingProviderUsage);
+        }
+        Ok(())
+    }
+
+    fn finish_interrupted_recovery(&mut self) -> Result<()> {
+        let recovered = self;
         recovered.committed.tokens = recovered
             .consumed
             .tokens
@@ -416,7 +493,7 @@ impl RunBudgetReport {
                 .push(BudgetReason::HardTokenCeilingReached);
         }
         recovered.reasons.sort();
-        Ok(recovered)
+        Ok(())
     }
 }
 
@@ -511,6 +588,11 @@ pub(super) enum BudgetAdmissionRefusal {
     NewDispatchStopped,
     MissingCostEstimate,
     HardTokenCeiling {
+        limit: usize,
+        committed: usize,
+        requested: usize,
+    },
+    DepthTokenCeiling {
         limit: usize,
         committed: usize,
         requested: usize,
@@ -861,6 +943,7 @@ impl PlannedBudgetDispatch {
 
 #[derive(Debug, Clone)]
 struct LedgerState {
+    depth_budget: Option<DepthRuntimeBudget>,
     charges: Vec<BudgetChargeReport>,
     dispatch_bindings: BTreeMap<BudgetReservationId, BudgetDispatchBinding>,
     durable_dispatches: BTreeSet<BudgetReservationId>,
@@ -896,6 +979,76 @@ struct LedgerState {
 }
 
 impl LedgerState {
+    fn depth_scope_committed(
+        &self,
+        scope: usize,
+        exclude_active: Option<BudgetReservationId>,
+    ) -> Result<usize> {
+        let Some(depth) = &self.depth_budget else {
+            return Err(BudgetError::InconsistentState);
+        };
+        let mut committed = 0usize;
+        for charge in &self.charges {
+            if depth.reservations.get(&charge.reservation_id) == Some(&scope) {
+                committed = committed
+                    .checked_add(charge.tokens)
+                    .ok_or(BudgetError::TokenOverflow)?;
+            }
+        }
+        for id in self.active.keys() {
+            if Some(*id) != exclude_active && depth.reservations.get(&id.get()) == Some(&scope) {
+                let tokens = self
+                    .held_tokens(id)
+                    .max(self.live_observed_tokens.get(id).copied().unwrap_or(0));
+                committed = committed
+                    .checked_add(tokens)
+                    .ok_or(BudgetError::TokenOverflow)?;
+            }
+        }
+        Ok(committed)
+    }
+
+    fn depth_scope_for(
+        &self,
+        role: AgentRole,
+        identity: Option<(&str, Option<&str>)>,
+    ) -> Result<Option<usize>> {
+        let Some(depth) = &self.depth_budget else {
+            return Ok(None);
+        };
+        let (task, parent) = identity.ok_or(BudgetError::InconsistentState)?;
+        let mut matches = depth.scopes.iter().enumerate().filter(|(_, scope)| {
+            scope.role == role
+                && scope.task_ids.iter().any(|id| id == task)
+                && scope
+                    .parent_id
+                    .as_deref()
+                    .is_none_or(|expected| parent == Some(expected))
+        });
+        let (index, _) = matches.next().ok_or(BudgetError::InconsistentState)?;
+        if matches.next().is_some() {
+            return Err(BudgetError::InconsistentState);
+        }
+        Ok(Some(index))
+    }
+
+    fn depth_grant_limit(&self, id: BudgetReservationId) -> Result<Option<usize>> {
+        let Some(depth) = &self.depth_budget else {
+            return Ok(None);
+        };
+        let scope = *depth
+            .reservations
+            .get(&id.get())
+            .ok_or(BudgetError::InconsistentState)?;
+        let cap = depth
+            .scopes
+            .get(scope)
+            .ok_or(BudgetError::InconsistentState)?
+            .tokens;
+        let other = self.depth_scope_committed(scope, Some(id))?;
+        Ok(Some(cap.saturating_sub(other)))
+    }
+
     fn can_stop_grant_locally(
         &self,
         limits: RunBudgetLimits,
@@ -1002,6 +1155,7 @@ impl LedgerState {
 impl Default for LedgerState {
     fn default() -> Self {
         Self {
+            depth_budget: None,
             charges: Vec::new(),
             dispatch_bindings: BTreeMap::new(),
             durable_dispatches: BTreeSet::new(),
@@ -1135,6 +1289,38 @@ fn rolling_binding_matches_supervisor_run(binding_run_id: &str, supervisor_run_i
 }
 
 impl RunBudgetLedger {
+    /// Install only from trusted in-process goal/spec lowering, before dispatch.
+    pub(super) fn configure_depth_budget(&self, budget: DepthRuntimeBudget) -> Result<()> {
+        let parent = usize::try_from(budget.split.parent_budget_tokens)
+            .map_err(|_| BudgetError::TokenOverflow)?;
+        let allocated = budget.scopes.iter().try_fold(0usize, |total, scope| {
+            if scope.tokens == 0
+                || scope.task_ids.is_empty()
+                || scope.level == 0
+                || scope.level > budget.split.depth
+            {
+                return Err(BudgetError::InconsistentState);
+            }
+            total
+                .checked_add(scope.tokens)
+                .ok_or(BudgetError::TokenOverflow)
+        })?;
+        if allocated.checked_add(
+            usize::try_from(budget.split.reserve_tokens).map_err(|_| BudgetError::TokenOverflow)?,
+        ) != Some(parent)
+            || !budget.reservations.is_empty()
+            || self.limits.hard_tokens != Some(parent)
+        {
+            return Err(BudgetError::InconsistentState);
+        }
+        let mut state = self.lock_state()?;
+        if state.next_reservation_id != 1 || state.depth_budget.is_some() {
+            return Err(BudgetError::InconsistentState);
+        }
+        state.depth_budget = Some(budget);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn new(limits: RunBudgetLimits) -> Result<Self> {
         Self::new_with_duration(limits, None)
@@ -1297,6 +1483,21 @@ impl RunBudgetLedger {
                 max_id = max_id.max(charge.reservation_id);
             }
             state.charges = paused_report.charges.clone();
+            state.depth_budget = paused_report.depth_budget.clone();
+            if let Some(depth) = &state.depth_budget {
+                max_id = max_id.max(depth.reservations.keys().next_back().copied().unwrap_or(0));
+                if depth
+                    .reservations
+                    .values()
+                    .any(|index| *index >= depth.scopes.len())
+                    || state
+                        .charges
+                        .iter()
+                        .any(|charge| !depth.reservations.contains_key(&charge.reservation_id))
+                {
+                    return Err(BudgetError::InconsistentState);
+                }
+            }
             state.next_reservation_id = max_id.checked_add(1).ok_or(BudgetError::TokenOverflow)?;
             state.consumed_tokens = paused_report.consumed.tokens;
             state.consumed_cost_usd = paused_report.consumed.cost_usd.unwrap_or(0.0);
@@ -1410,6 +1611,18 @@ impl RunBudgetLedger {
         self.limits
     }
 
+    pub(super) fn has_depth_budget(&self) -> Result<bool> {
+        Ok(self.lock_state()?.depth_budget.is_some())
+    }
+
+    pub(super) fn require_depth_grant(&self, id: BudgetReservationId) -> Result<()> {
+        let state = self.lock_state()?;
+        if state.depth_budget.is_some() && !state.live_grants.contains_key(&id) {
+            return Err(BudgetError::InconsistentState);
+        }
+        Ok(())
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn has_no_quota_state(&self) -> bool {
         self.lock_rolling().is_ok_and(|rolling| {
@@ -1427,6 +1640,22 @@ impl RunBudgetLedger {
         let mut ledger = Self::new_with_duration(limits, max_duration_seconds)?;
         ledger.started_at = Instant::now() - elapsed;
         Ok(ledger)
+    }
+
+    /// Snapshot used only by authenticated depth checkpoint accounting.
+    pub(super) fn depth_checkpoint_reservation(
+        &self,
+        id: BudgetReservationId,
+    ) -> Result<Option<(BudgetReservation, usize)>> {
+        let state = self.lock_state()?;
+        if state.depth_budget.is_none() {
+            return Ok(None);
+        }
+        let reservation = state
+            .active
+            .get(&id)
+            .ok_or(BudgetError::UnknownReservation(id.get()))?;
+        Ok(Some((reservation.clone(), state.held_tokens(&id))))
     }
 
     /// Immediate admission seam for deterministic ledger tests.
@@ -1631,6 +1860,32 @@ impl RunBudgetLedger {
                 report: current_report,
             });
         }
+        // Depth scopes are disjoint node allocations. Admission and grant binding
+        // share this lock, so a sibling that starts later cannot lose its share.
+        let depth_scope = state.depth_scope_for(request.role, identity)?;
+        if let Some(scope) = depth_scope {
+            let limit = state
+                .depth_budget
+                .as_ref()
+                .and_then(|depth| depth.scopes.get(scope))
+                .ok_or(BudgetError::InconsistentState)?
+                .tokens;
+            let committed = state.depth_scope_committed(scope, None)?;
+            if committed
+                .checked_add(request.tokens)
+                .ok_or(BudgetError::TokenOverflow)?
+                > limit
+            {
+                return Ok(BudgetAdmission::Refused {
+                    refusal: BudgetAdmissionRefusal::DepthTokenCeiling {
+                        limit,
+                        committed,
+                        requested: request.tokens,
+                    },
+                    report: current_report,
+                });
+            }
+        }
         if request.cost_usd.is_none() && self.limits.has_cost_ceiling() {
             let mut next = state.clone();
             next.force_stop = true;
@@ -1726,6 +1981,9 @@ impl RunBudgetLedger {
                     next.persistent_reasons.insert(BudgetReason::MissingPricing);
                 }
                 BudgetAdmissionRefusal::NewDispatchStopped => {}
+                BudgetAdmissionRefusal::DepthTokenCeiling { .. } => {
+                    return Err(BudgetError::InconsistentState);
+                }
             }
             let report = self.report_for_state(&next)?;
             if latch_stop {
@@ -1748,6 +2006,13 @@ impl RunBudgetLedger {
         };
         let mut next = state.clone();
         next.next_reservation_id = next_id;
+        if let Some(scope) = depth_scope {
+            next.depth_budget
+                .as_mut()
+                .ok_or(BudgetError::InconsistentState)?
+                .reservations
+                .insert(id.get(), scope);
+        }
         if let Some((task_id, parent)) = identity {
             if let Some(index) = next
                 .planned_dispatches
@@ -1857,6 +2122,10 @@ impl RunBudgetLedger {
             .ok_or(BudgetError::UnknownReservation(id.get()))?;
         let Some(hard) = self.limits.hard_tokens else {
             return Ok(None);
+        };
+        let limit = match (limit, state.depth_grant_limit(id)?) {
+            (Some(configured), Some(depth)) => Some(configured.min(depth)),
+            (configured, depth) => configured.or(depth),
         };
         let tokens = if let Some(tokens) = state.live_grants.get(&id) {
             if limit.is_some_and(|limit| *tokens > limit) {
@@ -1976,6 +2245,11 @@ impl RunBudgetLedger {
                 .checked_add(extra)
                 .ok_or(BudgetError::TokenOverflow)?;
             next.live_grants.insert(id, tokens);
+            if next.depth_budget.is_some() {
+                // Local exhaustion must spare independently allocated siblings,
+                // even when no sibling has reached reservation admission yet.
+                next.partitioned_grants.insert(id);
+            }
             if let Some(limit) = limit {
                 next.live_limits.entry(id).or_insert(limit);
             }
@@ -3332,6 +3606,7 @@ fn report_for(
         .collect();
 
     Ok(RunBudgetReport {
+        depth_budget: state.depth_budget.clone(),
         pricing_contract: None,
         charges: state.charges.clone(),
         dispatch_bindings: state.dispatch_bindings.values().cloned().collect(),

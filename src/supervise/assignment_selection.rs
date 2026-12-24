@@ -156,6 +156,25 @@ impl AssignmentSelectionShapes {
             .is_some_and(|workers| workers.contains(worker_id))
     }
 
+    fn projected_nested_shape(
+        &self,
+        parent_id: &str,
+        worker_id: &str,
+    ) -> Result<Option<(TaskProfile, AssignmentShapeIdentity)>> {
+        let Some((profile, parent_shape)) = self.projected_shape(parent_id, AgentRole::Worker)
+        else {
+            return Ok(None);
+        };
+        // The validated parent declaration binds the complete ordered Worker
+        // set, including every instruction and scope. The Worker ID selects
+        // exactly one member and prevents history from crossing sibling scopes.
+        let input = serde_json::to_vec(&("nested_worker", parent_shape, worker_id))?;
+        let identity =
+            AssignmentShapeIdentity::v1(crate::artifacts::state_auth::sha256_hex(&input))
+                .map_err(anyhow::Error::msg)?;
+        Ok(Some((profile, identity)))
+    }
+
     pub(in crate::supervise) fn with_researcher_source_inputs(
         mut self,
         source_inputs: &BTreeMap<
@@ -279,6 +298,13 @@ impl AssignmentSelectionShapes {
                 if role == AgentRole::Worker
                     && self.is_nested_worker_of(parent_id, assignment_id) =>
             {
+                if let Some((profile, identity)) =
+                    self.projected_nested_shape(parent_id, assignment_id)?
+                {
+                    input.task = profile;
+                    input.assignment_shape_identity = Some(identity);
+                    return Ok(());
+                }
                 parent_id
             }
             Some(parent_id) => {
@@ -369,7 +395,7 @@ impl AssignmentSelectionShapes {
         if !self.entries.is_empty() && !self.entries.contains_key(assignment_id) {
             bail!("completed selection has an unknown assignment identity");
         }
-        self.validate_event_shape(assignment_id, event)
+        self.validate_event_shape(self.projected_shape(assignment_id, event.role), event)
     }
 
     pub(in crate::supervise) fn validate_nested_worker_event(
@@ -380,6 +406,7 @@ impl AssignmentSelectionShapes {
     ) -> Result<()> {
         if event.role != AgentRole::Worker
             || event.parent_assignment_id.as_deref() != Some(parent_id)
+            || event.assignment_id.as_deref() != Some(worker_id)
             || !self.is_nested_worker_of(parent_id, worker_id)
         {
             bail!(
@@ -388,16 +415,39 @@ impl AssignmentSelectionShapes {
                 parent_id
             );
         }
-        self.validate_event_shape(parent_id, event)
+        let expected = self.projected_nested_shape(parent_id, worker_id)?;
+        if event.primary_cause == SupervisorSelectionEventCause::Initial && expected.is_none() {
+            bail!("initial Worker selection requires its validated nested assignment shape");
+        }
+        // Older capacity retries were authenticated with the enclosing shape.
+        // Their history retains that identity and cannot match an exact Worker.
+        if event.primary_cause == SupervisorSelectionEventCause::Retry {
+            let parent = self.projected_shape(parent_id, AgentRole::Worker);
+            if parent.as_ref().is_some_and(|(_, identity)| {
+                event
+                    .provenance
+                    .normalized_input
+                    .assignment_shape_identity
+                    .as_ref()
+                    == Some(*identity)
+            }) {
+                return self.validate_event_shape(parent, event);
+            }
+        }
+        self.validate_event_shape(
+            expected
+                .as_ref()
+                .map(|(profile, identity)| (profile.clone(), identity)),
+            event,
+        )
     }
 
     fn validate_event_shape(
         &self,
-        shape_owner_id: &str,
+        expected: Option<(TaskProfile, &AssignmentShapeIdentity)>,
         event: &SupervisorSelectionEvent,
     ) -> Result<()> {
         let input = &event.provenance.normalized_input;
-        let expected = self.projected_shape(shape_owner_id, event.role);
         let Some(identity) = input.assignment_shape_identity.as_ref() else {
             if expected.is_some() {
                 bail!("completed selection omitted its validated assignment shape");

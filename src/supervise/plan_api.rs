@@ -1,3 +1,4 @@
+use super::depth_record::GoalSpecRoleRouting;
 use super::*;
 use crate::decision_claim::{DecisionClaimStatus, DecisionRecord, DecisionScope};
 use crate::decision_ref::{
@@ -544,7 +545,37 @@ impl SupervisorPlanDocument {
         let Some(receipt) = &self.lowering_evidence else {
             return Ok(None);
         };
-        Ok((lowering_document_sha256(&self.value)? == receipt.plan_sha256).then_some(receipt))
+        if lowering_document_sha256(&self.value)? != receipt.plan_sha256 {
+            bail!("optimizer-lowered supervisor plan changed before dispatch");
+        }
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn release_lowering_evidence_for_role_override(&mut self) -> Result<()> {
+        if self.bound_lowering_evidence()?.is_some() {
+            Self::clear_generated_routing_fields(&mut self.value)?;
+            self.lowering_evidence = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_generated_routing_fields(value: &mut Value) -> Result<()> {
+        let plan = value
+            .as_object_mut()
+            .context("generated supervisor plan object")?;
+        plan.remove("fanout_decision");
+        plan.remove("depth_decision");
+        let assignments = plan
+            .get_mut("assignments")
+            .and_then(Value::as_array_mut)
+            .context("generated supervisor plan assignments")?;
+        for assignment in assignments {
+            assignment
+                .as_object_mut()
+                .context("generated assignment object")?
+                .remove("assignment_shape");
+        }
+        Ok(())
     }
 }
 
@@ -988,31 +1019,14 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         .assignments
         .iter()
         .any(|assignment| !assignment.decision_dependencies.is_empty());
-    let (direct_worker, coordinated_workers, applied_fanout_decision) = if let Some(frozen) =
+    let (role_routing, applied_fanout_decision) = if let Some((frozen, assessment)) =
         resolved_routing_policy
             .as_ref()
-            .filter(|_| goal_spec_proposal_admits_task_routing_assessment(&proposal))
+            .zip(task_routing_assessment.as_ref())
     {
-        let assessment = crate::selection::routing_policy::TaskRoutingFeatures {
-            scope_paths: 0,
-            scope_modules: 0,
-            complexity: 0,
-            risk: 0,
-            horizon: 0,
-            context_tokens: 0,
-            dependency_edges: 0,
-            independent_groups: 0,
-            evidence: vec![
-                "score_and_context_lower_bounds_unassessed_at_structural_lowering".into(),
-            ],
-        };
-        let assessment_features = task_routing_assessment
-            .as_ref()
-            .map(|assessment| &assessment.features)
-            .unwrap_or(&assessment);
         let tree = &frozen.policy.tree;
         let (features, grain) =
-            super::task_routing::classify_proposal(&proposal, assessment_features, tree)?;
+            super::task_routing::classify_proposal(&proposal, &assessment.features, tree)?;
         // Grain alone can be DirectWorker when too few independent groups are
         // available for coordination. Keep the planning gates in that case.
         let direct_worker = grain == crate::selection::routing_policy::TaskGrain::DirectWorker
@@ -1031,25 +1045,27 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
                 .assignments
                 .iter()
                 .all(|assignment| !assignment.assigned_paths.is_empty());
-        let fanout = (coordinated_workers || proposal.assignments.len() == 1)
-            .then(|| {
-                super::depth_record::apply_goal_spec_fanout(
-                    &mut proposal,
-                    frozen,
-                    features,
-                    task_routing_assessment.is_some(),
-                    !direct_worker,
-                )
-            })
-            .transpose()?;
-        (direct_worker, coordinated_workers, fanout)
+        let role_routing = if direct_worker {
+            GoalSpecRoleRouting::DirectWorker
+        } else if coordinated_workers {
+            GoalSpecRoleRouting::CoordinatedWorkers
+        } else {
+            GoalSpecRoleRouting::PlanningGates
+        };
+        let fanout = super::depth_record::apply_goal_spec_fanout(
+            &mut proposal,
+            frozen,
+            features,
+            role_routing,
+        )?;
+        (role_routing, Some(fanout))
     } else {
         // Document-only callers without a resolved repository, and incomplete
         // or degraded proposals, keep the existing conservative graph. Never
         // read an ambient repository's policy here.
-        (false, false, None)
+        (GoalSpecRoleRouting::PlanningGates, None)
     };
-    if coordinated_workers {
+    if role_routing == GoalSpecRoleRouting::CoordinatedWorkers {
         let frozen =
             resolved_routing_policy.context("coordinated lowering lost its frozen policy")?;
         let mut lowered = lower_depth_applied_coordinated_proposal(
@@ -1062,8 +1078,9 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
             repo,
         )?;
         lowered.plan_metadata.applied_fanout_decision = applied_fanout_decision;
-        return Ok(lowered);
+        return bind_generated_assignment_shapes(lowered);
     }
+    let direct_worker = role_routing == GoalSpecRoleRouting::DirectWorker;
     let explicit_new_file_workstream = authoritative_new_file_workstream_id(&proposal);
     let explicit_existing_file_edit_workstream =
         authoritative_existing_file_edit_workstream_id(&proposal);
@@ -1272,12 +1289,55 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         normal_intake_decision: None,
     };
     let (plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, metadata, repo)?;
-    Ok(LoadedSupervisorPlan {
+    bind_generated_assignment_shapes(LoadedSupervisorPlan {
         plan,
         consultant: SupervisorConsultantPlan::default(),
         assignment_metadata,
         plan_metadata,
     })
+}
+
+fn bind_generated_assignment_shapes(
+    mut loaded: LoadedSupervisorPlan,
+) -> Result<LoadedSupervisorPlan> {
+    let metadata = &loaded.plan_metadata;
+    let Some((frozen, assessment)) = metadata
+        .resolved_routing_policy
+        .as_ref()
+        .zip(metadata.task_routing_assessment.as_ref())
+    else {
+        return Ok(loaded);
+    };
+    let features = super::selection_bridge::routing_features_with_assessment(
+        &loaded.plan,
+        Some(assessment),
+        Some(frozen),
+    )?;
+    for index in 0..loaded.plan.assignments.len() {
+        let assignment = &loaded.plan.assignments[index];
+        let effects = if assignment.phase == AssignmentPhase::Planning {
+            assignment_shape::AssignmentEffects::ReadOnly
+        } else {
+            assignment_shape::AssignmentEffects::RepositoryWrite
+        };
+        let mut shape = AssignmentShapeDeclaration::assess(
+            &loaded.plan,
+            index,
+            &metadata.assignment_schedule,
+            frozen,
+            effects,
+        )?;
+        let plan_profile = super::selection_bridge::task_profile_with_assessment(
+            assignment.role,
+            Some(assessment),
+            Some(&features),
+            Some(frozen),
+        )?;
+        shape.preserve_profile_bounds(&plan_profile);
+        loaded.plan.assignments[index].assignment_shape = Some(shape);
+    }
+    assignment_shape::validate_assignment_shapes(&loaded.plan, metadata)?;
+    Ok(loaded)
 }
 
 /// A newly authored Execution parent owns the exact union. Nested Workers remain
@@ -2072,6 +2132,9 @@ mod task_routing_lowering_tests {
             .is_err());
         loaded.plan_metadata.task_routing_assessment = None;
         loaded.plan_metadata.resolved_routing_policy = Some(incompatible);
+        for assignment in &mut loaded.plan.assignments {
+            assignment.assignment_shape = None;
+        }
         let value = intake_document(&loaded);
         assert!(value.get("task_routing_assessment").is_none());
         let parsed = load_normal_intake_document(value.clone(), repo.path()).unwrap();
@@ -2124,6 +2187,9 @@ mod task_routing_lowering_tests {
 
         let mut stripped = loaded(repo.path(), proposal());
         stripped.plan_metadata.task_routing_assessment = None;
+        for assignment in &mut stripped.plan.assignments {
+            assignment.assignment_shape = None;
+        }
         let missing = reason(&stripped);
         assert!(missing.contains("plan document has no task_routing_assessment"));
         for message in [&degraded, &uncovered, &both, &missing] {
@@ -2556,6 +2622,7 @@ mod task_routing_lowering_tests {
             };
             let mut scheduled = output["assignment_schedule"][0].clone();
             scheduled["phase"] = output["assignments"][0]["phase"].clone();
+            scheduled["role"] = output["assignments"][0]["role"].clone();
             scheduled["role_category"] = output["assignments"][0]["role_category"].clone();
             scheduled["nested_worker_proposals"] =
                 json!(workers.iter().map(|worker| &worker.id).collect::<Vec<_>>());
@@ -2625,6 +2692,18 @@ mod task_routing_lowering_tests {
                 assert_eq!(document["depth_decision"]["plan_coordination_depth"], 1);
             }
             let receipt = &document["fanout_decision"];
+            assert_eq!(
+                receipt["role_routing"],
+                if planning_gate {
+                    "planning_gates"
+                } else {
+                    "direct_worker"
+                }
+            );
+            assert!(!receipt["role_routing_reason"].as_str().unwrap().is_empty());
+            for assignment in &generated.plan.assignments {
+                assert!(assignment.assignment_shape.is_some());
+            }
             let candidates = receipt["record"]["candidates"].as_array().unwrap();
             let [single, hedge] = candidates.as_slice() else {
                 panic!("single workstream should expose only the direct and unavailable hedge templates");
@@ -2670,6 +2749,33 @@ mod task_routing_lowering_tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn missing_estimator_keeps_planning_and_has_no_optimizer_authority() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        git2::Repository::init(repo.path())?;
+        use crate::selection::routing_policy::{load_routing_policy, ROUTING_POLICY_FILE};
+        let mut policy = load_routing_policy(repo.path())?.policy;
+        policy.task_estimation = None;
+        fs::write(
+            repo.path().join(ROUTING_POLICY_FILE),
+            serde_json::to_vec(&policy)?,
+        )?;
+        let generated = loaded(repo.path(), proposal());
+        assert!(generated.plan_metadata.task_routing_assessment.is_none());
+        assert!(generated.plan_metadata.applied_depth_decision.is_none());
+        assert!(generated.plan_metadata.applied_fanout_decision.is_none());
+        assert!(generated
+            .plan
+            .assignments
+            .iter()
+            .all(|entry| entry.assignment_shape.is_none()));
+        assert_eq!(
+            generated.plan.assignments[0].phase,
+            AssignmentPhase::Planning
+        );
+        Ok(())
     }
 
     #[test]
@@ -2882,11 +2988,8 @@ mod task_routing_lowering_tests {
 
         let mut mutated = carried;
         mutated["max_gate_corrections"] = json!(0);
-        let reloaded = mutated.load_normal_intake(repo.path()).unwrap();
-        assert_eq!(
-            intake_document(&reloaded)["depth_decision"]["mode"],
-            "shadow"
-        );
+        let error = mutated.load_normal_intake(repo.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("optimizer-lowered supervisor plan changed"));
     }
 
     #[test]
@@ -8366,7 +8469,12 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
     plan.max_child_assignments = 1;
     plan.max_child_retries = 0;
     plan.max_gate_corrections = 0;
-    plan.assignments = vec![source_assignment.clone()];
+    // The re-audit only dispatches the independent review. The original
+    // assignment shape binds its source schedule, including its index and
+    // children, and cannot authorize a launch in this isolated projection.
+    let mut audit_assignment = source_assignment;
+    audit_assignment.assignment_shape = None;
+    plan.assignments = vec![audit_assignment];
     let mut assignment_metadata = source_loaded.assignment_metadata;
     assignment_metadata.retain_assignment(&assignment_id);
     let fragments = source_loaded
@@ -8431,13 +8539,16 @@ pub(super) fn verify_evidence_only_reaudit_source(
         ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, &operation.source_run_id)
             .context("evidence-only re-audit source is not an authenticated finalized run")?;
     let source_report = read_supervisor_final_report(&reader)?;
-    let (source_loaded, source_assignment) = load_authenticated_source_plan_and_assignment(
+    let (source_loaded, mut source_assignment) = load_authenticated_source_plan_and_assignment(
         &reader,
         repo,
         &source_report,
         &operation.assignment_id,
     )
     .context("authenticated source plan does not contain the re-audit assignment")?;
+    if expected_assignment.assignment_shape.is_none() {
+        source_assignment.assignment_shape = None;
+    }
     if &source_assignment != expected_assignment {
         bail!("evidence-only re-audit assignment differs from its authenticated source plan");
     }
@@ -8641,8 +8752,13 @@ pub fn resume_supervisor_run(
         }
     };
     snapshot.reconcile_live_budget(&mut checkpoint)?;
-    let recovered_live_budget =
-        (!snapshot.run_budget.dispatch_bindings.is_empty()).then(|| snapshot.run_budget.clone());
+    let recovered_live_budget = (!snapshot.run_budget.dispatch_bindings.is_empty()
+        || snapshot
+            .run_budget
+            .depth_budget
+            .as_ref()
+            .is_some_and(|allocation| !allocation.reservations.is_empty()))
+    .then(|| snapshot.run_budget.clone());
     if !snapshot.uncertain_assignments.is_empty() {
         let denial = GateDenial::new(
             run_id.as_str(),

@@ -12329,10 +12329,14 @@ fn should_use_read_only_terminal_app_server(
         && runtime == ExternalExecutionRuntime::Verified
         && spec.invocation == ExternalAgentInvocation::CodexSupervisor
         && spec.workspace_access == WorkspaceAccess::ReadOnly
-        && spec
-            .agent_lifecycle
-            .as_ref()
-            .is_some_and(|identity| matches!(identity.role.as_str(), "researcher" | "auditor"))
+        && spec.agent_lifecycle.as_ref().is_some_and(|identity| {
+            matches!(identity.role.as_str(), "researcher" | "auditor")
+                || (identity.role == AgentRole::ChildOrchestrator.as_str()
+                    && spec.codex_native_delegation_disabled
+                    && spec.writable_launch_target == WritableLaunchTarget::ManagedChildWorktree
+                    && spec.assignment_process_launch_kind
+                        == Some(AssignmentProcessLaunchKind::AssignmentChild))
+        })
 }
 
 fn managed_worker_app_server_shape(

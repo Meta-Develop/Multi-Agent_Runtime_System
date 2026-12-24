@@ -3028,6 +3028,7 @@ fn run_supervise_command(
             let objective_profile_override = args.objective_profile.clone();
             if let (Some(document), Some(category)) = (&mut normal_document, role_category_override)
             {
+                document.release_lowering_evidence_for_role_override()?;
                 stamp_operator_role_category_override(document, category)?;
             }
             if resume_existing && objective_profile_override.is_some() {
@@ -3868,6 +3869,7 @@ fn materialize_launch_plan_for_operator_role_category(
         Some(spec) => {
             let mut plan = supervise::supervisor_plan_document_from_goal_spec(repo, "", &spec)
                 .context("failed to materialize supervisor plan for operator --role-category")?;
+            supervise::SupervisorPlanDocument::clear_generated_routing_fields(&mut plan)?;
             stamp_operator_role_category_override(&mut plan, category)?;
             write_stamped_operator_role_category_plan(run_id, &plan)?
         }
