@@ -37,11 +37,11 @@ control roots read-only. The helper retains the outer repository as the
 collection baseline and returns patches under `workspace/`. The freeze binds
 the private workspace to the assignment. Before publishing the freeze, Stage
 flushes prepared files and directories within the owned session, including
-both Git stores. The helper then flushes its held root directory to make
-the session name durable before acknowledging Stage, including on exact
-replay. Stage creates private Git directories even under a group-writable
-umask. A configuration, account, workspace preparation or flush failure
-rolls back the owned partial stage.
+both Git stores. After publishing the freeze, the helper flushes the held
+session directory and then the held helper root before acknowledging Stage,
+including on exact replay. Stage creates private Git directories even under a
+group-writable umask. A configuration, account, workspace preparation or
+flush failure rolls back the owned partial stage.
 Replaying Stage or Launch requires the existing frozen decision to match the
 exact staged launch. Neither operation selects from current operator config.
 A crash after `stage.json` but before `native-launch.json`, or a predecessor
