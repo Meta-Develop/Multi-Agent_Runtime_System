@@ -333,25 +333,207 @@ fn code_validated_only_by_git_or_inert_commands_is_rejected() {
     }
 }
 
+fn is_check(command: &[&str]) -> bool {
+    is_real_check(&words(command), 0)
+}
+
 #[test]
-fn checks_that_exercise_code_are_accepted() {
-    let changed = paths(&["tools/report.py"]);
+fn recognized_checks_are_accepted() {
     for check in [
-        &["python3", "-m", "py_compile", "tools/report.py"][..],
-        &["python3", "-c", "import report"],
+        &["cargo", "test", "--lib", "foo"][..],
+        &["cargo", "+stable", "nextest", "run"],
+        &["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+        &["cargo", "fmt", "--all", "--", "--check"],
+        &["cargo", "build"],
+        &["nix", "develop", ".", "-c", "cargo", "test", "--locked"],
+        &["nix", "develop", "-c", "bash", "-lc", "cargo check"],
+        &["pytest", "tests/test_a.py"],
+        &["pytest", "-qv", "tests"],
+        &["/repo/.venv/bin/pytest"],
+        &["python3", "-m", "pytest", "-q"],
+        &["python3", "-m", "py_compile", "tools/report.py"],
+        &[
+            "python3",
+            "-B",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "scripts/tests",
+        ],
+        &["python3.12", "scripts/tests/test_report.py"],
+        &["mypy", "tools"],
+        &["ruff", "check", "."],
+        &["ruff", "format", "--check", "."],
+        &["shellcheck", SCRIPT],
+        &["shfmt", "-d", SCRIPT],
+        &["bash", "-n", SCRIPT],
+        &["sh", "-n", "scripts/a.sh"],
+        &["go", "test", "-v", "./..."],
+        &["go", "vet", "./..."],
+        &["npm", "test"],
+        &["npm", "run", "lint"],
+        &["pnpm", "typecheck"],
+        &["npx", "tsc", "--noEmit"],
+        &["node", "--test"],
+        &["node", "--check", "web/app.js"],
+        &["make", "test"],
+        &["make", "-C", "sub", "-j4", "check"],
+        &["ctest", "-V"],
+        &["ruby", "-c", "lib/a.rb"],
+        &["perl", "-wc", "lib/a.pl"],
+        &["jq", "empty", "config.json"],
+        &["env", "CI=1", "make", "check"],
+        &["timeout", "60", "pytest"],
+        &["uv", "run", "pytest"],
+        &["./scripts/test.sh"],
+        &["bash", "scripts/tests/deploy.sh"],
         &["bash", "-lc", "python3 -m pytest -q && git diff --check"],
+        &["bash", "-c", "cd tools && FOO=bar pytest >/dev/null 2>&1"],
+        &["bash", "-c", "cd tools; pytest"],
         &[
             "bash",
             "-c",
             "set -euo pipefail; ruff check .; git diff --check",
         ],
-        &["nix", "develop", ".", "-c", "cargo", "test", "--locked"],
-        &["env", "CI=1", "make", "check"],
-        &["timeout", "60", "pytest"],
-        &["uv", "run", "pytest"],
-        &["./scripts/test.sh"],
+        &["bash", "-c", "set -o errexit\npytest\necho ok"],
+        &["bash", "-ec", "pytest; echo ok"],
     ] {
-        assert!(exercises_code(&words(check), &changed, 0), "{check:?}");
+        assert!(is_check(check), "{check:?}");
+    }
+}
+
+#[test]
+fn a_check_whose_failure_can_be_hidden_is_rejected() {
+    for script in [
+        "set errexit; shellcheck scripts/deploy.sh; true",
+        "set -o nounset; pytest; true",
+        "false && set -e; pytest; true",
+        "true && set -e; pytest; true",
+        "true; set -e; pytest; true",
+        "set +e; pytest; true",
+        "set -e; set +e; pytest; true",
+        "set -e -- x; pytest; true",
+        "pytest; true",
+        "pytest; :",
+        "pytest\ntrue",
+        "pytest; ruff check .",
+        "set -e; pytest && true; true",
+        "pytest; >/tmp/out",
+        "pytest; X=1",
+        "pytest || true",
+        "pytest | cat",
+        "pytest &",
+        "! pytest",
+        "if pytest; then true; fi",
+        "(set -e); pytest; true",
+        "trap 'exit 0' EXIT; pytest",
+        "exit 0; pytest",
+        "source env.sh && pytest",
+        "eval pytest",
+        "PATH=/tmp/fake pytest",
+        "export PATH=/tmp/fake; pytest",
+        "pytest $ARGS",
+        "pytest \"$ARGS\"",
+        "pytest {--version,}",
+    ] {
+        assert!(!is_check(&["bash", "-c", script]), "{script}");
+    }
+    assert!(!is_check(&["bash", "-o", "noexec", "-c", "pytest"]));
+    assert!(!is_check(&["bash", "-nc", "pytest"]));
+}
+
+#[test]
+fn inline_code_and_unrecognized_or_inert_commands_are_rejected() {
+    for command in [
+        // Inline code, including combined and long options.
+        &["python3", "-c", "import report"][..],
+        &["python3", "-Bc", "pass"],
+        &["python3", "-Ic", "print(1)"],
+        &["python3", "-c", "'deploy.sh'"],
+        &["node", "-e", "0"],
+        &["node", "-p", "1"],
+        &["node", "-pe", "1"],
+        &["node", "--eval", "0"],
+        &["node", "--eval=0"],
+        &["node", "--print", "0"],
+        &["node", "--test", "--eval=0"],
+        &["perl", "-e", "1"],
+        &["perl", "-we", "1"],
+        &["perl", "-ce", "1"],
+        &["ruby", "-e", "1"],
+        &["mypy", "-c", "x = 1"],
+        // Shell parsing.
+        &["sh", "-c", ">/dev/null git diff --check"],
+        &["sh", "-c", "2>&1 true"],
+        &["sh", "-c", "1>/dev/null </dev/null true"],
+        &["sh", "-c", "FOO=bar git diff --check"],
+        &["sh", "-c", "/bin/tru?"],
+        &["sh", "-c", "/bin/tes[t] -f x"],
+        &["sh", "-c", "tests/*"],
+        &["bash", "-c", "+x", "true"],
+        &["bash", "+x", "-c", "true"],
+        &["bash", "/dev/null"],
+        &["bash", "-n", "/dev/null"],
+        &["bash"],
+        &["bash", SCRIPT],
+        // Programs that check nothing or are not recognized.
+        &["md5sum", SCRIPT],
+        &["sha1sum", SCRIPT],
+        &["cksum", SCRIPT],
+        &["nl", SCRIPT],
+        &["gawk", "1", SCRIPT],
+        &["hexdump", SCRIPT],
+        &["strings", SCRIPT],
+        &["cp", SCRIPT, "/tmp/x"],
+        &["sync"],
+        &["busybox", "true"],
+        &["stdbuf", "-oL", "git", "diff", "--check"],
+        &["setsid", "git", "diff", "--check"],
+        &["/usr/bin/test", "-f", SCRIPT],
+        &["test", "-f", SCRIPT],
+        &["jq", ".", "config.json"],
+        &["jq", "empty"],
+        &["/dev/null"],
+        &[],
+        // Version, help, listing, dry-run and always-successful modes.
+        &["cargo", "--version", "--verbose"],
+        &["cargo", "test", "--help"],
+        &["cargo", "test", "--", "--list"],
+        &["cargo", "--list"],
+        &["cargo", "fmt"],
+        &["cargo", "clean"],
+        &["python3", "-V", "x"],
+        &["python3", "-m", "pytest", "--version"],
+        &["python3", "-m", "py_compile"],
+        &["python3", "-m", "http.server"],
+        &["pytest", "-h"],
+        &["pytest", "-qV"],
+        &["pytest", "--co"],
+        &["ruff", "check", "--exit-zero", "."],
+        &["ruff", "format", "."],
+        &["make", "-n"],
+        &["make", "-n", "test"],
+        &["make", "-sn", "test"],
+        &["make", "--dry-run", "test"],
+        &["make", "--just-print", "test"],
+        &["make", "-i", "test"],
+        &["make", "clean"],
+        &["make", "test", "SHELL=/bin/true"],
+        &["go", "test", "-list", "."],
+        &["go", "test", "-exec=true", "./..."],
+        &["npm", "run"],
+        &["npm", "run", "test", "--if-present"],
+        &["npm", "run", "start"],
+        &["tsc", "-v"],
+        &["ctest", "-N"],
+        &["command", "-v", "pytest"],
+        &["env", "PYTEST_ADDOPTS=--co", "pytest"],
+        &["nix", "develop", "."],
+        &["nix", "develop", ".", "-c", "true"],
+        &["nix", "develop", ".", "--help", "-c", "pytest"],
+    ] {
+        assert!(!is_check(command), "{command:?}");
     }
 }
 
@@ -524,6 +706,9 @@ fn lowering_attaches_only_to_clean_tracked_files_named_by_the_goal() {
         ("Make scripts/deploy.sh quieter.", SCRIPT),
         ("Fix the output format in report.py.", "tools/report.py"),
         ("Clarify docs/guide.md.", "docs/guide.md"),
+        ("Fix the bug in tools/report.py.", "tools/report.py"),
+        ("Update scripts/deploy.sh to quote paths.", SCRIPT),
+        ("Update docs/guide.md with the new flag.", "docs/guide.md"),
     ] {
         let contract = declared(repo, expected, task).expect(task);
         assert_eq!(contract.paths, [expected], "{task}");
@@ -539,6 +724,111 @@ fn lowering_attaches_only_to_clean_tracked_files_named_by_the_goal() {
     assert_eq!(declared(repo, SCRIPT, task), None, "dirty target");
     fs::write(repo.join(SCRIPT), "echo deploy\n").expect("restore file");
     assert!(declared(repo, SCRIPT, task).is_some());
+}
+
+#[test]
+fn lowering_never_covers_a_file_the_goal_excludes() {
+    let fixture = fixture();
+    let repo = &fixture.repo;
+    let inventory = ["docs/guide.md", SCRIPT, "tools/report.py"].map(PathBuf::from);
+    let mut lowered_with_excluded_file = 0;
+    for task in [
+        "Update tools/report.py. Make no changes to scripts/deploy.sh.",
+        "Update tools/report.py with no edits to scripts/deploy.sh.",
+        "Update tools/report.py. You shouldn't change scripts/deploy.sh.",
+        "Update tools/report.py. Keep scripts/deploy.sh as is.",
+        "Update tools/report.py. scripts/deploy.sh is out of scope.",
+        "Update tools/report.py instead of scripts/deploy.sh.",
+        "Make no changes to scripts/deploy.sh.",
+        "Make the report quieter, for example like \"scripts/deploy.sh\".",
+        "Explain what scripts/deploy.sh does.",
+    ] {
+        let Ok(plan) =
+            planning::task_planning_session_with_test_inventory(repo, "", task, inventory.to_vec())
+                .and_then(|session| {
+                    supervisor_plan_from_task_planning_session_in_repo(repo, task, "", &session)
+                })
+        else {
+            continue;
+        };
+        for assignment in &plan.assignments {
+            lowered_with_excluded_file +=
+                usize::from(assignment.assigned_paths.contains(&PathBuf::from(SCRIPT)));
+            assert_eq!(
+                declaration(assignment).expect("valid notes"),
+                None,
+                "{task}"
+            );
+        }
+    }
+    assert!(
+        lowered_with_excluded_file > 0,
+        "the scope reaches the contract gate"
+    );
+}
+
+/// Commit more files into the fixture so that the repository scan sees them.
+fn commit_files(repo: &Path, files: &[(&str, &str)]) {
+    let repository = Repository::open(repo).expect("open repository");
+    let mut index = repository.index().expect("open index");
+    for (path, contents) in files {
+        let target = repo.join(path);
+        fs::create_dir_all(target.parent().expect("parent")).expect("create parent");
+        fs::write(target, contents).expect("write file");
+        index.add_path(Path::new(path)).expect("stage file");
+    }
+    index.write().expect("write index");
+    let tree = repository
+        .find_tree(index.write_tree().expect("write tree"))
+        .expect("find tree");
+    let signature =
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
+    let parent = repository
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .expect("baseline commit");
+    repository
+        .commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "more files",
+            &tree,
+            &[&parent],
+        )
+        .expect("commit files");
+}
+
+#[test]
+fn goals_with_a_check_known_before_launch_keep_their_route() {
+    let fixture = fixture();
+    let repo = &fixture.repo;
+    commit_files(
+        repo,
+        &[
+            ("src/plain.rs", "pub fn plain() {}\n"),
+            (
+                "src/tested.rs",
+                "pub fn tested() {}\n#[cfg(test)]\nmod tests {}\n",
+            ),
+            ("tests/test_report.py", "def test_report():\n    pass\n"),
+            ("tools/covered.py", "def covered():\n    pass\n"),
+            (
+                "tests/test_covered.py",
+                "import tools.covered\n\ndef test_covered():\n    pass\n",
+            ),
+        ],
+    );
+    for (file, deferred) in [
+        ("src/plain.rs", true),
+        ("tools/report.py", true),
+        ("src/tested.rs", false),
+        ("tests/test_report.py", false),
+        ("tools/covered.py", false),
+    ] {
+        let task = format!("Fix the output in {file}.");
+        assert_eq!(declared(repo, file, &task).is_some(), deferred, "{file}");
+    }
 }
 
 #[test]
