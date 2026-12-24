@@ -25,9 +25,12 @@ $guestMars = '/usr/local/bin/mars'
 $env:MARS_WSL_DISTRO = $distro
 
 & $windowsMars doctor --repo $fixture --json
-$route = @('--distro', $distro, '--repo', $fixture, '--windows-mars', $windowsMars, '--wsl-mars', $guestMars)
-python -B scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
-python -B scripts/wsl/mars-wsl-run.py @route --execute -- doctor --repo . --json
+$route = @('--distro', $distro, '--repo', $fixture, '--wsl-mars', $guestMars)
+& $windowsMars wsl plan @route -- doctor --repo . --json
+& $windowsMars wsl exec @route -- doctor --repo . --json
+# Equivalent Python launcher; it also takes --windows-mars.
+python -B scripts/wsl/mars-wsl-run.py @route --windows-mars $windowsMars --plan -- doctor --repo . --json
+python -B scripts/wsl/mars-wsl-run.py @route --windows-mars $windowsMars --execute -- doctor --repo . --json
 ~~~
 
 - In the native doctor JSON, inspect `storage.observations.wsl_route`.
@@ -85,6 +88,31 @@ guest home and its cache. A partial scan gives a lower bound on logical file
 bytes. For an identified legacy checkout elsewhere, use its own Linux doctor
 report to assess repository-local residue. Audit ownership, pending work,
 unpushed refs and stashes before considering any reclaim.
+
+## Native route verification on Windows
+
+`mars wsl` and `mars setup` are covered offline by
+`cargo test --locked --lib wsl_route::`, `cargo test --locked --lib
+cli::setup_commands::` and `cargo test --locked --test setup_cli` on every
+host. The Windows-only process code in `src/wsl_route/native.rs` needs these
+checks on a Windows host with a release build of the same revision installed
+in the guest:
+
+1. `cargo clippy --locked --all-targets -- -D warnings` and
+   `cargo test --locked --lib wsl_route:: cli::setup_commands::` on Windows.
+2. From a console: `mars wsl exec --distro $distro --repo $fixture -- --version`
+   prints the guest identity and exits 0. Repeat with a guest build from
+   another revision and confirm the refusal names differing versions.
+3. From a process with no console (for example a scheduled task running
+   `mars wsl exec ... -- doctor --repo . --json > out.json`), confirm that no
+   console window appears and that `out.json` contains the guest doctor JSON.
+4. `mars wsl exec --distro $distro --repo $fixture -- status --run missing --json`
+   reaches the guest and returns its refusal and exit status.
+5. `mars setup start`, `mars setup status` and, after recording the earlier
+   steps and `mars setup select-repository $fixture`, `mars setup doctor
+   --distro $distro`. Confirm the checkpoint under
+   `%LOCALAPPDATA%\MARS\first-run.json` records `RunDoctorCheck` from the
+   guest doctor's exit status.
 
 ## Evidence and remaining qualification
 

@@ -1,8 +1,11 @@
 //! Offline first-run planning. Callers perform diagnostics, obtain approvals and persist JSON.
-//! Nothing here installs software, starts processes, authenticates, or removes files.
+//! Nothing here installs software, starts processes, authenticates, or removes files;
+//! [`store`] only reads and atomically writes the owner-private checkpoint itself.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod store;
 
 pub const SCHEMA_VERSION: u32 = 1;
 

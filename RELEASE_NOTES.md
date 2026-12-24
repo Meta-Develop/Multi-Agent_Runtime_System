@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Added `mars wsl plan|exec` so a native Windows `mars` launches Linux-only
+  commands, including delegated-scope `run`, in an explicit WSL2 distribution
+  without Python. It translates Windows-drive repositories with `wslpath`,
+  resolves a trusted guest binary, requires matching clean build identities,
+  and starts no visible console window. The Python launcher remains supported.
+- Added `mars setup` to create, resume and record the first-run checkpoint in
+  owner-private per-user state. It also runs doctor against the selected
+  repository (through WSL2 on Windows) and validates uninstall plans without
+  removing anything.
+
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle
   identifiers, state paths, and tooling artifact names remain unchanged.

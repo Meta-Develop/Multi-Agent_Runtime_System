@@ -76,8 +76,10 @@ before a writable launch.
 
 ### Windows + WSL2 End-to-End Route
 
-Use Python 3.9+ on Windows and an explicitly selected WSL2 distribution with an
-ordinary non-root default user. Check `wsl.exe --list --verbose`: the selected
+Use an explicitly selected WSL2 distribution with an ordinary non-root default
+user. The native `mars wsl` route needs no Python on Windows; Python 3.9+ is
+needed only for the setup helpers and the equivalent `scripts/wsl/mars-wsl-run.py`
+launcher. Check `wsl.exe --list --verbose`: the selected
 distribution must report version **2**. Install matching Windows and Linux MARS
 builds, including revision metadata. Windows account selection, runtime login
 state and executable qualification are separate from those inside WSL2; signing
@@ -107,10 +109,26 @@ steps. Inside WSL2, `python3 /path/to/checkout/scripts/wsl/mars-wsl-bootstrap.py
 --check --repo /mnt/c/projects/example` provides the same prerequisite inspection
 as the ordinary user. Readiness alone does not qualify a live supervised run.
 
-Use the Windows launcher to review an offline plan, then execute diagnostics:
+Review an offline plan, then execute diagnostics with the native Windows
+binary. `--distro` defaults to `MARS_WSL_DISTRO`; the global `--state-dir`
+before `wsl` selects the guest repository-state root:
 
 ```powershell
 $route = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example')
+mars wsl plan @route -- doctor --repo . --json
+mars wsl exec @route -- doctor --repo . --json
+```
+
+`mars wsl` applies the same validation, translation, guest executable lookup,
+version parity, command advertisement and fixed delegated-scope launch as the
+Python launcher below, and a unit test keeps the two in lockstep. It resolves
+`System32\wsl.exe` only, keeps child stdin closed, and starts children without
+a new console window (`CREATE_NO_WINDOW` when no console is attached). The
+native identity is this executable's own build identity, so `--windows-mars`
+does not apply. On non-Windows hosts `mars wsl plan` still validates a route and
+`mars wsl exec` refuses. The Python launcher remains supported:
+
+```powershell
 python scripts/wsl/mars-wsl-run.py @route --plan -- doctor --repo . --json
 python scripts/wsl/mars-wsl-run.py @route --execute -- doctor --repo . --json
 ```
@@ -141,14 +159,22 @@ config, account/catalog and trusted executable checks. Set `$goal`, `$config`,
 `$state` and `$worktrees` to the prepared absolute Linux paths:
 
 ```powershell
-$external = $route + @('--state-dir', $state)
 $launch = @('run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--worktree-root', $worktrees, '--json')
+mars --state-dir $state wsl plan @route -- @launch
+mars --state-dir $state wsl exec @route -- @launch
+mars --state-dir $state wsl exec @route -- collect windows-wsl-example-1 --repo . --json
+```
+
+The equivalent Python launcher form is:
+
+```powershell
+$external = $route + @('--state-dir', $state)
 python scripts/wsl/mars-wsl-run.py @external --plan -- @launch
 python scripts/wsl/mars-wsl-run.py @external --execute -- @launch
 python scripts/wsl/mars-wsl-run.py @external --execute -- collect windows-wsl-example-1 --repo . --json
 ```
 
-The helper starts no visible console and closes child stdin. `run`
+Both routes start no visible console and close child stdin. `run`
 enters a delegated systemd user scope with the guest user's bus environment;
 the user manager and Linux containment/admission gates must already be ready.
 Arguments after `--` retain their boundaries and use Linux paths, relative to
