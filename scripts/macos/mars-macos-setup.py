@@ -202,21 +202,32 @@ def write_exclusive_file(path, text, mode=0o600):
 
 
 @contextmanager
-def provisioning_marker(path, payload):
-    """Release only this apply's marker, including on provisioning failure."""
+def provisioning_marker(path, payload, verify_clearance):
+    """Release this apply's marker only after verified guest unit clearance."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(path, flags, 0o600)
     owned = None
+    entered = False
     try:
         owned = os.fstat(fd)
         with os.fdopen(fd, 'w', encoding='utf-8', closefd=False) as stream:
             stream.write(json.dumps(payload, sort_keys=True) + '\n')
+        entered = True
         yield
     finally:
         try:
             current = os.lstat(path)
             if owned is not None and (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
-                os.unlink(path)
+                if entered:
+                    try:
+                        verify_clearance()
+                    except Exception as exc:
+                        raise Refusal(f'Provisioning marker retained ({path}): '
+                                      f'guest unit clearance was not verified: {exc}') from exc
+                # Clearance probes may take time; never remove a replacement.
+                current = os.lstat(path)
+                if (current.st_dev, current.st_ino) == (owned.st_dev, owned.st_ino):
+                    os.unlink(path)
         except FileNotFoundError:
             pass
         finally:
@@ -1382,13 +1393,13 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
             ensure_nonroot_linger_and_user_session(vm, guest_user, guest_uid, run)
             check_two_manager_clearance(vm, run)
 
-            # Hold our marker across provisioning; failures release it under the VM lock.
+            # Success and failure both require fresh two-manager clearance before release.
             with provisioning_marker(active_marker, {
                 'schema': 1,
                 'vm': vm,
                 'phase': 'provisioning',
                 'host_pid': os.getpid(),
-            }):
+            }, lambda: check_two_manager_clearance(vm, run)):
 
                 apt_unit = install_guest_apt_packages(vm, run)
 
@@ -1424,9 +1435,6 @@ def main(argv=None, run=None, which=None, lock_manager=None, env=None,
                         vm, args.mars_source, expected_revision, toolchain_channel,
                         guest_home, guest_uid, mars_src, run)
                     mars_install_result['status'] = 'built_and_installed'
-
-                # Final symmetric two-manager clearance BEFORE removing .active
-                check_two_manager_clearance(vm, run)
 
             print(json.dumps({
                 'schema': 1,
