@@ -416,6 +416,7 @@ fn setup_doctor_refuses_gitfile_redirection_that_preserves_inodes() {
     // Simulate a change after host preflight. The in-guest doctor
     // entry point must refuse the checkout it actually opens.
     let output = Command::new(BIN)
+        .env("MARS_MACOS_NO_VM_BRIDGE", "1")
         .args([
             "doctor",
             "--repo",
@@ -426,7 +427,12 @@ fn setup_doctor_refuses_gitfile_redirection_that_preserves_inodes() {
         ])
         .output()
         .expect("run bound doctor");
-    assert_eq!(output.status.code(), Some(119));
+    assert_eq!(
+        output.status.code(),
+        Some(119),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         output.stdout.is_empty(),
         "the wrong checkout was not diagnosed"
