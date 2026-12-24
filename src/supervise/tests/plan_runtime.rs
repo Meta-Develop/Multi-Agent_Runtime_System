@@ -6699,6 +6699,7 @@ fn provider_planning_session_lowers_recursive_tree_and_binds_run_identity() {
     let config = crate::planning::ProviderPlanningConfig::new("lower", "planner-model");
     let provider_plan = crate::planning::ProviderRecursiveTaskPlan {
         assignments: vec![crate::planning::ProviderTaskAssignmentTree {
+            new_files: Vec::new(),
             id: "parent".to_string(),
             task: "Coordinate alpha and beta".to_string(),
             fragment_ids: vec!["fragment-001".to_string(), "fragment-002".to_string()],
@@ -6708,6 +6709,7 @@ fn provider_planning_session_lowers_recursive_tree_and_binds_run_identity() {
             decision_dependencies: Vec::new(),
             child_assignments: vec![
                 crate::planning::ProviderTaskAssignmentTree {
+                    new_files: Vec::new(),
                     id: "alpha".to_string(),
                     task: "Update alpha".to_string(),
                     fragment_ids: vec!["fragment-001".to_string()],
@@ -6718,6 +6720,7 @@ fn provider_planning_session_lowers_recursive_tree_and_binds_run_identity() {
                     child_assignments: Vec::new(),
                 },
                 crate::planning::ProviderTaskAssignmentTree {
+                    new_files: Vec::new(),
                     id: "beta".to_string(),
                     task: "Update beta".to_string(),
                     fragment_ids: vec!["fragment-002".to_string()],

@@ -169,6 +169,12 @@ pub struct ProviderTaskAssignmentTree {
     pub semantic_modules: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_dependencies: Vec<String>,
+    /// Files this assignment creates. Each must be absent from the inventory
+    /// and from disk, below an existing directory, and outside protected roots.
+    /// The flattened proposal lists them in `assigned_paths`, so the ordinary
+    /// disjointness and scope bounds cover existing and new files alike.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_files: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_assignments: Vec<ProviderTaskAssignmentTree>,
 }
@@ -177,6 +183,19 @@ pub struct ProviderTaskAssignmentTree {
 #[serde(deny_unknown_fields)]
 pub struct ProviderRecursiveTaskPlan {
     pub assignments: Vec<ProviderTaskAssignmentTree>,
+}
+
+impl ProviderTaskAssignmentTree {
+    /// Existing and new files, in path order.
+    pub fn owned_paths(&self) -> Vec<PathBuf> {
+        self.assigned_paths
+            .iter()
+            .chain(&self.new_files)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
 }
 
 impl From<TaskAssignmentProposal> for ProviderTaskAssignmentTree {
@@ -189,6 +208,7 @@ impl From<TaskAssignmentProposal> for ProviderTaskAssignmentTree {
             semantic_symbols: assignment.semantic_symbols,
             semantic_modules: assignment.semantic_modules,
             decision_dependencies: assignment.decision_dependencies,
+            new_files: Vec::new(),
             child_assignments: Vec::new(),
         }
     }
@@ -287,6 +307,18 @@ fn declared_design_decisions_from_fragments(
     parse_declared_design_decisions(&text)
 }
 
+/// How a provider learns which repository files exist.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderInventoryMode {
+    /// Send every repository path and semantic name in the request.
+    #[default]
+    Embedded,
+    /// Send a bounded top-level summary only. The provider reads the repository
+    /// itself, and every returned path is still validated against the inventory.
+    SelfExplore,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProviderPlanningConfig {
     pub request_id_prefix: String,
@@ -295,6 +327,8 @@ pub struct ProviderPlanningConfig {
     pub max_child_assignments: usize,
     #[serde(default = "default_provider_max_depth")]
     pub max_depth: usize,
+    #[serde(default)]
+    pub inventory_mode: ProviderInventoryMode,
 }
 
 impl ProviderPlanningConfig {
@@ -304,7 +338,13 @@ impl ProviderPlanningConfig {
             model: model.into(),
             max_child_assignments: DEFAULT_PROVIDER_MAX_CHILD_ASSIGNMENTS,
             max_depth: DEFAULT_PROVIDER_MAX_DEPTH,
+            inventory_mode: ProviderInventoryMode::Embedded,
         }
+    }
+
+    pub fn with_inventory_mode(mut self, inventory_mode: ProviderInventoryMode) -> Self {
+        self.inventory_mode = inventory_mode;
+        self
     }
 
     pub fn with_max_child_assignments(mut self, max_child_assignments: usize) -> Self {
@@ -1416,10 +1456,18 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         .iter()
         .map(|fragment| fragment.id.clone())
         .collect::<BTreeSet<_>>();
-    let semantic_inventory = collect_provider_semantic_inventory(repo, &files);
+    let self_explore = config.inventory_mode == ProviderInventoryMode::SelfExplore;
+    let semantic_inventory = if self_explore {
+        ProviderSemanticInventory::default()
+    } else {
+        collect_provider_semantic_inventory(repo, &files)
+    };
     let declared_design_decisions =
         declared_design_decisions_from_fragments(&fragments, Some(&allowed_fragment_ids))?;
-    let payload = serde_json::json!({
+    let payload = if self_explore {
+        self_explore_payload(config, &fragments, &declared_design_decisions, &files)
+    } else {
+        serde_json::json!({
         "operation": "propose",
         "response_schema": {
             "assignments": [{
@@ -1453,7 +1501,8 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         "repository_paths": files,
         "semantic_modules": semantic_inventory.modules,
         "semantic_symbols": semantic_inventory.symbols,
-    });
+        })
+    };
     let request_id = format!("{}-proposal", config.request_id_prefix.trim());
     let response = complete_provider_planning_request(
         provider,
@@ -1467,6 +1516,10 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         fragments,
         provider_plan,
         &allowed_fragment_ids,
+        NewFileScope {
+            repo,
+            nested_repository_boundaries: &nested_repository_boundaries,
+        },
         &files,
         &semantic_inventory,
         &[],
@@ -1486,6 +1539,85 @@ pub fn propose_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         completed_fragment_ids: BTreeSet::new(),
         completed_assignments: Vec::new(),
         provider_assignment_tree,
+    })
+}
+
+const SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES: usize = 64;
+const SELF_EXPLORE_MAX_ENTRY_NAME_BYTES: usize = 128;
+
+/// The bounded request for a provider that reads the repository itself. Its size
+/// depends on the goal, never on the number of repository paths.
+fn self_explore_payload(
+    config: &ProviderPlanningConfig,
+    fragments: &[TaskSpecFragment],
+    design_decisions: &[DeclaredDesignDecision],
+    files: &[PathBuf],
+) -> serde_json::Value {
+    let mut top_level = BTreeMap::<String, usize>::new();
+    for file in files {
+        let mut components = file.components();
+        let Some(name) = components
+            .next()
+            .and_then(|component| component.as_os_str().to_str())
+            .filter(|name| name.len() <= SELF_EXPLORE_MAX_ENTRY_NAME_BYTES)
+        else {
+            continue;
+        };
+        let name = if components.next().is_some() {
+            format!("{name}/")
+        } else {
+            name.to_string()
+        };
+        let count = top_level.entry(name).or_default();
+        *count = count.saturating_add(1);
+    }
+    let mut largest = top_level.into_iter().collect::<Vec<_>>();
+    largest.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let omitted = largest
+        .len()
+        .saturating_sub(SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES);
+    largest.truncate(SELF_EXPLORE_MAX_TOP_LEVEL_ENTRIES);
+    serde_json::json!({
+        "operation": "propose",
+        "response_schema": {
+            "assignments": [{
+                "id": "non-empty unique string",
+                "task": "bounded implementation task",
+                "fragment_ids": ["fragment-001"],
+                "assigned_paths": ["existing/repository/relative/file"],
+                "new_files": ["repository/relative/file/to/create"],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+                "decision_dependencies": ["question.key"],
+                "child_assignments": []
+            }]
+        },
+        "bounds": {
+            "max_child_assignments": config.max_child_assignments,
+            "max_depth": config.max_depth,
+            "depth_semantics": "root assignments are depth 1; direct children are depth 2"
+        },
+        "requirements": [
+            "Read the repository in the working directory to find the files each fragment really needs. Do not edit anything.",
+            "Reply with only the JSON object: no prose and no code fence.",
+            "Use only supplied fragment ids. Leave semantic_symbols and semantic_modules empty.",
+            "assigned_paths lists existing files to edit. new_files lists files to create; each must not exist yet and its parent directory must exist.",
+            "Every assignment must own at least one file. List exact files, never directories or patterns, and no file that needs no change.",
+            "When a fragment asks for a test, include the test file in assigned_paths or new_files of the same assignment.",
+            "Executable leaves must cover every supplied fragment exactly once.",
+            "Concurrent assignments must not share any file. Prefer one assignment unless the work is independent.",
+            "Cite every spec design-decision question key on each dependent assignment via decision_dependencies."
+        ],
+        "fragments": fragments,
+        "design_decisions": design_decisions,
+        "repository_summary": {
+            "file_count": files.len(),
+            "top_level_file_counts": largest
+                .into_iter()
+                .map(|(name, count)| serde_json::json!({"entry": name, "files": count}))
+                .collect::<Vec<_>>(),
+            "top_level_entries_omitted": omitted,
+        },
     })
 }
 
@@ -1602,6 +1734,10 @@ pub fn replan_task_decomposition_with_provider<P: LlmProvider + ?Sized>(
         session.proposal.fragments.clone(),
         provider_plan,
         &allowed_fragment_ids,
+        NewFileScope {
+            repo,
+            nested_repository_boundaries: &nested_repository_boundaries,
+        },
         &files,
         &semantic_inventory,
         &next_completed_assignments,
@@ -1856,6 +1992,10 @@ fn parse_provider_task_plan(
     let flat: ProviderTaskPlan = serde_json::from_str(summary).with_context(|| {
         format!("{operation} response summary is not a recursive provider task-plan JSON object")
     })?;
+    // The flat form ignores unknown assignment fields and has no new files.
+    if summary.contains("\"new_files\"") {
+        anyhow::bail!("{operation} response declares new_files outside the recursive schema");
+    }
     Ok(flat.into())
 }
 
@@ -1904,6 +2044,8 @@ struct ProviderTreeValidationState {
     ids: BTreeSet<String>,
     leaf_fragment_ids: BTreeSet<String>,
     leaf_assignments: Vec<TaskAssignmentProposal>,
+    /// New files by case-folded path, so two spellings cannot name one file.
+    new_files: BTreeMap<String, PathBuf>,
     scoped_nodes: Vec<(Vec<usize>, TaskAssignmentProposal)>,
     total_nodes: usize,
     total_scope_items: usize,
@@ -1916,6 +2058,7 @@ impl ProviderTreeValidationState {
             ids: BTreeSet::new(),
             leaf_fragment_ids: BTreeSet::new(),
             leaf_assignments: Vec::new(),
+            new_files: BTreeMap::new(),
             scoped_nodes: Vec::new(),
             total_nodes: 0,
             total_scope_items: 0,
@@ -1924,11 +2067,19 @@ impl ProviderTreeValidationState {
     }
 }
 
+/// Repository evidence for validating files a provider wants to create.
+#[derive(Clone, Copy)]
+struct NewFileScope<'a> {
+    repo: &'a Path,
+    nested_repository_boundaries: &'a [PathBuf],
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validated_provider_proposal(
     fragments: Vec<TaskSpecFragment>,
     provider_plan: ProviderRecursiveTaskPlan,
     allowed_fragment_ids: &BTreeSet<String>,
+    new_file_scope: NewFileScope<'_>,
     files: &[PathBuf],
     semantic_inventory: &ProviderSemanticInventory,
     completed_assignments: &[TaskAssignmentProposal],
@@ -1954,6 +2105,7 @@ fn validated_provider_proposal(
             1,
             vec![root_index],
             allowed_fragment_ids,
+            new_file_scope,
             &file_set,
             semantic_inventory,
             config,
@@ -2000,6 +2152,7 @@ fn normalize_provider_assignment_tree(
     depth: usize,
     lineage: Vec<usize>,
     allowed_fragment_ids: &BTreeSet<String>,
+    new_file_scope: NewFileScope<'_>,
     file_set: &BTreeSet<PathBuf>,
     semantic_inventory: &ProviderSemanticInventory,
     config: &ProviderPlanningConfig,
@@ -2072,7 +2225,7 @@ fn normalize_provider_assignment_tree(
         .map(normalize_repo_relative_path)
         .collect::<std::result::Result<BTreeSet<_>, _>>()
         .with_context(|| format!("{operation} assignment '{id}' has an invalid path"))?;
-    if assigned_paths.is_empty() {
+    if assigned_paths.is_empty() && node.new_files.is_empty() {
         anyhow::bail!("{operation} assignment '{id}' must own at least one repository file");
     }
     if let Some(unknown) = assigned_paths.iter().find(|path| !file_set.contains(*path)) {
@@ -2080,6 +2233,45 @@ fn normalize_provider_assignment_tree(
             "{operation} assignment '{id}' references repository path '{}' that is not an inventoried file",
             unknown.display()
         );
+    }
+    let mut new_files = BTreeSet::new();
+    for path in &node.new_files {
+        let target = path
+            .to_str()
+            .filter(|target| !target.chars().any(char::is_control))
+            .and_then(|target| {
+                safe_missing_new_file_target(
+                    new_file_scope.repo,
+                    target,
+                    file_set,
+                    new_file_scope.nested_repository_boundaries,
+                )
+            })
+            // A planner never adds private agent context.
+            .filter(|target| {
+                target.components().next().is_none_or(|root| {
+                    let root = root.as_os_str().to_ascii_lowercase();
+                    root != ".agent" && root != ".agents"
+                })
+            })
+            .with_context(|| {
+                format!(
+                    "{operation} assignment '{id}' cannot create new file '{}': it must be an absent, unprotected repository-relative file below an existing directory",
+                    path.display()
+                )
+            })?;
+        let folded = target.to_string_lossy().to_lowercase();
+        if state
+            .new_files
+            .insert(folded, target.clone())
+            .is_some_and(|earlier| earlier != target)
+            || !new_files.insert(target)
+        {
+            anyhow::bail!(
+                "{operation} assignment '{id}' repeats new file '{}'",
+                path.display()
+            );
+        }
     }
     let semantic_symbols = normalize_semantic_values(&node.semantic_symbols)?;
     if let Some(unknown) = semantic_symbols
@@ -2103,7 +2295,8 @@ fn normalize_provider_assignment_tree(
         normalize_decision_dependencies(&node.decision_dependencies, &id, operation)?;
     let scope_items = assigned_paths
         .len()
-        .checked_add(semantic_symbols.len())
+        .checked_add(new_files.len())
+        .and_then(|count| count.checked_add(semantic_symbols.len()))
         .and_then(|count| count.checked_add(semantic_modules.len()))
         .context("provider planning scope item count overflowed")?;
     if scope_items > TASK_PROPOSAL_MAX_SCOPE_ITEMS_PER_ASSIGNMENT {
@@ -2125,7 +2318,9 @@ fn normalize_provider_assignment_tree(
         id: id.clone(),
         task: task.clone(),
         fragment_ids: fragment_ids.iter().cloned().collect(),
-        assigned_paths: collapse_covered_paths(assigned_paths),
+        assigned_paths: collapse_covered_paths(
+            assigned_paths.iter().chain(&new_files).cloned().collect(),
+        ),
         semantic_symbols,
         semantic_modules,
         decision_dependencies,
@@ -2156,6 +2351,7 @@ fn normalize_provider_assignment_tree(
                 depth.saturating_add(1),
                 child_lineage,
                 allowed_fragment_ids,
+                new_file_scope,
                 file_set,
                 semantic_inventory,
                 config,
@@ -2178,10 +2374,11 @@ fn normalize_provider_assignment_tree(
             id,
             task,
             fragment_ids: fragment_ids.into_iter().collect(),
-            assigned_paths: assignment.assigned_paths,
+            assigned_paths: collapse_covered_paths(assigned_paths),
             semantic_symbols: assignment.semantic_symbols,
             semantic_modules: assignment.semantic_modules,
             decision_dependencies: assignment.decision_dependencies,
+            new_files: new_files.into_iter().collect(),
             child_assignments: normalized_children,
         },
         descendant_fragment_ids,
@@ -4147,6 +4344,10 @@ fn collect_repo_files(repo: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn collect_repo_file_inventory(repo: &Path) -> Result<RepositoryFileInventory> {
+    #[cfg(test)]
+    if USE_INDEX_INVENTORY.with(std::cell::Cell::get) {
+        return index_inventory_for_test(repo);
+    }
     let mut deadline = Instant::now()
         .checked_add(repository_inventory_max_duration())
         .context("repository inventory deadline overflowed")?;
@@ -4179,6 +4380,39 @@ fn collect_repo_file_inventory(repo: &Path) -> Result<RepositoryFileInventory> {
     Ok(RepositoryFileInventory {
         files,
         nested_repository_boundaries: stable.nested_repository_boundaries,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static USE_INDEX_INVENTORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body` with the inventory read from the Git index, for tests whose
+/// subject is not the contained inventory process.
+#[cfg(test)]
+pub(crate) fn with_index_inventory_for_test<T>(body: impl FnOnce() -> T) -> T {
+    let previous = USE_INDEX_INVENTORY.with(|cell| cell.replace(true));
+    let result = body();
+    USE_INDEX_INVENTORY.with(|cell| cell.set(previous));
+    result
+}
+
+#[cfg(test)]
+fn index_inventory_for_test(repo: &Path) -> Result<RepositoryFileInventory> {
+    let mut files = git2::Repository::open(repo)?
+        .index()?
+        .iter()
+        .filter_map(|entry| String::from_utf8(entry.path).ok().map(PathBuf::from))
+        .filter(|path| {
+            !is_runtime_path(path)
+                && fs::symlink_metadata(repo.join(path)).is_ok_and(|metadata| metadata.is_file())
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    Ok(RepositoryFileInventory {
+        files,
+        nested_repository_boundaries: Vec::new(),
     })
 }
 
@@ -4945,6 +5179,7 @@ mod tests {
         path: &str,
     ) -> ProviderTaskAssignmentTree {
         ProviderTaskAssignmentTree {
+            new_files: Vec::new(),
             id: id.to_string(),
             task: task.to_string(),
             fragment_ids: fragment_ids.iter().map(|id| (*id).to_string()).collect(),
@@ -5166,6 +5401,56 @@ mod tests {
     }
 
     #[test]
+    fn inventory_mode_and_new_files_are_backward_compatible() {
+        let old = serde_json::json!({
+            "id": "alpha", "task": "Update alpha", "fragment_ids": ["fragment-001"],
+            "assigned_paths": ["src/alpha.rs"], "semantic_symbols": [], "semantic_modules": []
+        });
+        let node: ProviderTaskAssignmentTree =
+            serde_json::from_value(old.clone()).expect("old assignment");
+        assert!(node.new_files.is_empty());
+        assert_eq!(serde_json::to_value(&node).expect("encode"), old);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        let repository = git2::Repository::init(repo).expect("init repo");
+        write_file(repo, "src/alpha.rs", "pub fn alpha_task() {}\n");
+        let mut index = repository.index().expect("index");
+        index.add_path(Path::new("src/alpha.rs")).expect("stage");
+        index.write().expect("write index");
+        let embedded = ProviderPlanningConfig::new("compatible", "planner-model");
+        assert_eq!(embedded.inventory_mode, ProviderInventoryMode::Embedded);
+        let explore = embedded
+            .clone()
+            .with_inventory_mode(ProviderInventoryMode::SelfExplore);
+        for (config, lists_paths) in [(embedded, true), (explore, false)] {
+            let mut provider = FakeProvider::new("fake-planner", "planner-model");
+            provider
+                .push_json_response(
+                    "compatible-proposal",
+                    &serde_json::json!({"assignments": [old.clone()]}),
+                )
+                .expect("script reply");
+            let session = with_index_inventory_for_test(|| {
+                propose_task_decomposition_with_provider(
+                    repo,
+                    "",
+                    "Update alpha behavior.",
+                    &mut provider,
+                    &config,
+                )
+            })
+            .expect("valid plan");
+            assert_eq!(
+                session.proposal().assignments[0].assigned_paths,
+                [PathBuf::from("src/alpha.rs")]
+            );
+            let prompt = provider.calls()[0].prompt.render();
+            assert_eq!(prompt.contains("src/alpha.rs"), lists_paths);
+        }
+    }
+
+    #[test]
     fn provider_plan_rejects_overlapping_assignments() {
         skip_without_containment!();
         run_contention_resilient_inventory_test(|| {
@@ -5334,6 +5619,7 @@ mod tests {
                 ProviderPlanningConfig::new("recursive", "planner-model").with_max_depth(3);
             let provider_plan = ProviderRecursiveTaskPlan {
                 assignments: vec![ProviderTaskAssignmentTree {
+                    new_files: Vec::new(),
                     id: "parent".to_string(),
                     task: "Coordinate alpha and beta".to_string(),
                     fragment_ids: vec!["fragment-001".to_string(), "fragment-002".to_string()],
@@ -5397,6 +5683,7 @@ mod tests {
             let config = ProviderPlanningConfig::new("union-mismatch", "planner-model");
             let provider_plan = ProviderRecursiveTaskPlan {
                 assignments: vec![ProviderTaskAssignmentTree {
+                    new_files: Vec::new(),
                     id: "parent".to_string(),
                     task: "Coordinate work".to_string(),
                     fragment_ids: vec!["fragment-001".to_string()],
@@ -5450,6 +5737,7 @@ mod tests {
                 ProviderPlanningConfig::new("too-deep", "planner-model").with_max_depth(1);
             let deep_plan = ProviderRecursiveTaskPlan {
                 assignments: vec![ProviderTaskAssignmentTree {
+                    new_files: Vec::new(),
                     id: "parent".to_string(),
                     task: "Coordinate work".to_string(),
                     fragment_ids: vec!["fragment-001".to_string(), "fragment-002".to_string()],
@@ -7014,6 +7302,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         decision_dependencies: &[&str],
     ) -> ProviderTaskAssignmentTree {
         ProviderTaskAssignmentTree {
+            new_files: Vec::new(),
             id: id.to_string(),
             task: task.to_string(),
             fragment_ids: vec![fragment_id.to_string()],
@@ -7121,6 +7410,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         .expect("declared leaf dependencies must map");
 
         let parent = vec![ProviderTaskAssignmentTree {
+            new_files: Vec::new(),
             id: "parent".to_string(),
             task: "Coordinate shared wire adapters".to_string(),
             fragment_ids: vec!["fragment-001".to_string(), "fragment-002".to_string()],
@@ -7498,6 +7788,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 ProviderPlanningConfig::new("decision-parent", "planner-model").with_max_depth(3);
             let provider_plan = ProviderRecursiveTaskPlan {
                 assignments: vec![ProviderTaskAssignmentTree {
+                    new_files: Vec::new(),
                     id: "parent".to_string(),
                     task: "Coordinate shared wire adapters".to_string(),
                     fragment_ids: vec!["fragment-001".to_string(), "fragment-002".to_string()],
