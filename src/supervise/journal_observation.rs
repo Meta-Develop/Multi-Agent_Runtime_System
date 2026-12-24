@@ -1,7 +1,7 @@
 use super::*;
 
 const MAX_OBSERVED_PATHS: usize = 4096;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_OBSERVED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_OBSERVED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -499,9 +499,6 @@ fn snapshot(
     repository: &Repository,
     binding: &crate::safe_state::DirectoryBindingGuard,
 ) -> Result<BTreeMap<PathBuf, String>> {
-    use crate::artifacts::state_auth::sha256_hex;
-    use std::os::unix::fs::MetadataExt;
-
     binding.verify()?;
     let head = journal_head(repository)?;
     let tree = head
@@ -530,32 +527,55 @@ fn snapshot(
     let mut state = BTreeMap::new();
     let mut total = 0u64;
     for path in paths {
-        let mut material = Vec::new();
-        match binding.read_relative_optional_with_metadata(&path, MAX_OBSERVED_FILE_BYTES)? {
-            Some((contents, metadata)) => {
-                total = total
-                    .checked_add(contents.len() as u64)
-                    .filter(|bytes| *bytes <= MAX_OBSERVED_TOTAL_BYTES)
-                    .context("journal observation exceeds its total content byte limit")?;
-                if !metadata.is_file() || metadata.nlink() != 1 {
-                    bail!("journal observation refuses linked or special files");
-                }
-                material.extend_from_slice(&(metadata.mode() & 0o111).to_be_bytes());
-                material.extend_from_slice(&contents);
-            }
-            None => {
-                // Directories/submodules are not silently treated as deleted files.
-                match fs::symlink_metadata(binding.path().join(&path)) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => bail!(
-                        "journal observation refuses directories, submodules, or unreadable paths"
-                    ),
-                }
-                material.extend_from_slice(b"deleted");
-            }
-        }
-        state.insert(path, sha256_hex(&material));
+        let (digest, bytes) = observed_path_digest(binding, &path)?;
+        total = total
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= MAX_OBSERVED_TOTAL_BYTES)
+            .context("journal observation exceeds its total content byte limit")?;
+        state.insert(path, digest);
     }
     binding.verify()?;
     Ok(state)
+}
+
+/// Digest of one worktree path exactly as an observed journal snapshot records
+/// it (execute bits plus content, or a deletion), with its content byte count.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn observed_path_digest(
+    binding: &crate::safe_state::DirectoryBindingGuard,
+    path: &Path,
+) -> Result<(String, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut material = Vec::new();
+    let mut bytes = 0;
+    match binding.read_relative_optional_with_metadata(path, MAX_OBSERVED_FILE_BYTES)? {
+        Some((contents, metadata)) => {
+            bytes = contents.len() as u64;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                bail!("journal observation refuses linked or special files");
+            }
+            material.extend_from_slice(&(metadata.mode() & 0o111).to_be_bytes());
+            material.extend_from_slice(&contents);
+        }
+        None => {
+            // Directories/submodules are not silently treated as deleted files.
+            match fs::symlink_metadata(binding.path().join(path)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => bail!(
+                    "journal observation refuses directories, submodules, or unreadable paths"
+                ),
+            }
+            material.extend_from_slice(b"deleted");
+        }
+    }
+    Ok((crate::artifacts::state_auth::sha256_hex(&material), bytes))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn observed_path_digest(
+    _binding: &crate::safe_state::DirectoryBindingGuard,
+    _path: &Path,
+) -> Result<(String, u64)> {
+    bail!("observed journal digests are unsupported on this host")
 }
