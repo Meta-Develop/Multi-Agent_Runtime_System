@@ -978,6 +978,8 @@ helpers mirroring the Windows WSL2 scripts (`scripts/wsl/mars-wsl-bootstrap.py` 
   guest-local persistent filesystems (`ext4`/`xfs`/`btrfs`), builds a
   source-revision-bound `mars` binary using the committed `rust-toolchain.toml`
   channel, and records a `(boot_id, device, inode)` runtime-root identity sidecar.
+  The guest release build uses one Cargo job and optimization level 1 to bound
+  compilation memory on the default VM.
 - `python3 scripts/macos/mars-macos-run.py --plan|--execute --vm mars-linux --repo <guest-repo> -- <mars-args...>`
   validates guest isolation, resolved mount boundaries and path separation,
   symmetric two-manager unit clearance, and guest `mars` build identity before

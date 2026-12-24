@@ -1176,6 +1176,8 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         vm, guest_home, guest_uid, channel, run)
 
     build_unit = make_scope_unit('build')
+    # Bound compiler memory in the default-sized guest. The release profile
+    # still strips debug info and disables development assertions.
     build_script = (
         'set -eu; '
         'export XDG_RUNTIME_DIR="/run/user/$1"; '
@@ -1183,7 +1185,8 @@ def build_and_install_guest_mars(vm, mars_source, expected_revision, channel,
         'exec /usr/bin/systemd-run --user --scope --expand-environment=no --unit="$2" '
         '--quiet -p Delegate=yes --working-directory="$3" -- '
         '/usr/bin/env -u MARS_SOURCE_STATE -u MARS_SOURCE_REVISION '
-        '"$4" run "$5" cargo build --locked --release --bin mars'
+        'CARGO_PROFILE_RELEASE_OPT_LEVEL=1 '
+        '"$4" run "$5" cargo build --locked --release --bin mars --jobs 1'
     )
     build_res = run(
         lima_shell_prefix(vm, checkout_dir) +
