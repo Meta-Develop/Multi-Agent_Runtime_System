@@ -1,6 +1,6 @@
 # Operator Sessions
 
-The MARS Workbench desktop **Sessions** route (`#/sessions`) controls a prepared,
+The MARS Desktop **Sessions** route (`#/sessions`) controls a prepared,
 persistent MARS workbench through an explicitly selected local WSL route on Windows
 or the installed OS SSH client for cross-device reconnection. Existing account,
 provider, relay, router, settings, and Orca Workbench (`#/workbench`) routes remain

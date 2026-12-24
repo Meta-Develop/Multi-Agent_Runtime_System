@@ -1,11 +1,11 @@
-# MARS Workbench release process
+# MARS Desktop release process
 
 ## Versioning
 
 Semantic versioning. Until v1.0, minor versions may break compatibility, and the
 changelog says so explicitly when they do.
 
-These synchronized files carry the MARS Workbench / `coding-agent-manager`
+These synchronized files carry the MARS Desktop / `coding-agent-manager`
 version and must agree:
 
 - `account-manager/package.json`
@@ -82,7 +82,7 @@ release gates.
    today's date. Every user-visible change is listed; "various fixes" is not a
    changelog entry.
 3. Bump the version in all synchronized files listed above in one commit (for
-   example, `Bump MARS Workbench version to 0.2.0`).
+   example, `Bump MARS Desktop version to 0.2.0`).
 4. After implementing and validating a signed release workflow, tag
    `workbench-v0.2.0` and push the tag. That workflow must build every platform,
    attach checksummed artifacts, and open a draft release. Current tag CI only

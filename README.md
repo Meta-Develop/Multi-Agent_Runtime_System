@@ -1,12 +1,12 @@
 # Multi-Agent Runtime System (MARS)
 
-Rust CLI and runtime foundation for local-first multi-agent work across coding,
-research, documents, and operations. The CLI is `mars`. Before using a named
+MARS CLI provides the runtime foundation for local-first multi-agent work across
+coding, research, documents, and operations. The command is `mars`. Before using a named
 command in these examples with an installed binary, confirm that `mars --help`
 lists its top-level command. Earlier builds can interpret an unrecognized
 command name as an instruction.
 
-The owned [MARS Workbench source](account-manager/) is included with its
+The owned [MARS Desktop source](account-manager/) is included with its
 desktop application and a native core build. Its separate lockfiles and
 [build instructions](account-manager/docs/MARS_SOURCE.md) keep it independent of
 the orchestrator's Cargo package. Account-backed MARS execution and a shared
@@ -98,7 +98,7 @@ For the complete implemented command surface, live steering, state migration, se
 | `docs/` | Operator guides, qualification runbooks (`docs/qualification/`), detailed references (`docs/reference/`), and design notes (`docs/notes/`). |
 | `packaging/` | Packaging and platform image definitions (`packaging/darwin-vm/`). |
 | `scripts/` | Organized helper scripts (`ci/`, `darwin-vm/`, `macos/`, `wsl/`, `workbench/`, `operator/`) and Python unit tests (`scripts/tests/`). |
-| `account-manager/` | Owned MARS Workbench desktop shell (`src-tauri/`) and headless Rust crate (`core/`, Cargo workspace member). |
+| `account-manager/` | Owned MARS Desktop shell (`src-tauri/`) and headless Rust crate (`core/`, Cargo workspace member). |
 | `scope-ui/` | Zero-dependency loopback web client for `mars scope serve`. |
 
 ## Roadmap

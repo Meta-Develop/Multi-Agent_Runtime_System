@@ -1,4 +1,4 @@
-# MARS Scope UI
+# MARS Desktop — Scope UI
 
 Loopback web client for `mars scope serve`. This is a client, never an
 authority: every view either reads the existing Scope HTTP API or re-scores a

@@ -78,7 +78,7 @@ def _create_minimal_repo_fixture(root: pathlib.Path, version: str = "0.1.0") -> 
         encoding="utf-8",
     )
     (am / "src-tauri" / "tauri.conf.json").write_text(
-        json.dumps({"productName": "MARS Workbench", "version": version}, indent=2) + "\n",
+        json.dumps({"productName": "MARS Desktop", "version": version}, indent=2) + "\n",
         encoding="utf-8",
     )
     (am / "src-tauri" / "deny.toml").write_text(

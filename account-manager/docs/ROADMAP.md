@@ -286,7 +286,7 @@ deleting remain blocked until the credential store and write path are
 The `macos-dmg-preview` CI job builds unsigned preview `.dmg` artifacts for
 `aarch64` and `x86_64` on `macos-latest`, with verified `SHA256SUMS.txt` manifests
 and 7-day workflow-artifact retention. `scripts/ci/verify_workbench_release.py`
-verifies synchronized version parity across all MARS Workbench manifests,
+verifies synchronized version parity across all MARS Desktop manifests,
 lockfiles, Tauri/deny configs, and Nix wrapper, enforces `account-manager/Dockerfile`
 and `Dockerfile.dockerignore` build-input and non-root/no-secret invariants, and
 generates/verifies fail-closed `SHA256SUMS.txt` manifests;

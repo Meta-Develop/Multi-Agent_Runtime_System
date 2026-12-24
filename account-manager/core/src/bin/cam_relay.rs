@@ -1,4 +1,4 @@
-//! `cam-relay`: standalone headless relay for the MARS Workbench core.
+//! `cam-relay`: standalone headless relay for the MARS Desktop core.
 //!
 //! The listener, translation, routing and FR-9 behavior are exactly the
 //! library relay's. This binary only resolves configuration from flags and
@@ -40,7 +40,7 @@ const ENV_SETTINGS: &str = "CODING_AGENT_MANAGER_RELAY_SETTINGS";
 const DEFAULT_AUTH_TOKEN_ENV: &str = "CODING_AGENT_MANAGER_RELAY_AUTH_TOKEN";
 
 const HELP: &str = "\
-cam-relay - headless MARS Workbench relay
+cam-relay - headless MARS Desktop relay
 
 USAGE:
     cam-relay [OPTIONS]

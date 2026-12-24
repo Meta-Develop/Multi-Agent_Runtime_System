@@ -1,6 +1,6 @@
-# MARS Workbench source in MARS
+# MARS Desktop source in MARS
 
-This directory imports the owned application now displayed as MARS Workbench
+This directory imports the owned application now displayed as MARS Desktop
 from commit
 `953f37ed77c302f9624854c0fbdf2811e70d9fd0` (source tree
 `ce7ee9eda0f29ba9424e478d03a5e56cf8d0d588`). Public source, fixtures, assets,
@@ -9,7 +9,7 @@ credentials, and build outputs are excluded. The original Gemini OAuth module
 is the one source exclusion; its independent replacement and historical notice
 are described in [OAUTH_PROVENANCE.md](OAUTH_PROVENANCE.md).
 
-The application displays MARS Workbench and retains its
+The application displays MARS Desktop and retains its
 [GPL-3.0-or-later license](../LICENSE), technical package names, Tauri identifier,
 and existing data-directory identity:
 `ProjectDirs::from("dev", "metadevelop", "coding-agent-manager")`. This import

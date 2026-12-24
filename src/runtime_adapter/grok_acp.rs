@@ -1385,7 +1385,7 @@ where
                 "protocolVersion": SUPPORTED_ACP_PROTOCOL_VERSION,
                 "clientInfo": {
                     "name": "mars",
-                    "title": "Multi-Agent Runtime System",
+                    "title": "MARS CLI",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "clientCapabilities": {}
