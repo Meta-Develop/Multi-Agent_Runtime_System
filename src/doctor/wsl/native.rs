@@ -4,7 +4,6 @@ use super::{Observation, WslDoctorProbe};
 use std::{
     io::Read,
     os::windows::process::CommandExt,
-    path::PathBuf,
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -20,11 +19,7 @@ impl WslDoctorProbe for NativeProbe {
     fn observe(&self, observation: &Observation) -> Result<String, String> {
         // Never resolve wsl.exe through a checkout or ambient PATH. Missing
         // system WSL is an observation, not an invitation to install it.
-        let root = std::env::var_os("SystemRoot").ok_or("Windows system root is unavailable")?;
-        let executable = PathBuf::from(root).join("System32").join("wsl.exe");
-        if !executable.is_absolute() || !executable.is_file() {
-            return Err("system wsl.exe is unavailable".into());
-        }
+        let executable = crate::wsl_route::system_wsl()?;
         let mut child = Command::new(executable)
             .args(observation.arguments())
             .env("WSL_UTF8", "1")

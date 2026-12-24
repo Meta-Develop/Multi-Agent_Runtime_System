@@ -240,7 +240,7 @@ pub enum FirstRunError {
         "setup is blocked: {0}; resolve the cause and explicitly clear this step before retrying"
     )]
     Blocked(String),
-    #[error("select a repository at SelectRepository before completing it; an existing selection cannot be replaced")]
+    #[error("select a repository at SelectRepository before completing it; replace a completed selection only before setup completes")]
     InvalidRepositorySelection,
     #[error(
         "managed removal roots must not be filesystem roots or overlap any preserved user asset"
@@ -391,20 +391,40 @@ impl FirstRunCheckpoint {
         self.replace_outcome(index, StepStatus::Pending)
     }
 
+    /// Records or corrects the selection while `SelectRepository` is current.
+    /// Nothing depends on an uncompleted selection, so it may be replaced.
     pub fn select_repository(&mut self, path: String) -> Result<(), FirstRunError> {
         let index = self.current_index(SetupStep::SelectRepository)?;
         if let StepStatus::Blocked { reason } = &self.steps[index].outcome {
             return Err(FirstRunError::Blocked(reason.clone()));
         }
         lexical_path(&path)?;
-        if self
-            .selected_repository
-            .as_ref()
-            .is_some_and(|existing| existing != &path)
-        {
+        self.selected_repository = Some(path);
+        Ok(())
+    }
+
+    /// Replaces a completed selection before setup completes. Doctor and
+    /// first-task results observed for the old selection are invalidated, so
+    /// `RunDoctorCheck` must run again against the new repository.
+    pub fn reselect_repository(
+        &mut self,
+        path: String,
+        summary: String,
+    ) -> Result<(), FirstRunError> {
+        self.validate()?;
+        lexical_path(&path)?;
+        let selected = matches!(self.steps[3].outcome, StepStatus::Completed { .. });
+        let finished = matches!(self.steps[5].outcome, StepStatus::Completed { .. });
+        if !selected || finished {
             return Err(FirstRunError::InvalidRepositorySelection);
         }
-        self.selected_repository = Some(path);
+        let mut candidate = self.clone();
+        candidate.selected_repository = Some(path);
+        candidate.steps[3].outcome = StepStatus::Completed { summary };
+        candidate.steps[4].outcome = StepStatus::Pending;
+        candidate.steps[5].outcome = StepStatus::Pending;
+        candidate.validate()?;
+        *self = candidate;
         Ok(())
     }
 
@@ -781,9 +801,13 @@ mod tests {
             .select_repository("/workspace/project".into())
             .unwrap();
         let mut checkpoint = FirstRunCheckpoint::from_json(&checkpoint.to_json().unwrap()).unwrap();
-        assert!(checkpoint
+        // A typo is corrected in place while the step is still current.
+        checkpoint
             .select_repository("/workspace/other".into())
-            .is_err());
+            .unwrap();
+        checkpoint
+            .select_repository("/workspace/project".into())
+            .unwrap();
         checkpoint
             .complete_user_action(
                 SetupStep::SelectRepository,
@@ -795,6 +819,58 @@ mod tests {
             checkpoint.selected_repository.as_deref(),
             Some("/workspace/project")
         );
+        // After completion the plain selection is immutable.
+        assert!(checkpoint
+            .select_repository("/workspace/other".into())
+            .is_err());
+    }
+
+    #[test]
+    fn reselection_invalidates_doctor_results_until_setup_completes() {
+        let mut checkpoint = reach_selection();
+        assert!(checkpoint
+            .reselect_repository("/workspace/early".into(), "early".into())
+            .is_err());
+        checkpoint
+            .select_repository("/workspace/typo".into())
+            .unwrap();
+        complete(&mut checkpoint, SetupStep::SelectRepository);
+        checkpoint
+            .record_step_outcome(
+                SetupStep::RunDoctorCheck,
+                StepStatus::Blocked {
+                    reason: "repository: not a Git checkout".into(),
+                },
+            )
+            .unwrap();
+        let unchanged = checkpoint.clone();
+        assert!(checkpoint
+            .reselect_repository("relative".into(), "bad".into())
+            .is_err());
+        assert!(checkpoint
+            .reselect_repository("/workspace/project".into(), " ".into())
+            .is_err());
+        assert_eq!(checkpoint, unchanged);
+        checkpoint
+            .reselect_repository("/workspace/project".into(), "corrected".into())
+            .unwrap();
+        assert_eq!(
+            checkpoint.selected_repository.as_deref(),
+            Some("/workspace/project")
+        );
+        let next = checkpoint.next_resumable_step().unwrap();
+        assert_eq!(next.step, SetupStep::RunDoctorCheck);
+        assert_eq!(next.outcome, StepStatus::Pending);
+        complete(&mut checkpoint, SetupStep::RunDoctorCheck);
+        checkpoint
+            .reselect_repository("/workspace/third".into(), "again".into())
+            .unwrap();
+        assert_eq!(checkpoint.steps[4].outcome, StepStatus::Pending);
+        complete(&mut checkpoint, SetupStep::RunDoctorCheck);
+        complete(&mut checkpoint, SetupStep::FirstReviewedTask);
+        assert!(checkpoint
+            .reselect_repository("/workspace/late".into(), "late".into())
+            .is_err());
     }
 
     #[test]
