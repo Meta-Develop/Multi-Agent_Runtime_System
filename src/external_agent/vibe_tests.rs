@@ -2109,18 +2109,25 @@ fn vibe_oidc_session_loader_enforces_owner_only_0600_and_stages_private_files() 
 #[test]
 #[ignore = "requires delegated Linux systemd user containment"]
 fn vibe_auditor_reads_staged_prompt_with_archived_source_hidden() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     let temp = tempfile::tempdir()?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
     let hidden = temp.path().join("primary");
     let workspace = temp.path().join("review");
     let incoming = temp.path().join("incoming");
     for root in [&hidden, &workspace, &incoming] {
-        fs::create_dir(root)?;
+        fs::DirBuilder::new().mode(0o700).create(root)?;
     }
+    git2::Repository::init(&hidden)?;
     git2::Repository::init(&workspace)?;
+    for repo in [&hidden, &workspace] {
+        fs::set_permissions(repo.join(".git"), fs::Permissions::from_mode(0o700))?;
+    }
     for control in [".mars", ".mars-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(control))?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(workspace.join(control))?;
     }
     let prompt = hidden.join("archived-prompt.md");
     fs::write(&prompt, "synthetic auditor prompt\n")?;
@@ -2133,6 +2140,15 @@ fn vibe_auditor_reads_staged_prompt_with_archived_source_hidden() -> Result<()> 
         ),
     )?;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let model = "mistral-small-latest";
+    let grant = crate::mutation_taxonomy::admit_parent_auditor_process_intent(
+        "vibe-prompt-proof",
+        "auditor",
+        1,
+        Path::new("codex"),
+        Some(model),
+        crate::mutation_taxonomy::PARENT_AUDITOR_PROCESS_DUTY,
+    )?;
     let command = ExternalAgentCommand::codex(
         program,
         workspace,
@@ -2142,12 +2158,15 @@ fn vibe_auditor_reads_staged_prompt_with_archived_source_hidden() -> Result<()> 
         Duration::from_secs(15),
     )
     .with_workspace_access(WorkspaceAccess::ReadOnly)
+    .with_agent_lifecycle(&hidden, "auditor", "vibe-prompt-proof", "auditor")
+    .with_agent_parent("worker")
     .with_hidden_root(hidden)
-    .with_model_selection(Some("mistral-small-latest".to_string()), None)
+    .with_model_selection(Some(model.to_string()), None)
     .with_runtime_adapter(
         SupervisorRuntime::Vibe,
         RuntimeAdapterConfig::defaults_for(AdapterId::Vibe).with_vibe_read_only_template(),
-    );
+    )
+    .with_assignment_process_launch(AssignmentProcessLaunchKind::ParentAuditor, grant);
     let run = run_loopback_vibe_fixture(&command, &ProcessCancellation::new());
     assert_eq!(run.exit_code, Some(0), "{:?}", run.error);
     assert!(run.scratch_quiescence_verified());

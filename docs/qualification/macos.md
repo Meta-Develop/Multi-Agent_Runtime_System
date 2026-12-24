@@ -1240,6 +1240,103 @@ Both instructions scoped writes to `README.md`. Each probe stopped after
 observing the scoped Worker spawn record and live Codex process. Candidate
 review and integration remain open.
 
+#### 2026-12-24 scoped instruction replay for #1222
+
+In the original run `o2-1798089303434-15095-0`, automatic selection dispatched
+Vibe for the Worker. The command summary used the generic
+`<codex-executable>` placeholder, but the Vibe invocation and its exit status
+showed an expired Mistral sign-in before any edit. Its candidate patch was
+empty. Planning treated `Scope: flake.nix only.` as ordinary prose. The
+basename lookup picked up both copies of `flake.nix`, and test-path and symbol
+matching added `tests/session_cli.rs` and `tests/tmux_backend.rs`.
+
+The Vibe auditor's guardian exited 125 when it tried to inspect the archived
+prompt under the hidden primary checkout. Vibe already received a private
+copy as its `--prompt-file`. The profile now exposes that copy only. The
+runner preserves a typed pre-start refusal when attachment rollback proves
+the unit is empty and reaps the launcher, allowing the supervisor to release
+the incoming and capture scratches. Automatic Vibe discovery requires a
+fresh local OIDC access and ID token pair or a valid
+`MARS_VIBE_CREDENTIAL_FILE`.
+
+The replay used Lima 2.3.1 on arm64 macOS 27.3 and the 16 GiB, 80 GiB
+`mars-linux` guest. The Nix-shell Mac build and the guest scratch build both
+reported `mars 0.4.0`, clean revision
+`b7b80f840e93f9d88d216de09146efedfa559e81`. The bridge used the scratch
+Linux executable through `MARS_LIMA_GUEST_BIN`. The committed fixture included
+a root `flake.nix`, a second `account-manager/flake.nix`, and both named
+test files.
+
+```sh
+MARS_LIMA_VM=mars-linux MARS_LIMA_GUEST_BIN="$guest_mars" "$host_mars" -- \
+  'Scope: flake.nix only. Add tmux on its own line immediately after git in the default devShell packages in flake.nix, so the tmux tests in tests/tmux_backend.rs and tests/session_cli.rs have the tool available. Make the one-line edit and run git diff --check.'
+```
+
+Run `o2-1798090497099-28698-0` assigned only `flake.nix`, with no semantic
+claims, and froze Codex, Antigravity, and Claude Code as the available
+runtimes. Pre-claim viability parked the edit because the request did not
+supply a supported existing-file verification contract. It finalized before
+creating a Worker or acquiring a path claim.
+
+The second replay added a committed `README.md` to the fixture and used the
+literal-append verification contract.
+
+```sh
+MARS_LIMA_VM=mars-linux MARS_LIMA_GUEST_BIN="$guest_mars" "$host_mars" -- \
+  'Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.'
+```
+
+Run `o2-1798090574769-29984-0` passed pre-claim viability for `README.md`.
+Automatic routing selected Antigravity for the Worker, which reported that
+authentication was required and produced an empty patch. The first Codex
+auditor exited zero with a verified-empty systemd user service and verified
+side-effect confinement. The run finalized as rejected and released all
+invocation scratches.
+
+To isolate the Worker from ambient provider selection, the next replay used
+`--only-runtime codex`. The Worker journal helper refused the initial
+group-writable Cargo output before target launch. The run finalized with
+verified-empty containment evidence and released its invocation scratches.
+For the retry, the guest executable was a byte-identical scratch copy at
+mode `0755`, with one hard link. The same goal text was supplied in an
+absolute host goal file.
+
+```sh
+MARS_LIMA_VM=mars-linux MARS_LIMA_GUEST_BIN="$guest_mars" "$host_mars" run \
+  --runtime codex --only-runtime codex --runtime-bin /usr/bin/codex \
+  --from-goal "$goal_file" --run-id qualification-literal-codex-pinned --json
+```
+
+The Codex Worker completed `git diff --check` and produced a 231-byte
+`reports/assignment-001.candidate.patch` that added exactly `Hello from MARS`
+to `README.md`. The candidate manifest recorded `README.md` as both the
+assigned path and the changed path. The patch SHA-256 was
+`b9b3654732114a9784784ecc6fdafce00e22ccf3edbb70886685562794cd0b1a`.
+The run finalized with the candidate retained and its invocation scratches
+released.
+
+The weekly Codex allowance was exhausted during Worker execution. The
+supervisor withheld the parent auditor launch and recorded a reset at
+2026-12-26 22:45:31 UTC. Evidence-only re-audit through the existing Claude
+Code route also stopped at selection preflight because its selected CAM
+account lacked usable model and effort metadata. Candidate acceptance
+remains open. After the recorded reset, verify fresh Codex allowance and
+run `mars re-audit qualification-literal-codex-pinned assignment-001` from
+the same host fixture and retained Lima session with `--runtime codex`,
+`--runtime-bin /usr/bin/codex`, and the reviewed guest machine-global
+config and root ID. Verify the same candidate binding and a final accepted
+report.
+
+Delegated Linux regression checks verified the exited-guardian refusal,
+attachment cancellation and timeout, Vibe OIDC freshness, and Vibe prompt
+delivery. The prompt fixture used a synthetic executable and credential
+and checked that the auditor could read the staged prompt while the archived
+source stayed inaccessible. The original Linux test harness hit a pre-existing
+borrow-check error in `src/supervise/remote_execution_tests.rs`. The guest
+test copy recovered the placed runtime after mutating `metadata.ssh_hosts`
+to compile the harness. This test-only workaround was confined to the
+disposable guest source copy.
+
 Limitations and release rules for script-created VMs:
 
 - Scripted setup and offline unit tests do **not** constitute live physical-Mac
