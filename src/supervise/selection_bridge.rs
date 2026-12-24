@@ -14633,6 +14633,7 @@ pub(super) mod tests {
             ],
             launch_timestamp_ms: 1,
             mechanical_executor: None,
+            interactive: None,
         };
         let registry_record = serde_json::to_vec(&worker_record)?;
         let select = |lens: &ReviewLensConfig, catalog: &RuntimeModelCatalog, run_id: &str| {

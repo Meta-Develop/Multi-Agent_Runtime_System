@@ -26,6 +26,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -36,12 +37,13 @@ mod shim;
 mod store;
 mod tmux;
 
+pub(crate) use managed::stop_registered_session;
 pub use managed::{
     ManagedLaunch, ManagedSessions, ReattachOutcome, ReattachReport, ReattachedSession,
 };
 pub use manager::{SessionListing, SessionManager};
 pub use shim::{maybe_run_shim_from_args, SHIM_ARG};
-pub use store::{ManagedBinding, RecordStatus, SessionRecord, SessionStore};
+pub use store::{InteractiveProcess, ManagedBinding, RecordStatus, SessionRecord, SessionStore};
 pub use tmux::{tmux_readiness, TmuxBackend, TmuxConfig, TmuxVersion, MIN_TMUX_VERSION};
 
 /// Longest accepted project, agent, or run identifier.
@@ -58,6 +60,9 @@ const MAX_ARG_COUNT: usize = 64;
 const MAX_ARG_BYTES: usize = 8 * 1024;
 const MAX_ENV_COUNT: usize = 32;
 const MAX_ENV_VALUE_BYTES: usize = 4 * 1024;
+// Above the Linux and Darwin PID limits, while still representable as pid_t.
+#[cfg(all(test, unix))]
+const TEST_ABSENT_PID: u32 = 4_194_305;
 
 /// Backend selector. Only variants that are implemented are constructible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -184,6 +189,8 @@ pub struct Session {
     pub agent_id: String,
     pub run_id: Option<String>,
     pub backend: BackendKind,
+    /// Stable identity of the endpoint that issued this handle.
+    pub instance: String,
     /// Backend-specific stable reference (a tmux pane id such as `%3`).
     pub target: String,
     /// Operating-system PID of the session's workload (the agent process),
@@ -193,6 +200,25 @@ pub struct Session {
     /// Token that names this incarnation of the session; a restarted agent
     /// with the same id gets a different one. Record updates are fenced on it.
     pub generation: Option<String>,
+}
+
+/// A fresh incarnation reserved before a backend can activate a workload.
+pub struct SessionGeneration(String);
+
+impl SessionGeneration {
+    pub(crate) fn new() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Ok(Self(format!(
+            "g{:x}-{:x}-{:x}",
+            unix_millis()?,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Observed process state; always derived from the operating system or the
@@ -363,8 +389,25 @@ impl AttachPlan {
 pub trait ExecutionBackend: Send + Sync {
     fn kind(&self) -> BackendKind;
 
+    /// Stable identity of the configured backend endpoint, including across restarts.
+    fn instance_id(&self) -> Result<String>;
+
+    /// Exact endpoint to reopen when stopping a registered interactive process.
+    fn tmux_socket_path(&self) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// Start `spec` in a new detached session and return its handle.
-    fn spawn(&self, spec: &SessionSpec) -> Result<Session>;
+    fn spawn(&self, spec: &SessionSpec) -> Result<Session> {
+        self.spawn_with_generation(spec, &SessionGeneration::new()?)
+    }
+
+    /// Launch the incarnation already reserved by the session manager.
+    fn spawn_with_generation(
+        &self,
+        spec: &SessionSpec,
+        generation: &SessionGeneration,
+    ) -> Result<Session>;
 
     /// Deliver `input` to a running session.
     fn send(&self, id: &str, input: &SessionInput) -> Result<()>;
@@ -375,6 +418,9 @@ pub trait ExecutionBackend: Send + Sync {
     /// Stop the session and release its terminal. Idempotent for sessions the
     /// backend no longer has.
     fn terminate(&self, id: &str) -> Result<()>;
+
+    /// Tear down this exact generation. A replacement session must survive.
+    fn terminate_session(&self, expected: &Session) -> Result<()>;
 
     /// Observe one session; `Ok(None)` when the backend has no such session.
     fn inspect(&self, id: &str) -> Result<Option<Session>>;

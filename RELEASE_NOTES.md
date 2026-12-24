@@ -2,19 +2,16 @@
 
 ## Unreleased
 
-- Added the `ExecutionBackend` abstraction and a tmux-backed `mars session`
-  command group (`start`, `list`, `attach`, `logs`, `send`, `pause`, `resume`,
-  `stop`) for persistent interactive agent terminals. It is opt-in, requires
-  tmux 3.2+, leaves `mars run` and its cgroup containment unchanged, and runs
-  sessions explicitly uncontained. `mars doctor` adds an `execution_backend_tmux`
-  row only when `MARS_EXECUTION_BACKEND=tmux`. Managed launches
-  (`--role/--run-id/--task-id`, `process_runner::launch_interactive_session`)
-  pass launch admission, register in the agent registry and can be recovered
-  with `mars session reattach`. See
-  [docs/INTERACTIVE_SESSIONS.md](docs/INTERACTIVE_SESSIONS.md).
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle
   identifiers, state paths, and tooling artifact names remain unchanged.
+- Added the `ExecutionBackend` abstraction and a tmux-backed `mars session`
+  command group for persistent interactive terminals. Sessions use private
+  MARS endpoints and require explicit acknowledgement of uncontained execution.
+  Managed sessions on Linux use external-agent admission, register in the agent
+  registry, and can be rediscovered during supervisor recovery. Contained
+  automated launches continue to use the existing subprocess runner. See
+  [Interactive sessions](docs/INTERACTIVE_SESSIONS.md).
 
 ## 0.4.0
 

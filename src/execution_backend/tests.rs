@@ -1,8 +1,4 @@
 use super::*;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc, Mutex,
-};
 
 fn spec(project: &str, agent: &str, cwd: &Path) -> SessionSpec {
     SessionSpec {
@@ -22,6 +18,7 @@ fn handle(agent: &str, target: &str, pid: Option<u32>) -> Session {
         agent_id: agent.to_owned(),
         run_id: Some("run-1".to_owned()),
         backend: BackendKind::Tmux,
+        instance: "tmux-test".to_owned(),
         target: target.to_owned(),
         pid,
         state: SessionState::Running,
@@ -164,6 +161,7 @@ fn store_round_trips_and_refuses_active_overwrite_and_foreign_projects() {
     let record = SessionRecord::launched(
         &spec("proj", "a1", cwd.path()),
         &handle("a1", "%1", Some(42)),
+        "tmux-test".to_owned(),
         7,
     );
     store.insert_new(&record).unwrap();
@@ -194,6 +192,7 @@ fn store_rejects_corrupt_and_misplaced_records() {
     let record = SessionRecord::launched(
         &spec("proj", "real", cwd.path()),
         &handle("real", "%1", None),
+        "tmux-test".to_owned(),
         1,
     );
     std::fs::write(
@@ -222,15 +221,27 @@ fn store_does_not_follow_symlinked_records() {
     assert!(store.load("link").is_err());
 }
 
+#[cfg(unix)]
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex,
+};
+
+#[cfg(unix)]
 #[derive(Default)]
 struct FakeBackend {
     next_generation: AtomicU32,
     fail_terminate: AtomicBool,
+    replace_after_list: AtomicBool,
     sessions: Mutex<BTreeMap<String, Session>>,
     terminated: Mutex<Vec<String>>,
     sent: Mutex<Vec<(String, SessionInput)>>,
+    store: Mutex<Option<SessionStore>>,
+    observed_launch: Mutex<Option<SessionRecord>>,
+    block_record_on_spawn: AtomicBool,
 }
 
+#[cfg(unix)]
 impl FakeBackend {
     fn insert(&self, agent: &str, state: SessionState) {
         self.sessions.lock().unwrap().insert(
@@ -240,8 +251,9 @@ impl FakeBackend {
                 agent_id: agent.to_owned(),
                 run_id: None,
                 backend: BackendKind::Tmux,
+                instance: "tmux-test".to_owned(),
                 target: "%9".to_owned(),
-                pid: Some(99),
+                pid: Some(TEST_ABSENT_PID),
                 state,
                 generation: Some(format!(
                     "g{}",
@@ -252,18 +264,41 @@ impl FakeBackend {
     }
 }
 
+#[cfg(unix)]
 impl ExecutionBackend for Arc<FakeBackend> {
     fn kind(&self) -> BackendKind {
         BackendKind::Tmux
     }
 
-    fn spawn(&self, spec: &SessionSpec) -> Result<Session> {
+    fn instance_id(&self) -> Result<String> {
+        Ok("tmux-test".to_owned())
+    }
+
+    fn tmux_socket_path(&self) -> Result<Option<PathBuf>> {
+        Ok(Some(PathBuf::from("/private-test/mars.sock")))
+    }
+
+    fn spawn_with_generation(
+        &self,
+        spec: &SessionSpec,
+        generation: &SessionGeneration,
+    ) -> Result<Session> {
         ensure!(
             !self.sessions.lock().unwrap().contains_key(&spec.agent_id),
             "agent exists"
         );
         self.insert(&spec.agent_id, SessionState::Running);
-        Ok(self.sessions.lock().unwrap()[&spec.agent_id].clone())
+        if let Some(store) = self.store.lock().unwrap().as_ref() {
+            *self.observed_launch.lock().unwrap() = store.load(&spec.agent_id)?;
+            if self.block_record_on_spawn.load(Ordering::SeqCst) {
+                std::fs::create_dir_all(store.dir().join(format!("{}.json", spec.agent_id)))?;
+            }
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(&spec.agent_id).unwrap();
+        session.run_id.clone_from(&spec.run_id);
+        session.generation = Some(generation.as_str().to_owned());
+        Ok(session.clone())
     }
 
     fn send(&self, id: &str, input: &SessionInput) -> Result<()> {
@@ -288,12 +323,33 @@ impl ExecutionBackend for Arc<FakeBackend> {
         Ok(())
     }
 
+    fn terminate_session(&self, expected: &Session) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(&expected.agent_id) != Some(expected) {
+            return Ok(());
+        }
+        self.terminated
+            .lock()
+            .unwrap()
+            .push(expected.agent_id.clone());
+        ensure!(
+            !self.fail_terminate.load(Ordering::SeqCst),
+            "terminate refused"
+        );
+        sessions.remove(&expected.agent_id);
+        Ok(())
+    }
+
     fn inspect(&self, id: &str) -> Result<Option<Session>> {
         Ok(self.sessions.lock().unwrap().get(id).cloned())
     }
 
     fn list(&self) -> Result<Vec<Session>> {
-        Ok(self.sessions.lock().unwrap().values().cloned().collect())
+        let snapshot: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        if self.replace_after_list.swap(false, Ordering::SeqCst) {
+            self.insert("a1", SessionState::Running);
+        }
+        Ok(snapshot)
     }
 
     fn attach_plan(&self, _id: &str, _read_only: bool) -> Result<AttachPlan> {
@@ -301,15 +357,16 @@ impl ExecutionBackend for Arc<FakeBackend> {
     }
 }
 
+#[cfg(unix)]
 fn manager(root: &Path) -> (SessionManager, Arc<FakeBackend>) {
     let backend = Arc::new(FakeBackend::default());
     let store = SessionStore::new(root.join("sessions"), "proj").unwrap();
-    (
-        SessionManager::new(Box::new(backend.clone()), store),
-        backend,
-    )
+    let manager = SessionManager::new(Box::new(backend.clone()), store).unwrap();
+    *backend.store.lock().unwrap() = Some(manager.store().clone());
+    (manager, backend)
 }
 
+#[cfg(unix)]
 #[test]
 fn manager_reconciles_live_lost_stopped_and_unrecorded_sessions() {
     let root = tempfile::tempdir().unwrap();
@@ -346,6 +403,7 @@ fn manager_reconciles_live_lost_stopped_and_unrecorded_sessions() {
         .any(|row| row["agent_id"] == "vanished" && row["state"] == "lost"));
 }
 
+#[cfg(unix)]
 #[test]
 fn manager_stop_marks_record_and_is_idempotent_for_known_agents() {
     let root = tempfile::tempdir().unwrap();
@@ -354,13 +412,14 @@ fn manager_stop_marks_record_and_is_idempotent_for_known_agents() {
     manager.start(&spec("proj", "a1", cwd.path())).unwrap();
     manager.stop("a1").unwrap();
     manager.stop("a1").unwrap();
-    assert_eq!(backend.terminated.lock().unwrap().len(), 2);
+    assert_eq!(backend.terminated.lock().unwrap().len(), 1);
     assert!(manager.stop("never-existed").is_err());
     // A stopped agent id may be started again.
     manager.start(&spec("proj", "a1", cwd.path())).unwrap();
     assert_eq!(manager.list(false).unwrap().len(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn manager_relaunches_an_agent_whose_session_was_lost() {
     let root = tempfile::tempdir().unwrap();
@@ -372,17 +431,13 @@ fn manager_relaunches_an_agent_whose_session_was_lost() {
     assert_eq!(manager.list(false).unwrap()[0].state, SessionState::Running);
 }
 
-/// Make saving the record of `agent` fail by occupying its path with a directory.
-fn block_record(root: &Path, agent: &str) {
-    std::fs::create_dir_all(root.join("sessions/proj").join(format!("{agent}.json"))).unwrap();
-}
-
+#[cfg(unix)]
 #[test]
 fn manager_terminates_a_session_it_cannot_record() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    block_record(root.path(), "a1");
     let (manager, backend) = manager(root.path());
+    backend.block_record_on_spawn.store(true, Ordering::SeqCst);
     let error = manager
         .start(&spec("proj", "a1", cwd.path()))
         .unwrap_err()
@@ -392,12 +447,13 @@ fn manager_terminates_a_session_it_cannot_record() {
     assert!(backend.sessions.lock().unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn manager_reports_a_failed_cleanup_after_a_failed_record_write() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    block_record(root.path(), "a1");
     let (manager, backend) = manager(root.path());
+    backend.block_record_on_spawn.store(true, Ordering::SeqCst);
     backend.fail_terminate.store(true, Ordering::SeqCst);
     let error = format!(
         "{:#}",
@@ -408,6 +464,7 @@ fn manager_reports_a_failed_cleanup_after_a_failed_record_write() {
     assert!(error.contains("may still be running"), "{error}");
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_surfaces_termination_and_record_failures() {
     let root = tempfile::tempdir().unwrap();
@@ -420,6 +477,7 @@ fn stop_surfaces_termination_and_record_failures() {
     assert_eq!(manager.list(false).unwrap()[0].state, SessionState::Running);
 }
 
+#[cfg(unix)]
 #[test]
 fn record_updates_are_fenced_to_the_session_generation() {
     let root = tempfile::tempdir().unwrap();
@@ -434,28 +492,31 @@ fn record_updates_are_fenced_to_the_session_generation() {
     store.save(&newer).unwrap();
     // A stale stop (which read the first incarnation) must not overwrite it.
     let error = store
-        .update_fenced("a1", first.generation.as_deref(), |record| {
+        .update_fenced(&first, |record| {
             record.status = RecordStatus::Stopped;
         })
         .unwrap_err()
         .to_string();
-    assert!(error.contains("newer session"), "{error}");
+    assert!(
+        error.contains("no longer matches the expected session"),
+        "{error}"
+    );
     assert_eq!(
         store.load("a1").unwrap().unwrap().status,
         RecordStatus::Active
     );
-    // Matching generations and records from before generations are accepted.
     store
-        .update_fenced("a1", Some("g-newer"), |record| record.stopped_ms = Some(1))
+        .update_fenced(&newer, |record| record.stopped_ms = Some(1))
         .unwrap();
     let mut legacy = newer;
     legacy.generation = None;
     store.save(&legacy).unwrap();
-    store
-        .update_fenced("a1", Some("anything"), |record| record.stopped_ms = Some(2))
-        .unwrap();
+    assert!(store
+        .update_fenced(&legacy, |record| record.stopped_ms = Some(2))
+        .is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_start_and_stop_never_leave_a_stopped_record_over_a_live_session() {
     let root = tempfile::tempdir().unwrap();
@@ -492,34 +553,26 @@ fn concurrent_start_and_stop_never_leave_a_stopped_record_over_a_live_session() 
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn manager_pause_and_resume_check_the_observed_state() {
+fn manager_surfaces_an_unsupported_pause_or_resume() {
     let root = tempfile::tempdir().unwrap();
     let (manager, backend) = manager(root.path());
-    backend.insert("a1", SessionState::Paused);
-    assert!(manager
-        .pause("a1")
-        .unwrap_err()
-        .to_string()
-        .contains("it is paused"));
-    backend.insert("a1", SessionState::Running);
-    assert!(manager
-        .resume("a1")
-        .unwrap_err()
-        .to_string()
-        .contains("it is running"));
-    backend.insert("a1", SessionState::Exited { exit_code: Some(1) });
-    assert!(manager.pause("a1").is_err());
-    assert!(manager.pause("missing").is_err());
-    // The fake backend uses the trait defaults, which report no support.
     backend.insert("a1", SessionState::Running);
     assert!(manager
         .pause("a1")
         .unwrap_err()
         .to_string()
         .contains("does not support pause"));
+    backend.insert("a1", SessionState::Paused);
+    assert!(manager
+        .resume("a1")
+        .unwrap_err()
+        .to_string()
+        .contains("does not support resume"));
 }
 
+#[cfg(unix)]
 fn managed(root: &Path) -> (ManagedSessions, Arc<FakeBackend>) {
     git2::Repository::init(root).unwrap();
     let registry = crate::agent_lifecycle::AgentRegistry::open(root).unwrap();
@@ -527,6 +580,7 @@ fn managed(root: &Path) -> (ManagedSessions, Arc<FakeBackend>) {
     (ManagedSessions::new(registry, manager), backend)
 }
 
+#[cfg(unix)]
 #[test]
 fn reattach_classifies_every_kind_of_session_without_adopting_strangers() {
     let root = tempfile::tempdir().unwrap();
@@ -561,6 +615,7 @@ fn reattach_classifies_every_kind_of_session_without_adopting_strangers() {
     assert_eq!(report.failures().count(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_managed_launch_is_torn_down_when_it_cannot_be_registered() {
     let root = tempfile::tempdir().unwrap();
@@ -584,11 +639,14 @@ fn a_managed_launch_is_torn_down_when_it_cannot_be_registered() {
         backend.sessions.lock().unwrap().is_empty(),
         "session was left running"
     );
-    assert!(backend
-        .terminated
-        .lock()
-        .unwrap()
-        .contains(&"m1".to_owned()));
+    assert_eq!(
+        backend
+            .terminated
+            .lock()
+            .unwrap()
+            .contains(&"m1".to_owned()),
+        cfg!(target_os = "linux")
+    );
     // Nothing active remains recorded.
     assert!(sessions.manager().list(false).unwrap().is_empty());
 
@@ -600,8 +658,125 @@ fn a_managed_launch_is_torn_down_when_it_cannot_be_registered() {
         .launch(&escaping)
         .unwrap_err()
         .to_string()
-        .contains("outside the repository"));
+        .contains("inside the repository"));
     let mut bad_run = launch;
     bad_run.metadata.run_id = "run with spaces".to_owned();
     assert!(sessions.launch(&bad_run).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recovery_candidate_does_not_adopt_a_replacement_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().canonicalize().unwrap();
+    let (sessions, backend) = managed(&repo);
+    let manager = sessions.manager();
+    manager.start(&spec("proj", "a1", &repo)).unwrap();
+    let mut old = manager.store().load("a1").unwrap().unwrap();
+    old.managed = Some(ManagedBinding {
+        role: "worker".to_owned(),
+        task_id: "task-1".to_owned(),
+        parent: None,
+        registered_pid: Some(TEST_ABSENT_PID),
+        registered_start_time: Some("old-token".to_owned()),
+    });
+    manager.store().save(&old).unwrap();
+    backend.replace_after_list.store(true, Ordering::SeqCst);
+    let report = sessions.reattach().unwrap();
+    let replacement = backend.inspect("a1").unwrap().unwrap();
+    assert_ne!(replacement.generation, old.generation);
+    assert_eq!(report.sessions[0].outcome, ReattachOutcome::Unrecorded);
+    assert_eq!(manager.store().load("a1").unwrap(), Some(old.clone()));
+    manager.stop("a1").unwrap();
+    assert_eq!(manager.store().load("a1").unwrap(), Some(old));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_managed_cwd_cannot_escape_through_a_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().canonicalize().unwrap();
+    let (sessions, backend) = managed(&repo);
+    let outside = tempfile::tempdir().unwrap();
+    let link = repo.join("escape");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let metadata =
+        crate::agent_lifecycle::AgentLaunchMetadata::new(&repo, "worker", "run-1", "task-1")
+            .unwrap();
+    let result = sessions.launch(&ManagedLaunch {
+        metadata,
+        agent_id: "a1".to_owned(),
+        cwd: link,
+        argv: vec!["cat".to_owned()],
+        env: BTreeMap::new(),
+        containment: Containment::None,
+    });
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("inside the repository"));
+    assert_eq!(backend.next_generation.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_managed_generation_is_durable_before_backend_activation() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (manager, backend) = manager(root.path());
+    let binding = ManagedBinding {
+        role: "worker".to_owned(),
+        task_id: "task-1".to_owned(),
+        parent: None,
+        registered_pid: None,
+        registered_start_time: None,
+    };
+    let _guard = manager.lock("a1").unwrap();
+    let (session, record) = manager
+        .start_locked(&spec("proj", "a1", cwd.path()), Some(binding))
+        .unwrap();
+    let observed = backend.observed_launch.lock().unwrap();
+    let pending = observed.as_ref().unwrap();
+    assert_eq!(pending.status, RecordStatus::Launching);
+    assert!(pending.target.is_empty());
+    assert!(pending.socket_path.is_some());
+    assert!(pending.matches(&session, manager.instance()));
+    assert_eq!(record.status, RecordStatus::Active);
+    assert_eq!(record.target, session.target);
+    assert_eq!(record.generation, pending.generation);
+    let mut different = session;
+    different.generation = Some("different".to_owned());
+    assert!(!pending.matches(&different, manager.instance()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lost_managed_record_with_a_live_workload_blocks_replacement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = tempfile::tempdir()?;
+    let (manager, backend) = manager(root.path());
+    let spec = spec("proj", "a1", cwd.path());
+    let pid = std::process::id();
+    let mut record = SessionRecord::launched(
+        &spec,
+        &handle("a1", "%1", Some(pid)),
+        manager.instance().to_owned(),
+        1,
+    );
+    record.managed = Some(ManagedBinding {
+        role: "worker".to_owned(),
+        task_id: "task-1".to_owned(),
+        parent: None,
+        registered_pid: Some(pid),
+        registered_start_time: Some(crate::agent_lifecycle::process_start_time(pid)?),
+    });
+    manager.store().save(&record)?;
+    assert!(manager
+        .start(&spec)
+        .unwrap_err()
+        .to_string()
+        .contains("registered live workload"));
+    assert_eq!(manager.store().load("a1")?, Some(record));
+    assert!(backend.list()?.is_empty());
+    Ok(())
 }

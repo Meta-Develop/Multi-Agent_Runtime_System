@@ -1,17 +1,21 @@
 //! `mars session` operator commands. Tests that need a real tmux server skip
 //! (with a printed reason) on hosts without tmux >= 3.2.
 
+#![cfg(unix)]
+
 use anyhow::{bail, ensure, Context, Result};
 use git2::Repository;
+use multi_agent_runtime_system::execution_backend::TmuxConfig;
 use serde_json::Value;
 use std::{
     fs::File,
     io::{Read, Write},
     os::{
         fd::FromRawFd,
-        unix::{io::AsRawFd, process::CommandExt},
+        unix::{fs::PermissionsExt, io::AsRawFd, process::CommandExt},
     },
     process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -19,9 +23,51 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
+struct Endpoint {
+    runtime: TempDir,
+    label: String,
+}
+
+impl Endpoint {
+    fn new(label: &str) -> Result<Self> {
+        Ok(Self {
+            runtime: tempfile::Builder::new()
+                .prefix("mt-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")?,
+            label: format!("mars-cli-{label}"),
+        })
+    }
+
+    fn config(&self) -> Result<TmuxConfig> {
+        let binary = tmux_binary().context("tmux unavailable")?;
+        TmuxConfig::new(binary, &self.label)?.with_runtime_dir(self.runtime.path())
+    }
+
+    fn tmux(&self, arguments: &[&str]) -> Result<Output> {
+        let config = self.config()?;
+        let socket = config.socket_path()?;
+        Command::new(config.binary)
+            .args(["-N", "-f", "/dev/null", "-S"])
+            .arg(socket)
+            .args(arguments)
+            .env_clear()
+            .output()
+            .context("run tmux against disposable endpoint")
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // The runtime directory was created uniquely for this endpoint and
+        // only these fixtures can start a server here.
+        let _ = self.tmux(&["kill-server"]);
+    }
+}
+
 struct Fixture {
-    repo: TempDir,
-    socket: String,
+    repo: Arc<TempDir>,
+    endpoint: Arc<Endpoint>,
     tmux_available: bool,
 }
 
@@ -29,14 +75,13 @@ impl Fixture {
     fn new(label: &str) -> Result<Self> {
         let repo = TempDir::new().context("tempdir")?;
         Repository::init(repo.path()).context("init repository")?;
-        let socket = format!("mars-cli-{label}-{}", std::process::id());
         let tmux_available = tmux_version_ok();
         if !tmux_available {
             eprintln!("skipping real-tmux CLI test: tmux >= 3.2 is not available");
         }
         Ok(Self {
-            repo,
-            socket,
+            repo: Arc::new(repo),
+            endpoint: Arc::new(Endpoint::new(label)?),
             tmux_available,
         })
     }
@@ -55,7 +100,8 @@ impl Fixture {
             .args(options)
             .args(["--repo", repo])
             .args(trailing)
-            .env("MARS_TMUX_SOCKET", &self.socket)
+            .env("MARS_TMUX_SOCKET", &self.endpoint.label)
+            .env("MARS_TMUX_RUNTIME_DIR", self.endpoint.runtime.path())
             .env_remove("TMUX");
         Ok(command)
     }
@@ -66,33 +112,11 @@ impl Fixture {
 
     /// The fixture's tmux server, for inspecting what MARS left there.
     fn tmux(&self, arguments: &[&str]) -> Option<String> {
-        let output = Command::new(tmux_binary()?)
-            .args(["-f", "/dev/null", "-L", &self.socket])
-            .args(arguments)
-            .env_clear()
-            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-            .output()
-            .ok()?;
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    /// Workload PIDs of every session MARS lists, for teardown.
-    fn workload_pids(&self) -> Vec<i32> {
-        let Ok(output) = self.mars(&["list", "--all", "--json"]) else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<Value>(&output.stdout)
-            .ok()
-            .and_then(|rows| {
-                rows.as_array().map(|rows| {
-                    rows.iter()
-                        .filter_map(|row| {
-                            row["pid"].as_i64().and_then(|pid| i32::try_from(pid).ok())
-                        })
-                        .collect()
-                })
-            })
-            .unwrap_or_default()
+        let output = self.endpoint.tmux(arguments).ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn ok(&self, args: &[&str]) -> Result<String> {
@@ -121,11 +145,7 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-    /// Reap every workload the test started, even after a failed assertion:
-    /// stop through MARS (which escalates to SIGKILL), kill the server, then
-    /// SIGKILL any recorded workload group that is somehow still there.
     fn drop(&mut self) {
-        let pids = self.workload_pids();
         if let Ok(rows) = self.mars(&["list", "--json"]) {
             if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&rows.stdout) {
                 for row in rows {
@@ -133,14 +153,6 @@ impl Drop for Fixture {
                         let _ = self.mars(&["stop", agent, "--grace-seconds", "1"]);
                     }
                 }
-            }
-        }
-        let _ = self.tmux(&["kill-server"]);
-        for pid in pids {
-            // SAFETY: SIGKILL to PIDs this fixture's sessions reported; ESRCH is expected.
-            unsafe {
-                libc::killpg(pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
             }
         }
     }
@@ -310,6 +322,18 @@ fn planned_backends_and_bad_inputs_are_refused_before_touching_tmux() -> Result<
 
     let output = fixture.mars(&["start", "--agent-id", "bad:id", "--uncontained", "--", "sh"])?;
     assert!(!output.status.success());
+    let output = fixture.mars(&[
+        "start",
+        "--agent-id",
+        "a1",
+        "--uncontained",
+        "--task-id",
+        "task-1",
+        "--",
+        "cat",
+    ])?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--role"));
     Ok(())
 }
 
@@ -388,7 +412,10 @@ fn full_interactive_session_lifecycle_through_the_cli() -> Result<()> {
     fixture.ok(&["send", "worker-1", "--key", "ctrl-d"])?;
 
     let attach = fixture.ok(&["attach", "worker-1", "--read-only", "--print-command"])?;
-    assert!(attach.contains("attach-session -E -r"), "{attach}");
+    assert!(
+        attach.contains("attach-session") && attach.contains("-r"),
+        "{attach}"
+    );
     assert!(attach.contains("env -u TMUX"), "{attach}");
     assert!(attach.contains("destroy-unattached"), "{attach}");
     assert!(!fixture
@@ -428,12 +455,12 @@ fn pause_resume_and_lost_session_reporting() -> Result<()> {
     assert!(!fixture.mars(&["pause", "w1"])?.status.success());
     fixture.ok(&["resume", "w1"])?;
     assert!(fixture.ok(&["list"])?.contains("running"));
+    let duplicate_resume = fixture.mars(&["resume", "w1"])?;
+    assert!(!duplicate_resume.status.success());
+    assert!(String::from_utf8_lossy(&duplicate_resume.stderr).contains("it is running"));
 
     // Simulate a multiplexer restart: the server dies, the record remains.
-    let tmux = tmux_binary().context("tmux")?;
-    Command::new(tmux)
-        .args(["-L", &fixture.socket, "kill-server"])
-        .status()?;
+    assert!(fixture.endpoint.tmux(&["kill-server"])?.status.success());
     let listing: Value = serde_json::from_str(&fixture.ok(&["list", "--json"])?)?;
     assert_eq!(listing[0]["state"], "lost");
     assert!(fixture.mars(&["logs", "w1"])?.status.code() != Some(0));
@@ -531,7 +558,7 @@ fn two_repositories_operate_independently_on_one_tmux_server() -> Result<()> {
     }
     let mut second = Fixture::new("multi-b")?;
     // Same server, different repository (and so a different project).
-    second.socket = first.socket.clone();
+    second.endpoint = Arc::clone(&first.endpoint);
     first.ok(&[
         "start",
         "--agent-id",
@@ -566,11 +593,49 @@ fn two_repositories_operate_independently_on_one_tmux_server() -> Result<()> {
 
 #[test]
 fn the_default_tmux_socket_is_refused() -> Result<()> {
-    let mut fixture = Fixture::new("sock")?;
-    fixture.socket = "default".to_owned();
-    let output = fixture.mars(&["list"])?;
+    let fixture = Fixture::new("sock")?;
+    let output = fixture
+        .command(&["list"])?
+        .env("MARS_TMUX_SOCKET", "default")
+        .output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("not MARS-owned"));
+    Ok(())
+}
+
+#[test]
+fn the_same_agent_on_two_endpoints_has_two_independent_records() -> Result<()> {
+    let first = Fixture::new("duplicate-a")?;
+    if !first.tmux_available {
+        return Ok(());
+    }
+    let mut second = Fixture::new("duplicate-b")?;
+    second.repo = Arc::clone(&first.repo);
+    for (fixture, command) in [
+        (&first, "echo endpoint-a; exec cat"),
+        (&second, "echo endpoint-b; exec cat"),
+    ] {
+        fixture.ok(&[
+            "start",
+            "--agent-id",
+            "same",
+            "--uncontained",
+            "--",
+            "sh",
+            "-c",
+            command,
+        ])?;
+    }
+    first.wait_for_logs("same", "endpoint-a")?;
+    second.wait_for_logs("same", "endpoint-b")?;
+    let before: Value = serde_json::from_str(&second.ok(&["list", "--all", "--json"])?)?;
+    first.ok(&["stop", "same"])?;
+    let stopped: Value = serde_json::from_str(&first.ok(&["list", "--all", "--json"])?)?;
+    let live: Value = serde_json::from_str(&second.ok(&["list", "--all", "--json"])?)?;
+    assert_eq!(stopped[0]["state"], "stopped");
+    assert_eq!(live[0]["state"], "running");
+    assert_eq!(live, before);
+    assert_ne!(live[0]["generation"], stopped[0]["generation"]);
     Ok(())
 }
 
@@ -579,6 +644,13 @@ fn the_default_tmux_socket_is_refused() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn managed_launch_registers_reattaches_and_unregisters() -> Result<()> {
+    use multi_agent_runtime_system::{
+        agent_lifecycle::{AgentListFilter, AgentRegistry},
+        execution_backend::{
+            project_id_for_repo, ExecutionBackend, ManagedSessions, ReattachOutcome, TmuxBackend,
+        },
+    };
+
     let fixture = Fixture::new("managed")?;
     if !fixture.tmux_available {
         return Ok(());
@@ -619,6 +691,50 @@ fn managed_launch_registers_reattaches_and_unregisters() -> Result<()> {
     let report: Value = serde_json::from_str(&fixture.ok(&["reattach", "--json"])?)?;
     assert_eq!(report["sessions"][0]["outcome"], "already_registered");
 
+    // Remove only the fixture's registry entry and recover from the durable
+    // session record through the entry point used by supervisor resume.
+    let registry = AgentRegistry::open(fixture.repo.path())?;
+    let registered = registry.list(&AgentListFilter::default())?;
+    assert_eq!(registered.len(), 1);
+    let original = &registered[0];
+    registry.unregister(original.pid, &original.process_start_time)?;
+    assert!(registry.list(&AgentListFilter::default())?.is_empty());
+    let recovered = ManagedSessions::recover_run(fixture.repo.path(), "run-m")?;
+    assert_eq!(recovered.sessions.len(), 1);
+    assert_eq!(recovered.sessions[0].outcome, ReattachOutcome::Reregistered);
+    let registered = registry.list(&AgentListFilter::default())?;
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].pid, original.pid);
+    assert_eq!(
+        registered[0].process_start_time,
+        original.process_start_time
+    );
+
+    // Simulate the earlier crash window after the exact generation was
+    // activated but before the launch response and process identity were saved.
+    let project = project_id_for_repo(fixture.repo.path())?;
+    let backend = TmuxBackend::new(fixture.endpoint.config()?, &project)?;
+    let path = registry
+        .repo()
+        .join(".mars/sessions")
+        .join(project)
+        .join(backend.instance_id()?)
+        .join("m1.json");
+    let mut pending: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    pending["status"] = Value::String("launching".into());
+    pending["target"] = Value::String(String::new());
+    pending["pid"] = Value::Null;
+    pending["managed"]["registered_pid"] = Value::Null;
+    pending["managed"]["registered_start_time"] = Value::Null;
+    std::fs::write(&path, serde_json::to_vec(&pending)?)?;
+    registry.unregister(original.pid, &original.process_start_time)?;
+    let recovered = ManagedSessions::recover_run(fixture.repo.path(), "run-m")?;
+    assert_eq!(recovered.sessions[0].outcome, ReattachOutcome::Reregistered);
+    let finalized: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(finalized["status"], "active");
+    assert_eq!(finalized["pid"], original.pid);
+    assert_eq!(finalized["generation"], pending["generation"]);
+
     fixture.ok(&["stop", "m1"])?;
     let agents = Command::new(BIN)
         .args([
@@ -629,6 +745,52 @@ fn managed_launch_registers_reattaches_and_unregisters() -> Result<()> {
         ])
         .output()?;
     assert!(!String::from_utf8_lossy(&agents.stdout).contains("run-m"));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_stop_uses_the_recorded_backend_and_reaps_descendants() -> Result<()> {
+    let fixture = Fixture::new("registry-stop")?;
+    if !fixture.tmux_available {
+        return Ok(());
+    }
+    fixture.ok(&[
+        "start", "--agent-id", "m1", "--uncontained", "--role", "worker",
+        "--run-id", "run-m", "--task-id", "task-m", "--", "sh", "-c",
+        "trap 'exit 0' TERM; (trap '' TERM HUP; exec sleep 300) & echo $! > child.pid; echo armed; while :; do sleep 1; done",
+    ])?;
+    fixture.wait_for_logs("m1", "armed")?;
+    let child = std::fs::read_to_string(fixture.repo.path().join("child.pid"))?;
+    let child_stat = format!("/proc/{}/stat", child.trim());
+    let output = Command::new(BIN)
+        .args([
+            "agents",
+            "stop",
+            "--all",
+            "--run-id",
+            "run-m",
+            "--wait-seconds",
+            "1",
+            "--repo",
+        ])
+        .arg(fixture.repo.path())
+        .env("MARS_TMUX_SOCKET", "default")
+        .env_remove("MARS_TMUX_RUNTIME_DIR")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: Value = serde_json::from_str(&fixture.ok(&["list", "--all", "--json"])?)?;
+    assert_eq!(rows[0]["state"], "stopped");
+    // An orphan may remain visible to procfs as a zombie until its reaper runs.
+    if let Ok(stat) = std::fs::read_to_string(child_stat) {
+        assert!(stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, state)| state.starts_with('Z')));
+    }
     Ok(())
 }
 
@@ -655,9 +817,15 @@ fn managed_launch_fails_closed_without_process_identity() -> Result<()> {
         "--",
         "sh",
         "-c",
-        "sleep 60",
+        "touch managed-workload-started; sleep 60",
     ])?;
     assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires Linux"));
+    assert!(!fixture
+        .repo
+        .path()
+        .join("managed-workload-started")
+        .exists());
     assert!(fixture.ok(&["list"])?.contains("no sessions"));
     assert!(fixture
         .tmux(&["list-panes", "-a"])
