@@ -64,7 +64,7 @@ pub(in crate::supervise) fn fixture_with_staleness(
     )
 }
 
-fn plan() -> SupervisorPlan {
+pub(in crate::supervise) fn plan() -> SupervisorPlan {
     SupervisorPlan {
         version: SUPERVISOR_SCHEMA_VERSION,
         task: "shared account admission fixture".into(),
@@ -84,7 +84,7 @@ fn plan() -> SupervisorPlan {
     }
 }
 
-fn budget() -> SupervisorBudgetConfig {
+pub(in crate::supervise) fn budget() -> SupervisorBudgetConfig {
     SupervisorBudgetConfig {
         limits: RunBudgetLimits::default(),
         worker_live_token_limits: BTreeMap::new(),

@@ -1,12 +1,15 @@
 # Supervised SSH qualification
 
-Status: **not qualified**. The shipped Linux lifecycle client/helper and operator
-trust loader support a bounded **candidate-only** CLI route, explicit peer
-placement, private Git bundle transfer, isolated coordinator candidate import and
-terminal cleanup. Native provider admission, trusted usage recapture, and
-acceptance through the supervisor's validation and independent review gates
-remain open. Physical two-host qualification is pending. Deterministic transport
-tests use the local helper and make no provider calls.
+Status: **not qualified**. The Linux lifecycle client and operator trust loader
+support explicit peer placement, private Git bundle transfer, isolated candidate
+import, terminal cleanup, and coordinator-native continuation from a verified
+candidate. Physical two-host provider execution, trusted cross-host usage
+settlement, and acceptance through validation and independent review still need
+live qualification. Deterministic transport tests make no provider calls. Local
+continuation proves only local provider observations; it does not prove that a
+provider ran on the peer. The helper's default offline/private-home boundary
+remains in force. A separately reviewed, peer-local native capability is described
+in [native runtime qualification](supervised-ssh-native.md).
 
 The atomic command SSH client uses a different protocol and is not a source of
 supervised lifecycle receipts. Only its fixed OpenSSH option construction is reused.
@@ -63,7 +66,7 @@ age. The startup advertisement is used for snapshot selection. An already
 submitted attempt retains its original custody for reconciliation,
 cancellation, collection and cleanup. Fresh capacity is not a native-runtime or
 provider-admission qualification. Existing explicit SSH targets remain usable
-without peer admission; they retain the same candidate-only acceptance gate.
+without peer admission; they retain the same coordinator verification gates.
 
 Explicit peer placement also requires `peer_capacity_probe` on that same trusted
 target, for example:
@@ -117,18 +120,18 @@ or network fetch are used. The candidate process can inspect the isolated Git
 metadata read-only; only its workspace/output roots are writable.
 
 The supervisor stages declared report schemas as read-only inputs and maps
-journal output paths into the assignment directory. Collection returns a bounded
-binary-capable patch and declared candidate outputs. The result, event stream,
-and any collected worker journals remain untrusted candidate artifacts.
+journal output paths into the assignment directory. SSH collection accepts
+bounded text patches and declared candidate outputs. The wire reader rejects
+Git binary patch and binary summary headers. A malformed collection reply leaves
+the exact peer attempt in custody until a valid receipt authorizes cleanup. The
+result, event stream, and any collected worker journals remain untrusted candidate artifacts.
 The coordinator uses its **held immutable staging manifest**, rather than rereading
 mutable source or accepting a peer-reported base, to rebuild that patch. It checks
 both sides of every diff against declared collection paths, applies the complete
 patch to the pinned tree, and independently rejects path escapes, metadata edits,
-symlinks, gitlinks, special modes, conflicts and size/count excesses. Binary
-streams are first inflated into fixed-size buffers using the already locked zlib
-dependency; both declared expansion and delta source/result sizes are checked
-before libgit2 applies them. A compressed patch cannot authorize an unbounded
-allocation.
+symlinks, gitlinks, special modes, conflicts and size/count excesses. The importer
+also checks binary expansion on its input with fixed-size buffers, including
+declared expansion and delta source/result sizes before libgit2 applies a patch.
 
 A successful import publishes the review candidate atomically, without replacement.
 The persisted workspace lives at
@@ -153,6 +156,11 @@ for accepted output.
 The authenticated collection journal persists before import. Candidate-only
 `candidate_held` and `candidate_rejected` barriers remain distinct from
 `candidate_recaptured`; they grant cleanup only and cannot create native evidence.
+The coordinator separately journals the typed terminal exit observation with the
+complete execution identity. Only exit code zero for the collected identity can
+reach native continuation. Nonzero exits, signals, cancellation, expired deadlines
+and legacy attempts without that observation retain their candidate for inspection
+and permit terminal cleanup, but never trigger local reimplementation.
 If writing the journal is interrupted, recovery compares the next collection
 reply with the authenticated prefix already held by the coordinator. A changed
 reply retains custody for reconciliation. Current readers support older byte-array
@@ -171,15 +179,71 @@ For a terminal scope violation, the updated helper can return an identity-bound
 rejection with no artifact payload. The coordinator persists the rejection before
 requesting cleanup and refuses candidate import.
 
-A failed attempt with confirmed terminal removal remains a launched attempt.
-The supervisor releases its local scratch and records missing native provider
-usage in the run budget. For explicitly placed model-bearing work, the
-coordinator requires a shared-account route for the selected runtime before
-claiming admission. On completion, failure or cancellation, it requests
+A failed remote attempt with confirmed terminal removal remains a launched attempt.
+The peer retains its original budget reservation and shared-account claim.
+Local recapture requires a separate reservation, live grant and account admission
+before provider release; insufficient remaining capacity refuses local execution.
+For explicitly placed model-bearing work, the coordinator requires a
+shared-account route for the selected runtime. On completion, failure or cancellation, it requests
 settlement using the original reservation. The authority settles only final
 usage supplied by its trusted observer. Identical requests replay the same
 receipt. If final usage is unavailable, the reservation stays charged against
 the shared account. The peer journal never supplies a settlement amount.
+
+After durable candidate import/revalidation, a parent-bound native assignment can
+continue in its original managed worktree. The coordinator reconstructs the patch
+again against its held bundle, checks every destination against the frozen base,
+and tentatively materializes only the scoped, bounded regular files. Local dirty
+files, hard links, symlink ancestors, changed source HEAD and conflicting modes
+refuse. Writes and deletions use held directory identities and no-follow access;
+the local HEAD and index remain unchanged. Before SSH dispatch, the supervisor
+holds the admitted worktree directory and binds its Git association. Recapture
+rechecks this binding around bundle and index reads, directory creation and
+publication. An exchanged worktree, changed `.git` association or redirected Git
+workdir refuses local execution even if the affected source files match the
+frozen base. The original prompt, input receipts, model/account, process grant
+and journal capabilities are preserved. The supervisor binds the separately
+admitted local live-budget grant before the verified runner.
+The inherited cancellation scope enforces the original assignment deadline
+through local admission, filesystem changes and the native runner. Linux
+suspend counts toward that deadline. If it expires during materialization,
+recapture stops at the next filesystem fence. Already moved originals stay
+in custody and a candidate already published stays tentative. The local
+continuation remains subject to scope, validation, journal, independent review
+and publication gates. A peer refusal or failed exit never selects this path.
+
+Before changing a destination, the coordinator reserves private custody under
+the common Git directory at
+`maco/ssh-recapture-custody/<SSH-journal-instance>/ssh-recapture-*/`.
+This held directory must be outside the writable worktree, on the same filesystem
+and mount. Each reservation records its source path, original inode and mode in
+`custody.json`. Replacement and deletion move the original there without
+replacement, verify the captured inode and generation, and restore a foreign
+generation without replacement when possible. Candidate publication also refuses
+an occupied destination, and candidate modes are set through the owned staging
+descriptor. Custody files never become candidate changed paths; ordinary scope
+checks remain in force.
+
+Originals remain named in that private custody after success, failure and replay.
+Recapture never changes their permissions or deletes them: an editor may still
+write through a descriptor opened before materialization. There is no automatic
+retirement on return or drop. For reconciliation, preserve or export the exact
+retained inode and its latest bytes, resolve competing generations, and establish
+that existing writers have stopped before explicitly authorizing retirement.
+A last content check, an advisory lock or an elapsed delay does not establish
+that condition. Operators must retain unresolved custody; this implementation
+does not provide an automated retirement command.
+
+`before_native_recapture` is durable before any tentative materialization or local
+invocation. Restart after that intent never repeats the local invocation or
+reconstructs native evidence from serialized flags. It may reconcile terminal
+remote cleanup but retains local reports, worktree and accounting custody for the
+supervisor. A first-call materialization error also retains that custody. If the
+runner returns observations, later journal/cleanup failure returns those same
+observations with an error and `publishable=false`, preserving usage for local
+settlement. Native local usage cannot settle a peer's provider reservation; the
+shared-account authority still requires its own trusted observation and retains
+the remote charge when it lacks one.
 
 ## Authority-local allowance observer
 
@@ -303,7 +367,8 @@ already exist, be canonical, owned by the remote user and mode 0700. The remote
 Linux host must support the existing required user-systemd/cgroup-v2 containment
 backend. The helper has no fallback to uncontained execution. Its current profile
 is an offline workspace, with separate staged inputs and output directories;
-networked provider execution requires a future reviewed runtime profile.
+networked provider execution requires the separate explicit peer-native runtime
+capability; coordinator trust or a plan alone cannot grant it.
 Runtime program names are literals (for example `codex`), not coordinator-local
 absolute paths. A reviewed fixture can be installed as `ROOT/bin/codex` in a
 private `bin` directory; otherwise the helper uses the fixed system PATH.
@@ -343,10 +408,11 @@ collection chunks and their final digest before import. The CLI stages bounded
 tracked files, the prompt, output schema and sibling report schemas. It maps the
 result to a declared output and keeps native worker journals and messaging
 capabilities on the coordinator. The coordinator verifies the patch against the
-frozen bundle, imports it into an isolated review worktree and cleans up a
-proven-terminal remote workspace. Native recapture and acceptance require
-independent trusted evidence. Hidden runtime and credential-like tracked paths
-are refused.
+frozen bundle, imports it into an isolated review worktree and permits cleanup of
+a proven-terminal remote workspace. Only a successful typed remote outcome plus a
+parent-bound local command can reach tentative materialization and native
+continuation. Remote events and journals are never local native evidence. Hidden
+runtime and credential-like tracked paths are refused.
 
 ## Deterministic checks
 
@@ -368,9 +434,10 @@ additional tests cover immutable snapshots and serialization/patch bounds.
 It covers completion, bundle/fetch, isolated candidate import with original-source
 preservation, exact-key reentry and cleanup, cancellation, lost launch/collection
 replies, trust tampering/replacement/permissions, strict host-key arguments and
-plan-only refusal. Unit tests also exercise binary patches, deletions, lying path
-lists, traversal/metadata/symlink refusals, private staging, collision preservation,
-safe prelaunch discard and admission expiry across launch reconciliation.
+plan-only refusal. Unit tests also exercise binary patch refusal, text additions
+and deletions, lying path lists, traversal/metadata/symlink refusals, private
+staging, collision preservation, safe prelaunch discard and admission expiry
+across launch reconciliation.
 
 ## Live operator gate (not yet qualified)
 
@@ -383,8 +450,9 @@ commands are part of deterministic testing. `MARS_BIN`, `SSH_PLAN`, `SSH_TRUST`,
 `COORD_REPO`, `EVIDENCE`, `RUN_ID`, and machine-global binding values below are
 reviewed operator inputs. Define `require_qualification_commands` from the
 [shared qualification preparation](README.md) before using this recipe.
-The current candidate-only route cannot pass the full
-live acceptance gate; these commands exercise the available dispatch boundary:
+These commands exercise dispatch and result return. Full acceptance also needs
+the reviewed peer-native capability, independently admitted local continuation,
+trusted accounting, validation and review evidence:
 
 ```sh
 require_qualification_commands "$MARS_BIN" || exit 1
@@ -396,10 +464,10 @@ systemd-run --user --scope --quiet -p Delegate=yes "$MARS_BIN" run "$SSH_PLAN" -
 "$MARS_BIN" collect "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/collect.json"
 ```
 
-The fixture must already be installed and emit bounded candidate data without
-provider access. Completion imports a review candidate, removes the proven-terminal
-remote workspace, and still ends at the native acceptance refusal. For
-cancellation, use an operator-authored typed request bound to the live assignment:
+An offline fixture must already be installed and emit bounded candidate data
+without provider access. It proves only candidate transport. Direct embedding
+without a parent-bound native assignment grant still refuses native acceptance
+after durable import and terminal cleanup. For cancellation, use an operator-authored typed request bound to the live assignment:
 
 ```sh
 "$MARS_BIN" steer submit "$CANCEL_REQUEST" --repo "$COORD_REPO" --json > "$EVIDENCE/cancel-first.json"
@@ -426,12 +494,13 @@ trusted native local recapture before acceptance, no surviving owned workload,
 and proof that unrelated workspaces were untouched. Candidate-only cleanup does
 not satisfy that acceptance gate. No live qualification is claimed.
 
-The remaining hard boundary is independent native provider/session/model/effort/
-usage and process-tree/containment evidence bound to the exact staged source and
-launch identity. Remote JSON/events, helper terminal receipts and a successfully
-imported patch do not supply that authority. This route runs in an offline private
-runtime home with no provider credentials/network capabilities; it deliberately
-returns a refusal instead of manufacturing `ExternalAgentRun` evidence or native
-flags. Scheduler/account settlement and general `mars resume` of an uncertain
-assignment remain separate gates. Restart also requires identical coordinator
-inputs; source drift fails closed rather than recovering a base from peer claims.
+The remaining live boundary is independent peer provider/session/model/effort/usage
+and process-tree/containment evidence bound to the exact staged source and launch.
+Remote JSON/events, terminal receipts and an imported patch do not create local
+`ExternalAgentRun` authority. The default helper remains offline with a private
+runtime home; opting into a peer-native runtime requires its separate local
+capability. The real local runner alone supplies coordinator continuation
+observations. Scheduler/account settlement and general `mars resume` of uncertain
+local or remote invocation remain separate gates. Restart requires identical
+coordinator inputs and a retained, intact candidate; source drift fails closed.
+The #717/#1107 and #1104 closure gates remain open pending the actual live proofs.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::safe_state::BoundedRegularReader;
+use crate::safe_state::{BoundedRegularReader, ReservedDirectory, SafeRoot};
 use std::{
     fs::{self, File, OpenOptions},
     os::{
@@ -15,8 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "helper_native.rs"]
+mod helper_native;
+
 const EVENTS_OUTPUT: &str = "output/events";
 const RUNNER_EVENTS: &str = "runner-events.json";
+const MAX_STAGE_FILES_DEPTH: usize = 512;
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
@@ -68,13 +72,35 @@ fn entry_exists(path: &Path) -> Result<bool> {
     }
 }
 
+fn sync_stage_entry(root: &SafeRoot, session: &ReservedDirectory) -> Result<()> {
+    session.verify(root)?;
+    let held_session = session.bind_owner_private_pinned(root)?;
+    held_session
+        .sync_directory_pinned()
+        .context("failed to flush the session directory for Stage acknowledgement")?;
+    #[cfg(test)]
+    helper_native::observe_stage_publication_sync(
+        session.path(),
+        helper_native::StagePublicationSync::Session,
+    );
+    root.sync_directory_fenced()
+        .context("failed to flush the helper root for Stage acknowledgement")?;
+    session.verify(root)?;
+    #[cfg(test)]
+    helper_native::observe_stage_publication_sync(
+        session.path(),
+        helper_native::StagePublicationSync::Root,
+    );
+    Ok(())
+}
+
 fn remove_assignment_files(dir: &Path) -> Result<()> {
     let root = crate::safe_state::SafeRoot::open_existing(dir)?.require_owner_private()?;
     crate::safe_state::remove_direct_child_tree_with_max_depth(
         &root,
         "files",
         crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
-        512,
+        MAX_STAGE_FILES_DEPTH,
     )
 }
 
@@ -224,16 +250,29 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             super::super::ssh::validate_manifest_launch_spec(&stage.manifest, &stage.launch_spec)?;
             let dir = root.join(stage.key.as_str());
-            if entry_exists(&dir)? {
-                private_dir(&dir)?;
+            let owned_root = SafeRoot::open_existing(root)?.require_owner_private()?;
+            if owned_root.direct_child_exists(stage.key.as_str())? {
+                let existing =
+                    owned_root.bind_existing_direct_child_directory(stage.key.as_str())?;
                 let old: StageState = read(&dir.join("stage.json"))?;
                 if old.request != request {
                     bail!("stage key collision");
                 }
+                let native = helper_native::load(&dir, &staged_launch(&old))
+                    .context("stage replay requires its matching frozen runtime decision")?;
+                if let Some(native) = native {
+                    if !entry_exists(&dir.join("launch-intent.json"))?
+                        && !entry_exists(&dir.join("discard-stage.json"))?
+                    {
+                        native.verify_workspace(&dir)?;
+                    }
+                }
+                // A previous helper may have stopped after renaming the freeze,
+                // before syncing its directory or the helper root.
+                sync_stage_entry(&owned_root, &existing)?;
                 return Ok(Reply::Stage(old.receipt));
             }
             // Reserve atomically: never acquire ownership of a collided directory.
-            let owned_root = crate::safe_state::SafeRoot::open_existing(root)?;
             let owned = owned_root.reserve_direct_child_directory(stage.key.as_str())?;
             let staged = (|| -> Result<Reply> {
                 let files = dir.join("files");
@@ -274,30 +313,37 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         file.sync_all()?;
                     }
                 }
-                if let Some(bundle) = stage
+                let bundle = stage
                     .manifest
                     .entries()
                     .iter()
                     .find(|entry| entry.path().as_str() == super::repository::BUNDLE_PATH)
-                {
-                    if bundle.purpose() != ManifestPurpose::Schema {
-                        bail!("reserved bundle must use its repository input declaration");
-                    }
-                    if stage
-                        .manifest
-                        .entries()
-                        .iter()
-                        .any(|entry| entry.purpose() == ManifestPurpose::WorkspaceInput)
-                    {
-                        bail!("repository bundle cannot be mixed with loose workspace inputs");
-                    }
-                    let repo = git2::Repository::init(&files)?;
-                    let base = super::repository::fetch_bundle(
-                        &repo,
+                    .map(|bundle| {
+                        if bundle.purpose() != ManifestPurpose::Schema {
+                            bail!("reserved bundle must use its repository input declaration");
+                        }
+                        if stage
+                            .manifest
+                            .entries()
+                            .iter()
+                            .any(|entry| entry.purpose() == ManifestPurpose::WorkspaceInput)
+                        {
+                            bail!("repository bundle cannot be mixed with loose workspace inputs");
+                        }
                         bundle
                             .input_bytes()
-                            .context("repository bundle must be an input")?,
-                    )?;
+                            .context("repository bundle must be an input")
+                    })
+                    .transpose()?;
+                owned.verify(&owned_root)?;
+                let files_root = owned_root
+                    .open_direct_child_directory(stage.key.as_str())?
+                    .open_direct_child_directory("files")?
+                    .require_owner_private()?;
+                let (repo, git) =
+                    super::repository::initialize_stage_git(&files_root, bundle.is_none())?;
+                if let Some(bundle) = bundle {
+                    let base = super::repository::fetch_bundle(&repo, bundle)?;
                     let tree = repo.find_commit(base)?.tree()?;
                     super::repository::materialize(&repo, &tree, &files)?;
                     let mut index = repo.index()?;
@@ -305,7 +351,6 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     index.write()?;
                 } else {
                     // Only workspace inputs enter the baseline. Prompt/schema/output are separate.
-                    let repo = git2::Repository::init(&files)?;
                     let mut index = repo.index()?;
                     for entry in stage
                         .manifest
@@ -332,6 +377,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         &[],
                     )?;
                 }
+                git.verify()?;
                 create_dir(&files.join("workspace"))?;
                 let receipt = StageTransportReceipt::from_wire(
                     EXECUTOR_PROTOCOL_VERSION,
@@ -341,23 +387,29 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     SessionId::new(stage.key.as_str())?,
                     WorkspaceId::new(stage.key.as_str())?,
                 );
-                atomic(
-                    &dir.join("stage.json"),
-                    &StageState {
-                        request: request.clone(),
-                        receipt: receipt.clone(),
-                    },
-                )?;
+                let state = StageState {
+                    request: request.clone(),
+                    receipt: receipt.clone(),
+                };
+                owned.verify(&owned_root)?;
+                atomic(&dir.join("stage.json"), &state)?;
+                // Config/account refusal is still a no-launch effect owned by this reservation.
+                // Freeze before acknowledging staging so partial-stage rollback can remove it.
+                helper_native::prepare(root, &dir, &staged_launch(&state))?;
+                sync_stage_entry(&owned_root, &owned)?;
                 Ok(Reply::Stage(receipt))
             })();
             if staged.is_err() {
                 // Stage has no launch effect. Only this reserved inode is removable.
-                if let Err(cleanup) = crate::safe_state::remove_direct_child_tree(
-                    &owned_root,
-                    stage.key.as_str(),
-                    Some(owned.identity()),
-                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
-                ) {
+                if let Err(cleanup) =
+                    crate::safe_state::remove_owned_direct_child_tree_with_max_depth(
+                        &owned_root,
+                        stage.key.as_str(),
+                        owned.identity(),
+                        crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                        MAX_STAGE_FILES_DEPTH,
+                    )
+                {
                     return Err(staged
                         .err()
                         .context("stage failure")?
@@ -427,8 +479,15 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             {
                 bail!("launch does not match staged authority");
             }
+            // Only the new-stage reservation may select an operator profile. Missing or
+            // corrupt predecessor decisions require explicit reconciliation, never reselection.
+            let native = helper_native::load(&dir, &request)
+                .context("launch requires its matching frozen runtime decision")?;
             let intent = dir.join("launch-intent.json");
-            if !intent.exists() {
+            if !entry_exists(&intent)? {
+                if let Some(native) = native {
+                    native.verify_workspace(&dir)?;
+                }
                 atomic(&intent, &request)?;
                 let mut command = Command::new(std::env::current_exe()?);
                 command
@@ -500,10 +559,10 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 match status(&dir, &request.identity)? {
                     ExecutionStatus::Exited { code, .. } => break WaitOutcome::Exited { code },
                     ExecutionStatus::Signaled { signal, .. } => {
-                        break WaitOutcome::Signaled { signal }
+                        break WaitOutcome::Signaled { signal };
                     }
                     _ if start.elapsed() >= Duration::from_millis(request.max_wait.get()) => {
-                        break WaitOutcome::RunningAtDeadline
+                        break WaitOutcome::RunningAtDeadline;
                     }
                     _ => thread::sleep(Duration::from_millis(10)),
                 }
@@ -557,19 +616,45 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 return Ok(Reply::Collect(read::<CollectionReceipt>(&path)?));
             }
             let files = dir.join("files");
-            bound_candidate_tree(&files.join("workspace"))?;
+            let native = helper_native::collection_workspace(&dir, &request.identity)?;
+            bound_candidate_tree(&files.join("workspace"), native.as_ref())?;
             let repo = git2::Repository::open(&files)?;
+            let baseline = repo.head()?.peel_to_tree()?;
             let mut options = crate::git_repository::read_only_diff_options();
             options
-                .pathspec("workspace")?
                 .include_untracked(true)
                 .recurse_untracked_dirs(true)
                 .show_untracked_content(true)
                 .show_binary(true);
-            let diff = repo.diff_tree_to_workdir_with_index(
-                Some(&repo.head()?.peel_to_tree()?),
-                Some(&mut options),
-            )?;
+            let mut relative_to_workspace = false;
+            let diff = if let Some(native) = &native {
+                let tree = native.repository.head()?.peel_to_tree()?;
+                match baseline.get_name("workspace") {
+                    Some(entry) if entry.id() == tree.id() => {}
+                    None if baseline.is_empty() && tree.is_empty() => {}
+                    _ => bail!("native peer Git view differs from the outer collection baseline"),
+                }
+                if tree.is_empty() {
+                    if !repo.index()?.is_empty() {
+                        bail!("empty native baseline differs from the outer collection index");
+                    }
+                    // libgit2 won't recurse into an untracked outer directory containing
+                    // .git. Both indices describe the same empty baseline in this case.
+                    relative_to_workspace = true;
+                    options
+                        .old_prefix("a/workspace/")?
+                        .new_prefix("b/workspace/")?;
+                    native
+                        .repository
+                        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?
+                } else {
+                    options.pathspec("workspace")?;
+                    repo.diff_tree_to_workdir_with_index(Some(&baseline), Some(&mut options))?
+                }
+            } else {
+                options.pathspec("workspace")?;
+                repo.diff_tree_to_workdir_with_index(Some(&baseline), Some(&mut options))?
+            };
             let mut patch = Vec::new();
             diff.print(git2::DiffFormat::Patch, |_, _, line| {
                 append_patch_line(
@@ -586,7 +671,12 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     .path()
                     .or_else(|| delta.old_file().path())
                     .context("diff path missing")?;
-                paths.push(p.to_str().context("non-UTF8 candidate path")?.to_string());
+                let path = p.to_str().context("non-UTF8 candidate path")?;
+                paths.push(if relative_to_workspace {
+                    format!("workspace/{path}")
+                } else {
+                    path.to_string()
+                });
             }
             paths.sort();
             paths.dedup();
@@ -676,6 +766,16 @@ fn discard_unlaunched_stage(dir: &Path, receipt: DiscardStageReceipt) -> Result<
     Ok(Reply::DiscardStage(receipt))
 }
 
+fn staged_launch(state: &StageState) -> LaunchTransportRequest {
+    LaunchTransportRequest {
+        target: state.request.target.clone(),
+        submitted: submitted(state),
+        argv: state.request.stage.launch_spec.argv().clone(),
+        stdin: state.request.stage.launch_spec.stdin().clone(),
+        deadline: state.request.stage.launch_spec.deadline(),
+    }
+}
+
 fn submitted(state: &StageState) -> SubmittedLaunchIdentity {
     SubmittedLaunchIdentity::for_launch(&StagedAssignment {
         identity: state.request.stage.identity.clone(),
@@ -724,7 +824,10 @@ fn append_patch_line(patch: &mut Vec<u8>, origin: char, bytes: &[u8], maximum: u
     true
 }
 
-fn bound_candidate_tree(root: &Path) -> Result<()> {
+fn bound_candidate_tree(
+    root: &Path,
+    native: Option<&helper_native::BoundNativeWorkspace>,
+) -> Result<()> {
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0usize;
     let mut total = 0u64;
@@ -743,10 +846,19 @@ fn bound_candidate_tree(root: &Path) -> Result<()> {
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.is_dir() {
             for entry in fs::read_dir(path)? {
+                let path = entry?.path();
+                if let Some(bound) = native.and_then(|workspace| {
+                    std::iter::once(&workspace.git)
+                        .chain(&workspace.empty_controls)
+                        .find(|bound| bound.path() == path)
+                }) {
+                    bound.verify()?;
+                    continue;
+                }
                 if pending.len() + count >= max_entries {
                     bail!("candidate tree exceeds entry limit");
                 }
-                pending.push(entry?.path());
+                pending.push(path);
             }
         } else if metadata.is_file() && metadata.nlink() == 1 {
             total = total
@@ -873,6 +985,11 @@ fn runner(dir: &Path) -> Result<()> {
             identity,
         ),
     )?;
+    match helper_native::load(dir, &request) {
+        Ok(Some(native)) => return helper_native::run(&native, dir, &request),
+        Ok(None) => (),
+        Err(error) => return helper_native::refuse_before_provider(dir, &error),
+    }
     let files = dir.join("files");
     let mut args = Vec::new();
     for arg in request.argv.arguments() {
@@ -883,8 +1000,8 @@ fn runner(dir: &Path) -> Result<()> {
         });
     }
     use crate::process_runner::{
-        run_process_cancellable, EnvironmentMode, ProcessCancellation, ProcessSpec,
-        SideEffectConfinementProfile, StdinMode, StrictOfflineWorkspaceProfile,
+        run_process_cancellable, EnvironmentMode, ProcessSpec, SideEffectConfinementProfile,
+        StdinMode, StrictOfflineWorkspaceProfile,
     };
     // Operator-installed programs may live in the private root's fixed bin directory.
     // Literal executable names remain distinct from translated manifest paths.
@@ -937,22 +1054,9 @@ fn runner(dir: &Path) -> Result<()> {
         profile,
     ))
     .with_private_runtime_home(true);
-    let cancellation = ProcessCancellation::new();
-    let monitor_cancel = cancellation.clone();
-    let cancel_path = dir.join("cancel.json");
-    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let monitor_finished = finished.clone();
-    let monitor = thread::spawn(move || {
-        while !monitor_finished.load(std::sync::atomic::Ordering::SeqCst) {
-            if cancel_path.exists() {
-                monitor_cancel.cancel();
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+    let result = helper_native::cancellable(dir, |cancellation| {
+        run_process_cancellable(spec, cancellation)
     });
-    let result = run_process_cancellable(spec, &cancellation);
-    finished.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = monitor.join();
     let output = match result {
         Ok(output) => output,
         Err(error) => {
@@ -1184,7 +1288,7 @@ mod bound_tests {
                     .context("interrupted discard must return an error")?;
                 assert!(format!("{error:#}").contains("before opening quarantined tree"));
                 assert!(!entry_exists(&files)?);
-                assert_eq!(fs::read_dir(&dir)?.count(), 3, "quarantine must remain");
+                assert_eq!(fs::read_dir(&dir)?.count(), 4, "quarantine must remain");
             }
 
             let Reply::DiscardStage(receipt) = dispatch(&root, Request::DiscardStage(request))?
@@ -1196,8 +1300,8 @@ mod bound_tests {
             assert!(entry_exists(&dir.join("stage.json"))?);
             assert_eq!(
                 fs::read_dir(&dir)?.count(),
-                2,
-                "only stage records may remain"
+                3,
+                "only stage and frozen runtime records may remain"
             );
         }
         Ok(())
@@ -1265,7 +1369,20 @@ mod bound_tests {
             nested.push("d");
         }
         fs::create_dir_all(&nested)?;
-        fs::write(nested.join("leaf"), b"clean me")?;
+        let leaf = nested.join("leaf");
+        let leaf_bytes = b"clean me";
+        fs::write(&leaf, leaf_bytes)?;
+        let relative_leaf = leaf.strip_prefix(&files)?;
+        let leaf_identity = BoundedRegularReader::identity(&leaf)?;
+        let session = SafeRoot::open_existing(&dir)?.require_owner_private()?;
+        let files_identity = session
+            .open_direct_child_directory("files")?
+            .identity()
+            .clone();
+        let quarantine =
+            crate::safe_state::quarantined_direct_child_cleanup_name("files", &files_identity)?;
+        let freeze_path = dir.join("native-launch.json");
+        let frozen = BoundedRegularReader::read_tree_no_follow(&freeze_path, MAX_FRAME)?;
         {
             let _hook = crate::safe_state::set_scavenge_deadline_hook(|phase| {
                 phase == "before opening quarantined tree"
@@ -1277,7 +1394,32 @@ mod bound_tests {
         }
         assert!(!entry_exists(&files)?);
         assert!(!entry_exists(&dir.join("cleanup.json"))?);
-        assert_eq!(fs::read_dir(&dir)?.count(), 6, "quarantine must remain");
+        {
+            let payload = crate::safe_state::quarantined_payload_root(
+                &session,
+                &quarantine,
+                &files_identity,
+            )?
+            .context("interrupted cleanup must retain the original files payload")?;
+            assert_eq!(payload.identity(), &files_identity);
+            assert_eq!(
+                BoundedRegularReader::read_relative(
+                    payload.path(),
+                    relative_leaf,
+                    leaf_bytes.len() as u64
+                )?
+                .as_slice(),
+                leaf_bytes
+            );
+            assert_eq!(
+                BoundedRegularReader::identity(payload.path().join(relative_leaf))?,
+                leaf_identity
+            );
+        }
+        assert_eq!(
+            BoundedRegularReader::read_tree_no_follow(&freeze_path, MAX_FRAME)?,
+            frozen
+        );
 
         for _ in 0..2 {
             let Reply::Cleanup(receipt) = dispatch(&root, Request::Cleanup(cleanup.clone()))?
@@ -1285,14 +1427,37 @@ mod bound_tests {
                 bail!("expected terminal cleanup receipt");
             };
             assert!(receipt.workspace_removed());
-        }
-        assert!(entry_exists(&dir.join("cleanup.json"))?);
-        for entry in fs::read_dir(&dir)? {
-            assert!(
-                entry?.file_type()?.is_file(),
-                "only lifecycle records may remain"
+            assert!(!entry_exists(&files)?);
+            assert!(!session.direct_child_exists(&quarantine)?);
+            assert_eq!(
+                BoundedRegularReader::read_tree_no_follow(&freeze_path, MAX_FRAME)?,
+                frozen
             );
         }
+        assert!(entry_exists(&dir.join("cleanup.json"))?);
+        let mut records = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            assert!(
+                entry.file_type()?.is_file(),
+                "only lifecycle records may remain"
+            );
+            records.push(entry.file_name());
+        }
+        records.sort_unstable();
+        assert_eq!(
+            records,
+            [
+                "cleanup-intent.json",
+                "cleanup.json",
+                "collection.json",
+                "launch.json",
+                "native-launch.json",
+                "stage.json",
+                "terminal.json",
+            ]
+            .map(std::ffi::OsString::from)
+        );
         Ok(())
     }
 

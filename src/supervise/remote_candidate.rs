@@ -771,7 +771,7 @@ fn sync_candidate_dir(
     dir.sync_directory_pinned()
 }
 
-fn apply_candidate(
+pub(super) fn apply_candidate(
     repo: &Repository,
     base: &git2::Tree<'_>,
     patch: &[u8],

@@ -397,6 +397,8 @@ pub struct ExternalAgentCommand {
     /// model, effort, executable, cwd, invocation, or adapter-config change fails closed.
     writable_runtime_selection: Option<WritableRuntimeSelectionEvidence>,
     live_token_grant: Option<BoundLiveTokenGrant>,
+    /// Original coordinator inputs held before SSH, independent of any local grant.
+    ssh_recapture_inputs: Option<Box<SshRecaptureInputs>>,
     pub(crate) live_budget_stop: Option<LiveBudgetStopHandle>,
     /// Parent-private reservation identity and exact Claude launch snapshot. This exists even
     /// when the ledger has no hard-token ceiling and therefore issues no live token grant.
@@ -422,6 +424,9 @@ pub struct ExternalAgentCommand {
     cam_authority_socket_pin: Option<String>,
     /// Explicit initialized Codex selection, including a missing-selection refusal.
     codex_run_account_binding: Option<CodexRunAccountBinding>,
+    /// In-memory peer-operator admission; never restored from wire or reports.
+    #[cfg(target_os = "linux")]
+    peer_native_codex_binding: Option<std::sync::Arc<PeerNativeCodexBinding>>,
     /// Immutable Grok account binding admitted for this run. Launch must not recover
     /// the selected account from process-global observation state.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -683,6 +688,22 @@ enum CodexManagedReadonlyRoute {
     Continuation,
 }
 
+/// Only the peer helper seals this capability after operator and staged-launch checks.
+/// The exact command is stored without its capability, avoiding a recursive authority chain.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerNativeCodexBinding {
+    session_dir: PathBuf,
+    request: executor::LaunchTransportRequest,
+    execution: executor::ExecutionIdentity,
+    account: FrozenCodexSelectedBinding,
+    command: Box<ExternalAgentCommand>,
+    input_receipts: Vec<(PathBuf, Option<String>)>,
+    prompt_sha256: String,
+    frozen_sha256: String,
+    stage_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BoundLiveTokenGrant {
     input_receipts: Result<Vec<(PathBuf, Option<String>)>, String>,
@@ -709,10 +730,41 @@ struct BoundLiveTokenGrant {
     process_duty: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SshRecaptureInputs {
+    input_receipts: Vec<(PathBuf, Option<String>)>,
+    payloads: SshHeldInputPayloads,
+    command: WorktreeConfinementSnapshot,
+    native_delegation_disabled: bool,
+    managed_readonly_route: CodexManagedReadonlyRoute,
+    local_admission: Option<std::sync::Arc<SshLocalAdmission>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SshHeldInputPayloads(BTreeMap<PathBuf, std::sync::Arc<[u8]>>);
+
+impl std::fmt::Debug for SshHeldInputPayloads {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshHeldInputPayloads")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
 fn live_budget_input_receipts(
     command: &ExternalAgentCommand,
 ) -> Result<Vec<(PathBuf, Option<String>)>, String> {
-    let paths = std::iter::once(command.prompt.clone())
+    live_budget_input_paths(command)
+        .map(|path| {
+            let digest = capture_live_budget_input(&path)?.map(|(digest, _)| digest);
+            Ok((path, digest))
+        })
+        .collect()
+}
+
+fn live_budget_input_paths(command: &ExternalAgentCommand) -> impl Iterator<Item = PathBuf> + '_ {
+    std::iter::once(command.prompt.clone())
         .chain(command.output_schema.iter().cloned())
         .chain(command.read_only_input_files.iter().cloned())
         .chain(
@@ -720,50 +772,46 @@ fn live_budget_input_receipts(
                 .researcher_source_inputs
                 .iter()
                 .map(|input| command.cwd.join(&input.path)),
-        );
-    paths
-        .map(|path| {
-            let before = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                // Synthetic commands and a command under construction may refer
-                // to an absent file. Native launch still requires its own preflight.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok((path, None))
-                }
-                Err(error) => return Err(error.to_string()),
-            };
-            if !before.is_file() || before.file_type().is_symlink() {
-                return Err("live budget input is not a regular non-symlink file".into());
-            }
-            let bytes = read_bounded_regular_file_nofollow(&path, MAX_PROMPT_BYTES)
-                .map_err(|error| error.to_string())?;
-            let after = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-            #[cfg(unix)]
-            let identity = {
-                use std::os::unix::fs::MetadataExt;
-                if before.dev() != after.dev() || before.ino() != after.ino() {
-                    return Err("live budget input identity changed".into());
-                }
-                format!(
-                    "{}:{}:{}:{}",
-                    before.dev(),
-                    before.ino(),
-                    before.mode(),
-                    before.uid()
-                )
-            };
-            #[cfg(not(unix))]
-            let identity = format!("{:?}", before.created());
-            if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
-                return Err("live budget input changed while binding".into());
-            }
-            let digest = sha256_hex(
-                &serde_json::to_vec(&(identity, sha256_hex(&bytes)))
-                    .map_err(|error| error.to_string())?,
-            );
-            Ok((path, Some(digest)))
-        })
-        .collect()
+        )
+}
+
+fn capture_live_budget_input(path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // Synthetic commands and a command under construction may refer
+        // to an absent file. Native launch still requires its own preflight.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !before.is_file() || before.file_type().is_symlink() {
+        return Err("live budget input is not a regular non-symlink file".into());
+    }
+    let bytes = read_bounded_regular_file_nofollow(path, MAX_PROMPT_BYTES)
+        .map_err(|error| error.to_string())?;
+    let after = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err("live budget input identity changed".into());
+        }
+        format!(
+            "{}:{}:{}:{}",
+            before.dev(),
+            before.ino(),
+            before.mode(),
+            before.uid()
+        )
+    };
+    #[cfg(not(unix))]
+    let identity = format!("{:?}", before.created());
+    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return Err("live budget input changed while binding".into());
+    }
+    let digest = sha256_hex(
+        &serde_json::to_vec(&(identity, sha256_hex(&bytes))).map_err(|error| error.to_string())?,
+    );
+    Ok(Some((digest, bytes)))
 }
 
 #[cfg(target_os = "linux")]
@@ -1880,6 +1928,216 @@ struct BoundClaudeReservationBinding {
 }
 
 impl ExternalAgentCommand {
+    pub(crate) fn freeze_ssh_recapture_inputs(&mut self) -> Result<(), String> {
+        if self.live_token_grant.is_some() {
+            return Err("SSH original inputs cannot be frozen from a local live grant".into());
+        }
+        if self.ssh_recapture_inputs.is_some() {
+            return self.verify_ssh_recapture_inputs();
+        }
+        // Match the exact read-only file and Researcher source limits already
+        // enforced by native confinement. Each capture is bounded to 1 MiB.
+        if self.read_only_input_files.len() > 16 {
+            return Err("SSH original read-only input count exceeds its bound".into());
+        }
+        researcher_inputs::validate_declarations(&self.researcher_source_inputs)
+            .map_err(|error| error.to_string())?;
+        let mut captured = BTreeMap::<_, (String, std::sync::Arc<[u8]>)>::new();
+        let mut input_receipts = Vec::new();
+        for path in live_budget_input_paths(self) {
+            let (digest, _) = match captured.entry(path.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let (digest, bytes) = capture_live_budget_input(&path)?
+                        .ok_or("SSH original local input is missing before dispatch")?;
+                    entry.insert((digest, bytes.into()))
+                }
+            };
+            input_receipts.push((path, Some(digest.clone())));
+        }
+        for input in &self.researcher_source_inputs {
+            let (_, bytes) = captured
+                .get(&self.cwd.join(&input.path))
+                .ok_or("SSH original Researcher source input is missing")?;
+            if bytes.is_empty() || sha256_hex(bytes) != input.sha256 {
+                return Err("SSH original Researcher source differs from its declaration".into());
+            }
+        }
+        self.ssh_recapture_inputs = Some(Box::new(SshRecaptureInputs {
+            input_receipts,
+            payloads: SshHeldInputPayloads(
+                captured
+                    .into_iter()
+                    .map(|(path, (_, bytes))| (path, bytes))
+                    .collect(),
+            ),
+            command: WorktreeConfinementSnapshot::from_command(self, true),
+            native_delegation_disabled: self.codex_native_delegation_disabled,
+            managed_readonly_route: self.codex_managed_readonly_route,
+            local_admission: None,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn ssh_held_input_bytes(&self, path: &Path) -> Result<Option<&[u8]>, String> {
+        if self.ssh_recapture_inputs.is_none() {
+            return Ok(None);
+        }
+        let original = self.ssh_recapture_command_binding()?;
+        original
+            .payloads
+            .0
+            .get(path)
+            .map(|bytes| Some(bytes.as_ref()))
+            .ok_or_else(|| "SSH requested an input outside its original payload seal".into())
+    }
+
+    fn capture_native_input(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match self
+            .ssh_held_input_bytes(path)
+            .map_err(std::io::Error::other)?
+        {
+            Some(bytes) => Ok(bytes.to_vec()),
+            None => read_bounded_regular_file_nofollow(path, MAX_PROMPT_BYTES),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ssh_native_read_only_snapshots(
+        &self,
+    ) -> std::io::Result<Vec<crate::process_runner::ReadOnlyInputSnapshot>> {
+        if self.ssh_recapture_inputs.is_none() {
+            return Ok(Vec::new());
+        }
+        // The prompt uses its captured bytes over stdin or app-server RPC.
+        // Files read by the child are mounted at their original coordinates.
+        self.output_schema
+            .iter()
+            .chain(&self.read_only_input_files)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|path| crate::process_runner::ReadOnlyInputSnapshot::from_ssh_held(self, path))
+            .collect()
+    }
+
+    pub(crate) fn freeze_ssh_local_admission(&mut self) -> Result<(), String> {
+        self.freeze_ssh_recapture_inputs()?;
+        let original = self
+            .ssh_recapture_inputs
+            .as_ref()
+            .ok_or("SSH local admission lacks frozen inputs")?;
+        if original.local_admission.is_some() {
+            return Ok(());
+        }
+        let worktree =
+            SshAdmittedWorktree::bind(&self.cwd).map_err(|error| format!("{error:#}"))?;
+        let confinement = self.worktree_writable_confinement.clone();
+        // Only stable admission facts enter the digest. The process grant and
+        // messaging bearer remain private and are checked by the native runner.
+        let mut command = original.command.clone();
+        command.assignment_process_launch_grant = None;
+        command.assignment_messaging_launch = None;
+        let placement = confinement.as_ref().map(|proof| match &proof.authority {
+            WorktreeWritableConfinementAuthority::Direct(admission) => serde_json::json!({
+                "version": admission.version, "assignment": admission.assignment_id,
+                "attempt": admission.attempt, "target": admission.target,
+                "worktree": admission.worktree, "claim_paths": admission.claims.paths,
+                "claim_state": admission.claims.state, "sandbox": admission.native_sandbox,
+            }),
+            WorktreeWritableConfinementAuthority::Nested(admission) => serde_json::json!({
+                "worker": admission.worker_id, "owner": admission.resource_owner_id,
+                "run": admission.run_id, "attempt": admission.attempt,
+                "permit_attempt": admission.serial_permit_attempt,
+                "worktree": admission.worktree_id, "path": admission.worktree_path,
+                "branch": admission.lease_worktree_branch, "claim_owner": admission.claim_owner_id,
+                "claim_paths": admission.claim_paths, "worker_paths": admission.worker_paths,
+                "sandbox": admission.native_sandbox,
+            }),
+        });
+        let digest = sha256_hex(
+            &serde_json::to_vec(&serde_json::json!({
+                "version": "ssh-local-admission-v1",
+                "command": format!("{command:?}"),
+                "placement": placement,
+                "input_receipts": original.input_receipts,
+                "native_delegation_disabled": original.native_delegation_disabled,
+                "managed_readonly_route": format!("{:?}", original.managed_readonly_route),
+                "worktree": worktree.digest_evidence(),
+            }))
+            .map_err(|error| error.to_string())?,
+        );
+        self.verify_ssh_recapture_inputs()?;
+        worktree.verify().map_err(|error| format!("{error:#}"))?;
+        let admission = std::sync::Arc::new(SshLocalAdmission {
+            worktree,
+            confinement,
+            digest,
+        });
+        self.ssh_recapture_inputs
+            .as_mut()
+            .ok_or("SSH local admission lacks frozen inputs")?
+            .local_admission = Some(admission);
+        Ok(())
+    }
+
+    pub(crate) fn admitted_ssh_worktree_root(&self) -> Result<crate::safe_state::SafeRoot, String> {
+        let original = self.ssh_recapture_command_binding()?;
+        let admission = original
+            .local_admission
+            .as_deref()
+            .ok_or("SSH local recapture lacks original admitted worktree custody")?;
+        self.verify_ssh_worktree_binding(admission)?;
+        Ok(admission.worktree.root.clone())
+    }
+
+    pub(crate) fn ssh_local_admission_digest(&self) -> Result<&str, String> {
+        self.verify_ssh_recapture_inputs()?;
+        self.ssh_recapture_inputs
+            .as_ref()
+            .and_then(|original| original.local_admission.as_deref())
+            .map(|proof| proof.digest.as_str())
+            .ok_or_else(|| "SSH local recapture lacks original admitted worktree custody".into())
+    }
+
+    fn ssh_recapture_command_binding(&self) -> Result<&SshRecaptureInputs, String> {
+        let original = self
+            .ssh_recapture_inputs
+            .as_ref()
+            .ok_or("SSH local recapture lacks original pre-dispatch input receipts")?;
+        if !original.command.matches_command(self, true)
+            || original.native_delegation_disabled != self.codex_native_delegation_disabled
+            || original.managed_readonly_route != self.codex_managed_readonly_route
+        {
+            return Err("SSH original local command inputs changed after dispatch".into());
+        }
+        Ok(original)
+    }
+
+    fn verify_ssh_worktree_binding(&self, proof: &SshLocalAdmission) -> Result<(), String> {
+        if self.worktree_writable_confinement != proof.confinement {
+            return Err("SSH original local worktree confinement changed after dispatch".into());
+        }
+        proof.verify_worktree()
+    }
+
+    pub(crate) fn verify_ssh_recapture_inputs(&self) -> Result<(), String> {
+        let original = self.ssh_recapture_command_binding()?;
+        if original.input_receipts != live_budget_input_receipts(self)? {
+            return Err("SSH original local command inputs changed after dispatch".into());
+        }
+        if let Some(bound) = &self.live_token_grant {
+            // Compare the actual newly captured grant, not just a fresh read.
+            // A changed input restored after resealing must still be refused.
+            if bound.input_receipts.as_ref().map_err(Clone::clone)? != &original.input_receipts {
+                return Err("SSH local live grant resealed different original inputs".into());
+            }
+        }
+        if let Some(proof) = &original.local_admission {
+            self.verify_ssh_worktree_binding(proof)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn live_cost_cancellation_scope(
         &self,
         cancellation: &ProcessCancellation,
@@ -2085,6 +2343,9 @@ impl ExternalAgentCommand {
     pub(crate) fn bound_live_token_grant(
         &self,
     ) -> Result<Option<&crate::supervise_budget::LiveTokenGrant>, String> {
+        if self.ssh_recapture_inputs.is_some() {
+            self.verify_ssh_recapture_inputs()?;
+        }
         let Some(bound) = &self.live_token_grant else {
             return Ok(None);
         };
@@ -4107,6 +4368,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            ssh_recapture_inputs: None,
             live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
@@ -4118,6 +4380,8 @@ impl ExternalAgentCommand {
             assignment_messaging_launch: None,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
+            #[cfg(target_os = "linux")]
+            peer_native_codex_binding: None,
             grok_run_account_binding: None,
             codex_native_delegation_disabled: false,
             codex_development_network_enabled: false,
@@ -4179,6 +4443,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            ssh_recapture_inputs: None,
             live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
@@ -4190,6 +4455,8 @@ impl ExternalAgentCommand {
             assignment_messaging_launch: None,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
+            #[cfg(target_os = "linux")]
+            peer_native_codex_binding: None,
             grok_run_account_binding: None,
             codex_native_delegation_disabled: false,
             codex_development_network_enabled: false,
@@ -4249,6 +4516,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            ssh_recapture_inputs: None,
             live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
@@ -4260,6 +4528,8 @@ impl ExternalAgentCommand {
             assignment_messaging_launch: None,
             cam_authority_socket_pin: None,
             codex_run_account_binding: None,
+            #[cfg(target_os = "linux")]
+            peer_native_codex_binding: None,
             grok_run_account_binding: None,
             codex_native_delegation_disabled: false,
             codex_development_network_enabled: false,
@@ -5100,6 +5370,29 @@ impl ExternalAgentCommand {
         }
     }
 
+    /// Preserve ordinary local observation guards unless a held peer-operator capability
+    /// authenticates this exact native command and its staged launch.
+    fn codex_account_observation_for_launch(&self) -> Result<Option<CodexRunAccountBinding>> {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.peer_native_codex_binding {
+            binding.validate(self)?;
+            return Ok(Some(CodexRunAccountBinding::Selected(
+                binding.account.clone(),
+            )));
+        }
+        Ok(self.agent_lifecycle.as_ref().and_then(|identity| {
+            crate::account_authority::codex_run_account_binding(&identity.run_id)
+        }))
+    }
+
+    fn validate_peer_native_codex_binding(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(binding) = &self.peer_native_codex_binding {
+            binding.validate(self)?;
+        }
+        Ok(())
+    }
+
     pub fn with_model_provider(mut self, model_provider: Option<String>) -> Self {
         self.model_provider = model_provider;
         self
@@ -5605,7 +5898,7 @@ impl ExternalAgentCommand {
     }
 
     fn read_manifested_launch_prompt(&self) -> Result<Vec<u8>> {
-        read_bounded_regular_file_nofollow(&self.prompt, MAX_PROMPT_BYTES).with_context(|| {
+        self.capture_native_input(&self.prompt).with_context(|| {
             format!(
                 "failed to read manifested launch prompt for assignment messaging verification: {}",
                 self.prompt.display()
@@ -5841,6 +6134,30 @@ impl ExternalAgentRun {
         evidence: codex_app_server::CommandExecutionEvidence,
     ) {
         self.stdout.run_metadata.codex_command_execution_evidence = Some(evidence);
+    }
+
+    pub(crate) fn retain_ssh_candidate_remote_usage_unknown(&mut self) {
+        self.stdout.run_metadata.ssh_candidate_remote_usage_unknown = true;
+    }
+
+    pub(crate) fn ssh_candidate_remote_usage_unknown(&self) -> bool {
+        self.stdout.run_metadata.ssh_candidate_remote_usage_unknown
+    }
+
+    pub(crate) fn retain_ssh_local_recapture(
+        &mut self,
+        command: ExternalAgentCommand,
+        reservation_id: u64,
+    ) {
+        self.stdout.run_metadata.ssh_local_recapture = Some(Box::new((command, reservation_id)));
+    }
+
+    pub(crate) fn ssh_local_recapture(&self) -> Option<(&ExternalAgentCommand, u64)> {
+        self.stdout
+            .run_metadata
+            .ssh_local_recapture
+            .as_deref()
+            .map(|(command, id)| (command, *id))
     }
 
     pub(crate) fn live_budget_invocation(
@@ -7046,6 +7363,11 @@ impl<'de> Deserialize<'de> for ExternalAgentRun {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct ExternalAgentRunMetadata {
+    /// Local recapture cannot settle the preceding SSH invocation's unknown spend.
+    /// Restrictive accounting provenance only; never serialized or acceptance authority.
+    ssh_candidate_remote_usage_unknown: bool,
+    /// Supervisor-admitted command and reservation, never restored from wire.
+    ssh_local_recapture: Option<Box<(ExternalAgentCommand, u64)>>,
     /// Live snapshot custody; public launch descriptions never restore this evidence.
     deepseek_launch_patch: Option<deepseek_capture::LaunchPatch>,
     /// Parent-held Vibe launch evidence; never serialized or restored from reports.
@@ -8387,6 +8709,11 @@ fn with_provider_launch_admission<T>(
         .agent_lifecycle
         .as_ref()
         .map(|identity| identity.run_id.as_str())
+        .or_else(|| {
+            spec.peer_native_codex_binding
+                .as_ref()
+                .map(|binding| binding.request.submitted.assignment().run_id().as_str())
+        })
         .unwrap_or(&operation_id);
     construct(crate::account_authority::selected_launch::LaunchAdmission {
         run_id,
@@ -8797,6 +9124,15 @@ fn run_external_agent_runtime_inner(
     mut review_runtime: Option<ExternalPreActionReviewRuntime<'_>>,
 ) -> ExternalAgentRun {
     let started = Instant::now();
+    if let Err(error) = spec.validate_peer_native_codex_binding() {
+        return failed_external_run(
+            spec,
+            started,
+            command_display(&spec.program, &[]),
+            false,
+            format!("peer native Codex admission changed: {error:#}"),
+        );
+    }
     let reservation_check = if spec.uses_live_claude_managed_worker_budget() {
         spec.verified_claude_managed_reservation()
     } else {
@@ -9271,6 +9607,13 @@ fn run_external_agent_runtime_inner(
     };
     let mut target_controls = protected_controls.clone();
     target_controls.writable_artifact_root = Some(staged_artifact_root);
+    #[cfg(target_os = "linux")]
+    {
+        target_controls.ssh_local_admission = spec
+            .ssh_recapture_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.local_admission.clone());
+    }
     // Both Codex paths use a parent-owned home for late auth staging.
     // The app-server driver also starts an ephemeral thread for consult.
     let stage_codex_home = spec.invocation == ExternalAgentInvocation::CodexSupervisor
@@ -9582,7 +9925,7 @@ fn run_external_agent_runtime_inner(
         }
     };
 
-    let prompt = match read_bounded_regular_file_nofollow(&spec.prompt, MAX_PROMPT_BYTES) {
+    let prompt = match spec.capture_native_input(&spec.prompt) {
         Ok(prompt) => prompt,
         Err(error) => {
             report.duration_ms = duration_millis(started.elapsed());
@@ -9596,6 +9939,18 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     };
+    #[cfg(target_os = "linux")]
+    if spec
+        .peer_native_codex_binding
+        .as_ref()
+        .is_some_and(|binding| sha256_hex(&prompt) != binding.prompt_sha256)
+    {
+        record_external_error(
+            &mut report,
+            "peer native prompt differs from its sealed input".into(),
+        );
+        return report;
+    }
     if runtime == ExternalExecutionRuntime::Verified
         && spec.codex_run_account_binding.is_some()
         && program_trust != ExternalProgramTrust::TrustedSystemCodex
@@ -11139,6 +11494,18 @@ fn run_external_agent_runtime_inner(
     }
     process_spec.read_only_input_snapshots =
         report.stdout.run_metadata.read_only_input_snapshots.clone();
+    #[cfg(target_os = "linux")]
+    match spec.ssh_native_read_only_snapshots() {
+        Ok(snapshots) => process_spec.read_only_input_snapshots.extend(snapshots),
+        Err(error) => {
+            report.duration_ms = duration_millis(started.elapsed());
+            record_external_error(
+                &mut report,
+                format!("SSH original read-only payload could not be bound: {error}"),
+            );
+            return report;
+        }
+    }
     if let Some(patch) = &report.stdout.run_metadata.deepseek_launch_patch {
         process_spec
             .read_only_input_snapshots
@@ -11212,6 +11579,15 @@ fn run_external_agent_runtime_inner(
     if let Err(error) = spec.verified_live_token_grant() {
         report.duration_ms = duration_millis(started.elapsed());
         record_external_error(&mut report, error);
+        return report;
+    }
+
+    if let Err(error) = spec.validate_peer_native_codex_binding() {
+        report.duration_ms = duration_millis(started.elapsed());
+        record_external_error(
+            &mut report,
+            format!("peer native Codex admission changed before release: {error:#}"),
+        );
         return report;
     }
 
@@ -12815,6 +13191,46 @@ struct DuplexProcessAttempt {
     gate_denials: Vec<GateDenial>,
 }
 
+/// Recheck the original SSH worktree after app-server setup, at the actual
+/// turn request that carries the prompt to the provider.
+struct SshRecaptureTurnTransport<'a> {
+    inner: &'a mut dyn codex_app_server::JsonLineTransport,
+    admission: Option<&'a SshLocalAdmission>,
+}
+
+impl codex_app_server::JsonLineTransport for SshRecaptureTurnTransport<'_> {
+    fn receive(
+        &mut self,
+        wait: Duration,
+        max_line_bytes: usize,
+        destination: &mut Vec<u8>,
+    ) -> Result<codex_app_server::TransportRead, String> {
+        self.inner.receive(wait, max_line_bytes, destination)
+    }
+
+    fn send(&mut self, line: &[u8]) -> Result<(), String> {
+        if let Some(admission) = self.admission {
+            #[derive(serde::Deserialize)]
+            struct Request {
+                method: Option<String>,
+            }
+
+            let request: Request = serde_json::from_slice(line).map_err(|_| {
+                "SSH recapture could not identify the app-server request".to_string()
+            })?;
+            if request.method.as_deref() == Some("turn/start") {
+                admission.verify_worktree()?;
+            }
+        }
+        self.inner.send(line)
+    }
+
+    #[cfg(test)]
+    fn expected_permission_profile<'a>(&self, requested: &'a str) -> &'a str {
+        self.inner.expected_permission_profile(requested)
+    }
+}
+
 fn run_observed_app_server_turn<T: codex_app_server::JsonLineTransport>(
     transport: &mut T,
     turn: &codex_app_server::AppServerTurn,
@@ -12826,9 +13242,16 @@ fn run_observed_app_server_turn<T: codex_app_server::JsonLineTransport>(
     let grant = spec
         .verified_live_token_grant()
         .inspect_err(|_| cancellation.cancel())?;
+    let mut transport = SshRecaptureTurnTransport {
+        inner: transport,
+        admission: spec
+            .ssh_recapture_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.local_admission.as_deref()),
+    };
     let mut partial = None;
     let result = codex_app_server::run_app_server_turn_with_worker_requests_observed(
-        transport,
+        &mut transport,
         turn,
         codex_app_server::AppServerLimits {
             turn_timeout: spec.timeout,
@@ -12971,10 +13394,28 @@ fn verify_managed_codex_release(
             "selected Codex auth source or CAM identity changed before release".to_string()
         })?;
     }
+    if let Some(admission) = &controls.ssh_local_admission {
+        admission.verify_worktree()?;
+    }
+    if let Some(binding) = &controls.peer_native_codex_binding {
+        // The runner redirects the target's output to private staging. Recheck
+        // the sealed original command and its live stage, input and Git proof.
+        binding.validate(&binding.command).map_err(|error| {
+            format!("peer native Codex admission changed at the start gate: {error:#}")
+        })?;
+    }
     Ok(())
 }
 
-// These adapters add selected-auth revalidation to the paused start gate.
+#[cfg(target_os = "linux")]
+fn codex_release_validator<'a>(
+    auth: Option<&'a ValidatedCodexAuth>,
+    controls: &'a ProtectedWorktreeControls,
+) -> impl FnMut() -> Result<(), String> + 'a {
+    move || verify_managed_codex_release(auth, controls)
+}
+
+// These adapters revalidate launch authority at the paused start gate.
 // Unmanaged commands retain the existing runner, stdin and protocol behavior.
 fn run_codex_batch_process(
     spec: ProcessSpec,
@@ -12983,7 +13424,11 @@ fn run_codex_batch_process(
     controls: &ProtectedWorktreeControls,
 ) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
     #[cfg(target_os = "linux")]
-    if auth.is_some() || controls.managed_git_view.is_some() {
+    if auth.is_some()
+        || controls.managed_git_view.is_some()
+        || controls.ssh_local_admission.is_some()
+        || controls.peer_native_codex_binding.is_some()
+    {
         return run_managed_batch_process(
             spec,
             cancellation,
@@ -12991,7 +13436,7 @@ fn run_codex_batch_process(
                 .map(|authority| authority.launch.custody())
                 .as_deref_mut(),
             controls,
-            || verify_managed_codex_release(auth, controls),
+            codex_release_validator(auth, controls),
         );
     }
     #[cfg(not(target_os = "linux"))]
@@ -13059,7 +13504,11 @@ where
         .as_ref()
         .map(ManagedChildGitView::begin_use);
     #[cfg(target_os = "linux")]
-    if auth.is_some() || controls.managed_git_view.is_some() {
+    if auth.is_some()
+        || controls.managed_git_view.is_some()
+        || controls.ssh_local_admission.is_some()
+        || controls.peer_native_codex_binding.is_some()
+    {
         let result = executor::launch_lifecycle::execute(
             auth.and_then(|auth| auth.managed_authority.as_ref())
                 .map(|authority| authority.launch.custody())
@@ -13071,7 +13520,7 @@ where
                     cancellation,
                     ProcessStartGateCallbacks {
                         prepare: None,
-                        validate: Some(&mut || verify_managed_codex_release(auth, controls)),
+                        validate: Some(&mut codex_release_validator(auth, controls)),
                     },
                     handler,
                 )
@@ -13294,19 +13743,144 @@ fn run_managed_worker_app_server_process_with_auth(
     })
 }
 
+#[cfg(test)]
+#[test]
+fn ssh_native_prompt_and_app_server_schema_use_held_payloads_during_path_aba() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let prompt = root.path().join("prompt");
+    let schema = root.path().join("schema");
+    let original_prompt = b"original provider instructions";
+    let original_schema = br#"{"type":"object","title":"original"}"#;
+    fs::write(&prompt, original_prompt)?;
+    fs::write(&schema, original_schema)?;
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        root.path(),
+        &prompt,
+        root.path().join("log"),
+        root.path().join("result"),
+        Duration::from_secs(1),
+    );
+    command.output_schema = Some(schema.clone());
+    command
+        .freeze_ssh_recapture_inputs()
+        .map_err(anyhow::Error::msg)?;
+    fs::write(&prompt, b"transient wrong prompt")?;
+    fs::write(
+        &schema,
+        br#"{"type":"object","title":"transient wrong schema"}"#,
+    )?;
+    let captured_prompt = command.capture_native_input(&command.prompt)?;
+    let captured_schema = load_codex_app_server_output_schema(&command)?;
+    fs::write(&prompt, original_prompt)?;
+    fs::write(&schema, original_schema)?;
+    command
+        .verify_ssh_recapture_inputs()
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(captured_prompt, original_prompt);
+    assert_eq!(
+        captured_schema,
+        Some(serde_json::from_slice(original_schema)?)
+    );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn ssh_same_tree_head_drift_refuses_child_release_and_app_server_turn() -> Result<()> {
+    #[derive(Default)]
+    struct RecordingTransport(Vec<Vec<u8>>);
+
+    impl codex_app_server::JsonLineTransport for RecordingTransport {
+        fn receive(
+            &mut self,
+            _: Duration,
+            _: usize,
+            _: &mut Vec<u8>,
+        ) -> Result<codex_app_server::TransportRead, String> {
+            Ok(codex_app_server::TransportRead::Eof)
+        }
+
+        fn send(&mut self, line: &[u8]) -> Result<(), String> {
+            self.0.push(line.to_vec());
+            Ok(())
+        }
+    }
+
+    use codex_app_server::JsonLineTransport;
+
+    let root = tempfile::tempdir()?;
+    let repo = git2::Repository::init(root.path())?;
+    let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+    let signature = git2::Signature::now("Test", "test@example.invalid")?;
+    let original = repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])?;
+    let original = repo.find_commit(original)?;
+    let prompt = root.path().join("prompt");
+    fs::write(&prompt, "original provider instructions")?;
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        root.path(),
+        &prompt,
+        root.path().join("log"),
+        root.path().join("result"),
+        Duration::from_secs(1),
+    );
+    command
+        .freeze_ssh_local_admission()
+        .map_err(anyhow::Error::msg)?;
+    let controls = ProtectedWorktreeControls {
+        ssh_local_admission: command
+            .ssh_recapture_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.local_admission.clone()),
+        ..Default::default()
+    };
+    let admission = controls
+        .ssh_local_admission
+        .as_deref()
+        .context("frozen SSH worktree proof")?;
+    verify_managed_codex_release(None, &controls).map_err(anyhow::Error::msg)?;
+
+    let mut recording = RecordingTransport::default();
+    let mut transport = SshRecaptureTurnTransport {
+        inner: &mut recording,
+        admission: Some(admission),
+    };
+    let thread = br#"{"method":"thread/start"}"#;
+    let turn = br#"{"method":"turn/start"}"#;
+    transport.send(turn).map_err(anyhow::Error::msg)?;
+    transport.send(thread).map_err(anyhow::Error::msg)?;
+    let advanced = repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "same tree, different commit",
+        &tree,
+        &[&original],
+    )?;
+    let cause = "SSH HEAD commit differs from the original admitted worktree";
+    assert!(verify_managed_codex_release(None, &controls)
+        .unwrap_err()
+        .contains(cause));
+    assert!(transport.send(turn).unwrap_err().contains(cause));
+    assert_eq!(recording.0, [turn.to_vec(), thread.to_vec()]);
+    assert_eq!(repo.head()?.target(), Some(advanced));
+    Ok(())
+}
+
 fn load_codex_app_server_output_schema(
     spec: &ExternalAgentCommand,
 ) -> Result<Option<serde_json::Value>, ProcessRunError> {
     let Some(path) = spec.output_schema.as_ref() else {
         return Ok(None);
     };
-    let bytes = read_bounded_regular_file_nofollow(path, 1024 * 1024).map_err(|source| {
-        ProcessRunError::IoSetup {
+    let bytes = spec
+        .capture_native_input(path)
+        .map_err(|source| ProcessRunError::IoSetup {
             label: "Codex app-server output schema".to_string(),
             command: spec.program.display().to_string(),
             source,
-        }
-    })?;
+        })?;
     let schema = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|error| {
         ProcessRunError::IoSetup {
             label: "Codex app-server output schema".to_string(),

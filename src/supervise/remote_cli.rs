@@ -1,6 +1,6 @@
-//! Candidate-only operator route. Native runtime authority is never reconstructed
-//! from a remote output file. Bounded candidates are imported in isolation;
-//! publication still requires independent trusted native recapture.
+//! Explicit SSH candidates with coordinator-owned native verification. Remote
+//! output never supplies native authority; the normal local runner recaptures
+//! an imported candidate before the supervisor's validation and review gates.
 use super::*;
 use crate::{
     external_agent::executor::{
@@ -145,6 +145,8 @@ pub fn operator_ssh_hosts_from_peer_registry(
 
 #[path = "remote_candidate.rs"]
 mod candidate;
+#[path = "remote_recapture.rs"]
+pub(super) mod recapture;
 
 pub(super) struct CandidateCoordinator;
 const MAX_INPUT: u64 = 1024 * 1024;
@@ -157,12 +159,15 @@ enum CandidateStage {
     Predecessor,
 }
 
-fn candidate_input(path: &Path, logical: &str, purpose: ManifestPurpose) -> Result<ManifestEntry> {
-    Ok(ManifestEntry::input_file(
-        LogicalPath::new(logical)?,
-        purpose,
-        BoundedRegularReader::read_tree_no_follow(path, MAX_INPUT)?,
-    )?)
+fn candidate_input_bytes(command: &ExternalAgentCommand, path: &Path) -> Result<Vec<u8>> {
+    match command
+        .ssh_held_input_bytes(path)
+        .map_err(anyhow::Error::msg)?
+    {
+        Some(bytes) if bytes.len() as u64 <= MAX_INPUT => Ok(bytes.to_vec()),
+        Some(_) => bail!("SSH original payload exceeds the staging limit"),
+        None => BoundedRegularReader::read_tree_no_follow(path, MAX_INPUT),
+    }
 }
 
 fn candidate_report_schemas(
@@ -195,10 +200,10 @@ fn candidate_report_schemas(
         } else {
             ManifestPurpose::Schema
         };
-        entries.push(candidate_input(
-            path,
-            &format!("input/schemas/{name}"),
+        entries.push(ManifestEntry::input_file(
+            LogicalPath::new(format!("input/schemas/{name}"))?,
             purpose,
+            candidate_input_bytes(command, path)?,
         )?);
     }
     Ok(entries)
@@ -554,7 +559,58 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
     }
 
     fn recapture(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<ExternalAgentRun> {
-        bail!("remote candidate bytes cannot create native runtime evidence")
+        bail!("remote candidate bytes cannot create native runtime evidence; recapture requires a cancellable assignment context")
+    }
+
+    fn recapture_starts_native_invocation(&self) -> bool {
+        true
+    }
+
+    fn validate_recapture(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+    ) -> Result<()> {
+        recapture::validate(command, result)
+    }
+
+    fn validate_recapture_from_inputs(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        recapture::validate_from_inputs(command, result, manifest)
+    }
+
+    fn recapture_cancellable(
+        &self,
+        _command: &ExternalAgentCommand,
+        _result: &CollectedResult,
+        _manifest: &InputManifest,
+        _cancellation: &ProcessCancellation,
+        _remaining: Duration,
+    ) -> Result<ExternalAgentRun> {
+        bail!("SSH native recapture requires a pinned custody root outside its writable worktree")
+    }
+
+    fn recapture_cancellable_in_repo_pinned(
+        &self,
+        custody_root: &SafeRoot,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+        cancellation: &ProcessCancellation,
+        remaining: Duration,
+    ) -> Result<ExternalAgentRun> {
+        recapture::run(
+            custody_root,
+            command,
+            result,
+            manifest,
+            cancellation,
+            remaining,
+        )
     }
 }
 
@@ -581,7 +637,7 @@ impl CandidateCoordinator {
         } else {
             Vec::new()
         };
-        let mut prompt = BoundedRegularReader::read_tree_no_follow(&command.prompt, MAX_INPUT)?;
+        let mut prompt = candidate_input_bytes(command, &command.prompt)?;
         if stage == CandidateStage::Committed {
             prompt = translate_candidate_prompt(command, prompt, &journals)?;
         } else if !command.worker_journal_artifacts.is_empty()
@@ -621,10 +677,10 @@ impl CandidateCoordinator {
             if stage == CandidateStage::Committed {
                 validate_candidate_input_path(schema)?;
             }
-            entries.push(candidate_input(
-                schema,
-                "input/schema",
+            entries.push(ManifestEntry::input_file(
+                LogicalPath::new("input/schema")?,
                 ManifestPurpose::Schema,
+                candidate_input_bytes(command, schema)?,
             )?);
             args.extend([
                 TypedArg::Literal(BoundedLiteral::new("--output-schema")?),
