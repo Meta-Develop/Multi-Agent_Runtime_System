@@ -45,11 +45,16 @@ pub struct TreeRoutingPolicy {
     pub min_independent_groups: usize,
     pub max_workers: usize,
     pub max_depth: usize,
-    /// Optional operator bound on authored Workers per Execution coordinator
-    /// (#830). When set, goal/spec coordinated lowering applies the
-    /// coordination-depth decision; when absent, lowering is unchanged.
+    /// Optional bound on authored Workers per Execution coordinator. Defaults
+    /// to the total Worker limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_workers_per_coordinator: Option<usize>,
+}
+
+impl TreeRoutingPolicy {
+    pub(crate) fn authored_workers_per_coordinator(&self) -> usize {
+        self.max_workers_per_coordinator.unwrap_or(self.max_workers)
+    }
 }
 
 /// Adapter protocol, not model quality or an assertion of vendor-native tools.
