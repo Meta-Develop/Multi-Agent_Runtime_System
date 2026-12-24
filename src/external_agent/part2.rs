@@ -2500,6 +2500,8 @@ struct ProtectedWorktreeControls {
     external_read_only_git: Option<ExternalReadOnlyGit>,
     #[cfg(target_os = "linux")]
     managed_git_view: Option<ManagedChildGitView>,
+    #[cfg(target_os = "linux")]
+    ssh_local_admission: Option<std::sync::Arc<SshLocalAdmission>>,
     control_hidden_roots: Vec<PathBuf>,
     exact_read_only_input_files: Vec<PathBuf>,
     exact_writable_artifact_files: Vec<ExactWritableArtifactFile>,
@@ -5716,11 +5718,20 @@ impl PartialEq for SshLocalAdmission {
 
 impl Eq for SshLocalAdmission {}
 
+impl SshLocalAdmission {
+    fn verify_worktree(&self) -> Result<(), String> {
+        self.worktree
+            .verify()
+            .map_err(|error| format!("SSH original admitted worktree binding changed: {error:#}"))
+    }
+}
+
 #[derive(Debug)]
 struct SshAdmittedWorktree {
     root: crate::safe_state::SafeRoot,
     git: crate::safe_state::SafeRoot,
     common: crate::safe_state::SafeRoot,
+    head: Oid,
     gitfiles: Vec<crate::safe_state::RegularFileBindingGuard>,
     #[cfg(target_os = "linux")]
     mounts: [u64; 3],
@@ -5742,6 +5753,7 @@ impl SshAdmittedWorktree {
         }
         let git = SafeRoot::open_existing(fs::canonicalize(repository.path())?)?;
         let common = SafeRoot::open_existing(fs::canonicalize(repository.commondir())?)?;
+        let head = Self::resolved_head(&repository)?;
         let marker = root.direct_child(".git")?;
         let mut gitfiles = Vec::new();
         if fs::symlink_metadata(&marker)?.is_dir() {
@@ -5785,6 +5797,7 @@ impl SshAdmittedWorktree {
             root,
             git,
             common,
+            head,
             gitfiles,
             #[cfg(target_os = "linux")]
             mounts,
@@ -5805,7 +5818,18 @@ impl SshAdmittedWorktree {
         {
             bail!("SSH Git association differs from the original admitted worktree");
         }
+        if Self::resolved_head(&repository)? != self.head {
+            bail!("SSH HEAD commit differs from the original admitted worktree");
+        }
         self.verify_held_paths()
+    }
+
+    fn resolved_head(repository: &git2::Repository) -> Result<Oid> {
+        repository
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .map(|commit| commit.id())
+            .context("SSH HEAD does not resolve to a commit")
     }
 
     fn verify_held_paths(&self) -> Result<()> {
@@ -5841,7 +5865,7 @@ impl SshAdmittedWorktree {
         let mounts = Some(self.mounts);
         #[cfg(not(target_os = "linux"))]
         let mounts: Option<[u64; 3]> = None;
-        serde_json::json!((roots, gitfiles, mounts))
+        serde_json::json!((roots, gitfiles, mounts, self.head.to_string()))
     }
 }
 

@@ -71,7 +71,11 @@ fn revision_one_shot_host(fixture: &Fixture) -> Result<SupervisedSshHost> {
 #[cfg(target_os = "linux")]
 fn admitted_revision_fixture() -> Result<Fixture> {
     let mut fixture = Fixture::new();
-    Repository::init(&fixture.command.cwd)?;
+    let repository = Repository::init(&fixture.command.cwd)?;
+    let mut index = repository.index()?;
+    index.add_path(Path::new("src/lib.rs"))?;
+    index.write()?;
+    commit_candidate_fixture_index(&repository, &mut index)?;
     fs::write(&fixture.command.prompt, b"original local prompt")?;
     fixture
         .command
@@ -1213,7 +1217,7 @@ fn boot_deadline_stops_local_budget_admission_and_preserves_late_native_capture(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn restart_rejects_same_translated_prompt_or_changed_cam_account() -> Result<()> {
+fn restart_rejects_same_translated_prompt_or_changed_cam_account_or_head() -> Result<()> {
     use crate::account_authority::install_pricing_account_fixture;
     use crate::mutation_taxonomy::{
         admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
@@ -1225,6 +1229,7 @@ fn restart_rejects_same_translated_prompt_or_changed_cam_account() -> Result<()>
         "unchanged",
         "prompt",
         "account",
+        "head",
         "missing_seal",
         "missing_proof",
     ] {
@@ -1320,7 +1325,25 @@ fn restart_rejects_same_translated_prompt_or_changed_cam_account() -> Result<()>
         if change == "account" {
             install_pricing_account_fixture(&run_id, "different-cam-account");
         }
+        if change == "head" {
+            let source = Repository::open(&fixture.command.cwd)?;
+            let original_head = source.head()?.peel_to_commit()?;
+            commit_candidate_fixture_index(&source, &mut source.index()?)?;
+            let restarted_head = source.head()?.peel_to_commit()?;
+            assert_ne!(original_head.id(), restarted_head.id());
+            assert_eq!(original_head.tree_id(), restarted_head.tree_id());
+        }
         let restarted = make_command(change != "missing_seal")?;
+        if change == "head" {
+            assert_ne!(
+                recorded.local_digest.as_ref().map(Digest::as_str),
+                Some(
+                    restarted
+                        .ssh_local_admission_digest()
+                        .map_err(anyhow::Error::msg)?
+                )
+            );
+        }
         assert_eq!(
             CandidateCoordinator
                 .prepare_for_scopes(&restarted, &scopes)?

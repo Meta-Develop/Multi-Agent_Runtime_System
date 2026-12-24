@@ -89,6 +89,8 @@ struct Observed {
     lost_cleanup: bool,
     cancel_on_collect: Option<ProcessCancellation>,
     cancel_on_wait: Option<ProcessCancellation>,
+    #[cfg(target_os = "linux")]
+    before_wait_reply: Option<Box<dyn FnOnce() + Send>>,
     wait_delay: Option<Duration>,
     cancel_on_stage: Option<ProcessCancellation>,
     cancel_on_launch: Option<ProcessCancellation>,
@@ -353,6 +355,12 @@ impl SshTransport for FakeTransport {
     fn wait(&self, request: WaitTransportRequest) -> TransportCall<WaitReceipt> {
         let mut state = self.0.lock().unwrap();
         state.waits.push(request.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(hook) = state.before_wait_reply.take() {
+            drop(state);
+            hook();
+            state = self.0.lock().unwrap();
+        }
         if let Some(delay) = state.wait_delay.take() {
             advance_assignment_clock(delay);
         }
@@ -7870,6 +7878,220 @@ mod native_recapture {
         Ok(())
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HeadDriftWindow {
+        PeerWait,
+        AfterBundle,
+        RunnerEntry,
+    }
+
+    #[test]
+    fn same_tree_head_drift_refuses_at_admission_materialization_and_runner_entry() -> Result<()> {
+        for linked in [false, true] {
+            for window in [
+                HeadDriftWindow::PeerWait,
+                HeadDriftWindow::AfterBundle,
+                HeadDriftWindow::RunnerEntry,
+            ] {
+                assert_same_tree_head_drift_refuses(linked, window)
+                    .with_context(|| format!("linked={linked}, window={window:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_same_tree_head_drift_refuses(linked: bool, window: HeadDriftWindow) -> Result<()> {
+        use crate::external_agent::executor::lifecycle::repository::committed_snapshot_bundle;
+        use crate::supervise::remote_cli::recapture::with_after_bundle;
+
+        const HEAD_REFUSAL: &str = "SSH HEAD commit differs from the original admitted worktree";
+        let (f, host, ledger) = fixture_with(|f| {
+            if linked {
+                use_linked_worktree(f)?;
+            }
+            fs::write(
+                f.command.cwd.join("owner-note"),
+                b"outside assignment scope",
+            )?;
+            Ok(())
+        })?;
+        let cwd = &f.command.cwd;
+        let repo = Repository::open(cwd)?;
+        assert_eq!(repo.is_worktree(), linked);
+        let start_head = repo.head()?.peel_to_commit()?.id();
+        let frozen_bundle = committed_snapshot_bundle(cwd)?;
+        let original_git = snapshot_git(repo.path(), repo.commondir())?;
+        let source = cwd.join("src/lib.rs");
+        let original = snapshot_file(&source)?;
+        let owner_note = cwd.join("owner-note");
+        let owner_before = snapshot_file(&owner_note)?;
+        let before_status = candidate_status_paths(&f.command);
+
+        let auth = repository_auth_writer(&f.repo)?.into_authenticator()?;
+        let custody = candidate_storage_parent(&auth)?
+            .open_or_create_direct_child_directory_pinned(RECAPTURE_CUSTODY_DIRECTORY)?;
+        let foreign = custody.open_or_create_direct_child_directory_pinned("f".repeat(64))?;
+        foreign.create_private_direct_child_file_pinned("original", b"another attempt's bytes")?;
+        let foreign_file = foreign.direct_child("original")?;
+        let foreign_before = snapshot_file(&foreign_file)?;
+        let attempt = custody.direct_child(f.identity().journal_id()?)?;
+        assert_ne!(attempt.as_path(), foreign.path());
+
+        let advance_at = cwd.clone();
+        let observed = Arc::new(Mutex::new(None));
+        let advanced = Arc::clone(&observed);
+        let advance = move || -> Result<()> {
+            let repo = Repository::open(&advance_at)?;
+            let head = repo.head()?;
+            assert!(head.is_branch());
+            let parent = head.peel_to_commit()?;
+            assert_eq!(parent.id(), start_head);
+            let tree = parent.tree()?;
+            let signature = git2::Signature::now("Test", "test@example.invalid")?;
+            let new_head = repo.commit(
+                Some(head.name().context("test branch is not UTF-8")?),
+                &signature,
+                &signature,
+                "Owner advances the branch without changing its tree",
+                &tree,
+                &[&parent],
+            )?;
+            assert_ne!(new_head, start_head);
+            assert_eq!(repo.find_commit(new_head)?.tree_id(), tree.id());
+            assert_eq!(committed_snapshot_bundle(&advance_at)?, frozen_bundle);
+            *advanced.lock().unwrap() = Some((
+                new_head,
+                snapshot_git(repo.path(), repo.commondir())?,
+                snapshot_file(&advance_at.join("src/lib.rs"))?,
+            ));
+            Ok(())
+        };
+        let dispatch_once = || dispatch(&f, &host, &ProcessCancellation::new());
+        let refuse_runner = || {
+            Box::new(
+                |_: &ExternalAgentCommand, _: &ProcessCancellation| -> ExternalAgentRun {
+                    panic!("same-tree HEAD drift reached native runner entry")
+                },
+            )
+        };
+        let outcome = match window {
+            HeadDriftWindow::PeerWait => {
+                f.transport.0.lock().unwrap().before_wait_reply =
+                    Some(Box::new(move || advance().unwrap()));
+                with_test_runner(refuse_runner(), dispatch_once)
+            }
+            HeadDriftWindow::AfterBundle => with_after_bundle(
+                move || advance().unwrap(),
+                || with_test_runner(refuse_runner(), dispatch_once),
+            ),
+            HeadDriftWindow::RunnerEntry => with_test_runner(
+                Box::new(move |command, _| {
+                    advance().unwrap();
+                    // Exercise the real runner after recapture's final fence.
+                    // The HEAD refusal must precede this preflight backstop.
+                    let stopped = ProcessCancellation::new();
+                    stopped.cancel();
+                    run_external_agent_cancellable_reviewed(command, &stopped, None)
+                }),
+                dispatch_once,
+            ),
+        };
+        if window == HeadDriftWindow::RunnerEntry {
+            let run = outcome?;
+            assert!(!run.publishable && !run.stdout.target_launch_attempted);
+            assert!(
+                run.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(HEAD_REFUSAL)),
+                "{:?}",
+                run.error
+            );
+        } else {
+            let error = outcome.unwrap_err();
+            assert!(format!("{error:#}").contains(HEAD_REFUSAL), "{error:#}");
+            let custody = if window == HeadDriftWindow::PeerWait {
+                LaunchCustody::Cleaned
+            } else {
+                LaunchCustody::Submitted
+            };
+            assert_eq!(
+                error.downcast_ref::<LaunchCustody>(),
+                Some(&custody),
+                "{error:#}"
+            );
+        }
+        let (advanced_head, advanced_git, observed_source) = observed
+            .lock()
+            .unwrap()
+            .take()
+            .context("HEAD drift hook missing")?;
+        // The owner ref advance is the only Git metadata change.
+        assert_eq!(advanced_git[..2], original_git[..2]);
+        let check_preservation = || -> Result<()> {
+            assert_eq!(
+                Repository::open(cwd)?.head()?.peel_to_commit()?.id(),
+                advanced_head
+            );
+            assert_eq!(snapshot_git(repo.path(), repo.commondir())?, advanced_git);
+            assert_eq!(snapshot_file(&owner_note)?, owner_before);
+            foreign.verify()?;
+            assert_eq!(snapshot_file(&foreign_file)?, foreign_before);
+            if window == HeadDriftWindow::RunnerEntry {
+                assert_eq!(snapshot_file(&source)?, observed_source);
+                assert_eq!(observed_source.bytes, b"new\n");
+                assert_only_candidate_path_changed(&f.command, &before_status);
+                let attempt = SafeRoot::open_existing(&attempt)?;
+                let slots = attempt.direct_child_names_bounded(1)?;
+                assert_eq!(slots.len(), 1);
+                let retained = attempt.direct_child(&slots[0])?.join("original");
+                assert_eq!(snapshot_file(&retained)?, original);
+            } else {
+                assert_eq!(snapshot_file(&source)?, original);
+                assert_eq!(candidate_status_paths(&f.command), before_status);
+                if window == HeadDriftWindow::PeerWait {
+                    assert!(!attempt.exists());
+                } else {
+                    assert!(SafeRoot::open_existing(&attempt)?
+                        .direct_child_names_bounded(1)?
+                        .is_empty());
+                }
+            }
+            Ok(())
+        };
+        check_preservation()?;
+        let history = phases(&f.repo);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|phase| *phase == "before_native_recapture")
+                .count(),
+            usize::from(window != HeadDriftWindow::PeerWait)
+        );
+        assert!(!history.iter().any(|phase| phase == "candidate_recaptured"));
+        assert!(history.iter().any(|phase| phase == "cleanup_receipt"));
+        let admissions = usize::from(window != HeadDriftWindow::PeerWait);
+        assert_eq!(ledger.report()?.dispatch_bindings.len(), admissions);
+        let replay = with_test_runner(refuse_runner(), dispatch_once).unwrap_err();
+        assert_eq!(
+            replay.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{replay:#}"
+        );
+        assert_eq!(ledger.report()?.dispatch_bindings.len(), admissions);
+        assert_eq!(phases(&f.repo), history);
+        check_preservation()?;
+        let peer = f.transport.0.lock().unwrap();
+        assert_eq!(peer.stages.len(), 1);
+        assert_eq!(peer.launches.len(), 1);
+        assert_eq!(peer.collections.len(), 1);
+        assert_eq!(peer.cleanups, 1);
+        assert_eq!(
+            peer.cleanup_keys,
+            [CleanupRequest::key_for(&peer.collections[0].identity)]
+        );
+        Ok(())
+    }
+
     #[test]
     fn original_worktree_rebind_after_bundle_or_quarantine_preserves_both_generations() -> Result<()>
     {
@@ -8640,6 +8862,54 @@ mod native_recapture {
         )
     }
 
+    fn executable_edit_patch_from_pinned_base(cwd: &Path) -> Result<Vec<u8>> {
+        use crate::external_agent::executor::lifecycle::repository::{
+            committed_snapshot_bundle, fetch_bundle,
+        };
+        let scratch = tempfile::tempdir()?;
+        let snapshot = Repository::init_bare(scratch.path())?;
+        let bundle = committed_snapshot_bundle(cwd)?;
+        let base = snapshot
+            .find_commit(fetch_bundle(&snapshot, &bundle)?)?
+            .tree()?;
+        let workspace = base
+            .get_path(Path::new("workspace"))?
+            .to_object(&snapshot)?
+            .peel_to_tree()?;
+        let src = workspace
+            .get_path(Path::new("src"))?
+            .to_object(&snapshot)?
+            .peel_to_tree()?;
+        let mut changed_src = snapshot.treebuilder(Some(&src))?;
+        changed_src.insert("lib.rs", snapshot.blob(b"new\n")?, 0o100755)?;
+        let mut changed_workspace = snapshot.treebuilder(Some(&workspace))?;
+        changed_workspace.insert("src", changed_src.write()?, 0o040000)?;
+        let mut changed_root = snapshot.treebuilder(Some(&base))?;
+        changed_root.insert("workspace", changed_workspace.write()?, 0o040000)?;
+        let desired = snapshot.find_tree(changed_root.write()?)?;
+
+        // Let libgit2 emit the blob index header required when both content
+        // and mode change. Render only the diff from the staged base tree.
+        let diff = snapshot.diff_tree_to_tree(Some(&base), Some(&desired), None)?;
+        let mut patch = Vec::new();
+        diff.print(git2::DiffFormat::Patch, |_, _, line| {
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                patch.push(line.origin() as u8);
+            }
+            patch.extend_from_slice(line.content());
+            true
+        })?;
+        let parsed =
+            git2::Diff::from_buffer(&patch).context("parse generated deadline fixture patch")?;
+        assert_eq!(
+            snapshot
+                .apply_to_tree(&base, &parsed, None)?
+                .write_tree_to(&snapshot)?,
+            desired.id()
+        );
+        Ok(patch)
+    }
+
     fn assert_stop_at_materialization_window(
         window: crate::supervise::remote_cli::recapture::MaterializeWindow,
         cancellation: &ProcessCancellation,
@@ -8648,10 +8918,9 @@ mod native_recapture {
         use crate::supervise::remote_cli::recapture::{with_materialize_window, MaterializeWindow};
         let _clock = AssignmentTestClock::start();
         let (f, host, _) = fixture()?;
-        f.transport.0.lock().unwrap().collection_patch = Some((
-            b"diff --git a/workspace/src/lib.rs b/workspace/src/lib.rs\nold mode 100644\nnew mode 100755\n--- a/workspace/src/lib.rs\n+++ b/workspace/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".to_vec(),
-            vec!["workspace/src/lib.rs".into()],
-        ));
+        let patch = executable_edit_patch_from_pinned_base(&f.command.cwd)?;
+        f.transport.0.lock().unwrap().collection_patch =
+            Some((patch, vec!["workspace/src/lib.rs".into()]));
         let before_stop = Instant::now();
         let source = f.command.cwd.join("src/lib.rs");
         let original = snapshot_file(&source)?;

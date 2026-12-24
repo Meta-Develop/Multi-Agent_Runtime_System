@@ -997,7 +997,16 @@ mod tests {
     #[test]
     fn native_command_admits_exact_operator_account_and_keeps_native_profiles() -> Result<()> {
         let (_temp, _dir, _request, spec) = admitted()?;
-        git2::Repository::init(&spec.cwd)?;
+        let repository = git2::Repository::init(&spec.cwd)?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
+        }
+        for root in crate::external_agent::PERMANENT_CONTROL_ROOTS
+            .iter()
+            .chain(crate::external_agent::POLICY_CONTROL_ROOTS)
+        {
+            fs::create_dir_all(spec.cwd.join(root))?;
+        }
         assert_eq!(
             spec.codex_account_observation_for_launch()?,
             Some(CodexRunAccountBinding::Selected(account()))
