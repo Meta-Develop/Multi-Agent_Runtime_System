@@ -944,7 +944,7 @@ fn authoritative_single_file_assignment(
     file_set: &BTreeSet<PathBuf>,
 ) -> Result<Option<TaskAssignmentProposal>> {
     let full_text = format!("{title}\n{body}");
-    let only_path = if let Some(path) = explicit_single_file_scope(&full_text)? {
+    let only_path = if let Some(path) = explicit_single_file_scope(&full_text, file_set)? {
         ensure!(
             file_set.contains(&path),
             "single-file scope '{}' is not an inventoried repository file",
@@ -996,26 +996,34 @@ fn authoritative_single_file_assignment(
     }))
 }
 
-fn explicit_single_file_scope(text: &str) -> Result<Option<PathBuf>> {
+fn explicit_single_file_scope(text: &str, file_set: &BTreeSet<PathBuf>) -> Result<Option<PathBuf>> {
     let mut scope = None;
-    for line in text.lines() {
-        let Some((label, declaration)) = line.trim().split_once(':') else {
+    for sentence in text.lines().flat_map(|line| line.split(". ")) {
+        let Some((label, declaration)) = sentence.trim().split_once(':') else {
             continue;
         };
         if !label.eq_ignore_ascii_case("scope") {
             continue;
         }
-        let clause = declaration
-            .split_once(". ")
-            .map_or(declaration, |(clause, _)| clause);
-        let clause = clause.trim().trim_end_matches('.');
+        let clause = declaration.trim().trim_end_matches('.');
         let Some((path, qualifier)) = clause.rsplit_once(char::is_whitespace) else {
             continue;
         };
         if !qualifier.eq_ignore_ascii_case("only") {
             continue;
         }
-        let Some((path, "")) = literal_line_edit_path(path.trim()) else {
+        let raw = path.trim();
+        let parsed = literal_line_edit_path(raw);
+        // A prose scope such as "Rust only" is not a file declaration.
+        if !raw.starts_with(['`', '\'', '"'])
+            && !raw.contains(['.', '/', '\\'])
+            && !parsed
+                .as_ref()
+                .is_some_and(|(path, _)| file_set.contains(path))
+        {
+            continue;
+        }
+        let Some((path, "")) = parsed else {
             bail!("single-file scope must name one exact repository-relative file");
         };
         if scope.as_ref().is_some_and(|previous| previous != &path) {
@@ -4728,15 +4736,39 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         assert!(assignment.semantic_modules.is_empty());
         assert!(proposal.coverage_gaps.is_empty());
 
-        for instruction in [
-            "Scope: missing/flake.nix only. Update flake.nix.",
-            "Scope: flake.nix only.\nScope: tests/session_cli.rs only.",
-            "Scope: ../flake.nix only. Update flake.nix.",
+        for (instruction, expected_error) in [
+            (
+                "Scope: missing/flake.nix only. Update flake.nix.",
+                "is not an inventoried repository file",
+            ),
+            (
+                "Scope: flake.nix only.\nScope: tests/session_cli.rs only.",
+                "conflicting single-file scopes",
+            ),
+            (
+                "Scope: flake.nix only. Scope: tests/session_cli.rs only.",
+                "conflicting single-file scopes",
+            ),
+            (
+                "Scope: ../flake.nix only. Update flake.nix.",
+                "must name one exact repository-relative file",
+            ),
         ] {
-            assert!(
-                decompose_with_test_inventory(repo, "", instruction, inventory.clone()).is_err()
-            );
+            let error = decompose_with_test_inventory(repo, "", instruction, inventory.clone())
+                .expect_err("invalid explicit file scope must fail closed");
+            assert!(error.to_string().contains(expected_error), "{error}");
         }
+        let prose = decompose_with_test_inventory(
+            repo,
+            "",
+            "Scope: Rust only. Update tests/tmux_backend.rs.",
+            inventory,
+        )?;
+        assert!(!prose
+            .diagnostics
+            .notes
+            .iter()
+            .any(|note| note.contains("explicit single-file-only")));
         Ok(())
     }
 

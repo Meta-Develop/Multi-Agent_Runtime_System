@@ -921,6 +921,8 @@ impl PreparedProcessTree {
             #[cfg(target_os = "linux")]
             PreparedContainmentBackend::Systemd(mut unit) => {
                 unit.launcher_spawned = true;
+                // Attachment can release the guardian's environment, but only
+                // AttachedProcessTree::release opens the target start gate.
                 if let Err(source) =
                     unit.confirm_attached_timed(child, _operation_deadline, _cancellation, timings)
                 {
@@ -999,9 +1001,9 @@ impl PreparedProcessTree {
                     } else if (unit.observed_owned || unit.launcher_completed)
                         && child.try_wait().is_ok_and(|status| status.is_some())
                     {
-                        // The start gate has never opened, the unit is empty and
-                        // the launcher is reaped. Keep that proof even when the
-                        // guardian failed before it could attest the sandbox.
+                        // rollback_startup verified the observed unit empty (or
+                        // absent after launcher completion), and the launcher
+                        // is reaped. The guardian never attested this sandbox.
                         Err(ProcessRunError::EnvironmentFailure {
                             label: label.to_string(),
                             command: command.to_string(),
