@@ -1,6 +1,6 @@
-//! Candidate-only operator route. Native runtime authority is never reconstructed
-//! from a remote output file. Bounded candidates are imported in isolation;
-//! publication still requires independent trusted native recapture.
+//! Explicit SSH candidates with coordinator-owned native verification. Remote
+//! output never supplies native authority; the normal local runner recaptures
+//! an imported candidate before the supervisor's validation and review gates.
 use super::*;
 use crate::{
     external_agent::executor::{
@@ -145,6 +145,8 @@ pub fn operator_ssh_hosts_from_peer_registry(
 
 #[path = "remote_candidate.rs"]
 mod candidate;
+#[path = "remote_recapture.rs"]
+pub(super) mod recapture;
 
 pub(super) struct CandidateCoordinator;
 const MAX_INPUT: u64 = 1024 * 1024;
@@ -554,7 +556,30 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
     }
 
     fn recapture(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<ExternalAgentRun> {
-        bail!("remote candidate bytes cannot create native runtime evidence")
+        bail!("remote candidate bytes cannot create native runtime evidence; recapture requires a cancellable assignment context")
+    }
+
+    fn recapture_starts_native_invocation(&self) -> bool {
+        true
+    }
+
+    fn validate_recapture(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+    ) -> Result<()> {
+        recapture::validate(command, result)
+    }
+
+    fn recapture_cancellable(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+        cancellation: &ProcessCancellation,
+        remaining: Duration,
+    ) -> Result<ExternalAgentRun> {
+        recapture::run(command, result, manifest, cancellation, remaining)
     }
 }
 

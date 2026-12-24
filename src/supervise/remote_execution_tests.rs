@@ -87,7 +87,9 @@ struct Observed {
     lost_discard: bool,
     fail_discard_receipt_write: bool,
     lost_cleanup: bool,
+    cancel_on_collect: Option<ProcessCancellation>,
     cancel_on_wait: Option<ProcessCancellation>,
+    wait_delay: Option<Duration>,
     cancel_on_stage: Option<ProcessCancellation>,
     cancel_on_launch: Option<ProcessCancellation>,
     identity: Option<ExecutionIdentity>,
@@ -351,6 +353,9 @@ impl SshTransport for FakeTransport {
     fn wait(&self, request: WaitTransportRequest) -> TransportCall<WaitReceipt> {
         let mut state = self.0.lock().unwrap();
         state.waits.push(request.clone());
+        if let Some(delay) = state.wait_delay.take() {
+            advance_assignment_clock(delay);
+        }
         if std::mem::take(&mut state.not_started_grace_wait) {
             return TransportCall::NotStarted(TransportNotStarted::new(
                 "wait local prerequisite changed".into(),
@@ -400,6 +405,9 @@ impl SshTransport for FakeTransport {
     fn collect(&self, request: CollectionTransportRequest) -> TransportCall<CollectionReceipt> {
         let mut state = self.0.lock().unwrap();
         state.collections.push(request.clone());
+        if let Some(cancellation) = state.cancel_on_collect.take() {
+            cancellation.cancel();
+        }
         if std::mem::take(&mut state.lost_collect) {
             return lost();
         }
@@ -2263,6 +2271,13 @@ fn placement_expiry_blocks_new_launch_but_preserves_submitted_custody() {
 }
 
 fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityReport {
+    peer_capacity_with_activity(role, crate::peer_capacity::HostActivityState::Idle)
+}
+
+fn peer_capacity_with_activity(
+    role: RoleCategory,
+    activity: crate::peer_capacity::HostActivityState,
+) -> crate::peer_capacity::CapacityReport {
     use crate::peer_capacity::*;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2276,7 +2291,7 @@ fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityRe
             qualified_runtimes: Some(vec![crate::runtime_adapter::RuntimeId::Codex]),
             qualified_role_categories: Some(vec![role]),
             sampled_at_unix_secs: Some(now),
-            activity_state: HostActivityState::Idle,
+            activity_state: activity,
             protected_activity: ActivityProbeStatus::Clear,
             other_work: ActivityProbeStatus::Clear,
         },
@@ -7471,4 +7486,620 @@ fn local_refusal_after_term_preserves_uncertain_cancellation() {
     assert_eq!(state.controls.len(), 1);
     assert_eq!(state.controls[0].signal, ControlSignal::Term);
     assert!(!phases(&f.repo).contains(&"not_started".into()));
+}
+
+#[cfg(target_os = "linux")]
+mod native_recapture {
+    use super::*;
+    use crate::mutation_taxonomy::{
+        admit_assignment_child_process_intent, AssignmentProcessLaunchKind,
+        ASSIGNMENT_CHILD_PROCESS_DUTY,
+    };
+    use crate::supervise::remote_cli::recapture::with_test_runner;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fixture() -> Result<(Fixture, SupervisedSshHost, RunBudgetLedger)> {
+        let (mut fixture, host) = candidate_fixture()?;
+        let grant = admit_assignment_child_process_intent(
+            "run-7",
+            "assignment-4",
+            3,
+            Path::new("codex"),
+            Some("model"),
+            ASSIGNMENT_CHILD_PROCESS_DUTY,
+        )?;
+        fixture.command = fixture
+            .command
+            .clone()
+            .with_model_selection(Some("model".into()), Some("high".into()))
+            .with_agent_lifecycle(&fixture.repo, "worker", "run-7", "assignment-4")
+            .with_assignment_process_launch(AssignmentProcessLaunchKind::AssignmentChild, grant);
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(220_000),
+            ..Default::default()
+        })?;
+        let BudgetAdmission::Admitted { reservation, .. } =
+            ledger.reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 100,
+                cost_usd: None,
+            })?
+        else {
+            bail!("test budget refused");
+        };
+        fixture
+            .command
+            .bind_live_token_grant(ledger.live_token_grant(reservation.id)?);
+        ledger.bind_dispatch(
+            reservation.id,
+            fixture
+                .command
+                .live_budget_invocation()
+                .map_err(anyhow::Error::msg)?
+                .context("live identity")?,
+            fixture
+                .command
+                .bound_live_token_grant()
+                .map_err(anyhow::Error::msg)?
+                .context("live grant")?,
+        )?;
+        Ok((fixture, host, ledger))
+    }
+
+    fn dispatch(
+        f: &Fixture,
+        host: &SupervisedSshHost,
+        cancellation: &ProcessCancellation,
+    ) -> Result<ExternalAgentRun> {
+        let _binding = bind_supervised_ssh_hosts(vec![host.clone()])?;
+        let mut metadata = AssignmentMetadata::default();
+        assignment_executor::parse_assignment_executor(
+            &json!({"executor":host.selection()}),
+            "assignment-4",
+            None,
+            &mut metadata,
+        )?;
+        assignment_executor::validate_assignment_executors_pre_dispatch(&metadata)?;
+        assignment_executor::dispatch_assignment_external(
+            &metadata,
+            &f.repo,
+            &crate::orchestrator::RunId::new("run-7")?,
+            "assignment-4",
+            None,
+            3,
+            &[PathBuf::from("src")],
+            &f.command,
+            cancellation,
+            None,
+            &|_, _, _| panic!("explicit SSH used the Local fallback"),
+            &|_| Ok(()),
+        )
+    }
+
+    // This calls the actual production runner, whose first check authenticates
+    // the complete live-budget command. Cancellation then refuses before any
+    // executable/account/provider preflight. No mock produces native success.
+    fn production_binding_probe(command: &ExternalAgentCommand) -> ExternalAgentRun {
+        let stopped = ProcessCancellation::new();
+        stopped.cancel();
+        let run = run_external_agent_cancellable_reviewed(command, &stopped, None);
+        assert_eq!(
+            run.error.as_deref(),
+            Some("external agent was cancelled before executable preflight")
+        );
+        assert!(!run.stdout.target_launch_attempted);
+        assert!(run.live_budget_invocation().is_some());
+        let mut changed = command.clone();
+        changed.timeout += Duration::from_secs(1);
+        let refused = run_external_agent_cancellable_reviewed(&changed, &stopped, None);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("live token grant launch binding changed")
+        );
+        run
+    }
+
+    #[test]
+    fn shipped_dispatch_preserves_real_command_seal_and_tentatively_materializes() -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        let original = f.command.clone();
+        let invocation = original
+            .live_budget_invocation()
+            .map_err(anyhow::Error::msg)?;
+        let index = fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let transport = f.transport.clone();
+        let repo = f.repo.clone();
+        let run = with_test_runner(
+            Box::new(move |command, cancellation| {
+                assert_eq!(command, &original);
+                assert!(!cancellation.is_cancelled());
+                assert_eq!(fs::read(command.cwd.join("src/lib.rs")).unwrap(), b"new\n");
+                let history = phases(&repo);
+                let at = |phase| history.iter().position(|p| p == phase).unwrap();
+                assert!(at("collection_committed") < at("candidate_imported"));
+                assert!(at("candidate_imported") < at("before_native_recapture"));
+                assert_eq!(transport.0.lock().unwrap().cleanups, 0);
+                observed.fetch_add(1, Ordering::SeqCst);
+                production_binding_probe(command)
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(!run.publishable);
+        assert_eq!(run.live_budget_invocation(), invocation.as_ref());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?,
+            index
+        );
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        assert!(phases(&f.repo).contains(&"terminal_outcome".into()));
+        let error = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("already submitted"));
+        assert!(!terminal_cleanup_confirmed(&error));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn returned_native_observations_survive_receipt_and_cleanup_failure() -> Result<()> {
+        for failure in ["candidate_held", "cleanup"] {
+            let (f, host, _ledger) = fixture()?;
+            let invocation = f
+                .command
+                .live_budget_invocation()
+                .map_err(anyhow::Error::msg)?;
+            if failure == "cleanup" {
+                f.transport.0.lock().unwrap().lost_cleanup = true;
+            }
+            let run = with_test_runner(
+                Box::new(move |command, _| {
+                    let run = production_binding_probe(command);
+                    if failure == "candidate_held" {
+                        FAIL_PHASE.with(|slot| slot.replace(Some(failure.into())));
+                    }
+                    run
+                }),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )?;
+            assert_eq!(run.live_budget_invocation(), invocation.as_ref());
+            assert!(!run.publishable);
+            assert!(run
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("completion requires reconciliation"));
+            let error = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+            assert!(!terminal_cleanup_confirmed(&error));
+            assert!(format!("{error:#}").contains("already submitted"));
+            assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_call_materialization_failure_keeps_local_custody_after_remote_removal() -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        fs::write(f.command.cwd.join("src/lib.rs"), b"owner work\n")?;
+        let error = with_test_runner(
+            Box::new(|_, _| panic!("local drift launched a provider")),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("local path differs"));
+        assert!(!terminal_cleanup_confirmed(&error));
+        assert!(launch_may_have_started(&error));
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"owner work\n");
+        let retry = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+        assert!(!terminal_cleanup_confirmed(&retry));
+        assert!(format!("{retry:#}").contains("already submitted"));
+        Ok(())
+    }
+
+    #[test]
+    fn nonzero_signal_malformed_and_scope_refuse_without_local_fallback() -> Result<()> {
+        for case in [
+            "nonzero",
+            "signal",
+            "malformed",
+            "array",
+            "scope",
+            "deadline",
+        ] {
+            let _clock = AssignmentTestClock::start();
+            let (f, host, _ledger) = fixture()?;
+            {
+                let mut remote = f.transport.0.lock().unwrap();
+                match case {
+                    "nonzero" => remote.outcomes.push_back(WaitOutcome::Exited { code: 23 }),
+                    "signal" => remote.outcomes.push_back(WaitOutcome::Signaled {
+                        signal: ProcessSignal::new(9)?,
+                    }),
+                    "malformed" => remote.collection_result = Some(b"not-json".to_vec()),
+                    "array" => remote.collection_result = Some(b"[]".to_vec()),
+                    "scope" => remote.terminal_scope_rejection = true,
+                    "deadline" => remote.wait_delay = Some(Duration::from_secs(61)),
+                    _ => unreachable!(),
+                }
+            }
+            let error = with_test_runner(
+                Box::new(|_, _| panic!("failed remote result launched locally")),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )
+            .unwrap_err();
+            assert!(terminal_cleanup_confirmed(&error), "{case}: {error:#}");
+            assert!(
+                !phases(&f.repo).contains(&"before_native_recapture".into()),
+                "{case}"
+            );
+            assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_launch_and_collection_replies_allow_exactly_one_native_continuation() -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        f.transport.0.lock().unwrap().lost_launch = true;
+        assert!(dispatch(&f, &host, &ProcessCancellation::new()).is_err());
+        f.transport.0.lock().unwrap().lost_collect = true;
+        assert!(dispatch(&f, &host, &ProcessCancellation::new()).is_err());
+        let run = with_test_runner(
+            Box::new(|command, _| production_binding_probe(command)),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert!(!run.publishable);
+        assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        let retry = dispatch(&f, &host, &ProcessCancellation::new()).unwrap_err();
+        assert!(format!("{retry:#}").contains("already submitted"));
+        assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_collects_and_cleans_but_never_reimplements_locally() -> Result<()> {
+        for during_collection in [false, true] {
+            let (f, host, _ledger) = fixture()?;
+            let cancellation = ProcessCancellation::new();
+            if during_collection {
+                f.transport.0.lock().unwrap().cancel_on_collect = Some(cancellation.clone());
+            } else {
+                f.transport.0.lock().unwrap().cancel_on_wait = Some(cancellation.clone());
+            }
+            let error = with_test_runner(
+                Box::new(|_, _| panic!("cancelled peer launched local continuation")),
+                || dispatch(&f, &host, &cancellation),
+            )
+            .unwrap_err();
+            assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+            assert!(!phases(&f.repo).contains(&"before_native_recapture".into()));
+            assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+            let retry = with_test_runner(
+                Box::new(|_, _| panic!("restart forgot collection cancellation")),
+                || dispatch(&f, &host, &ProcessCancellation::new()),
+            )
+            .unwrap_err();
+            assert!(terminal_cleanup_confirmed(&retry), "{retry:#}");
+            assert!(format!("{retry:#}").contains("cancelled"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tentative_materialization_is_nofollow_and_preserves_foreign_inodes() -> Result<()> {
+        for case in [
+            "leaf-symlink",
+            "parent-symlink",
+            "hardlink",
+            "parent-replaced",
+        ] {
+            let (f, host, _ledger) = fixture()?;
+            let outside = f._temp.path().join("outside");
+            fs::create_dir(&outside)?;
+            fs::write(outside.join("lib.rs"), b"outside\n")?;
+            let source = f.command.cwd.join("src");
+            if case == "leaf-symlink" {
+                fs::remove_file(source.join("lib.rs"))?;
+                std::os::unix::fs::symlink(outside.join("lib.rs"), source.join("lib.rs"))?;
+            } else if case == "parent-symlink" {
+                fs::rename(&source, f.command.cwd.join("saved-src"))?;
+                std::os::unix::fs::symlink(&outside, &source)?;
+            } else if case == "hardlink" {
+                fs::hard_link(source.join("lib.rs"), outside.join("owner-copy"))?;
+            }
+            let saved = f.command.cwd.join("saved-src");
+            let replace = case == "parent-replaced";
+            let error = crate::supervise::remote_cli::recapture::with_before_write(
+                move || {
+                    assert!(replace);
+                    fs::rename(&source, saved).unwrap();
+                    std::os::unix::fs::symlink(&outside, source).unwrap();
+                },
+                || {
+                    with_test_runner(
+                        Box::new(|_, _| panic!("unsafe candidate launched locally")),
+                        || dispatch(&f, &host, &ProcessCancellation::new()),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(!terminal_cleanup_confirmed(&error), "{case}: {error:#}");
+            assert_eq!(
+                fs::read(f._temp.path().join("outside/lib.rs"))?,
+                b"outside\n"
+            );
+            if case == "hardlink" {
+                assert_eq!(
+                    fs::read(f._temp.path().join("outside/owner-copy"))?,
+                    b"old\n"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tentative_materialization_preserves_regular_replacement_before_publication() -> Result<()> {
+        assert_racing_regular_leaf_is_preserved("replacement")
+    }
+
+    #[test]
+    fn tentative_materialization_preserves_new_file_at_an_addition_path() -> Result<()> {
+        assert_racing_regular_leaf_is_preserved("addition")
+    }
+
+    #[test]
+    fn tentative_deletion_preserves_regular_replacement_before_unlink() -> Result<()> {
+        assert_racing_regular_leaf_is_preserved("deletion")
+    }
+
+    fn assert_racing_regular_leaf_is_preserved(case: &str) -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        let relative = if case == "addition" {
+            "src/new.rs"
+        } else {
+            "src/lib.rs"
+        };
+        if case == "addition" {
+            f.transport.0.lock().unwrap().collection_patch = Some((
+                b"diff --git a/workspace/src/new.rs b/workspace/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/workspace/src/new.rs\n@@ -0,0 +1 @@\n+candidate\n".to_vec(),
+                vec!["workspace/src/new.rs".into()],
+            ));
+        } else if case == "deletion" {
+            f.transport.0.lock().unwrap().collection_patch = Some((
+                b"diff --git a/workspace/src/lib.rs b/workspace/src/lib.rs\ndeleted file mode 100644\n--- a/workspace/src/lib.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n".to_vec(),
+                vec!["workspace/src/lib.rs".into()],
+            ));
+        }
+        let destination = f.command.cwd.join(relative);
+        let original = f._temp.path().join("pre-race-leaf");
+        let index = Repository::open(&f.command.cwd)?.path().join("index");
+        let original_index = fs::read(&index)?;
+        let foreign_identity = Arc::new(Mutex::new(None));
+        let observed = foreign_identity.clone();
+        let target = destination.clone();
+        let addition = case == "addition";
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = local_calls.clone();
+        let error = crate::supervise::remote_cli::recapture::with_before_write(
+            move || {
+                if !addition {
+                    fs::rename(&target, original).unwrap();
+                }
+                fs::write(&target, b"owner bytes introduced after validation\n").unwrap();
+                *observed.lock().unwrap() = Some(BoundedRegularReader::identity(&target).unwrap());
+            },
+            || {
+                with_test_runner(
+                    Box::new(move |_, _| {
+                        observed_calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("foreign regular file launched local continuation")
+                    }),
+                    || dispatch(&f, &host, &ProcessCancellation::new()),
+                )
+            },
+        )
+        .unwrap_err();
+        let foreign_identity = foreign_identity
+            .lock()
+            .unwrap()
+            .clone()
+            .context("publication race hook was not reached")?;
+        assert_eq!(
+            error.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{case}: {error:#}"
+        );
+        assert_eq!(
+            fs::read(&destination)?,
+            b"owner bytes introduced after validation\n",
+            "{case}"
+        );
+        assert_eq!(
+            BoundedRegularReader::identity(&destination)?,
+            foreign_identity,
+            "{case}"
+        );
+        assert_eq!(fs::read(&index)?, original_index, "{case}");
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0, "{case}");
+        assert!(phases(&f.repo).contains(&"before_native_recapture".into()));
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        if !addition {
+            assert_eq!(fs::read(f._temp.path().join("pre-race-leaf"))?, b"old\n");
+        }
+        let observed_calls = local_calls.clone();
+        let retry = with_test_runner(
+            Box::new(move |_, _| {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("raced materialization retried local continuation")
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            retry.downcast_ref::<LaunchCustody>(),
+            Some(&LaunchCustody::Submitted),
+            "{case}: {retry:#}"
+        );
+        assert!(format!("{retry:#}").contains("already submitted"));
+        assert_eq!(
+            fs::read(&destination)?,
+            b"owner bytes introduced after validation\n",
+            "{case}"
+        );
+        assert_eq!(
+            BoundedRegularReader::identity(&destination)?,
+            foreign_identity,
+            "{case}"
+        );
+        assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0, "{case}");
+        Ok(())
+    }
+
+    #[test]
+    fn binary_addition_executable_mode_and_deletion_keep_the_index_unchanged() -> Result<()> {
+        let (f, host, _ledger) = fixture()?;
+        let scratch = tempfile::tempdir()?;
+        let snapshot = Repository::init_bare(scratch.path())?;
+        let bundle =
+            crate::external_agent::executor::lifecycle::repository::committed_snapshot_bundle(
+                &f.command.cwd,
+            )?;
+        let base = snapshot
+            .find_commit(
+                crate::external_agent::executor::lifecycle::repository::fetch_bundle(
+                    &snapshot, &bundle,
+                )?,
+            )?
+            .tree()?;
+        let mut src = snapshot.treebuilder(None)?;
+        src.insert("run.bin", snapshot.blob(b"binary\0payload\xff")?, 0o100755)?;
+        let mut workspace = snapshot.treebuilder(None)?;
+        workspace.insert("src", src.write()?, 0o040000)?;
+        let mut root = snapshot.treebuilder(None)?;
+        root.insert("workspace", workspace.write()?, 0o040000)?;
+        let desired = snapshot.find_tree(root.write()?)?;
+        let mut options = git2::DiffOptions::new();
+        options.show_binary(true);
+        let diff = snapshot.diff_tree_to_tree(Some(&base), Some(&desired), Some(&mut options))?;
+        let mut patch = Vec::new();
+        diff.print(git2::DiffFormat::Patch, |_, _, line| {
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                patch.push(line.origin() as u8);
+            }
+            patch.extend_from_slice(line.content());
+            true
+        })?;
+        f.transport.0.lock().unwrap().collection_patch = Some((
+            patch,
+            vec![
+                "workspace/src/lib.rs".into(),
+                "workspace/src/run.bin".into(),
+            ],
+        ));
+        let original_index = fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?;
+        with_test_runner(
+            Box::new(|command, _| {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(!command.cwd.join("src/lib.rs").exists());
+                assert_eq!(
+                    fs::read(command.cwd.join("src/run.bin")).unwrap(),
+                    b"binary\0payload\xff"
+                );
+                assert_ne!(
+                    fs::metadata(command.cwd.join("src/run.bin"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o100,
+                    0
+                );
+                production_binding_probe(command)
+            }),
+            || dispatch(&f, &host, &ProcessCancellation::new()),
+        )?;
+        assert_eq!(
+            fs::read(Repository::open(&f.command.cwd)?.path().join("index"))?,
+            original_index
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_peer_placement_uses_shipped_return_route_and_busy_peer_never_falls_back(
+    ) -> Result<()> {
+        for busy in [false, true] {
+            let (f, host, _ledger) = fixture()?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let role = RoleCategory::NonDelegatingTerminalWorker;
+            let admission = serde_json::from_value(json!({
+                "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea",
+                "key_generation":1,"advertised_at":now,"expires_at":now+30,
+                "effective_capacity":1,"runtimes":["codex"],"role_categories":[role],
+                "qualifications":[{"runtime":"codex","role_category":role,"qualified_at":now,"expires_at":now+3600}],
+            }))?;
+            let host = host
+                .with_peer_admission(admission)
+                .with_peer_capacity_probe(move |_, role| {
+                    Ok(peer_capacity_with_activity(
+                        role,
+                        if busy {
+                            crate::peer_capacity::HostActivityState::BusyOtherWork
+                        } else {
+                            crate::peer_capacity::HostActivityState::Idle
+                        },
+                    ))
+                });
+            let _binding = bind_supervised_ssh_hosts(vec![host])?;
+            let mut metadata = AssignmentMetadata::default();
+            assignment_executor::parse_assignment_executor(
+                &json!({
+                    "runtime":"codex", "role_category":role,
+                    "placement":{"peer_id":target().host_id.as_str(),"runtime":"codex","role_category":role}
+                }),
+                "assignment-4",
+                None,
+                &mut metadata,
+            )?;
+            assignment_executor::validate_assignment_executors_pre_dispatch(&metadata)?;
+            let result = with_test_runner(
+                Box::new(move |command, _| {
+                    assert!(!busy);
+                    production_binding_probe(command)
+                }),
+                || {
+                    assignment_executor::dispatch_assignment_external(
+                        &metadata,
+                        &f.repo,
+                        &crate::orchestrator::RunId::new("run-7")?,
+                        "assignment-4",
+                        None,
+                        3,
+                        &[PathBuf::from("src")],
+                        &f.command,
+                        &ProcessCancellation::new(),
+                        None,
+                        &|_, _, _| panic!("explicit peer used Local fallback"),
+                        &|_| Ok(()),
+                    )
+                },
+            );
+            if busy {
+                assert!(result.is_err());
+                assert!(f.transport.0.lock().unwrap().launches.is_empty());
+                assert_eq!(fs::read(f.command.cwd.join("src/lib.rs"))?, b"old\n");
+            } else {
+                assert!(!result?.publishable);
+                assert_eq!(f.transport.0.lock().unwrap().launches.len(), 1);
+                assert_eq!(f.transport.0.lock().unwrap().cleanups, 1);
+            }
+        }
+        Ok(())
+    }
 }

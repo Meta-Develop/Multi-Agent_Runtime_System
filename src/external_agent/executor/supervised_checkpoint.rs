@@ -153,6 +153,42 @@ impl SupervisedCheckpoint {
         Ok(CleanupRequest::key_for(&identity))
     }
 
+    /// Bind a coordinator-observed terminal status to the complete checkpoint
+    /// identity. Neither a candidate report nor its JSON event stream can supply it.
+    pub(crate) fn validate_terminal_status(
+        &self,
+        host: &HostId,
+        status: &ExecutionStatus,
+    ) -> ExecutorResult<()> {
+        let process = match &self.state {
+            ResumeState::Terminal(process) | ResumeState::Collected(process) => process,
+            _ => {
+                return Err(invalid(
+                    "terminal observation requires a terminal checkpoint",
+                ))
+            }
+        };
+        let claimed = match status {
+            ExecutionStatus::Exited { identity, .. }
+            | ExecutionStatus::Signaled { identity, .. } => identity,
+            _ => {
+                return Err(invalid(
+                    "terminal observation contains a nonterminal status",
+                ))
+            }
+        };
+        let expected = self.execution_identity(
+            process,
+            host,
+            claimed.staged_digest(),
+            claimed.collection_authority(),
+        )?;
+        if &expected != claimed {
+            return Err(invalid("terminal observation changes execution identity"));
+        }
+        Ok(())
+    }
+
     fn execution_identity(
         &self,
         process: &Process,
@@ -603,6 +639,140 @@ fn invalid(reason: &str) -> ExecutorError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_observation_binds_frozen_stage_and_each_process_identity_field(
+    ) -> anyhow::Result<()> {
+        let binding = SupervisedAttemptId {
+            run_id: RunId::new("run")?,
+            assignment_id: AssignmentId::new("assignment")?,
+            attempt: 1.try_into()?,
+            nonce: Nonce::new("nonce")?,
+        };
+        let host = HostId::new("peer")?;
+        let manifest = InputManifest::new(vec![ManifestEntry::input_file(
+            LogicalPath::new("input/prompt")?,
+            ManifestPurpose::Prompt,
+            b"task".to_vec(),
+        )?])?;
+        let launch = LaunchSpec::new(
+            TypedArgv::new(vec![
+                TypedArg::Literal(BoundedLiteral::new("codex")?),
+                TypedArg::FinalStdinMarker,
+            ])?,
+            LogicalPath::new("input/prompt")?,
+            BoundedMillis::new(1000)?,
+        );
+        let stage = StageRequest::new(
+            binding.assignment_identity(&host)?,
+            manifest.clone(),
+            launch.clone(),
+            OutputPolicy::new(
+                1024,
+                8,
+                vec![LogicalPath::new("workspace/src")?],
+                vec![],
+                1024,
+            )?,
+        )?;
+        let staged = StagedAssignment {
+            identity: stage.identity().clone(),
+            staged_digest: manifest.digest().clone(),
+            session_id: SessionId::new("session")?,
+            workspace_id: WorkspaceId::new("workspace")?,
+            manifest,
+            launch_spec: launch,
+            collection: stage.collection_authority().clone(),
+        };
+        let submitted = SubmittedLaunchIdentity::for_launch(&staged);
+        let identity = ExecutionIdentity::from_wire(
+            host.clone(),
+            binding.run_id.clone(),
+            binding.assignment_id.clone(),
+            staged.identity().nonce().clone(),
+            staged.staged_digest().clone(),
+            staged.session_id().clone(),
+            staged.workspace_id().clone(),
+            submitted.launch_spec_digest().clone(),
+            staged.collection_authority().clone(),
+            41,
+            41,
+            StartToken::new("start-41")?,
+            submitted.launch_key().clone(),
+        )?;
+        let process = Process {
+            session: Session {
+                session: staged.session_id().clone(),
+                workspace: staged.workspace_id().clone(),
+                launch_key: submitted.launch_key().clone(),
+            },
+            pid: 41,
+            pgid: 41,
+            start: StartToken::new("start-41")?,
+            cleanup_key: None,
+        };
+        let checkpoint = SupervisedCheckpoint {
+            binding,
+            stage_key: stage.key().clone(),
+            state: ResumeState::Terminal(process.clone()),
+        };
+        let status = ExecutionStatus::Exited {
+            identity: identity.clone(),
+            code: 0,
+        };
+        checkpoint.validate_terminal_status(&host, &status)?;
+        // This validator authenticates the outcome, not its suitability for a
+        // continuation. Dispatch separately requires an exact zero exit.
+        checkpoint.validate_terminal_status(
+            &host,
+            &ExecutionStatus::Exited {
+                identity: identity.clone(),
+                code: 23,
+            },
+        )?;
+        assert!(checkpoint
+            .validate_terminal_status(&host, &ExecutionStatus::Running(identity))
+            .is_err());
+        assert!(checkpoint
+            .validate_terminal_status(&HostId::new("other-peer")?, &status)
+            .is_err());
+        for field in [
+            "pid",
+            "pgid",
+            "start",
+            "session",
+            "workspace",
+            "launch-key",
+            "stage-key",
+            "nonce",
+            "not-terminal",
+        ] {
+            let mut changed = checkpoint.clone();
+            let mut process = process.clone();
+            match field {
+                "pid" => process.pid += 1,
+                "pgid" => process.pgid += 1,
+                "start" => process.start = StartToken::new("changed")?,
+                "session" => process.session.session = SessionId::new("changed")?,
+                "workspace" => process.session.workspace = WorkspaceId::new("changed")?,
+                "launch-key" => process.session.launch_key = IdempotencyKey::new("f".repeat(64))?,
+                "stage-key" => changed.stage_key = IdempotencyKey::new("f".repeat(64))?,
+                "nonce" => changed.binding.nonce = Nonce::new("changed")?,
+                "not-terminal" => {}
+                _ => unreachable!(),
+            }
+            changed.state = if field == "not-terminal" {
+                ResumeState::Running(process)
+            } else {
+                ResumeState::Terminal(process)
+            };
+            assert!(
+                changed.validate_terminal_status(&host, &status).is_err(),
+                "{field}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn checkpoint_lineage_compares_each_observed_identity_field() -> anyhow::Result<()> {
