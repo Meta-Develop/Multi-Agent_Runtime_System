@@ -187,7 +187,19 @@ fn source_git(repo: &Path) -> Command {
 
 #[cfg(target_os = "macos")]
 fn read_host_repo_config(repo: &Path, key: &str) -> anyhow::Result<Option<String>> {
-    for scope in ["--worktree", "--local"] {
+    // Git refuses `--worktree` (exit 128) in a repository with linked
+    // worktrees unless extensions.worktreeConfig is enabled.
+    let worktree_config = source_git(repo)
+        .args(["config", "--no-includes", "--local", "--type=bool"])
+        .args(["--get", "extensions.worktreeConfig"])
+        .output()?;
+    let scopes: &[&str] =
+        if worktree_config.status.success() && worktree_config.stdout.trim_ascii() == b"true" {
+            &["--worktree", "--local"]
+        } else {
+            &["--local"]
+        };
+    for &scope in scopes {
         let output = source_git(repo)
             .args(["config", "--no-includes", scope, "--get", key])
             .output()?;
@@ -386,6 +398,127 @@ pub(super) fn stage_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    fn config_fixture_git(repo: &Path, args: &[&str]) {
+        let output = source_git(repo)
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn linked_config_fixture() -> (tempfile::TempDir, PathBuf) {
+        // source_git isolates every fixture command from global/system config,
+        // just as it does for the production reader; no process-wide env edits.
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        config_fixture_git(&repo, &["init", "-q", "--template=", "-b", "main"]);
+        config_fixture_git(&repo, &["config", "--local", "user.name", "Shared Name"]);
+        config_fixture_git(
+            &repo,
+            &["config", "--local", "user.email", "shared@example.invalid"],
+        );
+        config_fixture_git(&repo, &["commit", "-q", "--allow-empty", "-m", "fixture"]);
+        let worktree = temp.path().join("linked");
+        config_fixture_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        (temp, worktree)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_host_repo_config_linked_without_worktree_config() {
+        let (_temp, worktree) = linked_config_fixture();
+        for (key, expected) in [
+            ("user.name", "Shared Name"),
+            ("user.email", "shared@example.invalid"),
+        ] {
+            assert_eq!(
+                read_host_repo_config(&worktree, key).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_host_repo_config_enabled_worktree_overrides() {
+        let (_temp, worktree) = linked_config_fixture();
+        config_fixture_git(
+            &worktree,
+            &["config", "--local", "extensions.worktreeConfig", "true"],
+        );
+        for (key, expected) in [
+            ("user.name", "Worktree Name"),
+            ("user.email", "worktree@example.invalid"),
+        ] {
+            config_fixture_git(&worktree, &["config", "--worktree", key, expected]);
+            assert_eq!(
+                read_host_repo_config(&worktree, key).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_host_repo_config_absent_worktree_key_falls_back() {
+        let (_temp, worktree) = linked_config_fixture();
+        config_fixture_git(
+            &worktree,
+            &["config", "--local", "extensions.worktreeConfig", "true"],
+        );
+        config_fixture_git(
+            &worktree,
+            &["config", "--worktree", "user.name", "Worktree Name"],
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.email")
+                .unwrap()
+                .as_deref(),
+            Some("shared@example.invalid")
+        );
+        assert_eq!(
+            read_host_repo_config(&worktree, "user.signingkey").unwrap(),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_host_repo_config_empty_worktree_override_does_not_fall_back() {
+        let (_temp, worktree) = linked_config_fixture();
+        config_fixture_git(
+            &worktree,
+            &["config", "--local", "extensions.worktreeConfig", "true"],
+        );
+        for key in ["user.name", "user.email"] {
+            config_fixture_git(&worktree, &["config", "--worktree", key, ""]);
+            assert_eq!(read_host_repo_config(&worktree, key).unwrap(), None);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
