@@ -258,10 +258,10 @@ event` appends one disclosure-safe external orchestration event. Neither
 - `mars agents list` inspects live MARS-launched agent process records.
   `mars agents stop` stops one unambiguous process or every process in one
   explicitly selected run.
-- `mars session start|list|attach|logs|send|pause|resume|stop` operates
+- `mars session start|list|attach|logs|send|pause|resume|stop|reattach` operates
   persistent interactive agent terminals through the tmux `ExecutionBackend`.
-  These sessions are uncontained operator tools and are separate from the
-  `mars agents` process registry; see
+  These sessions are uncontained; unmanaged ones are operator tools outside the
+  `mars agents` process registry, managed ones (`--role`) register there. See
   [Interactive sessions](../INTERACTIVE_SESSIONS.md).
 
 ## Live assignment steering

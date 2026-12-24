@@ -5,7 +5,13 @@ use anyhow::{bail, ensure, Context, Result};
 use git2::Repository;
 use serde_json::Value;
 use std::{
-    process::{Command, Output},
+    fs::File,
+    io::{Read, Write},
+    os::{
+        fd::FromRawFd,
+        unix::{io::AsRawFd, process::CommandExt},
+    },
+    process::{Child, Command, ExitStatus, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -35,15 +41,58 @@ impl Fixture {
         })
     }
 
-    fn mars(&self, args: &[&str]) -> Result<Output> {
-        Command::new(BIN)
-            .args(["session"])
-            .args(args)
-            .args(["--repo", self.repo.path().to_str().context("utf8 path")?])
+    /// `mars session <args>` against this fixture's repository. `--repo` goes
+    /// before any `--` delimiter; after it, clap would hand it to the child.
+    fn command(&self, args: &[&str]) -> Result<Command> {
+        let repo = self.repo.path().to_str().context("utf8 path")?;
+        let (options, trailing) = match args.iter().position(|argument| *argument == "--") {
+            Some(index) => args.split_at(index),
+            None => (args, &[][..]),
+        };
+        let mut command = Command::new(BIN);
+        command
+            .arg("session")
+            .args(options)
+            .args(["--repo", repo])
+            .args(trailing)
             .env("MARS_TMUX_SOCKET", &self.socket)
-            .env_remove("TMUX")
+            .env_remove("TMUX");
+        Ok(command)
+    }
+
+    fn mars(&self, args: &[&str]) -> Result<Output> {
+        self.command(args)?.output().context("run mars session")
+    }
+
+    /// The fixture's tmux server, for inspecting what MARS left there.
+    fn tmux(&self, arguments: &[&str]) -> Option<String> {
+        let output = Command::new(tmux_binary()?)
+            .args(["-f", "/dev/null", "-L", &self.socket])
+            .args(arguments)
+            .env_clear()
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
             .output()
-            .context("run mars session")
+            .ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Workload PIDs of every session MARS lists, for teardown.
+    fn workload_pids(&self) -> Vec<i32> {
+        let Ok(output) = self.mars(&["list", "--all", "--json"]) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<Value>(&output.stdout)
+            .ok()
+            .and_then(|rows| {
+                rows.as_array().map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            row["pid"].as_i64().and_then(|pid| i32::try_from(pid).ok())
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn ok(&self, args: &[&str]) -> Result<String> {
@@ -72,12 +121,139 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
+    /// Reap every workload the test started, even after a failed assertion:
+    /// stop through MARS (which escalates to SIGKILL), kill the server, then
+    /// SIGKILL any recorded workload group that is somehow still there.
     fn drop(&mut self) {
-        if let Some(tmux) = tmux_binary() {
-            let _ = Command::new(tmux)
-                .args(["-L", &self.socket, "kill-server"])
-                .output();
+        let pids = self.workload_pids();
+        if let Ok(rows) = self.mars(&["list", "--json"]) {
+            if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&rows.stdout) {
+                for row in rows {
+                    if let Some(agent) = row["agent_id"].as_str() {
+                        let _ = self.mars(&["stop", agent, "--grace-seconds", "1"]);
+                    }
+                }
+            }
         }
+        let _ = self.tmux(&["kill-server"]);
+        for pid in pids {
+            // SAFETY: SIGKILL to PIDs this fixture's sessions reported; ESRCH is expected.
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// A child process attached to a real pseudo-terminal.
+struct Pty {
+    master: File,
+    child: Child,
+    seen: String,
+}
+
+impl Pty {
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let (mut master, mut slave) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 40,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid out-pointers; the descriptors are wrapped immediately.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        ensure!(rc == 0, "openpty failed");
+        // SAFETY: openpty returned two fresh descriptors that nothing else owns.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // SAFETY: master is a valid descriptor; O_NONBLOCK lets reads poll.
+        unsafe {
+            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        command
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        // SAFETY: setsid and TIOCSCTTY are async-signal-safe; they make the
+        // slave the child's controlling terminal.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = command.spawn().context("spawn in pty")?;
+        Ok(Self {
+            master,
+            child,
+            seen: String::new(),
+        })
+    }
+
+    fn pump(&mut self) {
+        let mut buffer = [0u8; 4096];
+        while let Ok(count) = self.master.read(&mut buffer) {
+            if count == 0 {
+                break;
+            }
+            self.seen
+                .push_str(&String::from_utf8_lossy(&buffer[..count]));
+        }
+    }
+
+    fn wait_for(&mut self, needle: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            self.pump();
+            if self.seen.contains(needle) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?} on the terminal; saw {:?}",
+                self.seen
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        self.master.write_all(text.as_bytes())?;
+        Ok(())
+    }
+
+    fn wait_exit(&mut self) -> Result<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            self.pump();
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "attach did not exit; saw {:?}",
+                self.seen
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -212,7 +388,8 @@ fn full_interactive_session_lifecycle_through_the_cli() -> Result<()> {
     fixture.ok(&["send", "worker-1", "--key", "ctrl-d"])?;
 
     let attach = fixture.ok(&["attach", "worker-1", "--read-only", "--print-command"])?;
-    assert!(attach.contains("attach-session -r"), "{attach}");
+    assert!(attach.contains("attach-session -E -r"), "{attach}");
+    assert!(attach.contains("env -u TMUX"), "{attach}");
     assert!(attach.contains("destroy-unattached"), "{attach}");
     assert!(!fixture
         .mars(&["attach", "missing", "--print-command"])?
@@ -261,5 +438,229 @@ fn pause_resume_and_lost_session_reporting() -> Result<()> {
     assert_eq!(listing[0]["state"], "lost");
     assert!(fixture.mars(&["logs", "w1"])?.status.code() != Some(0));
     fixture.ok(&["stop", "w1"])?;
+    Ok(())
+}
+
+#[test]
+fn attach_and_detach_through_a_real_terminal_without_importing_credentials() -> Result<()> {
+    let fixture = Fixture::new("attach")?;
+    if !fixture.tmux_available {
+        return Ok(());
+    }
+    fixture.ok(&[
+        "start",
+        "--agent-id",
+        "worker",
+        "--uncontained",
+        "--",
+        "sh",
+        "-c",
+        "echo readymarker; cat",
+    ])?;
+    fixture.wait_for_logs("worker", "readymarker")?;
+
+    let mut attach = fixture.command(&["attach", "worker"])?;
+    attach
+        .env("TERM", "xterm-256color")
+        .env("SSH_AUTH_SOCK", "/nonexistent/sentinel-agent.sock")
+        .env("KRB5CCNAME", "FILE:/nonexistent/sentinel-krb");
+    let mut pty = Pty::spawn(&mut attach)?;
+    pty.wait_for("readymarker")?;
+
+    // The view session exists while attached and holds none of the caller's
+    // credentials, neither in its own nor the server's global environment.
+    let sessions = fixture
+        .tmux(&["list-sessions", "-F", "#{session_name}"])
+        .context("tmux")?;
+    let view = sessions
+        .lines()
+        .find(|name| name.contains("~view~"))
+        .context("no view session while attached")?
+        .to_owned();
+    for scope in [
+        vec!["show-environment", "-t", &view],
+        vec!["show-environment", "-g"],
+    ] {
+        let environment = fixture.tmux(&scope).context("tmux")?;
+        assert!(
+            !environment.contains("sentinel"),
+            "{scope:?}: {environment}"
+        );
+    }
+
+    pty.type_text("typed-in-attach\r")?;
+    fixture.wait_for_logs("worker", "typed-in-attach")?;
+
+    // Detach with the tmux prefix + d: the client exits cleanly, the view is
+    // destroyed, and the agent keeps running.
+    pty.type_text("\u{2}d")?;
+    let status = pty.wait_exit()?;
+    assert!(status.success(), "{status:?}; saw {:?}", pty.seen);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fixture
+        .tmux(&["list-sessions", "-F", "#{session_name}"])
+        .is_some_and(|names| names.contains("~view~"))
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "view session was not destroyed after detach"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let listing: Value = serde_json::from_str(&fixture.ok(&["list", "--json"])?)?;
+    assert_eq!(listing[0]["state"], "running");
+
+    // A read-only attachment cannot type into the agent.
+    let mut read_only = fixture.command(&["attach", "worker", "--read-only"])?;
+    read_only.env("TERM", "xterm-256color");
+    let mut pty = Pty::spawn(&mut read_only)?;
+    pty.wait_for("readymarker")?;
+    pty.type_text("must-not-arrive\r")?;
+    thread::sleep(Duration::from_millis(600));
+    assert!(!fixture.ok(&["logs", "worker"])?.contains("must-not-arrive"));
+    pty.type_text("\u{2}d")?;
+    assert!(pty.wait_exit()?.success());
+    Ok(())
+}
+
+#[test]
+fn two_repositories_operate_independently_on_one_tmux_server() -> Result<()> {
+    let first = Fixture::new("multi-a")?;
+    if !first.tmux_available {
+        return Ok(());
+    }
+    let mut second = Fixture::new("multi-b")?;
+    // Same server, different repository (and so a different project).
+    second.socket = first.socket.clone();
+    first.ok(&[
+        "start",
+        "--agent-id",
+        "w1",
+        "--uncontained",
+        "--",
+        "sh",
+        "-c",
+        "echo from-a; cat",
+    ])?;
+    second.ok(&[
+        "start",
+        "--agent-id",
+        "w1",
+        "--uncontained",
+        "--",
+        "sh",
+        "-c",
+        "echo from-b; cat",
+    ])?;
+    first.wait_for_logs("w1", "from-a")?;
+    second.wait_for_logs("w1", "from-b")?;
+    assert!(!first.ok(&["logs", "w1"])?.contains("from-b"));
+    second.ok(&["send", "w1", "to-b-only"])?;
+    second.wait_for_logs("w1", "to-b-only")?;
+    assert!(!first.ok(&["logs", "w1"])?.contains("to-b-only"));
+    second.ok(&["stop", "w1"])?;
+    assert!(first.ok(&["list"])?.contains("w1"));
+    first.ok(&["stop", "w1"])?;
+    Ok(())
+}
+
+#[test]
+fn the_default_tmux_socket_is_refused() -> Result<()> {
+    let mut fixture = Fixture::new("sock")?;
+    fixture.socket = "default".to_owned();
+    let output = fixture.mars(&["list"])?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not MARS-owned"));
+    Ok(())
+}
+
+/// Managed launch registers the workload in the agent registry, which needs
+/// the Linux process-incarnation identity.
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_launch_registers_reattaches_and_unregisters() -> Result<()> {
+    let fixture = Fixture::new("managed")?;
+    if !fixture.tmux_available {
+        return Ok(());
+    }
+    fixture.ok(&[
+        "start",
+        "--agent-id",
+        "m1",
+        "--uncontained",
+        "--role",
+        "worker",
+        "--run-id",
+        "run-m",
+        "--task-id",
+        "task-m",
+        "--",
+        "sh",
+        "-c",
+        "echo managed-up; cat",
+    ])?;
+    fixture.wait_for_logs("m1", "managed-up")?;
+    let agents = Command::new(BIN)
+        .args([
+            "agents",
+            "list",
+            "--repo",
+            fixture.repo.path().to_str().context("utf8")?,
+        ])
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&agents.stdout).contains("run-m"),
+        "{}{}",
+        String::from_utf8_lossy(&agents.stdout),
+        String::from_utf8_lossy(&agents.stderr)
+    );
+
+    // A restarted supervisor finds the registered workload and leaves it alone.
+    let report: Value = serde_json::from_str(&fixture.ok(&["reattach", "--json"])?)?;
+    assert_eq!(report["sessions"][0]["outcome"], "already_registered");
+
+    fixture.ok(&["stop", "m1"])?;
+    let agents = Command::new(BIN)
+        .args([
+            "agents",
+            "list",
+            "--repo",
+            fixture.repo.path().to_str().context("utf8")?,
+        ])
+        .output()?;
+    assert!(!String::from_utf8_lossy(&agents.stdout).contains("run-m"));
+    Ok(())
+}
+
+/// Where the registry cannot identify process incarnations, a managed launch
+/// fails closed and leaves nothing running.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn managed_launch_fails_closed_without_process_identity() -> Result<()> {
+    let fixture = Fixture::new("managed")?;
+    if !fixture.tmux_available {
+        return Ok(());
+    }
+    let output = fixture.mars(&[
+        "start",
+        "--agent-id",
+        "m1",
+        "--uncontained",
+        "--role",
+        "worker",
+        "--run-id",
+        "run-m",
+        "--task-id",
+        "task-m",
+        "--",
+        "sh",
+        "-c",
+        "sleep 60",
+    ])?;
+    assert!(!output.status.success());
+    assert!(fixture.ok(&["list"])?.contains("no sessions"));
+    assert!(fixture
+        .tmux(&["list-panes", "-a"])
+        .is_none_or(|panes| panes.trim().is_empty()));
     Ok(())
 }

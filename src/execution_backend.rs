@@ -29,12 +29,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod managed;
 mod manager;
+mod process;
+mod shim;
 mod store;
 mod tmux;
 
+pub use managed::{
+    ManagedLaunch, ManagedSessions, ReattachOutcome, ReattachReport, ReattachedSession,
+};
 pub use manager::{SessionListing, SessionManager};
-pub use store::{RecordStatus, SessionRecord, SessionStore};
+pub use shim::{maybe_run_shim_from_args, SHIM_ARG};
+pub use store::{ManagedBinding, RecordStatus, SessionRecord, SessionStore};
 pub use tmux::{tmux_readiness, TmuxBackend, TmuxConfig, TmuxVersion, MIN_TMUX_VERSION};
 
 /// Longest accepted project, agent, or run identifier.
@@ -179,9 +186,13 @@ pub struct Session {
     pub backend: BackendKind,
     /// Backend-specific stable reference (a tmux pane id such as `%3`).
     pub target: String,
-    /// Operating-system PID of the session's top-level process, if known.
+    /// Operating-system PID of the session's workload (the agent process),
+    /// if known.
     pub pid: Option<u32>,
     pub state: SessionState,
+    /// Token that names this incarnation of the session; a restarted agent
+    /// with the same id gets a different one. Record updates are fenced on it.
+    pub generation: Option<String>,
 }
 
 /// Observed process state; always derived from the operating system or the
@@ -314,12 +325,30 @@ pub struct AttachPlan {
     /// Environment variables that must be removed (for example `TMUX`) so a
     /// nested client is accepted.
     pub remove_env: Vec<String>,
+    /// Start the client from `env` only instead of the caller's environment,
+    /// so credentials such as `SSH_AUTH_SOCK` never reach the session view.
+    pub clear_env: bool,
+    /// Environment the client runs with when `clear_env` is set.
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl AttachPlan {
-    /// Shell-quoted rendering for `ssh -t host '<command>'` style use.
+    /// Shell-quoted rendering for `ssh -t host '<command>'` style use. The
+    /// remote shell supplies the environment, so `remove_env` becomes
+    /// `env -u NAME`; the plan's own flags keep tmux from importing it.
     pub fn display_command(&self) -> String {
-        std::iter::once(self.program.to_string_lossy().into_owned())
+        let removals = self
+            .remove_env
+            .iter()
+            .flat_map(|name| ["-u".to_owned(), name.clone()]);
+        let prefix = if self.remove_env.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once("env".to_owned()).chain(removals).collect()
+        };
+        prefix
+            .into_iter()
+            .chain(std::iter::once(self.program.to_string_lossy().into_owned()))
             .chain(self.args.iter().cloned())
             .map(|part| shell_quote(&part))
             .collect::<Vec<_>>()

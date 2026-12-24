@@ -5,7 +5,7 @@
 //! instead of dropping it. They are descriptive operator evidence and carry no
 //! claim, review, or acceptance authority.
 
-use super::{validate_identifier, BackendKind, Containment, SessionSpec};
+use super::{validate_identifier, BackendKind, Containment, Session, SessionSpec};
 use crate::safe_state::{AtomicStateWriter, BoundedRegularReader};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -13,12 +13,16 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 256 * 1024;
 const MAX_RECORDS_PER_PROJECT: usize = 4096;
 const RECORD_SUFFIX: &str = ".json";
+const LOCK_SUFFIX: &str = ".lock";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,6 +31,20 @@ pub enum RecordStatus {
     Active,
     /// Stopped through `mars session stop`.
     Stopped,
+}
+
+/// Supervisor identity bound to a session launched through managed execution
+/// (admission, lifecycle registration). Lets a restarted supervisor re-register
+/// the surviving workload without re-deriving who launched it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBinding {
+    pub role: String,
+    pub task_id: String,
+    pub parent: Option<String>,
+    /// Workload PID and incarnation token recorded in the agent registry.
+    pub registered_pid: Option<u32>,
+    pub registered_start_time: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,30 +64,32 @@ pub struct SessionRecord {
     pub created_ms: u64,
     pub status: RecordStatus,
     pub stopped_ms: Option<u64>,
+    /// Incarnation of the backend session this record describes. Updates that
+    /// target a different incarnation (the agent was restarted) are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedBinding>,
 }
 
 impl SessionRecord {
-    pub(crate) fn launched(
-        spec: &SessionSpec,
-        backend: BackendKind,
-        target: &str,
-        pid: Option<u32>,
-        created_ms: u64,
-    ) -> Self {
+    pub(crate) fn launched(spec: &SessionSpec, session: &Session, created_ms: u64) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
             project: spec.project.clone(),
             agent_id: spec.agent_id.clone(),
             run_id: spec.run_id.clone(),
-            backend,
-            target: target.to_owned(),
-            pid,
+            backend: session.backend,
+            target: session.target.clone(),
+            pid: session.pid,
             cwd: spec.cwd.clone(),
             argv: spec.argv.clone(),
             containment: spec.containment,
             created_ms,
             status: RecordStatus::Active,
             stopped_ms: None,
+            generation: session.generation.clone(),
+            managed: None,
         }
     }
 
@@ -84,7 +104,27 @@ impl SessionRecord {
         if let Some(run_id) = &self.run_id {
             validate_identifier("run id", run_id)?;
         }
+        if let Some(generation) = &self.generation {
+            validate_identifier("generation", generation)?;
+        }
         Ok(())
+    }
+}
+
+/// Exclusive per-agent lock serialising start, stop, pause, resume and
+/// record updates across threads and processes. Released on drop.
+#[derive(Debug)]
+pub struct AgentLock {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for AgentLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: unlocking a descriptor this value owns; closing also releases.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -109,6 +149,82 @@ impl SessionStore {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// Take the exclusive lock for `agent_id`, waiting up to a minute. Hold the
+    /// returned guard for the whole of any operation that reads the live
+    /// session and then writes its record.
+    #[cfg(unix)]
+    pub fn lock(&self, agent_id: &str) -> Result<AgentLock> {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+        validate_identifier("agent id", agent_id)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)
+            .with_context(|| format!("failed to create {}", self.dir.display()))?;
+        let path = self.dir.join(format!("{agent_id}{LOCK_SUFFIX}"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .with_context(|| format!("failed to open lock {}", path.display()))?;
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            // SAFETY: flock on a descriptor owned by `file`.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(AgentLock { file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(error).with_context(|| format!("failed to lock {}", path.display()));
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for another operation on agent {agent_id}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn lock(&self, _agent_id: &str) -> Result<AgentLock> {
+        bail!("interactive session records require a Unix host")
+    }
+
+    /// Rewrite the record for `agent_id` only if it still describes the
+    /// session incarnation `expected_generation`. Call with the agent lock held.
+    /// A record without a generation (written before generations existed) is
+    /// accepted for any incarnation.
+    pub fn update_fenced(
+        &self,
+        agent_id: &str,
+        expected_generation: Option<&str>,
+        update: impl FnOnce(&mut SessionRecord),
+    ) -> Result<()> {
+        let mut record = self
+            .load(agent_id)?
+            .with_context(|| format!("no session record for agent {agent_id}"))?;
+        if let (Some(recorded), Some(expected)) =
+            (record.generation.as_deref(), expected_generation)
+        {
+            ensure!(
+                recorded == expected,
+                "session record for agent {agent_id} now describes a newer session ({recorded}, expected {expected}); not overwriting it"
+            );
+        }
+        update(&mut record);
+        self.save(&record)
     }
 
     fn path_for(&self, agent_id: &str) -> Result<PathBuf> {

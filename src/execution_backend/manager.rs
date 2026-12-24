@@ -1,10 +1,10 @@
 //! Supervisor-facing session operations: a backend plus durable records.
 
 use super::{
-    unix_millis, AttachPlan, BackendKind, ExecutionBackend, RecordStatus, Session, SessionInput,
-    SessionRecord, SessionSpec, SessionState, SessionStore,
+    store::AgentLock, unix_millis, AttachPlan, BackendKind, ExecutionBackend, ManagedBinding,
+    RecordStatus, Session, SessionInput, SessionRecord, SessionSpec, SessionState, SessionStore,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -22,6 +22,8 @@ pub struct SessionListing {
     pub cwd: Option<PathBuf>,
     pub argv: Option<Vec<String>>,
     pub created_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     /// False for a live session the backend holds but this repository has no
     /// record of (for example after the state directory was removed).
     pub recorded: bool,
@@ -41,25 +43,50 @@ impl SessionManager {
         self.backend.as_ref()
     }
 
+    pub fn project(&self) -> &str {
+        self.store.project()
+    }
+
+    pub fn store(&self) -> &SessionStore {
+        &self.store
+    }
+
+    /// Serialise operations on one agent across threads and processes.
+    pub(crate) fn lock(&self, agent_id: &str) -> Result<AgentLock> {
+        self.store.lock(agent_id)
+    }
+
     /// Start a session and persist its record. If the record cannot be saved
-    /// the session is terminated so no unrecorded session is left behind.
+    /// the session is terminated so no unrecorded session is left behind; a
+    /// failure of that cleanup is reported, never discarded.
     pub fn start(&self, spec: &SessionSpec) -> Result<SessionListing> {
         spec.validate()?;
-        let session = self.backend.spawn(spec)?;
-        let record = SessionRecord::launched(
-            spec,
-            self.backend.kind(),
-            &session.target,
-            session.pid,
-            unix_millis()?,
-        );
-        if let Err(error) = self.store.save(&record) {
-            let _ = self.backend.terminate(&spec.agent_id);
-            return Err(
-                error.context("session was terminated because its record could not be saved")
-            );
-        }
+        let _guard = self.lock(&spec.agent_id)?;
+        let (session, record) = self.start_locked(spec, None)?;
         Ok(listing(&session, Some(&record)))
+    }
+
+    /// [`Self::start`] with the agent lock already held by the caller.
+    pub(crate) fn start_locked(
+        &self,
+        spec: &SessionSpec,
+        managed: Option<ManagedBinding>,
+    ) -> Result<(Session, SessionRecord)> {
+        spec.validate()?;
+        let session = self.backend.spawn(spec)?;
+        let mut record = SessionRecord::launched(spec, &session, unix_millis()?);
+        record.managed = managed;
+        if let Err(save_error) = self.store.save(&record) {
+            return Err(match self.backend.terminate(&spec.agent_id) {
+                Ok(()) => save_error
+                    .context("session was terminated because its record could not be saved"),
+                Err(cleanup_error) => anyhow!(
+                    "session record could not be saved ({save_error:#}) and the session could not be terminated ({cleanup_error:#}); agent {} may still be running unrecorded",
+                    spec.agent_id
+                ),
+            });
+        }
+        Ok((session, record))
     }
 
     /// Reconcile durable records with what the backend still holds.
@@ -103,11 +130,13 @@ impl SessionManager {
     }
 
     pub fn pause(&self, agent_id: &str) -> Result<()> {
+        let _guard = self.lock(agent_id)?;
         self.ensure_state(agent_id, SessionState::Running, "pause")?;
         self.backend.pause(agent_id)
     }
 
     pub fn resume(&self, agent_id: &str) -> Result<()> {
+        let _guard = self.lock(agent_id)?;
         self.ensure_state(agent_id, SessionState::Paused, "resume")?;
         self.backend.resume(agent_id)
     }
@@ -128,16 +157,36 @@ impl SessionManager {
     /// Terminate the session (if the backend still has it) and mark its
     /// record stopped. Errors only when MARS never knew the agent.
     pub fn stop(&self, agent_id: &str) -> Result<()> {
+        let _guard = self.lock(agent_id)?;
+        self.stop_locked(agent_id)
+    }
+
+    /// [`Self::stop`] with the agent lock already held by the caller.
+    ///
+    /// The record is updated only if it still describes the incarnation that
+    /// was read first, so a stale stop can never overwrite a newer session's
+    /// record, and a failed record write after a successful termination is an
+    /// error that says so.
+    pub(crate) fn stop_locked(&self, agent_id: &str) -> Result<()> {
         let record = self.store.load(agent_id)?;
         let live = self.backend.inspect(agent_id)?;
         if record.is_none() && live.is_none() {
             bail!("unknown session for agent {agent_id}");
         }
         self.backend.terminate(agent_id)?;
-        if let Some(mut record) = record {
-            record.status = RecordStatus::Stopped;
-            record.stopped_ms = Some(unix_millis()?);
-            self.store.save(&record)?;
+        ensure!(
+            self.backend.inspect(agent_id)?.is_none(),
+            "agent {agent_id} is still present in the {} backend after termination",
+            self.backend.kind()
+        );
+        if let Some(record) = record {
+            let stopped_ms = unix_millis()?;
+            self.store
+                .update_fenced(agent_id, record.generation.as_deref(), |current| {
+                    current.status = RecordStatus::Stopped;
+                    current.stopped_ms = Some(stopped_ms);
+                })
+                .context("session was terminated but its record could not be marked stopped")?;
         }
         Ok(())
     }
@@ -155,6 +204,7 @@ fn listing(session: &Session, record: Option<&SessionRecord>) -> SessionListing 
         cwd: record.map(|record| record.cwd.clone()),
         argv: record.map(|record| record.argv.clone()),
         created_ms: record.map(|record| record.created_ms),
+        generation: session.generation.clone(),
         recorded: record.is_some(),
     }
 }
@@ -171,6 +221,7 @@ fn from_record(record: &SessionRecord, state: SessionState) -> SessionListing {
         cwd: Some(record.cwd.clone()),
         argv: Some(record.argv.clone()),
         created_ms: Some(record.created_ms),
+        generation: record.generation.clone(),
         recorded: true,
     }
 }

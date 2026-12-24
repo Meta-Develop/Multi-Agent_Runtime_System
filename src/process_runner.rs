@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod git_metadata_projection;
+mod interactive;
+pub use interactive::launch_interactive_session;
 #[cfg(target_os = "linux")]
 mod writable_git_projection;
 #[cfg(target_os = "linux")]
