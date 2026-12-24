@@ -189,6 +189,50 @@ impl<'de> Deserialize<'de> for StepCheckpoint {
     }
 }
 
+/// Where a Windows/WSL2 repository selection was verified: the WSL2
+/// distribution and the guest path of the checkout's top level. Doctor
+/// revalidates this binding and runs only against it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WslSelection {
+    pub distro: String,
+    pub guest_path: String,
+}
+
+impl<'de> Deserialize<'de> for WslSelection {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            distro: String,
+            guest_path: String,
+        }
+
+        let fields: Fields = deserialize_object(deserializer)?;
+        Ok(Self {
+            distro: fields.distro,
+            guest_path: fields.guest_path,
+        })
+    }
+}
+
+impl WslSelection {
+    /// A simple distribution name and an absolute, unambiguous guest path.
+    pub fn validate(&self) -> Result<(), FirstRunError> {
+        let distro = self.distro.as_bytes();
+        let simple = (1..=128).contains(&distro.len())
+            && distro[0].is_ascii_alphanumeric()
+            && distro
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+        if !simple || !self.guest_path.starts_with('/') {
+            return Err(FirstRunError::InvalidWslSelection);
+        }
+        lexical_path(&self.guest_path).map_err(|_| FirstRunError::InvalidWslSelection)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirstRunCheckpoint {
@@ -197,6 +241,10 @@ pub struct FirstRunCheckpoint {
     pub steps: Vec<StepCheckpoint>,
     /// Absolute path in the selected backend's namespace, retained verbatim on resume.
     pub selected_repository: Option<String>,
+    /// The verified WSL2 location of `selected_repository`. Checkpoints
+    /// written before this binding existed lack it and must reselect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsl_selection: Option<WslSelection>,
 }
 
 impl<'de> Deserialize<'de> for FirstRunCheckpoint {
@@ -208,6 +256,8 @@ impl<'de> Deserialize<'de> for FirstRunCheckpoint {
             platform: HostPlatform,
             steps: Vec<StepCheckpoint>,
             selected_repository: Option<String>,
+            #[serde(default)]
+            wsl_selection: Option<WslSelection>,
         }
 
         let fields: Fields = deserialize_object(deserializer)?;
@@ -216,6 +266,7 @@ impl<'de> Deserialize<'de> for FirstRunCheckpoint {
             platform: fields.platform,
             steps: fields.steps,
             selected_repository: fields.selected_repository,
+            wsl_selection: fields.wsl_selection,
         })
     }
 }
@@ -242,6 +293,8 @@ pub enum FirstRunError {
     Blocked(String),
     #[error("select a repository at SelectRepository before completing it; replace a completed selection only before setup completes")]
     InvalidRepositorySelection,
+    #[error("a WSL2 selection binding needs a Windows/WSL2 checkpoint with a selected repository, a simple distribution name and an absolute guest path")]
+    InvalidWslSelection,
     #[error(
         "managed removal roots must not be filesystem roots or overlap any preserved user asset"
     )]
@@ -262,6 +315,7 @@ impl FirstRunCheckpoint {
                 })
                 .collect(),
             selected_repository: None,
+            wsl_selection: None,
         }
     }
 
@@ -272,8 +326,17 @@ impl FirstRunCheckpoint {
         let value: serde_json::Value = serde_json::from_str(json)?;
         reject_unknown_keys(
             &value,
-            &["schema_version", "platform", "steps", "selected_repository"],
+            &[
+                "schema_version",
+                "platform",
+                "steps",
+                "selected_repository",
+                "wsl_selection",
+            ],
         )?;
+        if let Some(selection) = value.get("wsl_selection").filter(|value| !value.is_null()) {
+            reject_unknown_keys(selection, &["distro", "guest_path"])?;
+        }
         if let Some(steps) = value.get("steps").and_then(serde_json::Value::as_array) {
             for step in steps {
                 reject_unknown_keys(step, &["step", "guidance", "outcome"])?;
@@ -328,6 +391,12 @@ impl FirstRunCheckpoint {
             }
         } else if matches!(selection, StepStatus::Completed { .. }) {
             return Err(FirstRunError::InvalidRepositorySelection);
+        }
+        if let Some(binding) = &self.wsl_selection {
+            if self.platform != HostPlatform::WindowsWsl2 || self.selected_repository.is_none() {
+                return Err(FirstRunError::InvalidWslSelection);
+            }
+            binding.validate()?;
         }
         Ok(())
     }
@@ -394,12 +463,26 @@ impl FirstRunCheckpoint {
     /// Records or corrects the selection while `SelectRepository` is current.
     /// Nothing depends on an uncompleted selection, so it may be replaced.
     pub fn select_repository(&mut self, path: String) -> Result<(), FirstRunError> {
+        self.select_repository_at(path, None)
+    }
+
+    /// Like [`Self::select_repository`], recording where a Windows/WSL2
+    /// selection was verified. Any earlier binding is replaced.
+    pub fn select_repository_at(
+        &mut self,
+        path: String,
+        wsl_selection: Option<WslSelection>,
+    ) -> Result<(), FirstRunError> {
         let index = self.current_index(SetupStep::SelectRepository)?;
         if let StepStatus::Blocked { reason } = &self.steps[index].outcome {
             return Err(FirstRunError::Blocked(reason.clone()));
         }
         lexical_path(&path)?;
-        self.selected_repository = Some(path);
+        let mut candidate = self.clone();
+        candidate.selected_repository = Some(path);
+        candidate.wsl_selection = wsl_selection;
+        candidate.validate()?;
+        *self = candidate;
         Ok(())
     }
 
@@ -411,6 +494,17 @@ impl FirstRunCheckpoint {
         path: String,
         summary: String,
     ) -> Result<(), FirstRunError> {
+        self.reselect_repository_at(path, None, summary)
+    }
+
+    /// Like [`Self::reselect_repository`], recording where a Windows/WSL2
+    /// selection was verified.
+    pub fn reselect_repository_at(
+        &mut self,
+        path: String,
+        wsl_selection: Option<WslSelection>,
+        summary: String,
+    ) -> Result<(), FirstRunError> {
         self.validate()?;
         lexical_path(&path)?;
         let selected = matches!(self.steps[3].outcome, StepStatus::Completed { .. });
@@ -420,6 +514,7 @@ impl FirstRunCheckpoint {
         }
         let mut candidate = self.clone();
         candidate.selected_repository = Some(path);
+        candidate.wsl_selection = wsl_selection;
         candidate.steps[3].outcome = StepStatus::Completed { summary };
         candidate.steps[4].outcome = StepStatus::Pending;
         candidate.steps[5].outcome = StepStatus::Pending;
@@ -963,6 +1058,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wsl_selection_binding_round_trips_and_legacy_checkpoints_still_load() {
+        let mut checkpoint = FirstRunCheckpoint::new(HostPlatform::WindowsWsl2);
+        for step in SetupStep::ORDER.into_iter().take(3) {
+            complete(&mut checkpoint, step);
+        }
+        let binding = WslSelection {
+            distro: "Ubuntu-24.04".into(),
+            guest_path: "/mnt/c/src/app".into(),
+        };
+        checkpoint
+            .select_repository_at(r"C:\src\app".into(), Some(binding.clone()))
+            .unwrap();
+        let json = checkpoint.to_json().unwrap();
+        let restored = FirstRunCheckpoint::from_json(&json).unwrap();
+        assert_eq!(restored.wsl_selection.as_ref(), Some(&binding));
+
+        // A checkpoint written before bindings existed lacks the field.
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("wsl_selection");
+        let legacy = FirstRunCheckpoint::from_json(&legacy.to_string()).unwrap();
+        assert_eq!(legacy.wsl_selection, None);
+        assert!(!legacy.to_json().unwrap().contains("wsl_selection"));
+
+        // Reselecting without a binding clears it; with one, replaces it.
+        let mut cleared = restored.clone();
+        cleared.select_repository(r"C:\src\other".into()).unwrap();
+        assert_eq!(cleared.wsl_selection, None);
+
+        let invalid = [
+            serde_json::json!({"distro": "-bad", "guest_path": "/srv/app"}),
+            serde_json::json!({"distro": "Ubuntu", "guest_path": "relative"}),
+            serde_json::json!({"distro": "Ubuntu", "guest_path": r"C:\src\app"}),
+            serde_json::json!({"distro": "Ubuntu", "guest_path": "/srv/../app"}),
+            serde_json::json!({"distro": "Ubuntu", "guest_path": "/srv/app", "extra": 1}),
+            serde_json::json!({"distro": "Ubuntu"}),
+        ];
+        for binding in invalid {
+            let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            value["wsl_selection"] = binding.clone();
+            assert!(
+                FirstRunCheckpoint::from_json(&value.to_string()).is_err(),
+                "{binding}"
+            );
+        }
+        // Bindings belong to Windows/WSL2 checkpoints with a selection.
+        let mut linux: serde_json::Value = serde_json::from_str(&json).unwrap();
+        linux["platform"] = "Linux".into();
+        for (index, step) in SetupStep::ORDER.into_iter().enumerate() {
+            linux["steps"][index]["guidance"] = step.guidance(HostPlatform::Linux).into();
+        }
+        assert!(FirstRunCheckpoint::from_json(&linux.to_string()).is_err());
+        let mut bare = FirstRunCheckpoint::new(HostPlatform::WindowsWsl2);
+        bare.wsl_selection = Some(binding);
+        assert!(matches!(
+            bare.validate(),
+            Err(FirstRunError::InvalidWslSelection)
+        ));
     }
 
     #[test]

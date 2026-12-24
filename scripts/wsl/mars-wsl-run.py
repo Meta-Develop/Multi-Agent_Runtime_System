@@ -265,7 +265,16 @@ export XDG_RUNTIME_DIR="/run/user/$uid"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 repo=$1
 shift
-exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
+# systemd 254 and later expand $ in scope command lines unless disabled; older
+# releases neither expand nor accept the option. Unknown versions keep it.
+expand=--expand-environment=no
+version=$(/usr/bin/systemd-run --version 2>/dev/null) || version=
+version=${version#systemd }
+version=${version%%[!0-9]*}
+if [ -n "$version" ] && [ "$version" -lt 254 ]; then
+    expand=
+fi
+exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes ${expand:+"$expand"} --working-directory="$repo" -- "$@"
 '''
 
 

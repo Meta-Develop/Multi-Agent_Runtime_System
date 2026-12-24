@@ -9,18 +9,24 @@
   and starts no visible console window. The Python launcher remains supported.
   The native route refuses missing, ambiguous and WSL1 distributions before
   any guest command runs. It resolves `wsl.exe` from the OS system directory.
-  It runs `run` and `doctor` in a named delegated systemd scope and contains
-  every `wsl.exe` in a kill-on-close Job Object. It stops the owned guest
-  workload on launcher exit, `--timeout`, Ctrl+C or console close.
+  It runs every routed command in a named delegated systemd scope with
+  environment expansion disabled, and creates every `wsl.exe` inside a
+  kill-on-close Job Object. It stops the owned guest workload on launcher
+  exit, `--timeout`, Ctrl+C or console close, never starts a launch released
+  before its scope exists, and reports a failure when the workload cannot be
+  confirmed stopped.
 - Added `mars setup` to create, resume and record the first-run checkpoint in
   owner-private per-user state. Transitions are serialized by a lock, and stale
   writers are rejected. Ownership and access are verified on opened handles
   (Unix modes, Windows owner and DACL), and the Windows `%LOCALAPPDATA%`
-  boundary is checked before creation. `select-repository` verifies a Git
-  checkout top level in the backend, and `--replace` corrects a completed
-  selection. Setup runs doctor against the selected repository, through the
-  delegated WSL2 scope on Windows, where route failures are recorded as
-  actionable blocks. It validates uninstall plans without removing anything.
+  boundary is checked before creation. Each transaction stays anchored to
+  the verified directory, files are created private, and new entries are
+  flushed to disk. `select-repository` verifies a Git checkout top level in
+  the backend and, on Windows, records the verified WSL2 distribution and
+  guest path; `--replace` corrects a completed selection. Setup runs doctor
+  against the selected repository, on Windows only after revalidating that
+  binding and through the delegated WSL2 scope, where route failures are
+  recorded as actionable blocks. It validates uninstall plans without removing anything.
 
 - Standardized application display names as **MARS Desktop** (GUI) and
   **MARS CLI** (command line). The command remains `mars`; package and bundle

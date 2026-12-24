@@ -1,26 +1,27 @@
 //! The only host-dependent part of the WSL route; never used by unit tests.
 //!
-//! Every `wsl.exe` process starts suspended, joins a private kill-on-close
-//! Job Object, and only then runs. Launcher exit therefore terminates the
-//! Windows side, and the closed lifetime pipe makes the guest wrapper stop
-//! its owned workload. Assignment failure refuses the launch (fail closed).
+//! Every `wsl.exe` process is created directly inside a private
+//! kill-on-close Job Object (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), so there is no
+//! window in which launcher death can leave an uncontained `wsl.exe`. Job
+//! creation or assignment failure refuses the launch (fail closed). Only the
+//! three standard handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+//! Launcher exit terminates the Windows side, and the closed lifetime pipe
+//! makes the guest wrapper stop and confirm its owned scope.
 
 use super::{
-    distributions::decode_output, supervise, LaunchOutcome, LaunchOutput, LaunchSpec,
-    RunningLaunch, WslHost,
+    console_creation_flags, distributions::decode_output, supervise, LaunchOutcome, LaunchOutput,
+    LaunchSpec, RunningLaunch, WslHost,
 };
 use std::{
-    ffi::OsString,
-    io::{IsTerminal, Read},
+    ffi::{c_void, OsStr, OsString},
+    io::{PipeReader, PipeWriter, Read},
     mem::size_of,
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
     },
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
-    ptr::null,
+    ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Mutex,
@@ -28,22 +29,29 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::INVALID_HANDLE_VALUE,
+    Foundation::{
+        DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::{
         Console::{
-            SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
-            CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
-        },
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+            GetConsoleWindow, GetStdHandle, SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
+            CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+            STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE,
         },
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
         SystemInformation::GetSystemDirectoryW,
-        Threading::{OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME},
+        Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        },
     },
 };
 
@@ -51,11 +59,18 @@ pub(super) struct NativeHost;
 
 const MAX_OUTPUT: u64 = 256 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time for the guest watcher to stop the workload after the pipe closes.
-const RELEASE_GRACE: Duration = Duration::from_secs(10);
+/// The confirming guest stop escalates to SIGKILL within about ten seconds.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time for the guest wrapper to stop and confirm its scope after release.
+const RELEASE_GRACE: Duration = Duration::from_secs(12);
 /// Windows allows about five seconds after a console close event.
 const CLOSE_WAIT: Duration = Duration::from_millis(4500);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Bound for reaping the Windows side after its job is terminated.
+const REAP_WAIT_MS: u32 = 5000;
+
+fn os_error(context: &str) -> String {
+    format!("{context}: {}", std::io::Error::last_os_error())
+}
 
 /// The OS system directory's `wsl.exe`. Never resolved through a checkout,
 /// `PATH`, or the caller-controlled `SystemRoot` environment variable.
@@ -74,14 +89,105 @@ pub(crate) fn system_wsl() -> Result<PathBuf, String> {
     Ok(executable)
 }
 
-fn command(argv: &[String]) -> Result<Command, String> {
+fn wide(value: &OsStr) -> Result<Vec<u16>, String> {
+    let mut encoded: Vec<u16> = value.encode_wide().collect();
+    if encoded.contains(&0) {
+        return Err("WSL command values must not contain NUL".into());
+    }
+    encoded.push(0);
+    Ok(encoded)
+}
+
+/// Appends one argument with the quoting `CommandLineToArgvW` reverses, as
+/// the standard library does: backslashes are literal unless they precede a
+/// quote, and quotes are escaped.
+fn append_argument(line: &mut Vec<u16>, argument: &OsStr, always_quote: bool) {
+    let units: Vec<u16> = argument.encode_wide().collect();
+    let quote = always_quote
+        || units.is_empty()
+        || units
+            .iter()
+            .any(|&unit| unit == u16::from(b' ') || unit == u16::from(b'\t'));
+    if quote {
+        line.push(u16::from(b'"'));
+    }
+    let mut backslashes = 0usize;
+    for unit in units {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+        } else {
+            if unit == u16::from(b'"') {
+                line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes + 1));
+            }
+            backslashes = 0;
+        }
+        line.push(unit);
+    }
+    if quote {
+        line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
+        line.push(u16::from(b'"'));
+    }
+}
+
+/// The application path, mutable command line and environment block for
+/// one fixed route command.
+struct CommandLine {
+    application: Vec<u16>,
+    line: Vec<u16>,
+    environment: Vec<u16>,
+}
+
+fn command_line(argv: &[String]) -> Result<CommandLine, String> {
     let (first, rest) = argv.split_first().ok_or("empty WSL command")?;
     if first != super::WSL {
         return Err("route commands must start with wsl.exe".into());
     }
-    let mut command = Command::new(system_wsl()?);
-    command.args(rest).env("WSL_UTF8", "1");
-    Ok(command)
+    let executable = system_wsl()?;
+    if executable
+        .as_os_str()
+        .encode_wide()
+        .any(|unit| unit == u16::from(b'"'))
+    {
+        return Err("the system wsl.exe path contains a quote".into());
+    }
+    let application = wide(executable.as_os_str())?;
+    let mut line = Vec::new();
+    append_argument(&mut line, executable.as_os_str(), true);
+    for argument in rest {
+        if argument.contains('\0') {
+            return Err("WSL command values must not contain NUL".into());
+        }
+        line.push(u16::from(b' '));
+        append_argument(&mut line, OsStr::new(argument), false);
+    }
+    line.push(0);
+    Ok(CommandLine {
+        application,
+        line,
+        environment: environment_block()?,
+    })
+}
+
+/// The inherited environment plus `WSL_UTF8=1`, sorted case-insensitively
+/// as `CreateProcessW` expects.
+fn environment_block() -> Result<Vec<u16>, String> {
+    let mut variables: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("WSL_UTF8"))
+        .collect();
+    variables.push(("WSL_UTF8".into(), "1".into()));
+    variables.sort_by_cached_key(|(name, _)| name.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in variables {
+        let mut entry = name;
+        entry.push("=");
+        entry.push(value);
+        block.extend(wide(&entry)?);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
 }
 
 /// A private, non-inheritable job that kills its processes when closed.
@@ -89,10 +195,7 @@ fn private_job() -> Result<OwnedHandle, String> {
     // SAFETY: null attributes and name create a private job.
     let raw = unsafe { CreateJobObjectW(null(), null()) };
     if raw.is_null() {
-        return Err(format!(
-            "cannot create a Job Object: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(os_error("cannot create a Job Object"));
     }
     // SAFETY: the handle is fresh and owned here.
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -108,78 +211,219 @@ fn private_job() -> Result<OwnedHandle, String> {
         )
     } == 0
     {
-        return Err(format!(
-            "cannot configure the Job Object: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(os_error("cannot configure the Job Object"));
     }
     Ok(job)
 }
 
-/// Resumes every thread of a suspended child; at least one must exist.
-fn resume(pid: u32) -> Result<(), String> {
-    // SAFETY: a thread snapshot of all processes; the handle is checked.
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-        return Err("cannot enumerate WSL launcher threads".into());
+/// Marks a freshly created child-side handle inheritable. Only handles in
+/// the child's explicit handle list are actually inherited.
+fn inheritable(handle: OwnedHandle) -> Result<OwnedHandle, String> {
+    // SAFETY: the handle is live and owned here.
+    if unsafe {
+        SetHandleInformation(
+            handle.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(os_error("cannot prepare a WSL standard handle"));
     }
-    // SAFETY: the snapshot handle is fresh and owned here.
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    let mut resumed = 0;
-    // SAFETY: entry is a correctly sized THREADENTRY32.
-    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == pid {
-            // SAFETY: opening a thread by id; the result is checked.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if thread.is_null() {
-                return Err("cannot open a suspended WSL launcher thread".into());
-            }
-            // SAFETY: the thread handle is fresh and owned here.
-            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-            // SAFETY: the handle carries THREAD_SUSPEND_RESUME.
-            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-                return Err("cannot resume the WSL launcher".into());
-            }
-            resumed += 1;
-        }
-        // SAFETY: as for Thread32First.
-        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
-    }
-    if resumed == 0 {
-        return Err("the suspended WSL launcher has no threads".into());
-    }
-    Ok(())
+    Ok(handle)
 }
 
-/// Starts `command` suspended, contains it in a private job, then resumes it.
-fn spawn_contained(command: &mut Command, flags: u32) -> Result<(Child, OwnedHandle), String> {
+fn null_device() -> Result<OwnedHandle, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("NUL")
+        .map_err(|error| format!("cannot open the null device: {error}"))?;
+    inheritable(OwnedHandle::from(file))
+}
+
+/// An inheritable duplicate of one of this process's standard handles, or
+/// the null device when the handle is absent.
+fn standard(which: STD_HANDLE) -> Result<OwnedHandle, String> {
+    // SAFETY: GetStdHandle has no preconditions.
+    let raw = unsafe { GetStdHandle(which) };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return null_device();
+    }
+    let mut duplicate: HANDLE = null_mut();
+    // SAFETY: both process handles are the current-process pseudo-handle and
+    // the source handle is live for this process.
+    if unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            raw,
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(os_error("cannot duplicate a standard handle for WSL"));
+    }
+    // SAFETY: the duplicate is fresh and owned here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate) })
+}
+
+fn pipe() -> Result<(PipeReader, PipeWriter), String> {
+    std::io::pipe().map_err(|error| format!("cannot create a WSL pipe: {error}"))
+}
+
+/// An initialized `PROC_THREAD_ATTRIBUTE_LIST` in aligned storage.
+struct AttributeList {
+    storage: Vec<usize>,
+}
+
+impl AttributeList {
+    fn new(count: u32) -> Result<Self, String> {
+        let mut size = 0usize;
+        // SAFETY: a null list queries the required size; failure is expected.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+        if size == 0 {
+            return Err(os_error("cannot size the process attribute list"));
+        }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: storage is writable for at least size bytes.
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut size)
+        } == 0
+        {
+            return Err(os_error("cannot initialize the process attribute list"));
+        }
+        Ok(Self { storage })
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+
+    /// # Safety
+    ///
+    /// `values` must stay alive and unchanged until process creation returns.
+    unsafe fn set(&mut self, attribute: u32, values: &[HANDLE]) -> Result<(), String> {
+        // SAFETY: the list is initialized; the caller keeps values alive.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.as_ptr(),
+                0,
+                attribute as usize,
+                values.as_ptr().cast::<c_void>(),
+                std::mem::size_of_val(values),
+                null_mut(),
+                null(),
+            )
+        } == 0
+        {
+            return Err(os_error("cannot set a process creation attribute"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized by new.
+        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+    }
+}
+
+/// A process created inside its private job.
+struct Contained {
+    process: OwnedHandle,
+    job: OwnedHandle,
+}
+
+impl Contained {
+    fn try_wait(&self) -> Result<Option<i32>, String> {
+        // SAFETY: the process handle is live.
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => self.exit_code().map(Some),
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(os_error("cannot wait for WSL")),
+        }
+    }
+
+    fn exit_code(&self) -> Result<i32, String> {
+        let mut code = 0u32;
+        // SAFETY: the process handle is live; code is writable.
+        if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
+            return Err(os_error("cannot read the WSL exit status"));
+        }
+        // Windows exit statuses are 32-bit; keep the bit pattern.
+        Ok(code as i32)
+    }
+
+    /// Terminates every process in the private job and reaps the child.
+    fn terminate(&self) -> Result<(), String> {
+        // SAFETY: the private job holds only processes started for this launch.
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+            return Err(os_error("cannot terminate the WSL route"));
+        }
+        // SAFETY: the process handle is live.
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), REAP_WAIT_MS) };
+        Ok(())
+    }
+}
+
+/// Creates the system `wsl.exe` directly inside a fresh kill-on-close job,
+/// inheriting exactly `stdio` (input, output, error).
+fn spawn_contained(
+    argv: &[String],
+    stdio: [OwnedHandle; 3],
+    flags: u32,
+) -> Result<Contained, String> {
+    let mut command = command_line(argv)?;
     let job = private_job()?;
-    let mut child = command
-        .creation_flags(flags | CREATE_SUSPENDED)
-        .spawn()
-        .map_err(|error| format!("cannot start WSL: {error}"))?;
-    // SAFETY: both handles are live; the child has not run any code yet.
-    let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
-    if assigned == 0 {
-        let error = std::io::Error::last_os_error();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!(
-            "cannot contain WSL in a Job Object ({error}); refusing to launch"
+    let jobs = [job.as_raw_handle()];
+    let handles = stdio.each_ref().map(AsRawHandle::as_raw_handle);
+    let mut attributes = AttributeList::new(2)?;
+    // SAFETY: jobs and handles outlive CreateProcessW below.
+    unsafe {
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+    }
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = attributes.as_ptr();
+    let mut information = PROCESS_INFORMATION::default();
+    // SAFETY: every pointer is valid and NUL-terminated where required; the
+    // command line buffer is mutable; the attribute list and the handle and
+    // job arrays it references are alive for the call.
+    let created = unsafe {
+        CreateProcessW(
+            command.application.as_ptr(),
+            command.line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            command.environment.as_ptr().cast(),
+            null(),
+            &startup.StartupInfo,
+            &mut information,
+        )
+    };
+    if created == 0 {
+        return Err(os_error(
+            "cannot start WSL inside a private Job Object; refusing to launch",
         ));
     }
-    if let Err(error) = resume(child.id()) {
-        // Closing the job kills the still-suspended child.
-        drop(job);
-        let _ = child.wait();
-        return Err(error);
-    }
-    Ok((child, job))
+    // SAFETY: both handles are fresh and owned here; the thread is not needed.
+    let process = unsafe { OwnedHandle::from_raw_handle(information.hProcess) };
+    // SAFETY: as above.
+    drop(unsafe { OwnedHandle::from_raw_handle(information.hThread) });
+    drop(stdio);
+    Ok(Contained { process, job })
 }
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -229,17 +473,13 @@ impl Drop for CancelGuard {
 }
 
 struct ContainedLaunch {
-    child: Child,
-    job: OwnedHandle,
-    lifetime: Option<ChildStdin>,
+    child: Contained,
+    lifetime: Option<PipeWriter>,
 }
 
 impl RunningLaunch for ContainedLaunch {
     fn try_wait(&mut self) -> Result<Option<i32>, String> {
-        self.child
-            .try_wait()
-            .map(|status| status.map(|status| status.code().unwrap_or(1)))
-            .map_err(|error| format!("cannot wait for the WSL route: {error}"))
+        self.child.try_wait()
     }
 
     fn release(&mut self) {
@@ -247,59 +487,49 @@ impl RunningLaunch for ContainedLaunch {
     }
 
     fn terminate(&mut self) -> Result<(), String> {
-        // SAFETY: the private job holds only processes started for this launch.
-        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
-            return Err(format!(
-                "cannot terminate the WSL route: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let _ = self.child.wait();
-        Ok(())
+        self.child.terminate()
     }
 }
 
-impl WslHost for NativeHost {
-    fn probe(&self, argv: &[String]) -> Result<String, String> {
-        let mut command = command(argv)?;
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let (mut child, job) = spawn_contained(&mut command, CREATE_NO_WINDOW)?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("WSL probe output pipe unavailable")?;
+impl NativeHost {
+    fn probe_for(&self, argv: &[String], limit: Duration) -> Result<String, String> {
+        let (reader, writer) = pipe()?;
+        let child = spawn_contained(
+            argv,
+            [
+                null_device()?,
+                inheritable(OwnedHandle::from(writer))?,
+                null_device()?,
+            ],
+            CREATE_NO_WINDOW,
+        )?;
         let (sender, receiver) = mpsc::sync_channel(1);
-        // Drain concurrently so a full pipe cannot deadlock try_wait.
+        // Drain concurrently so a full pipe cannot block the child.
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let result = stdout.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
+            let result = reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes);
             let _ = sender.send(result.map(|_| bytes));
         });
         let started = Instant::now();
-        let status = loop {
+        let code = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
+                Ok(Some(code)) => break code,
+                Ok(None) if started.elapsed() < limit => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 result => {
                     // Only this probe's private job is terminated.
-                    // SAFETY: the job is owned and live.
-                    unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-                    let _ = child.wait();
+                    let _ = child.terminate();
                     return Err(match result {
-                        Err(error) => format!("cannot wait for WSL probe: {error}"),
+                        Err(error) => error,
                         _ => "WSL probe timed out".into(),
                     });
                 }
             }
         };
-        drop(job);
-        if !status.success() {
-            return Err(format!("WSL probe exited with {status}"));
+        drop(child);
+        if code != 0 {
+            return Err(format!("WSL probe exited with status {code}"));
         }
         let bytes = receiver
             .recv_timeout(Duration::from_millis(250))
@@ -310,38 +540,45 @@ impl WslHost for NativeHost {
         }
         decode_output(&bytes)
     }
+}
+
+impl WslHost for NativeHost {
+    fn probe(&self, argv: &[String]) -> Result<String, String> {
+        self.probe_for(argv, PROBE_TIMEOUT)
+    }
+
+    fn stop(&self, argv: &[String]) -> Result<(), String> {
+        self.probe_for(argv, STOP_TIMEOUT).map(drop)
+    }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<LaunchOutcome, String> {
-        let mut launcher = command(&spec.argv)?;
-        launcher.stdin(Stdio::piped()).stderr(Stdio::inherit());
-        match spec.output {
-            LaunchOutput::Inherit => launcher.stdout(Stdio::inherit()),
-            LaunchOutput::Stderr => launcher.stdout(Stdio::from(std::io::stderr())),
+        let (reader, writer) = pipe()?;
+        let output = match spec.output {
+            LaunchOutput::Inherit => standard(STD_OUTPUT_HANDLE)?,
+            LaunchOutput::Stderr => standard(STD_ERROR_HANDLE)?,
         };
-        // With an attached console the child shares it and opens no window.
-        // Without one, a console child would allocate a visible window.
-        let flags = if std::io::stdout().is_terminal() || std::io::stderr().is_terminal() {
-            0
-        } else {
-            CREATE_NO_WINDOW
-        };
+        // SAFETY: GetConsoleWindow has no preconditions.
+        let console_window = !unsafe { GetConsoleWindow() }.is_null();
+        let flags = console_creation_flags(console_window);
         // One supervised launch at a time owns the console handler state.
         let _serial = HANDLER
             .lock()
             .map_err(|_| "console cancellation state is poisoned")?;
         let _cancel = CancelGuard::install()?;
-        let (mut child, job) = spawn_contained(&mut launcher, flags)?;
-        let lifetime = child.stdin.take();
+        let child = spawn_contained(
+            &spec.argv,
+            [
+                inheritable(OwnedHandle::from(reader))?,
+                output,
+                standard(STD_ERROR_HANDLE)?,
+            ],
+            flags,
+        )?;
         let mut running = ContainedLaunch {
             child,
-            job,
-            lifetime,
+            lifetime: Some(writer),
         };
-        let mut stop_guest = || {
-            if let Some(stop) = &spec.stop_argv {
-                let _ = self.probe(stop);
-            }
-        };
+        let mut stop_guest = || self.stop(&spec.stop_argv);
         supervise(
             &mut running,
             spec.timeout,

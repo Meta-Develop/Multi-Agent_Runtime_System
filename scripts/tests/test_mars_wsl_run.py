@@ -3,9 +3,11 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import posixpath
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -28,6 +30,31 @@ MODERN_HELP = ('Usage: mars [OPTIONS] <COMMAND>\n\nCommands:\n'
 def version_output(binary='mars', version='0.3.0', revision='a' * 40, state='clean'):
     return (f'{binary} {version}\npackage_version={version}\n'
             f'source_revision={revision}\nsource_state={state}')
+
+
+class ScopeScriptTests(unittest.TestCase):
+    """Runs the fixed scope script against a recorded systemd-run stand-in."""
+
+    @unittest.skipUnless(hasattr(os, 'geteuid') and os.geteuid() != 0, 'needs a non-root POSIX user')
+    def test_scope_script_keeps_dollar_signs_literal_on_every_systemd_version(self):
+        for version, flagged in (('255', True), ('253', False), ('unknown', True)):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as root:
+                stub = Path(root) / 'systemd-run'
+                record = Path(root) / 'args'
+                stub.write_text(
+                    '#!/bin/sh\n'
+                    f'if [ "$1" = --version ]; then echo "systemd {version} (stub)"; exit 0; fi\n'
+                    f"printf '%s\\n' \"$@\" > '{record}'\n")
+                stub.chmod(0o755)
+                script = RUN.SCOPE_SCRIPT.replace('/usr/bin/systemd-run', str(stub))
+                self.assertNotIn('/usr/bin/systemd-run', script)
+                subprocess.run(['/bin/sh', '-c', script, 'mars-wsl-run', '/srv/a$HOME',
+                                '/opt/$PATH/mars', '${HOME}', '$(id)'], check=True)
+                arguments = record.read_text().splitlines()
+                self.assertEqual('--expand-environment=no' in arguments, flagged)
+                self.assertIn('--working-directory=/srv/a$HOME', arguments)
+                self.assertEqual(arguments[arguments.index('--') + 1:],
+                                 ['/opt/$PATH/mars', '${HOME}', '$(id)'])
 
 
 class LauncherTests(unittest.TestCase):

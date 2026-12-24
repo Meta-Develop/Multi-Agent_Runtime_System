@@ -108,45 +108,121 @@ cargo test --locked --lib cli::setup_commands::
 cargo test --locked --test setup_cli
 ~~~
 
-The Windows-only process code is in `src/wsl_route/native.rs`, covering Job
-Object containment, suspended start, the lifetime pipe, console cancellation
-and system-directory resolution. The checkpoint ACL checks are in
-`src/first_run/store.rs`. Both need these checks on a Windows host, with a
-release build of the same revision installed in the guest:
+On Unix hosts the guest wrapper tests run the real wrapper script against
+recorded `systemctl` and `systemd-run` stand-ins. They cover literal `$`
+handling on systemd 253 and 255, a release before the scope exists, a
+confirmed stop after release and a reported cleanup failure. The
+Windows-only process code is in `src/wsl_route/native.rs`. It covers
+creation inside the Job Object, the inherited handle list, the lifetime
+pipe, console cancellation, console window selection and system-directory
+resolution. The anchored checkpoint storage and ACL checks are in
+`src/first_run/store.rs`. These need native validation on a Windows 10 or
+11 host with an ordinary (non-root) default guest user, systemd enabled in
+`/etc/wsl.conf`, lingering enabled, and a release build of the same
+revision installed in the guest. Use a dedicated fixture checkout on a
+Windows drive, for example `C:\fixtures\mars-qualification`, that the
+guest reaches as `/mnt/c/fixtures/mars-qualification`.
 
-1. Run `cargo clippy --locked --all-targets -- -D warnings` and the four test
-   commands above on Windows. The store and CLI tests use an isolated
-   `LOCALAPPDATA` under a temporary directory.
-2. From a console, run `mars wsl exec --distro $distro --repo $fixture --
-   --version`. It prints the guest identity and exits 0. Repeat with a guest
-   build from another revision and confirm the refusal names the differing
-   versions. Repeat with a WSL1 or unknown `--distro` and confirm the refusal
-   happens before any guest command runs.
-3. From a process with no console, for example a scheduled task running
-   `mars wsl exec ... -- doctor --repo . --json > out.json`, confirm that no
-   console window appears. Confirm that `out.json` contains the guest doctor
-   JSON and that its delegated-cgroup row passes inside the route's scope.
-4. `mars wsl exec --distro $distro --repo $fixture -- status missing --json`
-   reaches the guest and returns its refusal and exit status.
-5. Lifetime binding: start a long guest command such as `mars wsl exec
-   --timeout 5 ... -- doctor --repo .`, using a fixture whose doctor takes
-   longer. Confirm exit status 124 and that
-   `systemctl --user list-units 'mars-wsl-route-*'` in the guest shows no
-   remaining unit. Repeat with Ctrl+C (exit 130), and by ending the launcher
-   process from Task Manager. In each case confirm that no `wsl.exe` child
-   remains and that the guest scope is gone. An unrelated `wsl.exe` session
-   opened beforehand must keep running.
-6. Run `mars setup --json start`, `mars setup --json status`, record the
-   earlier steps, and run `mars setup select-repository --distro $distro
-   $fixture`. Then run `mars setup --json doctor --distro $distro`. Confirm
-   that `%LOCALAPPDATA%\MARS\first-run.json` records `RunDoctorCheck`.
-   Confirm that a non-checkout path, a WSL1 distribution and a stopped user
-   manager are refused or recorded as actionable blocks.
-   `mars setup select-repository --replace` resets the doctor step.
-7. Run `icacls %LOCALAPPDATA%\MARS` and the same for `first-run.json`. Only
-   the user, `SYSTEM` and `Administrators` may be granted access. Add a
-   grant for another account and confirm that `mars setup status` refuses
-   the checkpoint.
+Native qualification remains open until every step below passes on the
+reviewed revision. Retain the commands, outputs, exit codes and screenshots
+as evidence.
+
+1. **Native all-target checks.** From a Developer PowerShell with the pinned
+   toolchain (`rust-toolchain.toml`), run:
+
+   ~~~powershell
+   cargo fmt --all -- --check
+   cargo check --locked --all-targets
+   cargo clippy --locked --all-targets -- -D warnings
+   cargo test --locked --lib wsl_route::
+   cargo test --locked --lib first_run::
+   cargo test --locked --lib cli::setup_commands::
+   cargo test --locked --test setup_cli
+   ~~~
+
+   The store and CLI tests use an isolated `LOCALAPPDATA` under a temporary
+   directory. `first_run::store` includes a check that a held checkpoint
+   transaction makes its ancestor directories impossible to rename.
+2. **Successful selection and routed doctor.** Run the opt-in qualification
+   test against the fixture. It selects the checkout, checks the recorded
+   binding, confirms that doctor with a different `--distro` is refused
+   without recording, and requires a passing guest doctor:
+
+   ~~~powershell
+   $env:MARS_QUALIFICATION_WSL_DISTRO = $distro
+   $env:MARS_QUALIFICATION_WSL_REPO = $fixture
+   $env:MARS_QUALIFICATION_DOCTOR_PASS = '1'
+   cargo test --locked --test setup_cli windows_wsl2_selection_and_doctor_qualification -- --nocapture
+   ~~~
+
+   Repeat by hand with the installed binary: `mars setup --json start`,
+   record the first three steps, then
+   `mars setup --json select-repository --distro $distro $fixture` and
+   `mars setup --json doctor`. Confirm that
+   `%LOCALAPPDATA%\MARS\first-run.json` records `wsl_selection` with the
+   distribution and guest path and a completed `RunDoctorCheck`. Then
+   confirm each refusal. A non-checkout path, a nested directory and a WSL1
+   distribution are refused at selection. Doctor with another `--distro`
+   and doctor after the fixture is moved and replaced by another checkout at
+   the same Windows path are refused and require
+   `select-repository --replace`. A stopped user manager is recorded as an
+   actionable block. Edit a copy of an earlier checkpoint without
+   `wsl_selection` and confirm that doctor requires `--replace`.
+3. **ACL refusal and private creation.** Run `icacls %LOCALAPPDATA%\MARS`,
+   and the same for `first-run.json` and `first-run.json.lock`. Each must
+   show the user as owner and only the user, `SYSTEM` and `Administrators`.
+   The entries must not be inherited (no `(I)` flag). Use a freshly
+   deleted `%LOCALAPPDATA%\MARS` for this check. Add a grant for another
+   account to the file, then to the directory, and confirm that
+   `mars setup status` refuses the checkpoint each time.
+4. **Literal arguments.** Run `mars wsl exec --distro $distro --repo
+   $fixture -- status --run '$HOME' --json`. The guest refusal must name the
+   literal run ID `$HOME`, not an expanded path. On the guest, record
+   `systemd-run --version`.
+5. **Headless startup.** For each launch below, run
+   `mars wsl exec --distro $distro --repo $fixture -- doctor --repo . --json > out.json`
+   and confirm that no console window appears at any point. While it runs,
+   check `(Get-Process wsl).MainWindowHandle` from another session; it must
+   be `0`. Launch it in turn:
+   - from a scheduled task configured to "Run whether user is logged on or not",
+     which has no console;
+   - from MSYS2 or Git Bash `mintty`, a pseudoterminal without a Windows
+     console;
+   - from Windows Terminal with stdout and stderr redirected to files.
+
+   Each `out.json` must contain the guest doctor JSON, and its
+   delegated-cgroup row must pass inside the route's scope.
+6. **Containment from creation.** Start a long command such as
+   `mars wsl exec --distro $distro --repo $fixture -- doctor --repo .`
+   with a fixture whose doctor takes longer. Within 100 ms, terminate the
+   launcher with `Stop-Process -Force`. Repeat with a delay of a few
+   seconds. In Process Explorer, confirm that the `wsl.exe` child belongs
+   to the launcher's job before the launcher ends. After the launcher ends,
+   confirm that no `wsl.exe` child remains:
+   `Get-CimInstance Win32_Process -Filter "Name='wsl.exe'"` shows none
+   started after the launch.
+7. **Cleanup during startup and active execution.** Before these runs, open
+   an unrelated session with `wsl.exe -d $distro -- sleep 3600` and keep it
+   running throughout.
+   - **During startup.** Run `wsl.exe --terminate $distro`, then
+     `mars wsl exec --timeout 1 ...` so the timeout fires while the guest
+     boots or the scope registers. The exit status must be 124.
+   - **During active execution.** Repeat with `--timeout 5` on the long
+     command (exit status 124), with Ctrl+C (exit status 130), with console
+     window close, and by ending the launcher from Task Manager.
+
+   After each run, check the guest with
+   `systemctl --user list-units --all 'mars-wsl-route-*'`; it must list no
+   unit. Confirm that no process from the fixture command remains, using
+   `ps -ef` in the guest, and that no `wsl.exe` child of the launcher
+   remains. The unrelated `sleep 3600` session must still be running, as
+   `wsl.exe --list --running` and `ps -ef` show.
+8. **Reported cleanup failure.** Start the long command, then make the
+   guest user manager unreachable with
+   `systemctl --user stop dbus.socket dbus.service`. Press Ctrl+C and
+   confirm that `mars wsl exec` fails with "could not be confirmed stopped"
+   instead of reporting a clean cancellation. Restore the user manager
+   afterwards and stop any remaining `mars-wsl-route-*` unit by hand.
 
 ## Evidence and remaining qualification
 
