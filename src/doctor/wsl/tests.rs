@@ -320,12 +320,27 @@ fn readonly_probe_plan_uses_no_shell_profiles_setup_login_or_mutation() {
     // The temp inventory excludes credential names before stat/open.
     assert!(GUEST_READ_ONLY.contains("'auth.json', 'credentials', 'credentials.json'"));
     // Inspect the native transport without ever executing it, on every target.
+    // Observations reuse the route's job-contained probe and never spawn
+    // wsl.exe through an ordinary, uncontained process.
     let native = include_str!("native.rs");
-    assert!(native.contains(".creation_flags(CREATE_NO_WINDOW)"));
-    assert!(native.contains("const CREATE_NO_WINDOW: u32 = 0x0800_0000"));
-    assert!(native.contains(".stdin(Stdio::null())"));
-    assert!(native.contains(".args(observation.arguments())"));
-    assert!(native.contains("TIMEOUT"));
+    assert!(native
+        .contains("crate::wsl_route::probe_contained(&argv, Instant::now() + TIMEOUT, false)"));
+    assert!(native.contains("argv.extend(observation.arguments())"));
+    assert!(!native.contains("Command::new") && !native.contains(".spawn()"));
+    let contained = include_str!("../../wsl_route/native.rs");
+    let probe_source = contained
+        .split_once("pub(crate) fn probe_contained(")
+        .and_then(|(_, rest)| rest.split_once("\nimpl NativeHost"))
+        .map(|(body, _)| body)
+        .expect("contained probe");
+    for required in [
+        "spawn_contained(",
+        "null_device()?",
+        "CREATE_NO_WINDOW",
+        "child.terminate()",
+    ] {
+        assert!(probe_source.contains(required), "{required}");
+    }
     let probe = probe(ready_json());
     let before = (
         probe.table.clone(),

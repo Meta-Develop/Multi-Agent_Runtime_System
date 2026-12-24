@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- Added `mars wsl plan|exec` so a native Windows `mars` launches Linux-only
+  commands, including delegated-scope `run`, in an explicit WSL2 distribution
+  without Python. It translates Windows-drive repositories with `wslpath`,
+  resolves a trusted guest binary, requires matching clean build identities,
+  and starts no visible console window. The Python launcher remains supported.
+  The native route refuses missing, ambiguous and WSL1 distributions before
+  any guest command runs. It resolves `wsl.exe` from the OS system directory.
+  It runs every routed command in a named delegated systemd scope with
+  environment expansion disabled, and creates every `wsl.exe` inside a
+  kill-on-close Job Object, including preflight probes and native doctor
+  observations. `--timeout` and cancellation cover preflight as well as the
+  launch. The guest starts nothing without a positive launch authorization
+  from the launcher. The route stops the owned guest workload on launcher
+  exit, `--timeout`, Ctrl+C or console close, and stops descendants that
+  outlive the scope leader. A stop counts only once the scope's cgroup is
+  empty; otherwise the route reports a failure.
+- Added `mars setup` to create, resume and record the first-run checkpoint in
+  owner-private per-user state. Transitions are serialized by a lock, and stale
+  writers are rejected. Ownership and access are verified on opened handles
+  (Unix modes, Windows owner and DACL), and the Windows `%LOCALAPPDATA%`
+  boundary is checked before creation. Each transaction stays anchored to
+  the verified directory, files are created private, and new entries are
+  flushed to disk. `select-repository` verifies a Git checkout top level in
+  the backend, records its checkout identity and, on Windows, the verified
+  WSL2 distribution and guest path; `--replace` corrects a completed
+  selection. Setup runs doctor only against that same checkout, never an
+  enclosing or replacement one, on Windows through the delegated WSL2 scope,
+  where route failures are recorded as actionable blocks. Every write stores
+  a fresh transition token, so a stale doctor result is refused even after
+  the selection returns to identical content. On macOS, extended ACL grants
+  are refused and never inherited at creation. It validates uninstall plans without removing anything.
+
 - Fixed macOS Lima candidate creation from linked Git worktrees without
   `extensions.worktreeConfig`. Repository-local identity remains available,
   while enabled worktree overrides retain precedence, including explicitly
