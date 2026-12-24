@@ -1,6 +1,6 @@
 //! The only host-dependent part of the WSL route; never used by unit tests.
 
-use super::WslHost;
+use super::{LaunchOutput, WslHost};
 use std::{
     io::{IsTerminal, Read},
     os::windows::process::CommandExt,
@@ -86,9 +86,13 @@ impl WslHost for NativeHost {
         String::from_utf8(bytes).map_err(|_| "WSL probe output is not UTF-8".into())
     }
 
-    fn launch(&self, argv: &[String]) -> Result<i32, String> {
+    fn launch(&self, argv: &[String], output: LaunchOutput) -> Result<i32, String> {
         let mut launcher = command(argv)?;
-        launcher.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        launcher.stderr(Stdio::inherit());
+        match output {
+            LaunchOutput::Inherit => launcher.stdout(Stdio::inherit()),
+            LaunchOutput::Stderr => launcher.stdout(Stdio::from(std::io::stderr())),
+        };
         // With an attached console the child shares it and opens no window.
         // Without one, a console child would allocate a visible window.
         if !(std::io::stdout().is_terminal() || std::io::stderr().is_terminal()) {

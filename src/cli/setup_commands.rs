@@ -4,7 +4,7 @@
 use crate::first_run::{
     store, FirstRunCheckpoint, HostPlatform, SetupStep, StepStatus, UninstallPlan, UserActionKind,
 };
-use crate::wsl_route::{self, RouteRequest, RouteWarning};
+use crate::wsl_route::{self, LaunchOutput, RouteRequest, RouteWarning};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -306,6 +306,8 @@ fn run_setup_doctor(checkpoint: &FirstRunCheckpoint, args: SetupDoctorArgs) -> R
             arguments: ["doctor", "--repo", ".", "--json"]
                 .map(String::from)
                 .to_vec(),
+            // Keep stdout for the setup status, as on the local doctor path.
+            output: LaunchOutput::Stderr,
             ..RouteRequest::default()
         };
         let code = execute_route(&request)?;
@@ -494,6 +496,7 @@ impl WslRouteArgs {
             state_dir,
             allow_version_mismatch,
             arguments: self.arguments,
+            output: LaunchOutput::Inherit,
         })
     }
 }

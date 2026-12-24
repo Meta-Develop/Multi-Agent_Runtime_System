@@ -84,8 +84,48 @@ fn require_owner_private(path: &Path, metadata: &std::fs::Metadata) -> Result<()
 
 #[cfg(not(unix))]
 fn require_owner_private(_path: &Path, _metadata: &std::fs::Metadata) -> Result<()> {
-    // %LOCALAPPDATA% inherits a per-user ACL; no POSIX mode exists to check.
+    // No POSIX mode exists; require_per_user_tree confines the location instead.
     Ok(())
+}
+
+/// Is `candidate` strictly inside `base` (component-wise)?
+#[cfg(any(windows, test))]
+fn strictly_within(base: &Path, candidate: &Path) -> bool {
+    candidate != base && candidate.starts_with(base)
+}
+
+/// Windows has no POSIX mode to check. Confine checkpoints to the per-user
+/// `%LOCALAPPDATA%` tree, whose inherited ACL grants only the user and the
+/// system, instead of trusting an arbitrary (possibly shared) directory.
+#[cfg(windows)]
+fn require_per_user_tree(directory: &Path) -> Result<()> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+        .context("LOCALAPPDATA is unavailable; cannot verify per-user checkpoint storage")?;
+    let base = std::fs::canonicalize(&base)
+        .with_context(|| format!("cannot resolve {}", base.display()))?;
+    let resolved = std::fs::canonicalize(directory)
+        .with_context(|| format!("cannot resolve {}", directory.display()))?;
+    if !strictly_within(&base, &resolved) {
+        bail!(
+            "first-run checkpoint storage {} must be inside the per-user {}",
+            directory.display(),
+            base.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn require_per_user_tree(_directory: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn parent_directory(path: &Path) -> Result<&Path> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .context("first-run checkpoint path needs a parent directory")
 }
 
 /// Loads and validates a checkpoint. A missing file is `Ok(None)`; anything
@@ -107,6 +147,7 @@ pub fn load(path: &Path) -> Result<Option<FirstRunCheckpoint>> {
         );
     }
     require_owner_private(path, &metadata)?;
+    require_per_user_tree(parent_directory(path)?)?;
     let mut text = String::new();
     std::fs::File::open(path)
         .with_context(|| format!("cannot open first-run checkpoint {}", path.display()))?
@@ -149,11 +190,15 @@ fn create_private_directory(directory: &Path) -> Result<()> {
 /// Atomically replaces the checkpoint with a validated, owner-private file.
 pub fn save(path: &Path, checkpoint: &FirstRunCheckpoint) -> Result<()> {
     let json = checkpoint.to_json()?;
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .context("first-run checkpoint path needs a parent directory")?;
+    // Never publish a checkpoint that load would refuse.
+    if json.len() as u64 + 1 > MAX_CHECKPOINT_BYTES {
+        bail!(
+            "first-run checkpoint would exceed {MAX_CHECKPOINT_BYTES} bytes; shorten the recorded summary, instructions or reason"
+        );
+    }
+    let directory = parent_directory(path)?;
     create_private_directory(directory)?;
+    require_per_user_tree(directory)?;
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         refuse_link(path, &metadata)?;
     }
@@ -167,6 +212,11 @@ pub fn save(path: &Path, checkpoint: &FirstRunCheckpoint) -> Result<()> {
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("cannot publish first-run checkpoint {}", path.display()))?;
+    // Make the rename itself durable so a crash cannot resurrect old progress.
+    #[cfg(unix)]
+    std::fs::File::open(directory)
+        .and_then(|handle| handle.sync_all())
+        .with_context(|| format!("cannot sync checkpoint directory {}", directory.display()))?;
     Ok(())
 }
 
@@ -260,6 +310,37 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn oversized_records_are_refused_before_replacing_the_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state/first-run.json");
+        let mut checkpoint = FirstRunCheckpoint::new(HostPlatform::Linux);
+        save(&path, &checkpoint).unwrap();
+        checkpoint
+            .record_step_outcome(
+                SetupStep::DetectPrerequisites,
+                StepStatus::Blocked {
+                    reason: "x".repeat(MAX_CHECKPOINT_BYTES as usize),
+                },
+            )
+            .unwrap();
+        assert!(format!("{:#}", save(&path, &checkpoint).unwrap_err()).contains("exceed"));
+        let kept = load(&path).unwrap().unwrap();
+        assert_eq!(kept, FirstRunCheckpoint::new(HostPlatform::Linux));
+    }
+
+    #[test]
+    fn per_user_containment_is_strict_and_component_wise() {
+        let base = Path::new("/home/u/AppData/Local");
+        assert!(strictly_within(base, &base.join("MARS")));
+        assert!(!strictly_within(base, base));
+        assert!(!strictly_within(
+            base,
+            Path::new("/home/u/AppData/LocalShared/MARS")
+        ));
+        assert!(!strictly_within(base, Path::new("/srv/shared/MARS")));
     }
 
     #[test]
