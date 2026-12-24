@@ -30,6 +30,7 @@ pub(crate) mod doctor;
 pub mod eval_harness;
 pub mod evaluation;
 pub mod evaluation_gate_policy;
+pub mod execution_backend;
 pub mod execution_capability;
 pub mod execution_replay;
 pub mod executor;

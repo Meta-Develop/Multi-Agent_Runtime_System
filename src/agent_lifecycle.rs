@@ -12,7 +12,7 @@ use crate::{
         MechanicalTerminalDuty, ModelCapabilityClass, OrchestrationPhase,
     },
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     path::{Path, PathBuf},
@@ -984,6 +984,20 @@ impl AgentRegistry {
 
     pub fn registry_path(&self) -> PathBuf {
         self.state_dir.join(REGISTRY_FILE)
+    }
+
+    /// Directory next to the agent registry for another process-state family
+    /// (for example interactive sessions). Nothing is created.
+    pub(crate) fn sibling_state_dir(&self, name: &str) -> Result<PathBuf> {
+        ensure!(
+            !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_lowercase()),
+            "state family name must be lowercase ASCII"
+        );
+        let parent = self
+            .state_dir
+            .parent()
+            .context("agent state directory has no parent")?;
+        Ok(parent.join(name))
     }
 
     fn verify_context(&self) -> Result<()> {
